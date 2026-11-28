@@ -148,16 +148,26 @@ fn copy_replace(source: &Path, destination: &Path) -> Result<(), String> {
         destination.file_name().unwrap().to_string_lossy(),
         nonce
     ));
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
-    std::io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
-    output.sync_all().map_err(|e| e.to_string())?;
-    drop(output);
-    replace_file(&temp, destination)
+    let write_res: Result<(), String> = (|| {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
+        output.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file(&temp, destination) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
 }
 fn manifest(dir: &Path, version: &str) -> Result<Manifest, String> {
     let bytes = fs::read(dir.join("portable-manifest.json")).map_err(|e| e.to_string())?;
@@ -180,8 +190,17 @@ fn manifest(dir: &Path, version: &str) -> Result<Manifest, String> {
             return Err(format!("Package hash mismatch: {}", f.path));
         }
     }
-    if !names.contains("unleashed-launcher.exe") || !names.contains("undma_v3.exe") {
-        return Err("Incomplete portable runtime".into());
+    for required in [
+        "unleashed-launcher.exe",
+        "undma_v3.exe",
+        "unicorn.dll",
+        "vmm.dll",
+        "leechcore.dll",
+        "info.db",
+    ] {
+        if !names.contains(required) {
+            return Err(format!("Incomplete portable runtime: missing {required}"));
+        }
     }
     Ok(m)
 }
@@ -309,17 +328,8 @@ fn stop_failed_restart(child: &mut std::process::Child) -> Result<(), String> {
     child.wait().map_err(|e| e.to_string())?;
     Ok(())
 }
-fn apply(plan: &Plan) -> Result<(), String> {
-    let root = plan.root.canonicalize().map_err(|e| e.to_string())?;
-    let staged = plan.staged.canonicalize().map_err(|e| e.to_string())?;
-    if !staged.starts_with(root.join(".updates")) || staged == root {
-        return Err("Invalid update staging root".into());
-    }
-    // Re-verify the original ZIP through the official updater before trusting extracted files.
-    let fresh = verify_cached(&root, &staged)?;
-    let staged = fresh.canonicalize().map_err(|e| e.to_string())?;
-    let m = manifest(&staged, &plan.version)?;
-    wait_parent(plan.parent)?;
+fn apply_staged_files(root: &Path, staged: &Path, version: &str, restart_launcher: bool) -> Result<(), String> {
+    let m = manifest(staged, version)?;
     let mut files: Vec<String> = m.files.iter().map(|f| f.path.clone()).collect();
     files.push("portable-manifest.json".into());
     if let Ok(old) = fs::read(root.join("portable-manifest.json")) {
@@ -338,7 +348,7 @@ fn apply(plan: &Plan) -> Result<(), String> {
     let backup = staged.join("backup");
     fs::create_dir(&backup).map_err(|e| e.to_string())?;
     for name in &files {
-        no_reparse(&root, &safe_path(name)?)?;
+        no_reparse(root, &safe_path(name)?)?;
     }
     let mut existed = HashSet::new();
     // Finish every backup before touching any managed program file.
@@ -354,7 +364,7 @@ fn apply(plan: &Plan) -> Result<(), String> {
     }
     let mut touched = Vec::new();
     let mut restarted = None;
-    let result = (|| {
+    let result: Result<(), String> = (|| {
         for name in &files {
             let relative = safe_path(name)?;
             let source = staged.join(&relative);
@@ -367,18 +377,21 @@ fn apply(plan: &Plan) -> Result<(), String> {
             }
             touched.push(name.clone());
         }
-        manifest(&root, &plan.version)?;
-        let ack = staged.join("restart-ready");
-        let child = Command::new(root.join("unleashed-launcher.exe"))
-            .current_dir(&root)
-            .arg("--update-ack")
-            .arg(&ack)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        restarted = Some(child);
-        wait_ready(restarted.as_mut().unwrap(), &ack, Duration::from_secs(30))
+        manifest(root, version)?;
+        if restart_launcher {
+            let ack = staged.join("restart-ready");
+            let child = Command::new(root.join("unleashed-launcher.exe"))
+                .current_dir(root)
+                .arg("--update-ack")
+                .arg(&ack)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            restarted = Some(child);
+            wait_ready(restarted.as_mut().unwrap(), &ack, Duration::from_secs(30))?;
+        }
+        Ok(())
     })();
-    if result.is_err() {
+    if let Err(err) = result {
         if let Some(child) = restarted.as_mut() {
             stop_failed_restart(child).map_err(|e| format!(
                 "Cannot stop failed launcher before rollback: {e}; recover from {}", backup.display()
@@ -404,11 +417,29 @@ fn apply(plan: &Plan) -> Result<(), String> {
                 errors.join("; ")
             ));
         }
-        let _ = Command::new(root.join("unleashed-launcher.exe"))
-            .current_dir(&root)
-            .spawn();
+        if restart_launcher {
+            let _ = Command::new(root.join("unleashed-launcher.exe"))
+                .current_dir(root)
+                .spawn();
+        }
+        return Err(format!(
+            "Rolled back {} touched file(s) after replacement failure: {err}",
+            touched.len()
+        ));
     }
-    result
+    Ok(())
+}
+fn apply(plan: &Plan) -> Result<(), String> {
+    let root = plan.root.canonicalize().map_err(|e| e.to_string())?;
+    let staged = plan.staged.canonicalize().map_err(|e| e.to_string())?;
+    if !staged.starts_with(root.join(".updates")) || staged == root {
+        return Err("Invalid update staging root".into());
+    }
+    // Re-verify the original ZIP through the official updater before trusting extracted files.
+    let fresh = verify_cached(&root, &staged)?;
+    let staged = fresh.canonicalize().map_err(|e| e.to_string())?;
+    wait_parent(plan.parent)?;
+    apply_staged_files(&root, &staged, &plan.version, true)
 }
 fn verify_cached(root: &Path, cached: &Path) -> Result<PathBuf, String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -451,3 +482,7 @@ pub fn helper_entry() -> bool {
     }
     true
 }
+
+#[cfg(test)]
+#[path = "../../../../../04_SCENARIO/un-dma-v3/tests/src/PortableUpdaterTests.rs"]
+mod tests;

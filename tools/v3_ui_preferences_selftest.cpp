@@ -163,6 +163,33 @@ bool TestCustomThemeRoundTripAndSanitization() {
     if (!UI::Preferences::DeleteCustomThemePreset(createdId)) return false;
     if (!UI::Preferences::values.activeThemeId.empty() || !UI::Preferences::values.customThemes.empty()) return false;
 
+    // Regression: passing an aliased reference directly from FindThemePreset(id)->id must stay safe
+    // for both middle-element erasure (shifted vector storage) and tail-element erasure.
+    {
+        const std::string firstId = UI::Preferences::AddCustomThemePreset("Alias First", dark, accent);
+        const std::string midId = UI::Preferences::AddCustomThemePreset("Alias Mid", dark, accent);
+        const std::string tailId = UI::Preferences::AddCustomThemePreset("Alias Tail", dark, accent);
+        if (firstId.empty() || midId.empty() || tailId.empty() || UI::Preferences::values.customThemes.size() != 3)
+            return false;
+
+        if (!UI::Preferences::ApplyThemePreset(midId)) return false;
+        const auto* midPreset = UI::Preferences::FindThemePreset(midId);
+        if (!midPreset || !UI::Preferences::DeleteCustomThemePreset(midPreset->id)) return false;
+        if (!UI::Preferences::values.activeThemeId.empty()) return false;
+        if (UI::Preferences::values.customThemes.size() != 2) return false;
+        if (!UI::Preferences::FindThemePreset(firstId) || !UI::Preferences::FindThemePreset(tailId)) return false;
+
+        if (!UI::Preferences::ApplyThemePreset(tailId)) return false;
+        const auto* tailPreset = UI::Preferences::FindThemePreset(tailId);
+        if (!tailPreset || !UI::Preferences::DeleteCustomThemePreset(tailPreset->id)) return false;
+        if (!UI::Preferences::values.activeThemeId.empty()) return false;
+        if (UI::Preferences::values.customThemes.size() != 1 || !UI::Preferences::FindThemePreset(firstId)) return false;
+
+        const auto* firstPreset = UI::Preferences::FindThemePreset(firstId);
+        if (!firstPreset || !UI::Preferences::DeleteCustomThemePreset(firstPreset->id)) return false;
+        if (!UI::Preferences::values.customThemes.empty()) return false;
+    }
+
     // 2. Duplicate IDs, built-in ID collision, invalid color arrays, and out-of-range color clamping.
     const std::string dirtyV3 = R"({
         "version": 3,

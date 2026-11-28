@@ -153,12 +153,14 @@ std::string AddCustomThemePreset(const std::string& rawName, ImVec4 baseDark, Im
 }
 
 bool DeleteCustomThemePreset(const std::string& id) {
+    // Copy before mutating values.customThemes in case id aliases an element's own id field.
+    const std::string targetId = id;
     const auto it = std::find_if(values.customThemes.begin(), values.customThemes.end(),
-        [&](const ThemePreset& p) { return !p.builtin && p.id == id; });
+        [&](const ThemePreset& p) { return !p.builtin && p.id == targetId; });
     if (it == values.customThemes.end())
         return false;
     values.customThemes.erase(it);
-    if (values.activeThemeId == id)
+    if (values.activeThemeId == targetId)
         values.activeThemeId.clear();
     return true;
 }

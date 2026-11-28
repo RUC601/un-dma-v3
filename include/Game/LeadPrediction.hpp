@@ -82,7 +82,7 @@ inline NativeHitWindowInput MakeNativeHitWindowInput(const LeadPredictionResult&
             std::isfinite(lead.rawAimPoint.X) &&
             std::isfinite(lead.rawAimPoint.Y) &&
             std::isfinite(lead.rawAimPoint.Z) &&
-            !(lead.preFireAimPoint == Vector3(0, 0, 0) && !(lead.rawAimPoint == Vector3(0, 0, 0)));
+            !(lead.preFireAimPoint == Vector3(0, 0, 0));
         input.displacement = hasExplicitPreFire
             ? (lead.preFireAimPoint - lead.rawAimPoint)
             : (lead.targetVelocity * (lead.timing.targetExtrapolationMs / 1000.0f));

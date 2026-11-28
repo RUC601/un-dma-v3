@@ -267,6 +267,7 @@ const char* Label(const char* text, bool chinese) {
     { "Manual device selection", "手动选择设备" },
     { "Output disabled", "设备输出已关闭" },
     {"New mode","新建模式"},
+    {"New preset","新建预设"},
     {"Second stage motion parameters","第二阶段运动参数"},
     {"The mode list is full (64). Delete an unused mode to add another.","模式列表已满（64 项）。删除未使用的模式后可继续添加。"},
     { "Save a new method preset to edit response curve parameters.", "先另存一个方法预设，再编辑响应曲线参数。" },

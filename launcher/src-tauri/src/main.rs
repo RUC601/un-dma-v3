@@ -120,10 +120,10 @@ fn root() -> Result<PathBuf, String> {
         .ok_or("Missing executable directory")?
         .to_owned())
 }
-fn prefs() -> Result<Value, String> {
-    let p = root()?.join("config/ui-preferences.json");
+fn prefs_from_root(root: &Path) -> Result<Value, String> {
+    let p = root.join("config/ui-preferences.json");
     if !p.exists() {
-        let directory = root()?.join("config");
+        let directory = root.join("config");
         let read = |name: &str| -> String {
             let path = directory.join(name);
             if fs::metadata(&path).is_ok_and(|m| m.len() <= 4_000_000) {
@@ -145,7 +145,7 @@ fn prefs() -> Result<Value, String> {
             .and_then(|v| v.parse::<u8>().ok())
             .filter(|v| *v <= 1)
             .unwrap_or(1);
-        return Ok(json!({"version":1,"language":language,"loginGlass":true}));
+        return Ok(json!({"version":3,"language":language,"loginGlass":true}));
     }
     if fs::metadata(&p).map_err(|e| e.to_string())?.len() > 65536 {
         return Err("Invalid UI preferences file size".into());
@@ -156,11 +156,14 @@ fn prefs() -> Result<Value, String> {
         return Err("Invalid UI preferences JSON".into());
     }
     if v.get("version")
-        .is_some_and(|version| version.as_u64() != Some(1))
+        .is_some_and(|version| !matches!(version.as_u64(), Some(1..=3)))
     {
         return Err("Unsupported UI preferences version".into());
     }
     Ok(v)
+}
+fn prefs() -> Result<Value, String> {
+    prefs_from_root(&root()?)
 }
 fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut active = false;
@@ -180,8 +183,8 @@ fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     }
     None
 }
-fn save_preferences(value: &Value) -> Result<(), String> {
-    let dir = root()?.join("config");
+fn save_preferences_to_root(root: &Path, value: &Value) -> Result<(), String> {
+    let dir = root.join("config");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let temp = dir.join("ui-preferences.launcher.tmp");
     let mut f = fs::File::create(&temp).map_err(|e| e.to_string())?;
@@ -191,6 +194,9 @@ fn save_preferences(value: &Value) -> Result<(), String> {
     drop(f);
     // Windows rename cannot replace an existing file; use the platform's atomic replacement.
     portable::replace_file(&temp, &dir.join("ui-preferences.json"))
+}
+fn save_preferences(value: &Value) -> Result<(), String> {
+    save_preferences_to_root(&root()?, value)
 }
 fn send(native: &Native, value: Value) -> Result<(), String> {
     let mut input = native.input.lock().map_err(|e| e.to_string())?;
@@ -744,6 +750,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "recovered\n");
         assert_eq!(fs::read_to_string(&backup_path).unwrap(), "first\nsecond\nrestart\n");
         drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_accept_v1_to_v3_and_preserve_native_fields() {
+        use super::{prefs_from_root, save_preferences_to_root};
+        use serde_json::json;
+        let dir = test_log_dir();
+        let cfg = dir.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let path = cfg.join("ui-preferences.json");
+
+        // Native V3 schema (version 3) with extended theme and visibility fields.
+        let v3 = json!({
+            "version": 3,
+            "language": 1,
+            "loginGlass": false,
+            "visibilityMode": 2,
+            "rayBackend": 1,
+            "activeThemeId": "custom-1",
+            "baseDark": [0.05, 0.06, 0.08, 1.0],
+            "accent": [0.2, 0.8, 0.6, 1.0],
+            "customThemes": [
+                {"id": "custom-1", "name": "Mint", "baseDark": [0.05, 0.06, 0.08, 1.0], "accent": [0.2, 0.8, 0.6, 1.0]}
+            ]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v3).unwrap()).unwrap();
+
+        let mut loaded = prefs_from_root(&dir).expect("v3 preferences must load");
+        assert_eq!(loaded["version"].as_u64(), Some(3));
+        assert_eq!(loaded["loginGlass"].as_bool(), Some(false));
+        assert_eq!(loaded["visibilityMode"].as_u64(), Some(2));
+        loaded["language"] = json!(0);
+        save_preferences_to_root(&dir, &loaded).expect("v3 preferences must save");
+
+        let reloaded = prefs_from_root(&dir).expect("reloaded v3 preferences must load");
+        assert_eq!(reloaded["version"].as_u64(), Some(3));
+        assert_eq!(reloaded["language"].as_u64(), Some(0));
+        assert_eq!(reloaded["visibilityMode"].as_u64(), Some(2));
+        assert_eq!(reloaded["rayBackend"].as_u64(), Some(1));
+        assert_eq!(reloaded["activeThemeId"].as_str(), Some("custom-1"));
+        assert_eq!(reloaded["customThemes"].as_array().map(|a| a.len()), Some(1));
+
+        // Legacy v1 and v2 also remain accepted.
+        for ver in [1u64, 2u64] {
+            fs::write(&path, serde_json::to_vec(&json!({"version": ver, "language": 1})).unwrap()).unwrap();
+            assert_eq!(prefs_from_root(&dir).unwrap()["version"].as_u64(), Some(ver));
+        }
+
+        // Future schema version > 3 must still be rejected.
+        fs::write(&path, serde_json::to_vec(&json!({"version": 4, "language": 1})).unwrap()).unwrap();
+        assert!(prefs_from_root(&dir).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -19,7 +19,11 @@
       "name": "selftests",
       "inherits": "vs2026",
       "displayName": "Optional offline regressions",
-      "binaryDir": "${sourceDir}/build/selftests"
+      "binaryDir": "${sourceDir}/build/selftests",
+      "cacheVariables": {
+        "UNLEASHED_ENABLE_TESTS": "ON",
+        "UNLEASHED_TRACE_BENCH": "ON"
+      }
     }
   ],
   "buildPresets": [

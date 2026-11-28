@@ -49,6 +49,10 @@ function applyPreferences(preferences) {
 await listen('preferences', e => applyPreferences(e.payload));
 try {
  applyPreferences(await invoke('preferences'));
+} catch (e) {
+ error(e);
+}
+try {
  await invoke('check_update');
 } catch (e) {
  renderUpdate({phase:'error',error:String(e)});

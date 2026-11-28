@@ -1083,6 +1083,9 @@ std::vector<int> Memory::GetPidListFromName(const std::string& name)
 bool Memory::SnapshotThreads(std::vector<ThreadSnapshot>& out) const
 {
 	out.clear();
+#if defined(UNLEASHED_DMA_SESSION_SELFTEST)
+	return false;
+#else
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Ray);
 	auto admission = AcquireAdmission();
@@ -1110,6 +1113,7 @@ bool Memory::SnapshotThreads(std::vector<ThreadSnapshot>& out) const
 	}
 	VMMDLL_MemFree(map);
 	return true;
+#endif
 }
 
 bool Memory::CaptureRaySetupSeedWithProbes(uint64_t context, uint64_t imageBase, uint32_t imageSize,

@@ -17,9 +17,21 @@ if (-not $OutputDirectory) { $OutputDirectory=Join-Path $repo ('dist\'+$version)
 $output=[IO.Path]::GetFullPath($OutputDirectory)
 if ((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count) { throw 'Package output must be empty; choose a new directory' }
 New-Item -ItemType Directory -Force $output | Out-Null
-$runtimeFiles=@('UNDMA_V3.exe','unleashed-launcher.exe','info.db','FTD2XX.dll','FTD3XX.dll','FTD3XXWU.dll','Helper64.dll','vmsavedstatedumpprovider.dll','leechcore.dll','vmm.dll','leechcore_device_rawtcp.dll','leechcore_device_hvsavedstate.dll','leechcore_driver.dll','unicorn.dll')
-$files=@(Get-ChildItem -LiteralPath $runtime -File | Where-Object { $_.Name -in $runtimeFiles })
-foreach ($file in $files) { Copy-Item -LiteralPath $file.FullName -Destination $output }
+$requiredRuntimeFiles=@('UNDMA_V3.exe','unleashed-launcher.exe','info.db','unicorn.dll','FTD3XX.dll','FTD3XXWU.dll','Helper64.dll','leechcore.dll','vmm.dll','leechcore_device_rawtcp.dll','leechcore_device_hvsavedstate.dll','leechcore_driver.dll')
+$optionalRuntimeFiles=@('FTD2XX.dll','vmsavedstatedumpprovider.dll')
+foreach ($required in $requiredRuntimeFiles) {
+    $sourcePath = Join-Path $runtime $required
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Required V3 runtime file is missing: $required"
+    }
+    Copy-Item -LiteralPath $sourcePath -Destination $output
+}
+foreach ($optional in $optionalRuntimeFiles) {
+    $sourcePath = Join-Path $runtime $optional
+    if (Test-Path -LiteralPath $sourcePath -PathType Leaf) {
+        Copy-Item -LiteralPath $sourcePath -Destination $output
+    }
+}
 Copy-Item -LiteralPath (Join-Path $runtime 'assets') -Destination (Join-Path $output 'assets') -Recurse
 $voiceRoot=Join-Path $runtime 'alert-voice'
 $voiceDestination=Join-Path $output 'alert-voice'
@@ -34,7 +46,11 @@ foreach($license in @('ESPEAK-NG-DATA-LICENSE.txt','ONNX-RUNTIME-LICENSE.txt','S
 $manifestFiles=@(Get-ChildItem -LiteralPath $output -File -Recurse | Sort-Object FullName | ForEach-Object {
     @{ path=[IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })
-if (-not ($manifestFiles.path -contains 'unleashed-launcher.exe')) { throw 'Launcher is missing from runtime' }
+foreach ($required in $requiredRuntimeFiles) {
+    if (-not ($manifestFiles.path -contains $required)) {
+        throw "Required V3 runtime file is missing from manifest: $required"
+    }
+}
 @{ version=$version; files=$manifestFiles } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $output 'portable-manifest.json') -Encoding utf8NoBOM
 $zip=Join-Path (Split-Path $output -Parent) ('Unleashed-V3-'+$version+'-windows-x86_64.zip')
 if (Test-Path -LiteralPath $zip) { throw 'ZIP already exists; choose a new output directory' }

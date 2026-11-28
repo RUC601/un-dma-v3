@@ -7,6 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(UNLEASHED_TEST_SERVER "Build the optional localhost read-only test server" ON)
 option(UNLEASHED_OBSERVATION_ONLY "Disable physical output and target writes for visual validation" OFF)
+option(UNLEASHED_ENABLE_TESTS "Build offline self-tests from the Scenario V3 test root and Phase A+ tests" OFF)
+set(UNLEASHED_TEST_ROOT "" CACHE PATH "Path to the isolated V3 self-test root under 04_SCENARIO/un-dma-v3/tests")
 # UniCore ray backend. The SDK is a local build artifact, not a package dependency; the
 # product now owns the backend, so a missing SDK is a configuration error instead of a
 # silently dropped feature.
@@ -458,4 +460,20 @@ if(UNLEASHED_TRACE_BENCH)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${UNICORN_DIR}/bin/unicorn.dll" "$<TARGET_FILE_DIR:TraceBench>"
         COMMENT "TraceBench: stage VMM/LeechCore/Unicorn next to the bench")
+endif()
+
+if(UNLEASHED_ENABLE_TESTS)
+    if(NOT UNLEASHED_TEST_ROOT)
+        set(_DEFAULT_TEST_ROOT "${CMAKE_SOURCE_DIR}/../../04_SCENARIO/un-dma-v3/tests")
+        if(EXISTS "${_DEFAULT_TEST_ROOT}/cmake/SelfTests.cmake")
+            set(UNLEASHED_TEST_ROOT "${_DEFAULT_TEST_ROOT}")
+        else()
+            message(FATAL_ERROR "UNLEASHED_TEST_ROOT must point to the V3 self-test root containing cmake/SelfTests.cmake")
+        endif()
+    endif()
+    link_libraries(UnContourVision)
+    include("${UNLEASHED_TEST_ROOT}/cmake/SelfTests.cmake")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
+        include("${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
+    endif()
 endif()
