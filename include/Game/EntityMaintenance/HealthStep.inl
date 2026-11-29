@@ -3,6 +3,11 @@
             {
             ScopedPipelinePhaseTimer phaseTimer(pipelineStats.phase.healthMs);
             if (entity.HealthBase) {
+                if (isHealthLayoutBackedOff(componentCache, ComponentParent, entity.match_id,
+                                            connectionEpoch, processSceneGeneration, processLoopTick)) {
+                    invalidateBackedOffActorHealth(*cacheIt->second);
+                    continue;
+                }
                 uint8_t death=hotReads.health.death;
                 bool deathRead=hotReads.DeathRead();
                 DWORD deathTick=entity.read_started_tick_ms;
@@ -65,9 +70,21 @@
                     const bool plausibleHealthLayout = OW::TryParseHealthPayload(health_compo, parsedHealth);
                     if (!plausibleHealthLayout) {
                         dmaFieldWindow.healthLayoutFail++;
-                        requestTopologyRescan(processLoopTick);
-                        if (!refreshHealthBaseAfterTransportFailure(entity, processLoopTick)) {
-                            componentBaseCache.erase(ComponentParent);
+                        const uint32_t layoutFailStreak = recordHealthLayoutFailure(
+                            componentCache, ComponentParent, entity.match_id,
+                            connectionEpoch, processSceneGeneration, processLoopTick);
+                        if (layoutFailStreak == 1) {
+                            if (!refreshHealthBaseAfterTransportFailure(entity, processLoopTick)) {
+                                // Only request topology rescan on genuine initial layout transition/parse failure.
+                                // Streak persists in healthLayoutBackoffMap across cache rebuilds.
+                                requestTopologyRescan(processLoopTick);
+                                componentBaseCache.erase(ComponentParent);
+                            }
+                        } else {
+                            // Repeated layout_fail: invalidate health/body authority immediately without
+                            // forcing topology rescan or re-decrypting headers (eliminates 4Hz EntityScan
+                            // and HealthCacheRecovery storms while preventing stale Alive/HP publication).
+                            invalidateBackedOffActorHealth(*cacheIt->second);
                         }
                         processStats.healthBaseFail++;
                         processStats.healthReadFail++;
@@ -75,6 +92,9 @@
                         Diagnostics::RecordInvalidEntity();
                         continue;
                     }
+                    clearHealthLayoutBackoff(
+                        componentCache, ComponentParent, entity.match_id,
+                        connectionEpoch, processSceneGeneration);
                     componentCache.playerHealth = parsedHealth.total;
                     componentCache.playerHealthMax = parsedHealth.total_max;
                     componentCache.minHealth = parsedHealth.health;

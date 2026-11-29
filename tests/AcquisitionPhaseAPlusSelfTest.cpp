@@ -3068,6 +3068,204 @@ void TestUnifiedRosterCompleteWithNonPlayerCandidatesAndMidSweepRenewals() {
     }
 }
 
+void TestSkillStructCheckBlockReadAndCache() {
+    Reset("skill_struct_check_block_read_and_cache");
+    OW::SkillLookupCacheDetail::Clear();
+
+    constexpr uint64_t kSkillBase = 0x210000;
+    constexpr uint64_t kBase = kSkillBase + 0x40;
+    constexpr uint64_t kV5 = kBase + 0xD0; // kV5 + 0x2A0 == kBase + 0x370
+    constexpr uint64_t kIndexTable = 0x220000;
+    constexpr uint64_t kListStruct = 0x230000;
+    constexpr uint64_t kSkillListFn = 0x240000;
+    constexpr uint64_t kSkillListAct = 0x250000;
+    constexpr uint16_t kSkillIdx = 0x0D;
+    constexpr uint16_t kAmmoId = 0x35;
+    constexpr uint16_t kActiveId = 0x28E3;
+    constexpr uint64_t kBucketFn = kSkillListFn + 0x20 * ((kAmmoId & 0xF) + 1);
+    constexpr uint64_t kBucketEntriesFn = 0x260000;
+    constexpr uint64_t kNodeFn1 = 0x270000;
+    constexpr uint64_t kNodeFn2 = 0x271000;
+    constexpr uint64_t kBucketAct = kSkillListAct + 0x20 * ((kActiveId & 0xF) + 1);
+    constexpr uint64_t kBucketEntriesAct = 0x280000;
+    constexpr uint64_t kNodeAct = 0x290000;
+
+    OW::SkillRead::Header indexHeader{ kIndexTable, 16, 0 };
+    R01Fake::Set(kV5 + 0x2A0, indexHeader);
+    std::array<uint8_t, 16 * 16> rawIndexTable{};
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint64_t ptr = (i == 13) ? kListStruct : (0x231000 + i * 0x100);
+        const uint16_t idx = (i == 13) ? kSkillIdx : static_cast<uint16_t>(0x100 + i);
+        std::memcpy(rawIndexTable.data() + i * 16, &ptr, sizeof(ptr));
+        std::memcpy(rawIndexTable.data() + i * 16 + 8, &idx, sizeof(idx));
+    }
+    R01Fake::Set(kIndexTable, rawIndexTable);
+
+    std::array<uint8_t, 0x100> listStructBytes{};
+    std::memcpy(listStructBytes.data() + 0xA8, &kSkillListAct, sizeof(kSkillListAct));
+    std::memcpy(listStructBytes.data() + 0xC8, &kSkillListFn, sizeof(kSkillListFn));
+    R01Fake::Set(kListStruct, listStructBytes);
+
+    OW::SkillRead::Header bucketFnHeader{ kBucketEntriesFn, 4, 0 };
+    R01Fake::Set(kBucketFn, bucketFnHeader);
+    std::array<OW::SkillRead::Entry, 4> fnEntries{{
+        { 0x11, 0, 0x272000 },
+        { 0x22, 0, 0x273000 },
+        { kAmmoId, 0, kNodeFn1 },
+        { 0x44, 0, 0x274000 },
+    }};
+    R01Fake::Set(kBucketEntriesFn, fnEntries);
+
+    auto makeTypedScalarNode = [](int32_t intVal, uint32_t typeTag) {
+        std::array<uint8_t, 0x80> node{};
+        const uint32_t selector = 1;
+        std::memcpy(node.data() + 0x48, &selector, sizeof(selector));
+        std::memcpy(node.data() + 0x60, &intVal, sizeof(intVal));
+        std::memcpy(node.data() + 0x6C, &typeTag, sizeof(typeTag));
+        return node;
+    };
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(24, 2));
+    R01Fake::Set(kNodeFn2, makeTypedScalarNode(7, 2));
+
+    OW::SkillRead::Header bucketActHeader{ kBucketEntriesAct, 2, 0 };
+    R01Fake::Set(kBucketAct, bucketActHeader);
+    std::array<OW::SkillRead::Entry, 2> actEntries{{
+        { 0x1001, 0, 0x291000 },
+        { kActiveId, 0, kNodeAct },
+    }};
+    R01Fake::Set(kBucketEntriesAct, actEntries);
+    std::array<uint8_t, 0x80> actNode{};
+    actNode[0x48] = 1;
+    R01Fake::Set(kNodeAct, actNode);
+    R01Fake::IndexValues();
+
+    // 1. SkillStructCheck block read uses exactly 2 DMA reads (1 header + 1 block) instead of O(N).
+    R01Fake::ResetEvents();
+    const uintptr_t foundStruct = OW::SkillStructCheck(kV5, kSkillIdx);
+    Check(foundStruct == kListStruct && R01Fake::events.size() == 2,
+          "SkillStructCheck resolves 14th entry via 2-RPM bounded block read");
+
+    R01Fake::ResetEvents();
+    const uintptr_t missingStruct = OW::SkillStructCheck(kV5, 0x77);
+    Check(missingStruct == 0 && R01Fake::events.size() == 2,
+          "SkillStructCheck missing index in 16-entry table uses 2-RPM block read");
+
+    // 2. TryReadSkillTypedValue caches resolved node; warm read uses 1 DMA read and observes new scalar.
+    float val = -1.0f;
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 24.0f,
+          "TryReadSkillTypedValue resolves indexed typed scalar on cold read");
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(19, 2));
+    R01Fake::IndexValues();
+    R01Fake::ResetEvents();
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 19.0f &&
+          R01Fake::events.size() == 1,
+          "TryReadSkillTypedValue warm hit reads updated scalar in 1 DMA read");
+
+    // 3. Self-healing: invalid cached node payload triggers invalidation and bucket re-walk to new node.
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(19, 99));
+    fnEntries[2].address = kNodeFn2;
+    R01Fake::Set(kBucketEntriesFn, fnEntries);
+    R01Fake::IndexValues();
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 7.0f,
+          "TryReadSkillTypedValue self-heals on stale node and picks up replaced bucket entry");
+
+    // 4. IsSkillActive (index != 0) uses block read + node cache (warm read = 1 DMA read).
+    bool readable = false;
+    Check(OW::IsSkillActive(kBase, kSkillIdx, kActiveId, &readable) && readable,
+          "IsSkillActive(index!=0) resolves active state via block read");
+    actNode[0x48] = 0;
+    R01Fake::Set(kNodeAct, actNode);
+    R01Fake::IndexValues();
+    R01Fake::ResetEvents();
+    readable = false;
+    Check(!OW::IsSkillActive(kBase, kSkillIdx, kActiveId, &readable) && readable &&
+          R01Fake::events.size() == 1,
+          "IsSkillActive(index!=0) warm hit reads cleared state in 1 DMA read");
+
+    OW::SkillLookupCacheDetail::Clear();
+}
+
+void TestPersistentHealthLayoutFailBackoff() {
+    Reset("persistent_health_layout_fail_backoff");
+#include "Game/EntityMaintenance/CacheState.inl"
+
+    constexpr uint64_t kParent = 0x10000;
+    constexpr uint32_t kMatch = 42;
+    constexpr uint64_t kEpoch = 7;
+    constexpr uint64_t kScene = 11;
+
+    auto entry = std::make_shared<RosterEntry>();
+    entry->healthValid = true;
+    entry->alive = true;
+    entry->playerHealth = 200.0f;
+    entry->entity.address = kParent;
+    entry->entity.Alive = true;
+    entry->entity.PlayerHealth = 200.0f;
+    entry->entity.body_valid = true;
+    componentBaseCache[kParent] = entry;
+
+    // 1st layout_fail: streak == 1, not backed off yet so transient 16ms recovery remains allowed.
+    const uint32_t s1 = recordHealthLayoutFailure(*entry, kParent, kMatch, kEpoch, kScene, 1000);
+    Check(s1 == 1 && !isHealthLayoutBackedOff(*entry, kParent, kMatch, kEpoch, kScene, 1016),
+          "1st health layout_fail does not engage backoff prematurely");
+
+    // Erase and recreate componentBaseCache entry (simulating cache rebuild after failed recovery).
+    componentBaseCache.erase(kParent);
+    auto rebuilt = std::make_shared<RosterEntry>();
+    rebuilt->healthValid = true;
+    rebuilt->alive = true;
+    rebuilt->playerHealth = 200.0f;
+    rebuilt->entity.address = kParent;
+    rebuilt->entity.Alive = true;
+    rebuilt->entity.PlayerHealth = 200.0f;
+    rebuilt->entity.body_valid = true;
+    componentBaseCache[kParent] = rebuilt;
+
+    // 2nd layout_fail on recreated entry persists streak -> 2 and engages 250ms backoff.
+    const uint32_t s2 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1016);
+    Check(s2 == 2 &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1016) &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1265) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1266),
+          "health layout_fail streak persists across componentBaseCache erase and backs off 250ms");
+
+    // Backoff invalidation clears stale Alive/HP/body_valid so broken actors are never published alive.
+    invalidateBackedOffActorHealth(*rebuilt);
+    Check(!rebuilt->healthValid && !rebuilt->alive && rebuilt->playerHealth == 0.0f &&
+          !rebuilt->entity.body_valid && !rebuilt->entity.Alive &&
+          rebuilt->entity.PlayerHealth == 0.0f && rebuilt->entity.health_sample_tick_ms == 0,
+          "backed-off actor health/body is explicitly invalidated");
+
+    // Exponential escalation: 3rd -> 500ms, 4th -> 1000ms + quarantine, 5th -> 2000ms cap.
+    const uint32_t s3 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1266);
+    Check(s3 == 3 && isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1766),
+          "3rd layout_fail backs off 500ms");
+    const uint32_t s4 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1766);
+    Check(s4 == 4 && rebuilt->healthLayoutQuarantined &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 2765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 2766),
+          "4th layout_fail backs off 1000ms and quarantines actor");
+    const uint32_t s5 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 2766);
+    Check(s5 == 5 && isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 4765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 4766),
+          "5th layout_fail caps exponential backoff at 2000ms");
+
+    // Context isolation: different matchId / epoch / scene is never blocked by old quarantine.
+    ComponentBaseCache freshPeer{};
+    Check(!isHealthLayoutBackedOff(freshPeer, kParent, kMatch + 1, kEpoch, kScene, 3000) &&
+          !isHealthLayoutBackedOff(freshPeer, kParent, kMatch, kEpoch + 1, kScene, 3000) &&
+          !isHealthLayoutBackedOff(freshPeer, kParent, kMatch, kEpoch, kScene + 1, 3000),
+          "health layout_fail backoff is isolated by (ComponentParent, matchId, epoch, scene)");
+
+    // Health recovery clears persisted backoff state cleanly.
+    clearHealthLayoutBackoff(*rebuilt, kParent, kMatch, kEpoch, kScene);
+    Check(!rebuilt->healthLayoutQuarantined && rebuilt->healthLayoutFailStreak == 0 &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 3000) &&
+          recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 3000) == 1,
+          "clearHealthLayoutBackoff resets persisted streak/backoff/quarantine");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3096,6 +3294,8 @@ int main(int argc, char** argv) {
     TestUnifiedDmaAdmissionAndDrainedLifecycle();
     TestRollbackSwitchAndProfileDvaIsolation();
     TestTransportBenchmarkOfflineSanity();
+    TestSkillStructCheckBlockReadAndCache();
+    TestPersistentHealthLayoutFailBackoff();
 
     Check(!GetModuleHandleA("vmm.dll") && !GetModuleHandleA("leechcore.dll"), "no real DMA backend loaded");
     Check(!R01Fake::unexpected && !R01Fake::liveScatters, "no unscripted reads or leaked scatter handles");

@@ -393,10 +393,11 @@ void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
         if (mode == 0)
             g_remoteCursorState.toggleLatched = false;
         g_remoteCursorState.prevKeyDown = false;
+        RemoteMenuCursor::SetSamplingActive(false);
         return;
     }
 
-    // Auto-restore saved calibration once DMA KeyState is ready.
+    // Queue saved calibration restore for HostInputLane (0 DMA on render thread).
     if (OW::Config::remoteCursorDelta != 0) {
         const int detectedW = OW::detectedScreenWidth.load();
         const int detectedH = OW::detectedScreenHeight.load();
@@ -406,7 +407,7 @@ void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
         const int hostH = OW::Config::remoteCursorHostHeight > 0
             ? OW::Config::remoteCursorHostHeight
             : (detectedH > 0 ? detectedH : OW::Config::manualScreenHeight);
-        RemoteMenuCursor::TryRestoreSaved(OW::Config::remoteCursorDelta, hostW, hostH);
+        RemoteMenuCursor::RequestRestoreSaved(OW::Config::remoteCursorDelta, hostW, hostH);
     }
 
     const int key = OW::Config::remoteCursorKey;
@@ -428,6 +429,7 @@ void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
         g_remoteCursorState.active = keyDown;
     }
     g_remoteCursorState.prevKeyDown = keyDown;
+    RemoteMenuCursor::SetSamplingActive(g_remoteCursorState.active);
 
     if (!g_remoteCursorState.active) {
         g_remoteCursorState.ReleaseButtons(menuContext);
@@ -438,15 +440,16 @@ void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
 void InjectRemoteCursorIntoMenu(HWND menuHWnd, int canvasX, int canvasY, UINT canvasW, UINT canvasH) {
     if (!g_remoteCursorState.active || !menuHWnd)
         return;
-    int hx = 0, hy = 0;
-    if (!RemoteMenuCursor::SampleCursor(hx, hy)) {
+    RemoteMenuCursor::CachedCursorSample cursorSample{};
+    if (!RemoteMenuCursor::ReadCachedCursor(cursorSample)) {
         g_remoteCursorState.hasPos = false;
         return;
     }
 
-    const auto snap = RemoteMenuCursor::Snapshot();
-    const float hostW = static_cast<float>(snap.hostWidth > 0 ? snap.hostWidth : 1920);
-    const float hostH = static_cast<float>(snap.hostHeight > 0 ? snap.hostHeight : 1080);
+    const int hx = cursorSample.x;
+    const int hy = cursorSample.y;
+    const float hostW = static_cast<float>(cursorSample.hostWidth > 0 ? cursorSample.hostWidth : 1920);
+    const float hostH = static_cast<float>(cursorSample.hostHeight > 0 ? cursorSample.hostHeight : 1080);
     const float dstW = static_cast<float>(canvasW > 0 ? canvasW : GetSystemMetrics(SM_CXSCREEN));
     const float dstH = static_cast<float>(canvasH > 0 ? canvasH : GetSystemMetrics(SM_CYSCREEN));
     const float screenX = static_cast<float>(canvasX) + (static_cast<float>(hx) / hostW) * dstW;

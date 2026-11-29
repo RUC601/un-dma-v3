@@ -10,15 +10,20 @@
 #include "Game/TargetPipeline.hpp"
 #include "Game/TargetSolutionTypes.hpp"
 #include "Game/TrajectoryRayPlanner.hpp"
+#include "Game/snapshots/SnapshotAccess.hpp"
 #include "config/AimModeJson.hpp"
 #include "config/AimTargetMigration.hpp"
 
 #include <rapidjson/document.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Offline test harness stubs so the pure geometry/pipeline test never loads DMA DLLs.
 Memory::~Memory() {}
@@ -1853,6 +1858,118 @@ bool TestProjectileStabilityAndHitboxStopToggle()
     return true;
 }
 
+bool TestMultiWaiterPublishedFrameWakeup()
+{
+    struct RunningGuard {
+        bool previous = OW::RuntimeWorkersRunning();
+        RunningGuard() { OW::SetRuntimeWorkersRunning(true); }
+        ~RunningGuard() { OW::SetRuntimeWorkersRunning(previous); }
+    } guard;
+
+    // 1. Multiple concurrent waiters must ALL wake from a single PublishFrame().
+    {
+        constexpr int kWaiters = 3;
+        const uint64_t baseSeq = OW::CurrentPublishedFrameSequence();
+        std::atomic<int> entered{0};
+        std::atomic<int> wokeOk{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kWaiters);
+
+        const auto startedAt = std::chrono::steady_clock::now();
+        for (int i = 0; i < kWaiters; ++i) {
+            threads.emplace_back([&, baseSeq]() {
+                uint64_t observed = baseSeq;
+                entered.fetch_add(1, std::memory_order_release);
+                const bool running = OW::WaitForPublishedFrame(observed, 1500);
+                if (running && observed == baseSeq + 1)
+                    wokeOk.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        const auto spinDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (entered.load(std::memory_order_acquire) < kWaiters &&
+               std::chrono::steady_clock::now() < spinDeadline) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        auto nextFrame = std::make_shared<OW::ConsumptionFrame>();
+        nextFrame->sequence = baseSeq + 1;
+        OW::PublishFrame(nextFrame);
+
+        for (auto& t : threads)
+            t.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        if (wokeOk.load(std::memory_order_relaxed) != kWaiters || elapsedMs >= 800)
+            return false;
+
+        // 2. Fast path: waiter passing a stale seq returns immediately without sleeping.
+        uint64_t staleSeq = baseSeq;
+        const auto fastStart = std::chrono::steady_clock::now();
+        const bool fastRunning = OW::WaitForPublishedFrame(staleSeq, 1500);
+        const auto fastMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - fastStart).count();
+        if (!fastRunning || staleSeq != baseSeq + 1 || fastMs >= 200)
+            return false;
+    }
+
+    // 3. Stop-signal wakeup: multiple waiters exit promptly and return false when stopped.
+    {
+        constexpr int kStopWaiters = 2;
+        const uint64_t currentSeq = OW::CurrentPublishedFrameSequence();
+        std::atomic<int> entered{0};
+        std::atomic<int> stoppedOk{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kStopWaiters);
+
+        const auto startedAt = std::chrono::steady_clock::now();
+        for (int i = 0; i < kStopWaiters; ++i) {
+            threads.emplace_back([&, currentSeq]() {
+                uint64_t observed = currentSeq;
+                entered.fetch_add(1, std::memory_order_release);
+                const bool running = OW::WaitForPublishedFrame(observed, 2000);
+                if (!running)
+                    stoppedOk.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        const auto spinDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (entered.load(std::memory_order_acquire) < kStopWaiters &&
+               std::chrono::steady_clock::now() < spinDeadline) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        OW::SetRuntimeWorkersRunning(false);
+
+        for (auto& t : threads)
+            t.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        if (stoppedOk.load(std::memory_order_relaxed) != kStopWaiters || elapsedMs >= 500)
+            return false;
+    }
+
+    // 4. Cached local reloading helper freshness & expiry boundary.
+    {
+        OW::c_entity local{};
+        bool outReload = false;
+        if (OW::TryReadCachedLocalReloading(local, outReload))
+            return false;
+        const uint32_t now = GetTickCount();
+        local.hero_skill_signals.reloadingKnown = true;
+        local.hero_skill_signals.reloading = true;
+        local.hero_skill_signals.reloadingTick = now;
+        if (!OW::TryReadCachedLocalReloading(local, outReload) || !outReload)
+            return false;
+        local.hero_skill_signals.reloadingTick = now - 600u;
+        if (OW::TryReadCachedLocalReloading(local, outReload))
+            return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1871,7 +1988,9 @@ int main()
         return Fail("Phase 3 VisibilityPolicy / BarrierPolicy / hitNormal EdgeFan / IRoleUtilityPlugin Smart Ana");
     if (!TestProjectileStabilityAndHitboxStopToggle())
         return Fail("Phase C Motion 200Hz quantization screen / stopAssistInsideHitbox JSON / BodyCenter Ray fallback");
+    if (!TestMultiWaiterPublishedFrameWakeup())
+        return Fail("LEG-011 multi-waiter WaitForPublishedFrame broadcast + stop wakeup + cached reloading");
 
-    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC\n";
+    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC + MultiWaiterFrameWakeup\n";
     return EXIT_SUCCESS;
 }

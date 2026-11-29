@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
+#include <mutex>
 #include <emmintrin.h>
 
 #ifndef HIDWORD
@@ -5449,50 +5450,358 @@ namespace OW {
         }
     }
 
-    inline bool IsSkillActive(uint64_t base, uint16_t index, uint16_t id, bool* readable = nullptr) {
-        if (readable) *readable = false;
-        if (id == 0) return false;
-        uint64_t skillList = 0;
+    namespace SkillLookupCacheDetail {
+        struct ListKey {
+            uint64_t base = 0;
+            uint16_t index = 0;
+            uint8_t kind = 0; // 0 = FnSkillStruct (+0xD0 -> +0x2A0 -> +0xC8/+0xB8), 1 = IsSkillActive (+0x370 -> +0xA8)
+            bool operator==(const ListKey&) const = default;
+        };
+        struct ListKeyHash {
+            size_t operator()(const ListKey& k) const noexcept {
+                uint64_t h = k.base ^ (static_cast<uint64_t>(k.index) << 48) ^ (static_cast<uint64_t>(k.kind) << 40);
+                h ^= h >> 33;
+                h *= 0xff51afd7ed558ccdULL;
+                h ^= h >> 33;
+                return static_cast<size_t>(h);
+            }
+        };
+        struct ListEntry {
+            uint64_t skillList = 0;
+            uint64_t tableEntries = 0;
+            uint32_t tableCount = 0;
+            uint64_t listEntryAddr = 0;
+            uint64_t listStruct = 0;
+            DWORD verifiedTick = 0;
+        };
 
-        if (index == 0) {
-            skillList = base + 0x570;
-        } else {
-            uint32_t count = SDK->RPM<uint32_t>(base + 0x378);
-            if (count == 0 || count >= 0xFF) return false;
-            uint64_t entry = SDK->RPM<uint64_t>(base + 0x370);
-            if (!entry) return false;
-            for (uint32_t i = 0; i < count; i++, entry += 0x10) {
-                if (SDK->RPM<uint16_t>(entry + 0x8) == index) {
-                    uint64_t listStruct = SDK->RPM<uint64_t>(entry);
-                    if (!listStruct) return false;
-                    skillList = SDK->RPM<uint64_t>(listStruct + 0xA8);
-                    break;
+        struct NodeKey {
+            uint64_t base = 0;
+            uint16_t index = 0;
+            uint16_t id = 0;
+            uint8_t kind = 0; // 0 = FnSkillStruct, 1 = IsSkillActive
+            bool operator==(const NodeKey&) const = default;
+        };
+        struct NodeKeyHash {
+            size_t operator()(const NodeKey& k) const noexcept {
+                uint64_t h = k.base;
+                h ^= (static_cast<uint64_t>(k.index) << 32) | (static_cast<uint64_t>(k.id) << 16) | k.kind;
+                h ^= h >> 33;
+                h *= 0xff51afd7ed558ccdULL;
+                h ^= h >> 33;
+                return static_cast<size_t>(h);
+            }
+        };
+        struct NodeEntry {
+            uint64_t bucketAddr = 0;
+            SkillRead::Header bucketHeader{};
+            uint64_t entryAddr = 0;
+            uint64_t nodeAddr = 0;
+            DWORD verifiedTick = 0;
+            bool isMissing = false;
+        };
+
+        struct Store {
+            std::mutex mutex;
+            uint64_t epoch = 0;
+            uint64_t scene = 0;
+            uint64_t gameBase = 0;
+            std::unordered_map<ListKey, ListEntry, ListKeyHash> lists;
+            std::unordered_map<NodeKey, NodeEntry, NodeKeyHash> nodes;
+
+            void SyncContextLocked() {
+                const uint64_t curEpoch = ProcessConnection::ConnectionEpoch();
+                const uint64_t curScene = EntitySceneGeneration();
+                const uint64_t curGameBase = SDK ? SDK->dwGameBase.load(std::memory_order_relaxed) : 0ULL;
+                if (epoch != curEpoch || scene != curScene || gameBase != curGameBase) {
+                    lists.clear();
+                    nodes.clear();
+                    epoch = curEpoch;
+                    scene = curScene;
+                    gameBase = curGameBase;
+                }
+                if (lists.size() > 128) lists.clear();
+                if (nodes.size() > 256) nodes.clear();
+            }
+        };
+
+        inline Store& Cache() {
+            static Store store;
+            return store;
+        }
+
+        inline void Clear() {
+            auto& store = Cache();
+            std::lock_guard<std::mutex> lock(store.mutex);
+            store.lists.clear();
+            store.nodes.clear();
+        }
+
+        inline constexpr DWORD kListVerifyIntervalMs = 500;
+        inline constexpr DWORD kNodeVerifyIntervalMs = 500;
+        inline constexpr DWORD kMissingNodeTtlMs = 80;
+
+        // Single bounded block read of the 16-byte-stride indexed skill table (count < 0xFF => <= 4064 bytes).
+        inline uintptr_t ReadSkillIndexEntryWithHeader(uint64_t headerAddr, uint16_t targetIndex,
+                                                       SkillRead::Header& outHeader,
+                                                       uint64_t* outEntryAddr = nullptr) {
+            outHeader = {};
+            if (outEntryAddr) *outEntryAddr = 0;
+            if (!SkillRead::UserRange(headerAddr, sizeof(SkillRead::Header)))
+                return 0;
+            if (!SDK->read_range(headerAddr, &outHeader, sizeof(outHeader)))
+                return 0;
+            if (outHeader.count == 0 || outHeader.count >= 0xFF)
+                return 0;
+            const size_t byteCount = static_cast<size_t>(outHeader.count) * 16;
+            if (!SkillRead::UserRange(outHeader.entries, byteCount))
+                return 0;
+            std::array<uint8_t, 0xFF * 16> rawTable{};
+            if (!SDK->read_range(outHeader.entries, rawTable.data(), byteCount))
+                return 0;
+            for (uint32_t i = 0; i < outHeader.count; ++i) {
+                uint16_t entryIndex = 0;
+                std::memcpy(&entryIndex, rawTable.data() + static_cast<size_t>(i) * 16 + 8, sizeof(entryIndex));
+                if (entryIndex == targetIndex) {
+                    uint64_t listStruct = 0;
+                    std::memcpy(&listStruct, rawTable.data() + static_cast<size_t>(i) * 16, sizeof(listStruct));
+                    if (outEntryAddr) *outEntryAddr = outHeader.entries + static_cast<uint64_t>(i) * 16;
+                    return static_cast<uintptr_t>(listStruct);
                 }
             }
+            return 0;
         }
-        if (!skillList) return false;
 
-        const auto result = SkillRead::FindInBucket(skillList + 0x20 * ((id & 0xF) + 1), id,
-            [](uint64_t address, void* bytes, size_t size) { return SDK->read_range(address, bytes, size); });
-        if (result.status != SkillRead::Status::Found || !SkillRead::UserRange(result.address, 0x49)) return false;
-        uint8_t state = 0;
-        const bool ok = SDK->read_range(result.address + 0x48, &state, sizeof(state)) && state <= 1;
-        if (readable) *readable = ok;
-        return ok && state == 1;
+        inline uint64_t ResolveSkillListCached(uint64_t base, uint16_t index, uint8_t kind) {
+            if (index == 0) {
+                return (kind == 1) ? (base + 0x570) : (base + 0xD0 + 0x4A0);
+            }
+            const uint64_t headerAddr = (kind == 1) ? (base + 0x370) : (base + 0xD0 + 0x2A0);
+            const DWORD now = GetTickCount();
+            ListEntry cached{};
+            bool hasCached = false;
+            {
+                auto& store = Cache();
+                std::lock_guard<std::mutex> lock(store.mutex);
+                store.SyncContextLocked();
+                const auto it = store.lists.find({base, index, kind});
+                if (it != store.lists.end()) {
+                    cached = it->second;
+                    hasCached = true;
+                }
+            }
+            if (hasCached) {
+                if (static_cast<DWORD>(now - cached.verifiedTick) < kListVerifyIntervalMs) {
+                    return cached.skillList;
+                }
+                SkillRead::Header currentHeader{};
+                std::array<uint8_t, 16> currentEntry{};
+                uint64_t observedStruct = 0;
+                uint16_t observedIndex = 0;
+                const bool headerMatches =
+                    SkillRead::UserRange(headerAddr, sizeof(currentHeader)) &&
+                    SDK->read_range(headerAddr, &currentHeader, sizeof(currentHeader)) &&
+                    currentHeader.entries == cached.tableEntries &&
+                    currentHeader.count == cached.tableCount;
+                const bool entryMatches = headerMatches &&
+                    cached.listEntryAddr != 0 &&
+                    SkillRead::UserRange(cached.listEntryAddr, currentEntry.size()) &&
+                    SDK->read_range(cached.listEntryAddr, currentEntry.data(), currentEntry.size()) &&
+                    (std::memcpy(&observedStruct, currentEntry.data(), sizeof(observedStruct)),
+                     std::memcpy(&observedIndex, currentEntry.data() + 8, sizeof(observedIndex)),
+                     observedIndex == index && observedStruct == cached.listStruct);
+                if (entryMatches) {
+                    auto& store = Cache();
+                    std::lock_guard<std::mutex> lock(store.mutex);
+                    store.SyncContextLocked();
+                    const auto it = store.lists.find({base, index, kind});
+                    if (it != store.lists.end() && it->second.skillList == cached.skillList) {
+                        it->second.verifiedTick = now;
+                    }
+                    return cached.skillList;
+                }
+            }
+
+            SkillRead::Header header{};
+            uint64_t listEntryAddr = 0;
+            const uint64_t listStruct = ReadSkillIndexEntryWithHeader(headerAddr, index, header, &listEntryAddr);
+            if (!listStruct)
+                return 0;
+
+            uint64_t skillList = 0;
+            if (kind == 1) {
+                if (!SkillRead::UserRange(listStruct + 0xA8, sizeof(skillList)) ||
+                    !SDK->read_range(listStruct + 0xA8, &skillList, sizeof(skillList)) ||
+                    !SkillRead::UserRange(skillList, 0x220)) {
+                    return 0;
+                }
+            } else {
+                // CN/World/Nexon 155284 verified indexed bucket table at +0xC8 (migrated from legacy +0xB8).
+                if (SkillRead::UserRange(listStruct + 0xC8, sizeof(skillList)))
+                    SDK->read_range(listStruct + 0xC8, &skillList, sizeof(skillList));
+                if (!SkillRead::UserRange(skillList, 0x220) &&
+                    SkillRead::UserRange(listStruct + 0xB8, sizeof(skillList))) {
+                    SDK->read_range(listStruct + 0xB8, &skillList, sizeof(skillList));
+                }
+                if (!SkillRead::UserRange(skillList, 0x220))
+                    return 0;
+            }
+
+            {
+                auto& store = Cache();
+                std::lock_guard<std::mutex> lock(store.mutex);
+                store.SyncContextLocked();
+                store.lists[{base, index, kind}] = {
+                    skillList, header.entries, header.count, listEntryAddr, listStruct, now};
+            }
+            return skillList;
+        }
+
+        inline void InvalidateNode(uint64_t base, uint16_t index, uint16_t id, uint8_t kind) {
+            auto& store = Cache();
+            std::lock_guard<std::mutex> lock(store.mutex);
+            store.nodes.erase({base, index, id, kind});
+            if (index != 0) {
+                store.lists.erase({base, index, kind});
+            }
+        }
+
+        inline uint64_t ResolveSkillNodeCached(uint64_t base, uint16_t index, uint16_t id,
+                                               uint8_t kind, bool& fromCache, bool forceRefresh = false) {
+            fromCache = false;
+            if (!base || !id)
+                return 0;
+            const DWORD now = GetTickCount();
+            if (!forceRefresh) {
+                NodeEntry cached{};
+                bool hasCached = false;
+                {
+                    auto& store = Cache();
+                    std::lock_guard<std::mutex> lock(store.mutex);
+                    store.SyncContextLocked();
+                    const auto it = store.nodes.find({base, index, id, kind});
+                    if (it != store.nodes.end()) {
+                        cached = it->second;
+                        hasCached = true;
+                    }
+                }
+                if (hasCached) {
+                    if (cached.isMissing) {
+                        if (static_cast<DWORD>(now - cached.verifiedTick) < kMissingNodeTtlMs) {
+                            fromCache = false;
+                            return 0;
+                        }
+                        InvalidateNode(base, index, id, kind);
+                    } else if (static_cast<DWORD>(now - cached.verifiedTick) < kNodeVerifyIntervalMs) {
+                        fromCache = true;
+                        return cached.nodeAddr;
+                    } else {
+                        SkillRead::Header currentBucket{};
+                        SkillRead::Entry currentEntry{};
+                        const bool headerMatches =
+                            SkillRead::UserRange(cached.bucketAddr, sizeof(currentBucket)) &&
+                            SDK->read_range(cached.bucketAddr, &currentBucket, sizeof(currentBucket)) &&
+                            currentBucket.entries == cached.bucketHeader.entries &&
+                            currentBucket.count == cached.bucketHeader.count;
+                        // Re-verify the exact target entry as well so an in-place bucket rebuild
+                        // with unchanged (entries, count) shape cannot keep serving a stale node.
+                        const bool entryMatches = headerMatches &&
+                            cached.entryAddr != 0 &&
+                            SkillRead::UserRange(cached.entryAddr, sizeof(currentEntry)) &&
+                            SDK->read_range(cached.entryAddr, &currentEntry, sizeof(currentEntry)) &&
+                            currentEntry.id == id &&
+                            currentEntry.address == cached.nodeAddr;
+                        if (entryMatches) {
+                            auto& store = Cache();
+                            std::lock_guard<std::mutex> lock(store.mutex);
+                            store.SyncContextLocked();
+                            const auto it = store.nodes.find({base, index, id, kind});
+                            if (it != store.nodes.end() && it->second.nodeAddr == cached.nodeAddr) {
+                                it->second.verifiedTick = now;
+                            }
+                            fromCache = true;
+                            return cached.nodeAddr;
+                        }
+                        InvalidateNode(base, index, id, kind);
+                    }
+                }
+            } else {
+                InvalidateNode(base, index, id, kind);
+            }
+
+            const uint64_t skillList = ResolveSkillListCached(base, index, kind);
+            if (!skillList)
+                return 0;
+            const uint64_t bucketAddr = skillList + 0x20 * ((id & 0xF) + 1);
+            SkillRead::Header bucketHeader{};
+            bool bucketHeaderCaptured = false;
+            uint64_t matchedEntryAddr = 0;
+            const auto result = SkillRead::FindInBucket(bucketAddr, id,
+                [&](uint64_t address, void* bytes, size_t size) {
+                    const bool ok = SDK->read_range(address, bytes, size);
+                    if (!ok) return false;
+                    if (address == bucketAddr && size == sizeof(SkillRead::Header)) {
+                        std::memcpy(&bucketHeader, bytes, sizeof(bucketHeader));
+                        bucketHeaderCaptured = true;
+                    } else if (bucketHeaderCaptured && !matchedEntryAddr &&
+                               size >= sizeof(SkillRead::Entry) &&
+                               (size % sizeof(SkillRead::Entry)) == 0 &&
+                               address >= bucketHeader.entries) {
+                        const size_t entryCount = size / sizeof(SkillRead::Entry);
+                        const auto* entries = static_cast<const SkillRead::Entry*>(bytes);
+                        for (size_t i = entryCount; i--;) {
+                            if (entries[i].id == id && SkillRead::UserRange(entries[i].address, 1)) {
+                                matchedEntryAddr = address + i * sizeof(SkillRead::Entry);
+                                break;
+                            }
+                        }
+                    }
+                    return true;
+                });
+            if (result.status == SkillRead::Status::Found && bucketHeaderCaptured) {
+                auto& store = Cache();
+                std::lock_guard<std::mutex> lock(store.mutex);
+                store.SyncContextLocked();
+                store.nodes[{base, index, id, kind}] = {
+                    bucketAddr, bucketHeader, matchedEntryAddr, result.address, now, false};
+                return result.address;
+            }
+            if (result.status == SkillRead::Status::Missing && bucketHeaderCaptured) {
+                auto& store = Cache();
+                std::lock_guard<std::mutex> lock(store.mutex);
+                store.SyncContextLocked();
+                store.nodes[{base, index, id, kind}] = {bucketAddr, bucketHeader, 0, 0, now, true};
+                return 0;
+            }
+            return result.status == SkillRead::Status::Found ? result.address : 0;
+        }
+    } // namespace SkillLookupCacheDetail
+
+    inline bool IsSkillActive(uint64_t base, uint16_t index, uint16_t id, bool* readable = nullptr) {
+        if (readable) *readable = false;
+        if (!base || id == 0) return false;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool fromCache = false;
+            const uint64_t node = SkillLookupCacheDetail::ResolveSkillNodeCached(
+                base, index, id, 1, fromCache, attempt > 0);
+            if (!SkillRead::UserRange(node, 0x49)) {
+                if (fromCache) continue;
+                return false;
+            }
+            uint8_t state = 0;
+            const bool ok = SDK->read_range(node + 0x48, &state, sizeof(state)) && state <= 1;
+            if (!ok && fromCache)
+                continue;
+            if (readable) *readable = ok;
+            return ok && state == 1;
+        }
+        return false;
     }
 
     inline uintptr_t SkillStructCheck(uint64_t a1, uint16_t a2) {
-        const uint32_t count = SDK->RPM<uint32_t>(a1 + 0x2A8);
-        if (count == 0 || count >= 0xFF) return 0;
-
-        uint64_t entry = SDK->RPM<uint64_t>(a1 + 0x2A0);
-        if (!entry) return 0;
-
-        for (uint32_t scanned = 0; scanned < count; ++scanned, entry += 16) {
-            if (SDK->RPM<uint16_t>(entry + 8) == a2)
-                return SDK->RPM<uint64_t>(entry);
-        }
-        return 0;
+        SkillRead::Header unusedHeader{};
+        return SkillLookupCacheDetail::ReadSkillIndexEntryWithHeader(a1 + 0x2A0, a2, unusedHeader);
     }
 
     inline uint64_t FnSkillStruct(__m128* a1, uint16_t* a2) {
@@ -5521,14 +5830,25 @@ namespace OW {
         return result.status == SkillRead::Status::Found ? result.address : 0;
     }
 
-    inline bool IsSkillActivate1(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2) {
-        __m128 skillStruct{};
-        uint16_t skillId[15] = { skillIdx, skillIdx2 };
-        skillStruct.m128_u64[1] = base + 0xD0;
-        uint64_t skill = FnSkillStruct(&skillStruct, skillId);
-        if (!SkillRead::UserRange(skill, 0x49)) return false;
-        uint8_t state = 0;
-        return SDK->read_range(skill + 0x48, &state, sizeof(state)) && state == 1;
+    inline bool IsSkillActivate1(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, bool* readable = nullptr) {
+        if (readable) *readable = false;
+        if (!base || !skillIdx2) return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool fromCache = false;
+            const uint64_t skill = SkillLookupCacheDetail::ResolveSkillNodeCached(
+                base, skillIdx, skillIdx2, 0, fromCache, attempt > 0);
+            if (!SkillRead::UserRange(skill, 0x49)) {
+                if (fromCache) continue;
+                return false;
+            }
+            uint8_t state = 0;
+            const bool ok = SDK->read_range(skill + 0x48, &state, sizeof(state)) && state <= 1;
+            if (!ok && fromCache)
+                continue;
+            if (readable) *readable = ok;
+            return ok && state == 1;
+        }
+        return false;
     }
 
     inline float GetSkill(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, uint16_t offset) {
@@ -5576,23 +5896,44 @@ namespace OW {
     }
 
     inline bool TryReadSkillTypedValue(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, float& outValue) {
-        __m128 skillStruct{};
-        uint16_t skillId[15] = { skillIdx, skillIdx2 };
-        skillStruct.m128_u64[1] = base + 0xD0;
-        const uint64_t skill = FnSkillStruct(&skillStruct, skillId);
-        if (!skill)
+        if (!base || !skillIdx2)
             return false;
-        return TryReadSkillTypedScalar(skill, outValue);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool fromCache = false;
+            const uint64_t skill = SkillLookupCacheDetail::ResolveSkillNodeCached(
+                base, skillIdx, skillIdx2, 0, fromCache, attempt > 0);
+            if (!skill) {
+                if (fromCache) continue;
+                return false;
+            }
+            if (TryReadSkillTypedScalar(skill, outValue))
+                return true;
+            if (!fromCache)
+                return false;
+        }
+        return false;
     }
 
     inline bool TryReadUlt(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, float& ultimate) {
-        __m128 skillStruct{};
-        uint16_t skillId[15] = { skillIdx, skillIdx2 };
-        skillStruct.m128_u64[1] = base + 0xD0;
-        uint64_t skill = FnSkillStruct(&skillStruct, skillId);
-        if (!skill)
+        if (!base || !skillIdx2)
             return false;
-        return SDK->read_range(skill + 0x60, &ultimate, sizeof(ultimate));
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool fromCache = false;
+            const uint64_t skill = SkillLookupCacheDetail::ResolveSkillNodeCached(
+                base, skillIdx, skillIdx2, 0, fromCache, attempt > 0);
+            if (!SkillRead::UserRange(skill, 0x64)) {
+                if (fromCache) continue;
+                return false;
+            }
+            float value = 0.0f;
+            if (SDK->read_range(skill + 0x60, &value, sizeof(value)) && std::isfinite(value)) {
+                ultimate = value;
+                return true;
+            }
+            if (!fromCache)
+                return false;
+        }
+        return false;
     }
 
     inline float readult(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2) {
@@ -5638,11 +5979,18 @@ namespace OW {
 
         static std::mutex s_ammoIndexMutex;
         static uint64_t s_cachedSkillBase = 0;
+        static uint64_t s_cachedEpoch = 0;
+        static uint64_t s_cachedScene = 0;
+        static uint64_t s_cachedGameBase = 0;
         static uint16_t s_cachedIndex = kAmmoIndexUnknown;
         static bool s_commonProbed = false;
         static std::vector<uint16_t> s_childCandidates;
         static size_t s_childCursor = 0;
         static bool s_childTableLoaded = false;
+
+        const uint64_t curEpoch = ProcessConnection::ConnectionEpoch();
+        const uint64_t curScene = EntitySceneGeneration();
+        const uint64_t curGameBase = SDK ? SDK->dwGameBase.load(std::memory_order_relaxed) : 0ULL;
 
         uint16_t cachedIdx = kAmmoIndexUnknown;
         bool commonProbed = false;
@@ -5651,8 +5999,12 @@ namespace OW {
         std::vector<uint16_t> candidates;
         {
             std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
-            if (s_cachedSkillBase != skillBase) {
+            if (s_cachedSkillBase != skillBase || s_cachedEpoch != curEpoch ||
+                s_cachedScene != curScene || s_cachedGameBase != curGameBase) {
                 s_cachedSkillBase = skillBase;
+                s_cachedEpoch = curEpoch;
+                s_cachedScene = curScene;
+                s_cachedGameBase = curGameBase;
                 s_cachedIndex = kAmmoIndexUnknown;
                 s_commonProbed = false;
                 s_childCandidates.clear();
@@ -5715,15 +6067,18 @@ namespace OW {
 
         if (!childTableLoaded) {
             const uint64_t root = skillBase + 0x110;
-            const uint32_t count = SDK->RPM<uint32_t>(root + 0x2A8);
-            const uint64_t entries = SDK->RPM<uint64_t>(root + 0x2A0);
-            if (count > 0 && count < 0xFF && SkillRead::UserRange(entries, static_cast<size_t>(count) * 16)) {
-                std::vector<uint8_t> table(static_cast<size_t>(count) * 16);
-                if (SDK->read_range(entries, table.data(), table.size())) {
-                    candidates.reserve(count);
-                    for (uint32_t i = 0; i < count; ++i) {
+            SkillRead::Header tableHeader{};
+            if (SkillRead::UserRange(root + 0x2A0, sizeof(tableHeader)) &&
+                SDK->read_range(root + 0x2A0, &tableHeader, sizeof(tableHeader)) &&
+                tableHeader.count > 0 && tableHeader.count < 0xFF &&
+                SkillRead::UserRange(tableHeader.entries, static_cast<size_t>(tableHeader.count) * 16)) {
+                std::array<uint8_t, 0xFF * 16> table{};
+                const size_t tableBytes = static_cast<size_t>(tableHeader.count) * 16;
+                if (SDK->read_range(tableHeader.entries, table.data(), tableBytes)) {
+                    candidates.reserve(tableHeader.count);
+                    for (uint32_t i = 0; i < tableHeader.count; ++i) {
                         uint16_t idx = 0;
-                        std::memcpy(&idx, table.data() + i * 16 + 8, sizeof(idx));
+                        std::memcpy(&idx, table.data() + static_cast<size_t>(i) * 16 + 8, sizeof(idx));
                         if (idx == 0 || idx == 0x0D || idx == 0x0B || idx == 0x09)
                             continue;
                         if (std::find(candidates.begin(), candidates.end(), idx) == candidates.end())

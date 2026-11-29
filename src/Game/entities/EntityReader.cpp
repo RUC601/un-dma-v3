@@ -468,7 +468,15 @@ void entity_thread() {
     std::vector<HotFieldBatchItem> hotFieldBatchStorage;
     std::unordered_map<uint64_t,size_t> hotFieldBatchIndex;
     std::unordered_map<uint64_t,uint64_t> successfulSamples;
-    std::unordered_map<uint64_t,DWORD> nativeHitboxLogTicks;
+    struct NativeHitboxLogSignature {
+        uint64_t modelBase = 0;
+        uint64_t hitboxSet = 0;
+        uint32_t sphereCount = 0;
+        uint32_t capsuleCount = 0;
+        size_t shapeCount = 0;
+        bool operator==(const NativeHitboxLogSignature&) const = default;
+    };
+    std::unordered_map<uint64_t,NativeHitboxLogSignature> nativeHitboxLogSignatures;
     std::unordered_set<uint64_t> rawScanSeenComponents;
     std::unordered_set<uint64_t> scheduledRawComponents;
     std::unordered_set<uint64_t> scanMissHotReadComponents;
@@ -483,6 +491,15 @@ void entity_thread() {
     size_t measuredCycles=0; double hotTotalMs=0, hotMaxMs=0;
     OW::AcquisitionTelemetry::PhaseWindow phaseWindow{};
     uint32_t consecutiveSkippedMaintenance = 0;
+    DWORD lastAutoSensRefreshTick = 0;
+    auto refreshAutoSensitivityCold = [&](DWORD nowTick) {
+        if (!OW::ProcessConnection::IsConnected()) return;
+        if (lastAutoSensRefreshTick != 0 && static_cast<DWORD>(nowTick - lastAutoSensRefreshTick) < 1000u)
+            return;
+        lastAutoSensRefreshTick = nowTick;
+        V2::Memory::DmaAdmissionController::ScopedContext coldSensScope(V2::Memory::DmaReadClass::Cold);
+        OW::RefreshAutoGameMouseSensitivity(false);
+    };
 
     while (OW::RuntimeWorkersRunning()) {
         if (!OW::ProcessConnection::IsConnected()) {
@@ -517,6 +534,8 @@ void entity_thread() {
 #endif
             }
             componentBaseCache.clear();
+            healthLayoutBackoffMap.clear();
+            nativeHitboxLogSignatures.clear();
             dynamicEntityCache.clear();
             entityRoster.clear();
             retiredActors.clear();
@@ -527,6 +546,7 @@ void entity_thread() {
             previousProcessedValidCount = 0;
             lastTopologyRescanRequestTick = 0;
             lastRespawnTopologyRescanRequestTick = 0;
+            lastAutoSensRefreshTick = 0;
             lastLoggedRawCount = static_cast<size_t>(-1);
             lastLoggedValidatedCount = static_cast<size_t>(-1);
             consecutiveSkippedMaintenance = 0;
@@ -755,6 +775,7 @@ void entity_thread() {
             SampleAcquisitionCamera();
             V2::Maps::Sample();
             sampleGameResolution();
+            refreshAutoSensitivityCold(processLoopTick);
             Diagnostics::EntityProcessStats stats{};
             Diagnostics::LocalEntityStats localStats{};
             std::vector<OW::c_entity> published_entities{};
@@ -765,6 +786,8 @@ void entity_thread() {
             {
 
                 componentBaseCache.clear();
+                healthLayoutBackoffMap.clear();
+                nativeHitboxLogSignatures.clear();
             }
             if (dynamicEntityCache.size() > 512) {
                 lifecycleStats.dynamicCacheExpiredCount += dynamicEntityCache.size();
@@ -830,6 +853,8 @@ void entity_thread() {
         if (componentBaseCache.size() > 512) {
 
             componentBaseCache.clear();
+            healthLayoutBackoffMap.clear();
+            nativeHitboxLogSignatures.clear();
         }
         if (dynamicEntityCache.size() > 512) {
 
@@ -1134,6 +1159,12 @@ void entity_thread() {
                     !cached.health) {
                     continue;
                 }
+                if (isHealthLayoutBackedOff(cached, componentParent,
+                        cached.matchIdValid ? cached.matchId : 0,
+                        connectionEpoch, processSceneGeneration, processLoopTick)) {
+                    invalidateBackedOffActorHealth(*cacheIt->second);
+                    continue;
+                }
                 if (isBlockedLiveDuplicateClone(
                         componentParent,
                         linkParent,
@@ -1359,6 +1390,10 @@ void entity_thread() {
                 continue;
             }
 #include "Game/EntityMaintenance/HotHealthApply.inl"
+            if (item.reads.healthRequested) {
+                clearHealthLayoutBackoff(cached, item.componentParent, next.match_id,
+                    connectionEpoch, processSceneGeneration);
+            }
             if(!item.reads.VelocityRead()){rejectHot(4);continue;}
             // A current same-lifetime Missing recovery stays hot; deaths and identity changes do not.
             if(OW::HotLifeTransition::RequiresFullReconciliation(entry.entity,next,
@@ -1435,6 +1470,7 @@ void entity_thread() {
                         if (item.nativeHitboxes.Complete())
                             ++pipelineStats.hotGeometryRejectedSamples;
                         static std::unordered_map<uint64_t, DWORD> lastNativeRejectLog;
+                        if (lastNativeRejectLog.size() > 512) lastNativeRejectLog.clear();
                         const DWORD now = GetTickCount();
                         auto& last = lastNativeRejectLog[next.address];
                         if (now - last >= 1000) {
@@ -1443,7 +1479,7 @@ void entity_thread() {
                                 : !next.HasCurrentModelWorldTransform() ? "model-world-invalid"
                                 : !item.nativeHitboxes.Complete() ? "native-capture-incomplete"
                                 : "pose-or-shape-invalid";
-                            Diagnostics::Info(
+                            Diagnostics::Trace(
                                 "[RAY-SHAPE-REJECT] entity=0x%llX model=0x%llX hitbox=0x%llX "
                                 "reason=%s critical=unknown prepared=%d complete=%d bytes[root/header/sphere/capsule]=%lu/%lu/%lu/%lu "
                                 "expected=%zu/%zu pose_tick_ms=%u",
@@ -1460,11 +1496,18 @@ void entity_thread() {
                         }
                     } else {
                         next.native_hitboxes = std::move(candidateNative);
-                        const DWORD now = GetTickCount();
-                        auto& last = nativeHitboxLogTicks[next.address];
-                        if (now - last >= 1000) {
-                            last = now;
-                            Diagnostics::Info(
+                        if (nativeHitboxLogSignatures.size() > 512) nativeHitboxLogSignatures.clear();
+                        const NativeHitboxLogSignature sig{
+                            next.native_hitboxes.modelBase,
+                            next.native_hitboxes.hitboxSet,
+                            next.native_hitboxes.sphereCount,
+                            next.native_hitboxes.capsuleCount,
+                            next.native_hitboxes.shapes.size()
+                        };
+                        auto [sigIt, inserted] = nativeHitboxLogSignatures.try_emplace(next.address, sig);
+                        if (inserted || !(sigIt->second == sig)) {
+                            sigIt->second = sig;
+                            Diagnostics::Trace(
                                 "[RAY-HITBOX] entity=0x%llX model=0x%llX hitbox=0x%llX spheres=%u capsules=%u "
                                 "shape_count=%zu pose_tick_ms=%u profile=%s",
                                 static_cast<unsigned long long>(next.address),
@@ -1477,7 +1520,7 @@ void entity_thread() {
                                 const auto& shape = next.native_hitboxes.shapes[shapeIndex];
                                 const int mapped = shapeIndex < next.native_hitboxes.shapeMapped.size()
                                     ? next.native_hitboxes.shapeMapped[shapeIndex] : -1;
-                                Diagnostics::Info(
+                                Diagnostics::Trace(
                                     "[RAY-SHAPE] entity=0x%llX model=0x%llX hitbox=0x%llX index=%zu "
                                     "shapeMapped=%d bone=%d criticalRaw=0x%llX critical=%s pose_tick_ms=%u",
                                     static_cast<unsigned long long>(next.address),
@@ -1543,7 +1586,7 @@ void entity_thread() {
                 if(GetTickCount()-lastShapeLog>1000) {
                     lastShapeLog=GetTickCount();
                     const auto& pose=next.model_shapes.poses[0];
-                    Diagnostics::Info("Model shapes candidate hero=%llX valid=%d/%zu bone0=%d q=(%.4f,%.4f,%.4f,%.4f) scale=(%.4f,%.4f,%.4f) t=(%.4f,%.4f,%.4f)",
+                    Diagnostics::Trace("Model shapes candidate hero=%llX valid=%d/%zu bone0=%d q=(%.4f,%.4f,%.4f,%.4f) scale=(%.4f,%.4f,%.4f) t=(%.4f,%.4f,%.4f)",
                         next.HeroID,int(std::count(next.model_shapes.valid.begin(),next.model_shapes.valid.end(),uint8_t{1})),
                         next.model_shapes.poses.size(),cached.skeletonCache.shapeMapped[0],pose.q[0],pose.q[1],pose.q[2],pose.q[3],
                         pose.scale[0],pose.scale[1],pose.scale[2],pose.translation[0],pose.translation[1],pose.translation[2]);
@@ -2103,20 +2146,51 @@ void entity_thread() {
                 cacheIt->second->matchIdValid = true;
             }
             RosterEntry& identityCache = *cacheIt->second;
-            uint32_t controllerUid=0;
-            const bool controllerRead=linkSnapshot ? linkSnapshot->ReadParentOffset(offset::Entity_MatchId,controllerUid) :
-                SDK->read_range(LinkParent+offset::Entity_MatchId,&controllerUid,sizeof(controllerUid));
-            if(!controllerRead || !controllerUid)continue;
-            if(identityCache.participantController!=LinkParent || identityCache.participantControllerUid!=controllerUid) {
-                if(identityCache.participantController && identityCache.entity.address) {
-                    OW::RevokeEntityBodyObservation(identityCache.entity.address,identityCache.entity.actor_generation,
-                        identityCache.entity.body_authority_revision);
-                    identityCache.entity.body_valid=false;identityCache.healthValid=false;
-                }
-                identityCache.participantKey=0;identityCache.participantLabel.clear();
-                identityCache.participantIdentityValid=false;identityCache.participantIdentityUpdateTick=0;
-                identityCache.participantController=LinkParent;identityCache.participantControllerUid=controllerUid;
+            uint32_t controllerUid = 0;
+            bool controllerRead = false;
+            if (linkSnapshot) {
+                controllerRead = linkSnapshot->ReadParentOffset(offset::Entity_MatchId, controllerUid);
+            } else if (identityCache.participantControllerUidCached &&
+                       identityCache.participantController == LinkParent &&
+                       identityCache.participantControllerUid != 0 &&
+                       identityCache.participantControllerCacheComponentParent == ComponentParent &&
+                       identityCache.participantControllerCacheMatchId == entity.match_id &&
+                       identityCache.participantControllerCacheActorGen == identityCache.entity.actor_generation &&
+                       identityCache.participantControllerCacheBodyAuthRev == identityCache.entity.body_authority_revision &&
+                       identityCache.participantControllerCacheEpoch == connectionEpoch &&
+                       identityCache.participantControllerCacheScene == processSceneGeneration &&
+                       identityCache.participantControllerCacheRegistryGen == processRegistry.generation) {
+                controllerUid = identityCache.participantControllerUid;
+                controllerRead = true;
+            } else {
+                controllerRead = SDK->read_range(LinkParent + offset::Entity_MatchId, &controllerUid, sizeof(controllerUid));
             }
+            if (!controllerRead || !controllerUid) {
+                identityCache.participantControllerUidCached = false;
+                continue;
+            }
+            if (identityCache.participantController != LinkParent || identityCache.participantControllerUid != controllerUid) {
+                if (identityCache.participantController && identityCache.entity.address) {
+                    OW::RevokeEntityBodyObservation(identityCache.entity.address, identityCache.entity.actor_generation,
+                        identityCache.entity.body_authority_revision);
+                    identityCache.entity.body_valid = false;
+                    identityCache.healthValid = false;
+                }
+                identityCache.participantKey = 0;
+                identityCache.participantLabel.clear();
+                identityCache.participantIdentityValid = false;
+                identityCache.participantIdentityUpdateTick = 0;
+                identityCache.participantController = LinkParent;
+                identityCache.participantControllerUid = controllerUid;
+            }
+            identityCache.participantControllerCacheComponentParent = ComponentParent;
+            identityCache.participantControllerCacheMatchId = entity.match_id;
+            identityCache.participantControllerCacheActorGen = identityCache.entity.actor_generation;
+            identityCache.participantControllerCacheBodyAuthRev = identityCache.entity.body_authority_revision;
+            identityCache.participantControllerCacheEpoch = connectionEpoch;
+            identityCache.participantControllerCacheScene = processSceneGeneration;
+            identityCache.participantControllerCacheRegistryGen = processRegistry.generation;
+            identityCache.participantControllerUidCached = true;
             if (!identityCache.participantIdentityValid && identityCache.stat &&
                 (identityCache.participantIdentityUpdateTick == 0 ||
                  processLoopTick - identityCache.participantIdentityUpdateTick >= 1000) && startCold(ColdStage::Identity)) {
@@ -2192,6 +2266,11 @@ void entity_thread() {
                 velocityRead=true;
             }
             if(!hotAlreadyApplied) {
+                if (isHealthLayoutBackedOff(componentCache, ComponentParent, entity.match_id,
+                                            connectionEpoch, processSceneGeneration, processLoopTick)) {
+                    invalidateBackedOffActorHealth(*cacheIt->second);
+                    continue;
+                }
             {
             ScopedPipelinePhaseTimer phaseTimer(pipelineStats.phase.entityHotFieldsMs);
             Diagnostics::ScopedDmaCallsite dmaTag(
@@ -2217,12 +2296,19 @@ void entity_thread() {
                         if (item.linkParent == LinkParent) {
                             hotReads = item.reads;
                             hotReadsFromBatch = true;
+                            if (item.viewDirectionBytes == sizeof(item.viewDirection))
+                                entity.view_direction = item.viewDirection;
+                            else if (entity.AngleBase && entity.AngleBase == cacheIt->second->entity.AngleBase)
+                                entity.view_direction = cacheIt->second->entity.view_direction;
                             entity.body_observation_fence=item.bodyObservation.fence;
                             entity.body_absence_revision=item.bodyObservation.absence;
                             entity.read_started_tick_ms = item.readStartedTick;
                             entity.read_completed_tick_ms = item.readCompletedTick;
                         }
                     }
+                }
+                if (!hotReadsFromBatch && entity.AngleBase && entity.AngleBase == cacheIt->second->entity.AngleBase) {
+                    entity.view_direction = cacheIt->second->entity.view_direction;
                 }
                 if (!hotReadsFromBatch) {
                     const auto observation=OW::CaptureEntityBodyObservation(ComponentParent);
@@ -3190,6 +3276,8 @@ void entity_thread() {
                         slowCache.localChargeAttemptTick = 0;
                         slowCache.localChargeCapAttemptTick = 0;
                         slowCache.localAmmoAttemptTick = 0;
+                        slowCache.localReloadAttemptTick = 0;
+                        slowCache.reloading = false;
                         slowCache.heroSkillSignalIdentity = signalIdentity;
                     }
                     const auto readLocalRange = [](uint64_t address, void* bytes, size_t size) {
@@ -3267,7 +3355,7 @@ void entity_thread() {
                         }
                         if (entity.HeroID == OW::eHero::HERO_SOJOURN &&
                             (!slowCache.localChargeCapAttemptTick ||
-                             static_cast<uint32_t>(slowNow - slowCache.localChargeCapAttemptTick) >= 100u)) {
+                             static_cast<uint32_t>(slowNow - slowCache.localChargeCapAttemptTick) >= 200u)) {
                             slowCache.localChargeCapAttemptTick = slowNow;
                             float maxCap = 100.0f;
                             if (OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xD, 0x3CB, maxCap) &&
@@ -3322,16 +3410,37 @@ void entity_thread() {
                             slowCache.heroSkillSignals.localAmmoKnown = false;
                         }
                     }
+                    // Dedicated <=40ms cached local reloading telemetry (eliminates direct DMA from Aimbot/HeroSkills).
+                    if (entity.Alive && entity.SkillBase != 0 &&
+                        (!slowCache.localReloadAttemptTick ||
+                         static_cast<uint32_t>(slowNow - slowCache.localReloadAttemptTick) >= 40u)) {
+                        slowCache.localReloadAttemptTick = slowNow;
+                        bool reloadReadable = false;
+                        const bool reloadingNow = OW::IsSkillActivate1(
+                            entity.SkillBase + 0x40, 0, 0x4BF, &reloadReadable);
+                        if (reloadReadable) {
+                            slowCache.reloading = reloadingNow;
+                            slowCache.heroSkillSignals.reloading = reloadingNow;
+                            slowCache.heroSkillSignals.reloadingKnown = true;
+                            slowCache.heroSkillSignals.reloadingTick = slowNow;
+                        } else if (slowCache.heroSkillSignals.reloadingTick &&
+                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.reloadingTick) > 300u) {
+                            slowCache.reloading = false;
+                            slowCache.heroSkillSignals.reloading = false;
+                            slowCache.heroSkillSignals.reloadingKnown = false;
+                        }
+                    } else if (!entity.Alive) {
+                        slowCache.reloading = false;
+                        slowCache.heroSkillSignals.reloading = false;
+                        slowCache.heroSkillSignals.reloadingKnown = false;
+                    }
                     entity.hero_skill_signals = slowCache.heroSkillSignals;
                     if (refreshLocalSkillStatus && entity.SkillBase && startCold(ColdStage::LocalSkill)) {
                         pipelineStats.skillDueCount++;
                         dmaFieldWindow.skillRefresh++;
-                        switch (slowCache.localSkillRefreshCursor % 4) {
-                        case 0:
-                            slowCache.reloading = OW::IsSkillActivate1(entity.SkillBase + 0x40, 0, 0x4BF);
-                            break;
-                        case 1: observeSkill(0); break;
-                        case 2: observeSkill(1); break;
+                        switch (slowCache.localSkillRefreshCursor % 3) {
+                        case 0: observeSkill(0); break;
+                        case 1: observeSkill(1); break;
                         default:
                         {
                             float ultimate = 0.0f;
@@ -3499,6 +3608,7 @@ void entity_thread() {
         }
 
         if (!hasActiveHotBatch || cycleDeadline.CanStartQuantum(RuntimeTrace::NowUs(), 250)) {
+            refreshAutoSensitivityCold(processLoopTick);
 #include "Game/EntityMaintenance/Outlines.inl"
 
         // Swap processed entities

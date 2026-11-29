@@ -4,7 +4,9 @@
 #include "Game/EntityMaintenance/DeadlineScheduler.hpp"
 #include "Game/EngineTrace/UnicornBackend.hpp"
 #include "Memory/DmaAdmission.hpp"
+#include "Memory/KeyState.hpp"
 #include "Memory/Memory.h"
+#include "Memory/RemoteMenuCursor.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -269,6 +271,101 @@ void TestIncrementalSlotDiffAndDeadlineAntiStarvation() {
         "SingleWriterHandoff rejects cross-profile lookup");
 }
 
+void TestHostInputLaneAndChunking() {
+    // Scheme B adaptive polling policy checks.
+    const auto detached = KeyState::SelectAdaptivePollInterval(false, true, true, true, true, true, 1000, 1000);
+    Check(detached.mode == KeyState::PollMode::Detached && detached.intervalMs >= 10,
+        "KeyState detached poll interval stays >= 10 ms");
+
+    const auto attachedIdle = KeyState::SelectAdaptivePollInterval(true, true, true, false, false, false, 0, 5000);
+    Check(attachedIdle.mode == KeyState::PollMode::AttachedIdle && attachedIdle.intervalMs == 10,
+        "KeyState attached idle poll interval is 10 ms");
+
+    const auto attachedKeyDown = KeyState::SelectAdaptivePollInterval(true, true, true, true, false, false, 0, 5000);
+    Check(attachedKeyDown.mode == KeyState::PollMode::AttachedActive && attachedKeyDown.intervalMs == 3,
+        "KeyState attached key-down switches to 3 ms active poll");
+
+    const auto attachedHoldover = KeyState::SelectAdaptivePollInterval(
+        true, true, true, false, false, false, 5000, 5000 + KeyState::kActiveHoldoverMs);
+    Check(attachedHoldover.mode == KeyState::PollMode::AttachedActive && attachedHoldover.intervalMs == 3,
+        "KeyState holds 3 ms active poll within holdover window");
+
+    const auto attachedHoldoverExpired = KeyState::SelectAdaptivePollInterval(
+        true, true, true, false, false, false, 5000, 5000 + KeyState::kActiveHoldoverMs + 1);
+    Check(attachedHoldoverExpired.mode == KeyState::PollMode::AttachedIdle && attachedHoldoverExpired.intervalMs == 10,
+        "KeyState drops back to 10 ms idle poll after holdover expires");
+
+    const auto attachedCursorActive = KeyState::SelectAdaptivePollInterval(true, true, false, false, true, false, 0, 9000);
+    Check(attachedCursorActive.mode == KeyState::PollMode::AttachedActive && attachedCursorActive.intervalMs == 3,
+        "KeyState remote-cursor active keeps 3 ms active poll");
+
+    KeyState::KeyStateBitmap bitmap{};
+    bitmap[0] = 0x01; // VK 0 bit only (unused)
+    Check(!KeyState::HasAnyKeyDownInBitmap(bitmap), "HasAnyKeyDownInBitmap ignores VK 0");
+    bitmap[VK_LBUTTON / 4] = static_cast<uint8_t>(1u << ((VK_LBUTTON % 4) * 2));
+    Check(KeyState::HasAnyKeyDownInBitmap(bitmap), "HasAnyKeyDownInBitmap detects mouse button press");
+
+    // KeyState module image chunking <= 32 KB and sparse RVA preservation.
+    std::vector<uint8_t> modImage;
+    size_t maxObservedChunk = 0;
+    size_t chunkCalls = 0;
+    const bool chunkOk = KeyState::ReadChunkedModuleImage(
+        0xFFFFF80000000000ull,
+        100 * 1024, // 100 KB -> 4 chunks (32, 32, 32, 4)
+        modImage,
+        [&](uint64_t addr, uint8_t* dst, size_t len, DWORD& bytesRead, bool& aborted) {
+            (void)aborted;
+            ++chunkCalls;
+            maxObservedChunk = (std::max)(maxObservedChunk, len);
+            if (addr == 0xFFFFF80000000000ull + 32 * 1024) {
+                bytesRead = 0; // simulate paged-out middle chunk
+                return false;
+            }
+            std::memset(dst, 0xAB, len);
+            bytesRead = static_cast<DWORD>(len);
+            return true;
+        },
+        []() { return false; });
+    Check(chunkOk && chunkCalls == 4 && maxObservedChunk <= 32 * 1024 &&
+          modImage.size() == 100 * 1024 && modImage[0] == 0xAB &&
+          modImage[32 * 1024] == 0x00 && modImage[64 * 1024] == 0xAB,
+        "KeyState::ReadChunkedModuleImage enforces <= 32 KB chunks and preserves sparse RVA layout");
+
+    // RemoteMenuCursor <= 32 KB chunking + lock-free cursor cache.
+    std::vector<uint8_t> winBuf, winValid;
+    size_t maxWinChunk = 0;
+    size_t winCalls = 0;
+    const size_t okWinChunks = RemoteMenuCursor::Detail::ReadKernelWindowChunked(
+        0xFFFFF90000000000ull,
+        0x80000, // 512 KB -> 16 x 32 KB chunks
+        winBuf,
+        winValid,
+        [&](uint64_t, uint8_t* dst, size_t len, bool& aborted) {
+            (void)aborted;
+            ++winCalls;
+            maxWinChunk = (std::max)(maxWinChunk, len);
+            std::memset(dst, 0x33, len);
+            return true;
+        },
+        []() { return false; });
+    Check(okWinChunks == 16 && winCalls == 16 && maxWinChunk <= 32 * 1024 && winValid.size() == 16,
+        "RemoteMenuCursor::ReadKernelWindowChunked enforces <= 32 KB per-chunk Cold reads");
+
+    RemoteMenuCursor::Detail::LockFreeCursorCache cache;
+    RemoteMenuCursor::CachedCursorSample sample{};
+    cache.Store(true, 640, 360, 1920, 1080, 10000, 0x1234000ull);
+    Check(cache.Load(sample, 0x1234000ull, 10050) && sample.x == 640 && sample.y == 360 &&
+          sample.hostWidth == 1920 && sample.hostHeight == 1080,
+        "RemoteMenuCursor lock-free cache returns fresh cursor sample");
+    Check(!cache.Load(sample, 0x9999000ull, 10050),
+        "RemoteMenuCursor lock-free cache rejects mismatched gafAsyncKeyState address");
+    Check(!cache.Load(sample, 0x1234000ull, 10000 + RemoteMenuCursor::Detail::kCursorCacheMaxAgeMs + 1),
+        "RemoteMenuCursor lock-free cache rejects stale sample");
+    cache.Invalidate();
+    Check(!cache.Load(sample, 0x1234000ull, 10050),
+        "RemoteMenuCursor lock-free cache clears on Invalidate");
+}
+
 } // namespace
 
 int main() {
@@ -276,6 +373,7 @@ int main() {
     TestPageStoreNonBlockingCacheAndInFlightDedup();
     TestCaptureRaySetupSeedCancelAndDeadline();
     TestIncrementalSlotDiffAndDeadlineAntiStarvation();
+    TestHostInputLaneAndChunking();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

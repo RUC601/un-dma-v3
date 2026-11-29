@@ -79,10 +79,29 @@ namespace OW {
 
     inline Vector3 ReadPlayerControllerViewDirection(uint64_t playerControllerBase) {
         if (!playerControllerBase || !RuntimeWorkersRunning() ||
-            !ProcessConnection::IsConnected() || !SDK || !SDK->IsInitialized())
+            !ProcessConnection::IsConnected())
             return Vector3{};
-        if(consumerFrame)return consumerFrame->local.AngleBase==playerControllerBase ? consumerFrame->local.view_direction : Vector3{};
-        return SDK->RPM<Vector3>(playerControllerBase + kPlayerControllerViewDirectionOffset);
+        const auto frame = consumerFrame ? consumerFrame : SnapshotFrame();
+        if (!frame)
+            return Vector3{};
+        if (frame->local.AngleBase == playerControllerBase) {
+            const Vector3& dir = frame->local.view_direction;
+            const float lenSq = dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z;
+            if (std::isfinite(dir.X) && std::isfinite(dir.Y) && std::isfinite(dir.Z) &&
+                lenSq > 0.25f && lenSq < 2.25f) {
+                return dir;
+            }
+        }
+        if (IsViewMatrixSampleFresh(frame->cameraSample, GetTickCount64(),
+                ProcessConnection::ConnectionEpoch(), ProcessConnection::IsConnected())) {
+            const XMFLOAT3 forward = frame->camera.get_rotation();
+            const float lenSq = forward.x * forward.x + forward.y * forward.y + forward.z * forward.z;
+            if (std::isfinite(forward.x) && std::isfinite(forward.y) && std::isfinite(forward.z) &&
+                lenSq > 0.25f && lenSq < 2.25f) {
+                return Vector3(forward.x, forward.y, forward.z);
+            }
+        }
+        return Vector3{};
     }
 
     // =========================================================================

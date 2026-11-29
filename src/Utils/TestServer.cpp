@@ -37,6 +37,7 @@
 #include "Game/Overwatch.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
 #include "Game/Target.hpp"
+#include "Memory/DmaAdmission.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -290,8 +291,9 @@ void AppendHexOrNull(std::ostringstream& out, uint64_t value)
     AppendHexString(out, value);
 }
 
-void AppendEnemyAngleProbeJson(std::ostringstream& out, uint64_t enemyAngleBase)
+void AppendEnemyAngleProbeJson(std::ostringstream& out, const OW::c_entity& entity, bool allowLiveProbe)
 {
+    const uint64_t enemyAngleBase = entity.EnemyAngleBase;
     out << "{\"base\":";
     AppendHexOrNull(out, enemyAngleBase);
     out << ",\"view_direction_address\":";
@@ -299,10 +301,15 @@ void AppendEnemyAngleProbeJson(std::ostringstream& out, uint64_t enemyAngleBase)
         out,
         enemyAngleBase ? enemyAngleBase + OW::kPlayerControllerViewDirectionOffset : 0);
 
-    OW::Vector3 viewDirection{};
-    if (enemyAngleBase && OW::SDK)
+    OW::Vector3 viewDirection = entity.view_direction;
+    if (allowLiveProbe && enemyAngleBase &&
+        OW::RuntimeWorkersRunning() &&
+        OW::ProcessConnection::IsConnected() &&
+        OW::SDK && OW::SDK->IsInitialized()) {
+        V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
         viewDirection = OW::SDK->RPM<OW::Vector3>(
             enemyAngleBase + OW::kPlayerControllerViewDirectionOffset);
+    }
 
     const float length = std::sqrt(
         viewDirection.X * viewDirection.X +
@@ -942,10 +949,15 @@ template <typename T>
 bool TryReadValue(uint64_t address, T& value)
 {
     value = {};
-    return OW::SDK &&
-        OW::SDK->IsInitialized() &&
-        address != 0 &&
-        OW::SDK->read_range(address, &value, sizeof(T));
+    if (!OW::RuntimeWorkersRunning() ||
+        !OW::ProcessConnection::IsConnected() ||
+        !OW::SDK ||
+        !OW::SDK->IsInitialized() ||
+        address == 0) {
+        return false;
+    }
+    V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+    return OW::SDK->read_range(address, &value, sizeof(T));
 }
 
 struct ProjectionRawSample {
@@ -1266,50 +1278,6 @@ void AppendProjectionFovJson(std::ostringstream& out,
     out << ",\"runtime_draw_fov_deg\":";
     AppendNumberOrNull(out, OW::Config::RuntimeDrawFovOrDefault(OW::Config::View_Fov()));
     out << '}';
-}
-
-struct TargetFloatHit {
-    uint64_t offset = 0;
-    uint64_t address = 0;
-    float value = 0.0f;
-};
-
-std::vector<TargetFloatHit> CollectFloatTargetHits(
-    uint64_t address,
-    size_t scanBytes,
-    float target,
-    float tolerance,
-    size_t maxHits)
-{
-    constexpr size_t kChunkSize = 0x1000;
-    std::vector<TargetFloatHit> hits;
-    if (!address || !OW::SDK || maxHits == 0)
-        return hits;
-
-    std::vector<uint8_t> buffer(kChunkSize);
-    for (size_t chunkOffset = 0; chunkOffset < scanBytes; chunkOffset += kChunkSize) {
-        const size_t remaining = scanBytes - chunkOffset;
-        const size_t chunkSize = remaining < kChunkSize ? remaining : kChunkSize;
-        if (!OW::SDK->read_range(address + chunkOffset, buffer.data(), chunkSize))
-            continue;
-
-        for (size_t offset = 0; offset + sizeof(float) <= chunkSize; offset += sizeof(float)) {
-            float value = 0.0f;
-            std::memcpy(&value, buffer.data() + offset, sizeof(value));
-            if (!std::isfinite(value) || std::fabs(value - target) > tolerance)
-                continue;
-
-            TargetFloatHit hit{};
-            hit.offset = static_cast<uint64_t>(chunkOffset + offset);
-            hit.address = address + hit.offset;
-            hit.value = value;
-            hits.push_back(hit);
-            if (hits.size() >= maxHits)
-                return hits;
-        }
-    }
-
-    return hits;
 }
 
 constexpr uint64_t kWorldInputOptionsVtableRva = 0x2ED8D60;
@@ -3067,6 +3035,7 @@ void AppendHeroPerkJson(std::ostringstream& out, const OW::HeroPerks::State& per
 
 std::string BuildLocalJson()
 {
+    OW::ScopedConsumptionFrame frame;
     std::vector<std::string> warnings;
     const OW::c_entity local = OW::TargetingDetail::SnapshotLocalEntity();
     const OW::TargetingDetail::FovRuntimeContext fov = OW::TargetingDetail::SnapshotFovRuntimeContext();
@@ -3147,6 +3116,7 @@ std::string BuildLocalJson()
 
 std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>& rawQuery)
 {
+    OW::ScopedConsumptionFrame frame;
     EntityQuery query = ParseEntityQuery(rawQuery);
     const OW::c_entity local = OW::TargetingDetail::SnapshotLocalEntity();
     std::vector<OW::c_entity> entities = OW::TargetingDetail::SnapshotEntities();
@@ -3303,7 +3273,7 @@ std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>
         out << ",\"enemy_angle_base\":";
         AppendHexOrNull(out, entity.EnemyAngleBase);
         out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity.EnemyAngleBase);
+        AppendEnemyAngleProbeJson(out, entity, false);
         out << ",\"hero_id\":";
         AppendHexString(out, entity.HeroID);
         out << ",\"hero_source\":";
@@ -3379,6 +3349,7 @@ std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>
 
 std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::string>& rawQuery)
 {
+    OW::ScopedConsumptionFrame frame;
     EntityQuery query = ParseEntityQuery(rawQuery);
     query.includeDead = true;
 
@@ -3617,7 +3588,7 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
         out << ",\"enemy_angle_base\":";
         AppendHexOrNull(out, entity.EnemyAngleBase);
         out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity.EnemyAngleBase);
+        AppendEnemyAngleProbeJson(out, entity, true);
         out << ",\"skeleton\":";
         AppendSkeletonDiagnosticJson(out, entity, true);
         out << ",\"positions\":{\"root\":";
@@ -3899,6 +3870,7 @@ void AppendTargetObjectJson(std::ostringstream& out, std::vector<std::string>* w
 
 std::string BuildTargetJson()
 {
+    OW::ScopedConsumptionFrame frame;
     std::vector<std::string> warnings;
     std::ostringstream targetOut;
     targetOut.imbue(std::locale::classic());

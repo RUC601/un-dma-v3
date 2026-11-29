@@ -61,6 +61,90 @@ namespace KeyState {
     inline std::atomic<uint64_t> gafAsyncKeyStateAddr{ 0 };
 
     inline int pollIntervalMs = 10;
+    inline constexpr size_t kMaxColdChunkBytes = 32 * 1024;
+    inline constexpr int kDetachedPollIntervalMs = 12;
+    inline constexpr int kIdlePollIntervalMs = 10;
+    inline constexpr int kActivePollIntervalMs = 3;
+    inline constexpr uint64_t kActiveHoldoverMs = 1500;
+
+    enum class PollMode : uint8_t {
+        Detached = 0,
+        AttachedIdle = 1,
+        AttachedActive = 2,
+    };
+
+    struct AdaptivePollDecision {
+        PollMode mode = PollMode::Detached;
+        int intervalMs = kDetachedPollIntervalMs;
+    };
+
+    using HostInputAuxPollFn = void (*)();
+    inline std::atomic<HostInputAuxPollFn> hostInputAuxPollFn{ nullptr };
+    inline std::atomic<bool> remoteCursorActive{ false };
+    inline std::atomic<bool> externalArmedHint{ false };
+    inline std::atomic<uint64_t> lastActiveInputMs{ 0 };
+    inline std::atomic<int> effectivePollIntervalMs{ kDetachedPollIntervalMs };
+    inline std::atomic<PollMode> currentPollMode{ PollMode::Detached };
+
+    inline void RegisterHostInputAuxPoll(HostInputAuxPollFn fn) noexcept
+    {
+        hostInputAuxPollFn.store(fn, std::memory_order_release);
+    }
+
+    inline void SetRemoteCursorActive(bool active) noexcept
+    {
+        remoteCursorActive.store(active, std::memory_order_release);
+        if (active)
+            lastActiveInputMs.store(GetTickCount64(), std::memory_order_release);
+    }
+
+    inline void SetArmedHint(bool armed) noexcept
+    {
+        externalArmedHint.store(armed, std::memory_order_release);
+        if (armed)
+            lastActiveInputMs.store(GetTickCount64(), std::memory_order_release);
+    }
+
+    inline void NotifyInputActivity(uint64_t nowMs = GetTickCount64()) noexcept
+    {
+        lastActiveInputMs.store(nowMs, std::memory_order_release);
+    }
+
+    inline bool HasAnyKeyDownInBitmap(const KeyStateBitmap& bitmap) noexcept
+    {
+        for (size_t i = 0; i < bitmap.size(); ++i) {
+            // Skip VK 0 (bits 0..1 of byte 0); bit 0 of every 2-bit VK slot is the down bit.
+            const uint8_t mask = (i == 0) ? 0x54u : 0x55u;
+            if ((bitmap[i] & mask) != 0)
+                return true;
+        }
+        return false;
+    }
+
+    inline AdaptivePollDecision SelectAdaptivePollInterval(
+        bool processAttached,
+        bool dmaReady,
+        bool sampleFresh,
+        bool anyKeyDown,
+        bool cursorActive,
+        bool armedHint,
+        uint64_t lastActivityMs,
+        uint64_t nowMs) noexcept
+    {
+        if (!processAttached)
+            return { PollMode::Detached, kDetachedPollIntervalMs };
+        if (!dmaReady)
+            return { PollMode::AttachedIdle, kIdlePollIntervalMs };
+
+        const bool inHoldover =
+            lastActivityMs != 0 &&
+            nowMs >= lastActivityMs &&
+            (nowMs - lastActivityMs) <= kActiveHoldoverMs;
+        if (cursorActive || armedHint || (sampleFresh && anyKeyDown) || inHoldover)
+            return { PollMode::AttachedActive, kActivePollIntervalMs };
+        return { PollMode::AttachedIdle, kIdlePollIntervalMs };
+    }
+
     inline std::string kernelModuleName = "win32kbase.sys";
     inline std::atomic<size_t> keyStateByteCount{ kKeyStateByteCount };
     inline std::atomic<int> keyStateReadPid{ static_cast<int>(kSystemPid) };
@@ -443,25 +527,43 @@ namespace KeyState {
         void* buffer,
         size_t size)
     {
-        auto session = mem.AcquireSession();
-        const auto start = std::chrono::steady_clock::now();
-        if (!session || !mem.vHandle || !buffer || size == 0 || size > MAXDWORD) {
+        if (!buffer || size == 0 || size > MAXDWORD) {
             Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
             return false;
         }
 
-        DWORD bytesRead = 0;
-        const bool ok = VMMDLL_MemReadEx(
-            mem.vHandle,
-            EffectiveReadPid(pid, useKernelMemory),
-            address,
-            static_cast<PBYTE>(buffer),
-            static_cast<DWORD>(size),
-            &bytesRead,
-            useKernelMemory ? kKeyStateReadFlags : kResolverProcessReadFlags) != FALSE;
-        const bool success = ok && bytesRead == size;
-        Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
-        return success;
+        const DWORD effectivePid = EffectiveReadPid(pid, useKernelMemory);
+        const DWORD flags = useKernelMemory ? kKeyStateReadFlags : kResolverProcessReadFlags;
+        auto* outBytes = static_cast<uint8_t*>(buffer);
+        size_t offset = 0;
+        while (offset < size) {
+            if (offset > 0 && resolverStopRequested.load(std::memory_order_acquire))
+                return false;
+            auto session = mem.AcquireSession();
+            V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Cold);
+            auto admission = mem.AcquireAdmission();
+            const auto start = std::chrono::steady_clock::now();
+            if (!session || !admission || !mem.vHandle) {
+                Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+                return false;
+            }
+            const size_t chunkLen = (std::min)(kMaxColdChunkBytes, size - offset);
+            DWORD bytesRead = 0;
+            const bool ok = VMMDLL_MemReadEx(
+                mem.vHandle,
+                effectivePid,
+                address + offset,
+                outBytes + offset,
+                static_cast<DWORD>(chunkLen),
+                &bytesRead,
+                flags) != FALSE;
+            const bool success = ok && bytesRead == chunkLen;
+            Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+            if (!success)
+                return false;
+            offset += chunkLen;
+        }
+        return true;
     }
 
     inline bool ReadRaw(DWORD pid, uint64_t address, void* buffer, size_t size)
@@ -688,37 +790,83 @@ namespace KeyState {
         return ResolveKernelModuleBaseForPid(0, moduleName);
     }
 
-    inline bool ReadModuleImageWithMode(
-        DWORD pid,
-        bool useKernelMemory,
-        const KernelModuleInfo& module,
-        std::vector<uint8_t>& image)
+    template <typename ChunkReadFn, typename CancelFn>
+    inline bool ReadChunkedModuleImage(
+        uint64_t moduleBase,
+        uint64_t moduleSize,
+        std::vector<uint8_t>& image,
+        ChunkReadFn&& readChunk,
+        CancelFn&& isCancelled)
     {
         image.clear();
-        auto session = mem.AcquireSession();
-        if (!session || !mem.vHandle || module.base == 0 || module.size == 0 || module.size > 64ull * 1024ull * 1024ull)
+        if (moduleBase == 0 || moduleSize == 0 || moduleSize > 64ull * 1024ull * 1024ull)
             return false;
 
-        image.resize(static_cast<size_t>(module.size));
-        const auto start = std::chrono::steady_clock::now();
-        DWORD bytesRead = 0;
-        const bool ok = VMMDLL_MemReadEx(
-            mem.vHandle,
-            EffectiveReadPid(pid, useKernelMemory),
-            module.base,
-            image.data(),
-            static_cast<DWORD>(image.size()),
-            &bytesRead,
-            useKernelMemory ? kKeyStateReadFlags : kResolverProcessReadFlags) != FALSE;
-        const bool success = ok && bytesRead != 0;
-        Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
-        if (!success) {
+        image.assign(static_cast<size_t>(moduleSize), 0);
+        size_t totalResidentBytes = 0;
+        for (size_t offset = 0; offset < image.size(); offset += kMaxColdChunkBytes) {
+            if (isCancelled()) {
+                image.clear();
+                return false;
+            }
+            const size_t chunkLen = (std::min)(kMaxColdChunkBytes, image.size() - offset);
+            DWORD bytesRead = 0;
+            bool aborted = false;
+            if (readChunk(moduleBase + offset, image.data() + offset, chunkLen, bytesRead, aborted)) {
+                totalResidentBytes += bytesRead;
+            }
+            if (aborted) {
+                image.clear();
+                return false;
+            }
+        }
+
+        if (totalResidentBytes == 0) {
             image.clear();
             return false;
         }
         // Partial reads count resident bytes across the image, not a contiguous
         // prefix. Keep its RVA extent so RIP-relative targets retain their offsets.
         return true;
+    }
+
+    inline bool ReadModuleImageWithMode(
+        DWORD pid,
+        bool useKernelMemory,
+        const KernelModuleInfo& module,
+        std::vector<uint8_t>& image)
+    {
+        const DWORD effectivePid = EffectiveReadPid(pid, useKernelMemory);
+        const DWORD flags = useKernelMemory ? kKeyStateReadFlags : kResolverProcessReadFlags;
+
+        return ReadChunkedModuleImage(
+            module.base,
+            module.size,
+            image,
+            [&](uint64_t address, uint8_t* dst, size_t chunkLen, DWORD& bytesRead, bool& aborted) -> bool {
+                auto session = mem.AcquireSession();
+                V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Cold);
+                auto admission = mem.AcquireAdmission();
+                if (!session || !admission || !mem.vHandle) {
+                    aborted = true;
+                    Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+                    return false;
+                }
+                const auto start = std::chrono::steady_clock::now();
+                bytesRead = 0;
+                const bool ok = VMMDLL_MemReadEx(
+                    mem.vHandle,
+                    effectivePid,
+                    address,
+                    dst,
+                    static_cast<DWORD>(chunkLen),
+                    &bytesRead,
+                    flags) != FALSE;
+                const bool success = ok && bytesRead != 0;
+                Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+                return success;
+            },
+            []() { return resolverStopRequested.load(std::memory_order_acquire); });
     }
 
     inline bool ReadModuleImage(DWORD pid, const KernelModuleInfo& module, std::vector<uint8_t>& image)
@@ -1691,6 +1839,9 @@ namespace KeyState {
             return;
         lastSampleBytes.store(actual, std::memory_order_release);
         keyStateBitmap = usable ? latest : KeyStateBitmap{};
+        if (usable && HasAnyKeyDownInBitmap(latest)) {
+            lastActiveInputMs.store(readCompletedAtMs, std::memory_order_release);
+        }
         if (ok) {
             lastSuccessfulSampleMs.store(readStartedAtMs, std::memory_order_release);
             // A slow successful read invalidates input, not the resolved address.
@@ -1818,6 +1969,7 @@ namespace KeyState {
     {
         Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::KeyState);
         while (running.load(std::memory_order_acquire)) {
+            const auto cycleStart = std::chrono::steady_clock::now();
             if (!initialized.load(std::memory_order_acquire)) {
                 const uint64_t now = GetTickCount64();
                 if (now >= nextResolveAttemptMs.load(std::memory_order_acquire)) {
@@ -1829,11 +1981,46 @@ namespace KeyState {
             if (!running.load(std::memory_order_acquire))
                 break;
             UpdateKeyStates();
+            if (running.load(std::memory_order_acquire)) {
+                if (const auto auxPoll = hostInputAuxPollFn.load(std::memory_order_acquire))
+                    auxPoll();
+            }
+
+            const uint64_t nowMs = GetTickCount64();
+            const bool attached = mem.IsProcessInitialized();
+            const bool dmaReady = IsDmaKeyStateReady();
+            bool sampleFresh = false;
+            bool anyKeyDown = false;
+            {
+                std::lock_guard<std::mutex> keyLock(keyStateMutex);
+                sampleFresh = HasFreshSample(nowMs);
+                if (sampleFresh)
+                    anyKeyDown = HasAnyKeyDownInBitmap(keyStateBitmap);
+            }
+            const bool cursorActive = remoteCursorActive.load(std::memory_order_acquire);
+            const bool armedHint = externalArmedHint.load(std::memory_order_acquire);
+            if (anyKeyDown || cursorActive || armedHint)
+                lastActiveInputMs.store(nowMs, std::memory_order_release);
+
+            const AdaptivePollDecision decision = SelectAdaptivePollInterval(
+                attached,
+                dmaReady,
+                sampleFresh,
+                anyKeyDown,
+                cursorActive,
+                armedHint,
+                lastActiveInputMs.load(std::memory_order_acquire),
+                nowMs);
+            currentPollMode.store(decision.mode, std::memory_order_release);
+            effectivePollIntervalMs.store(decision.intervalMs, std::memory_order_release);
+
+            const auto minNext = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+            const auto targetNext = cycleStart + std::chrono::milliseconds((std::max)(1, decision.intervalMs));
+            const auto wakeAt = targetNext > minNext ? targetNext : minNext;
             std::unique_lock<std::mutex> lock(pollingWaitMutex);
-            pollingWaitCondition.wait_for(lock,
-                std::chrono::milliseconds((std::max)(1, pollIntervalMs)), [] {
-                    return !running.load(std::memory_order_acquire);
-                });
+            pollingWaitCondition.wait_until(lock, wakeAt, [] {
+                return !running.load(std::memory_order_acquire);
+            });
         }
     }
 
@@ -1870,6 +2057,8 @@ namespace KeyState {
         keyStateBitmap = {};
         lastSampleBytes.store(0, std::memory_order_release);
         lastSuccessfulSampleMs.store(0, std::memory_order_release);
+        if (address == 0)
+            lastActiveInputMs.store(0, std::memory_order_release);
         consecutiveReadFailures.store(0, std::memory_order_release);
         nextResolveAttemptMs.store(0, std::memory_order_release);
         gafAsyncKeyStateAddr.store(address, std::memory_order_release);

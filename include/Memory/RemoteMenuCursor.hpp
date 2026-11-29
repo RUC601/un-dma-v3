@@ -36,11 +36,91 @@ namespace RemoteMenuCursor {
         std::string detail;
     };
 
+    struct CachedCursorSample {
+        bool valid = false;
+        int x = 0;
+        int y = 0;
+        int hostWidth = 1920;
+        int hostHeight = 1080;
+        uint64_t sampledAtMs = 0;
+    };
+
     namespace Detail {
+        inline constexpr size_t kKernelWindowChunkBytes = 0x8000; // 32 KB Cold admission quantum
+        inline constexpr uint64_t kCursorSampleMinIntervalMs = 6;
+        inline constexpr uint64_t kCursorCacheMaxAgeMs = 250;
+
+        struct LockFreeCursorCache {
+            mutable std::mutex writeMutex;
+            std::atomic<uint64_t> seq{ 0 };
+            std::atomic<int> x{ 0 };
+            std::atomic<int> y{ 0 };
+            std::atomic<int> hostWidth{ 1920 };
+            std::atomic<int> hostHeight{ 1080 };
+            std::atomic<uint64_t> sampledAtMs{ 0 };
+            std::atomic<uint64_t> boundGafAddr{ 0 };
+            std::atomic<bool> valid{ false };
+
+            void Store(bool isValid, int px, int py, int w, int h, uint64_t nowMs, uint64_t gaf) noexcept {
+                std::lock_guard<std::mutex> lock(writeMutex);
+                const uint64_t s = seq.load(std::memory_order_relaxed);
+                seq.store(s + 1, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+                valid.store(isValid, std::memory_order_relaxed);
+                x.store(px, std::memory_order_relaxed);
+                y.store(py, std::memory_order_relaxed);
+                hostWidth.store(w, std::memory_order_relaxed);
+                hostHeight.store(h, std::memory_order_relaxed);
+                sampledAtMs.store(nowMs, std::memory_order_relaxed);
+                boundGafAddr.store(gaf, std::memory_order_relaxed);
+                seq.store(s + 2, std::memory_order_release);
+            }
+
+            void Invalidate() noexcept {
+                Store(false, 0, 0, 1920, 1080, 0, 0);
+            }
+
+            bool Load(CachedCursorSample& out, uint64_t expectedGaf, uint64_t nowMs, uint64_t maxAgeMs = kCursorCacheMaxAgeMs) const noexcept {
+                for (int attempt = 0; attempt < 8; ++attempt) {
+                    const uint64_t s1 = seq.load(std::memory_order_acquire);
+                    if (s1 & 1u)
+                        continue;
+                    const bool v = valid.load(std::memory_order_relaxed);
+                    const int px = x.load(std::memory_order_relaxed);
+                    const int py = y.load(std::memory_order_relaxed);
+                    const int w = hostWidth.load(std::memory_order_relaxed);
+                    const int h = hostHeight.load(std::memory_order_relaxed);
+                    const uint64_t ts = sampledAtMs.load(std::memory_order_relaxed);
+                    const uint64_t gaf = boundGafAddr.load(std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint64_t s2 = seq.load(std::memory_order_relaxed);
+                    if (s1 != s2)
+                        continue;
+                    if (!v || gaf == 0 || gaf != expectedGaf || ts == 0 || nowMs < ts || (nowMs - ts) > maxAgeMs)
+                        return false;
+                    out.valid = true;
+                    out.x = px;
+                    out.y = py;
+                    out.hostWidth = w;
+                    out.hostHeight = h;
+                    out.sampledAtMs = ts;
+                    return true;
+                }
+                return false;
+            }
+        };
+
         inline std::mutex g_mutex;
         inline std::mutex g_threadMutex;
         inline std::thread g_learnThread;
         inline std::atomic<bool> g_stopLearn{ false };
+
+        inline LockFreeCursorCache g_cachedCursor{};
+        inline std::atomic<bool> g_samplingActive{ false };
+        inline std::atomic<int64_t> g_restoreRequestedDelta{ 0 };
+        inline std::atomic<int> g_restoreRequestedHostW{ 1920 };
+        inline std::atomic<int> g_restoreRequestedHostH{ 1080 };
+        inline std::atomic<uint64_t> g_lastCursorSampleMs{ 0 };
 
         inline State g_state = State::Idle;
         inline uint64_t g_cursorAddress = 0;
@@ -54,19 +134,30 @@ namespace RemoteMenuCursor {
         inline bool g_newlyLocked = false;
         inline uint64_t g_lastRestoreAttemptMs = 0;
 
-        inline bool ReadKernelBytes(uint64_t address, void* dst, size_t size) {
-            auto session = mem.AcquireSession();
-            V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
-            auto admission = mem.AcquireAdmission();
-            if (!session || !admission || !mem.vHandle || !address || !dst || size == 0)
+        inline bool ReadKernelBytes(
+            uint64_t address,
+            void* dst,
+            size_t size,
+            V2::Memory::DmaReadClass readClass = V2::Memory::DmaReadClass::Control) {
+            if (!address || !dst || size == 0 || size > kKernelWindowChunkBytes) {
+                Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
                 return false;
+            }
+            auto session = mem.AcquireSession();
+            V2::Memory::DmaAdmissionController::ScopedContext scope(readClass);
+            auto admission = mem.AcquireAdmission();
+            const auto start = std::chrono::steady_clock::now();
+            if (!session || !admission || !mem.vHandle) {
+                Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+                return false;
+            }
 
             const DWORD readPid = KeyState::EffectiveReadPid(
                 static_cast<DWORD>(KeyState::keyStateReadPid.load(std::memory_order_acquire)),
                 KeyState::keyStateReadUsesKernelMemory.load(std::memory_order_acquire));
 
             DWORD actual = 0;
-            return VMMDLL_MemReadEx(
+            const bool ok = VMMDLL_MemReadEx(
                 mem.vHandle,
                 readPid,
                 address,
@@ -74,45 +165,75 @@ namespace RemoteMenuCursor {
                 static_cast<DWORD>(size),
                 &actual,
                 VMMDLL_FLAG_NOCACHE | VMMDLL_FLAG_NOPAGING) != FALSE && actual == size;
+            Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+            return ok;
         }
 
-        // Reads a potentially sparse kernel region in 64 KB chunks; unreadable chunks are zeroed and flagged.
-        inline size_t ReadKernelWindow(uint64_t base, size_t size, std::vector<uint8_t>& outBuf, std::vector<uint8_t>& validChunks) {
-            constexpr size_t kChunk = 0x10000;
+        template <typename ChunkReadFn, typename CancelFn>
+        inline size_t ReadKernelWindowChunked(
+            uint64_t base,
+            size_t size,
+            std::vector<uint8_t>& outBuf,
+            std::vector<uint8_t>& validChunks,
+            ChunkReadFn&& readChunk,
+            CancelFn&& isCancelled) {
+            constexpr size_t kChunk = kKernelWindowChunkBytes;
             const size_t chunkCount = (size + kChunk - 1) / kChunk;
             outBuf.assign(size, 0);
             validChunks.assign(chunkCount, 0);
 
-            auto session = mem.AcquireSession();
-            V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
-            auto admission = mem.AcquireAdmission();
-            if (!session || !admission || !mem.vHandle)
-                return 0;
+            size_t okChunks = 0;
+            for (size_t c = 0; c < chunkCount; ++c) {
+                if (isCancelled())
+                    break;
+                const size_t off = c * kChunk;
+                const size_t len = (std::min)(kChunk, size - off);
+                bool aborted = false;
+                if (readChunk(base + off, outBuf.data() + off, len, aborted)) {
+                    validChunks[c] = 1;
+                    ++okChunks;
+                }
+                if (aborted)
+                    break;
+            }
+            return okChunks;
+        }
 
+        // Reads a potentially sparse kernel region in <= 32 KB Cold-admitted chunks;
+        // unreadable chunks are zeroed and flagged.
+        inline size_t ReadKernelWindow(uint64_t base, size_t size, std::vector<uint8_t>& outBuf, std::vector<uint8_t>& validChunks) {
             const DWORD readPid = KeyState::EffectiveReadPid(
                 static_cast<DWORD>(KeyState::keyStateReadPid.load(std::memory_order_acquire)),
                 KeyState::keyStateReadUsesKernelMemory.load(std::memory_order_acquire));
 
-            size_t okChunks = 0;
-            for (size_t c = 0; c < chunkCount; ++c) {
-                if (g_stopLearn.load(std::memory_order_acquire))
-                    break;
-                const size_t off = c * kChunk;
-                const size_t len = (std::min)(kChunk, size - off);
-                DWORD actual = 0;
-                if (VMMDLL_MemReadEx(
+            return ReadKernelWindowChunked(
+                base,
+                size,
+                outBuf,
+                validChunks,
+                [&](uint64_t address, uint8_t* dst, size_t len, bool& aborted) -> bool {
+                    auto session = mem.AcquireSession();
+                    V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Cold);
+                    auto admission = mem.AcquireAdmission();
+                    if (!session || !admission || !mem.vHandle) {
+                        aborted = true;
+                        Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+                        return false;
+                    }
+                    DWORD actual = 0;
+                    const auto start = std::chrono::steady_clock::now();
+                    const bool ok = VMMDLL_MemReadEx(
                         mem.vHandle,
                         readPid,
-                        base + off,
-                        outBuf.data() + off,
+                        address,
+                        dst,
                         static_cast<DWORD>(len),
                         &actual,
-                        VMMDLL_FLAG_NOCACHE | VMMDLL_FLAG_NOPAGING) != FALSE && actual == len) {
-                    validChunks[c] = 1;
-                    ++okChunks;
-                }
-            }
-            return okChunks;
+                        VMMDLL_FLAG_NOCACHE | VMMDLL_FLAG_NOPAGING) != FALSE && actual == len;
+                    Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+                    return ok;
+                },
+                []() { return g_stopLearn.load(std::memory_order_acquire); });
         }
 
         struct Candidate {
@@ -144,6 +265,7 @@ namespace RemoteMenuCursor {
         }
 
         inline void LearnWorker(int hostWidth, int hostHeight) {
+            Diagnostics::ScopedDmaCallsite callsite(Diagnostics::DmaCallsite::KeyState);
             const uint64_t gafAddr = KeyState::gafAsyncKeyStateAddr.load(std::memory_order_acquire);
             if (!KeyState::IsDmaKeyStateReady() || gafAddr < 0x100000ULL) {
                 SetProgress(State::Failed, 0, 0, "DMA KeyState not ready");
@@ -196,7 +318,7 @@ namespace RemoteMenuCursor {
                     const size_t ok1 = ReadKernelWindow(win.base, win.size, currBuf, currValid);
                     if (ok1 == 0) continue;
 
-                    constexpr size_t kChunk = 0x10000;
+                    constexpr size_t kChunk = kKernelWindowChunkBytes;
                     const size_t maxOff = win.size >= 8 ? (win.size - 8) : 0;
                     for (size_t off = 0; off <= maxOff; off += 4) {
                         const size_t cIdx = off / kChunk;
@@ -273,7 +395,8 @@ namespace RemoteMenuCursor {
                         auto& c = candidates[i];
                         if (!c.alive) continue;
                         int32_t pt[2]{};
-                        if (!ReadKernelBytes(c.va, pt, sizeof(pt)) || !InBounds(pt[0], pt[1], w, h)) {
+                        if (!ReadKernelBytes(c.va, pt, sizeof(pt), V2::Memory::DmaReadClass::Cold) ||
+                            !InBounds(pt[0], pt[1], w, h)) {
                             c.alive = false;
                             continue;
                         }
@@ -357,6 +480,14 @@ namespace RemoteMenuCursor {
                                 g_newlyLocked = true;
                                 g_detail = "Locked";
                             }
+                            g_cachedCursor.Store(
+                                true,
+                                std::clamp(static_cast<int>(best.lastX), 0, w),
+                                std::clamp(static_cast<int>(best.lastY), 0, h),
+                                w,
+                                h,
+                                GetTickCount64(),
+                                gafAddr);
                             Diagnostics::Info(
                                 "[REMOTE-CURSOR] Locked va=0x%llX delta=%lld host=%dx%d samples=%d span=[%d..%d, %d..%d]",
                                 static_cast<unsigned long long>(best.va),
@@ -413,6 +544,8 @@ namespace RemoteMenuCursor {
 
     inline void ClearCalibration() {
         CancelCalibration();
+        Detail::g_restoreRequestedDelta.store(0, std::memory_order_release);
+        Detail::g_cachedCursor.Invalidate();
         std::lock_guard<std::mutex> lock(Detail::g_mutex);
         Detail::g_state = State::Idle;
         Detail::g_cursorAddress = 0;
@@ -426,6 +559,8 @@ namespace RemoteMenuCursor {
 
     inline void OnDmaReset() {
         CancelCalibration();
+        Detail::g_cachedCursor.Invalidate();
+        Detail::g_lastCursorSampleMs.store(0, std::memory_order_release);
         std::lock_guard<std::mutex> lock(Detail::g_mutex);
         Detail::g_cursorAddress = 0;
         Detail::g_boundGafAddress = 0;
@@ -434,6 +569,7 @@ namespace RemoteMenuCursor {
             Detail::g_state = State::Idle;
     }
 
+    // Background-only restore helper; called from HostInputLane (never the render thread).
     inline bool TryRestoreSaved(int64_t savedDelta, int hostWidth, int hostHeight) {
         if (savedDelta == 0 || !KeyState::IsDmaKeyStateReady())
             return false;
@@ -458,49 +594,138 @@ namespace RemoteMenuCursor {
         const int h = std::clamp(hostHeight > 0 ? hostHeight : 1080, 480, 4320);
         const uint64_t candidateVa = static_cast<uint64_t>(static_cast<int64_t>(gafAddr) + savedDelta);
         int32_t pt[2]{};
-        if (!Detail::ReadKernelBytes(candidateVa, pt, sizeof(pt)) || !Detail::InBounds(pt[0], pt[1], w, h))
+        if (!Detail::ReadKernelBytes(candidateVa, pt, sizeof(pt), V2::Memory::DmaReadClass::Cold) ||
+            !Detail::InBounds(pt[0], pt[1], w, h))
             return false;
 
-        std::lock_guard<std::mutex> lock(Detail::g_mutex);
-        if (Detail::g_state == State::Learning)
-            return false;
-        Detail::g_state = State::Locked;
-        Detail::g_cursorAddress = candidateVa;
-        Detail::g_boundGafAddress = gafAddr;
-        Detail::g_delta = savedDelta;
-        Detail::g_hostWidth = w;
-        Detail::g_hostHeight = h;
-        Detail::g_detail = "Restored from saved calibration";
+        {
+            std::lock_guard<std::mutex> lock(Detail::g_mutex);
+            if (Detail::g_state == State::Learning)
+                return false;
+            Detail::g_state = State::Locked;
+            Detail::g_cursorAddress = candidateVa;
+            Detail::g_boundGafAddress = gafAddr;
+            Detail::g_delta = savedDelta;
+            Detail::g_hostWidth = w;
+            Detail::g_hostHeight = h;
+            Detail::g_detail = "Restored from saved calibration";
+        }
+        Detail::g_cachedCursor.Store(
+            true,
+            std::clamp(static_cast<int>(pt[0]), 0, w),
+            std::clamp(static_cast<int>(pt[1]), 0, h),
+            w,
+            h,
+            GetTickCount64(),
+            gafAddr);
         Diagnostics::Info("[REMOTE-CURSOR] Restored va=0x%llX delta=%lld host=%dx%d pos=(%d,%d)",
             static_cast<unsigned long long>(candidateVa),
             static_cast<long long>(savedDelta), w, h, pt[0], pt[1]);
         return true;
     }
 
-    inline bool SampleCursor(int& outX, int& outY) {
+    namespace Detail {
+        inline bool SampleCursorDma(int& outX, int& outY, int& outHostW, int& outHostH, uint64_t& outGafAddr) {
+            if (!KeyState::IsDmaKeyStateReady())
+                return false;
+            uint64_t va = 0;
+            int w = 1920, h = 1080;
+            uint64_t gafAddr = KeyState::gafAsyncKeyStateAddr.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (g_state != State::Locked || g_cursorAddress == 0)
+                    return false;
+                if (gafAddr != g_boundGafAddress) {
+                    g_state = State::Idle;
+                    g_cursorAddress = 0;
+                    return false;
+                }
+                va = g_cursorAddress;
+                w = g_hostWidth;
+                h = g_hostHeight;
+            }
+            int32_t pt[2]{};
+            if (!ReadKernelBytes(va, pt, sizeof(pt), V2::Memory::DmaReadClass::Control))
+                return false;
+            outX = std::clamp(static_cast<int>(pt[0]), 0, w);
+            outY = std::clamp(static_cast<int>(pt[1]), 0, h);
+            outHostW = w;
+            outHostH = h;
+            outGafAddr = gafAddr;
+            return true;
+        }
+    } // namespace Detail
+
+    // Executed exclusively by HostInputLane (KeyStateThread) under DmaCallsite::KeyState.
+    inline void PollFromHostInputLane() {
+        if (!KeyState::IsDmaKeyStateReady()) {
+            Detail::g_cachedCursor.Invalidate();
+            return;
+        }
+
+        const int64_t reqDelta = Detail::g_restoreRequestedDelta.load(std::memory_order_acquire);
+        if (reqDelta != 0) {
+            const int reqW = Detail::g_restoreRequestedHostW.load(std::memory_order_acquire);
+            const int reqH = Detail::g_restoreRequestedHostH.load(std::memory_order_acquire);
+            TryRestoreSaved(reqDelta, reqW, reqH);
+        }
+
+        if (!Detail::g_samplingActive.load(std::memory_order_acquire))
+            return;
+
+        const uint64_t nowMs = GetTickCount64();
+        const uint64_t lastMs = Detail::g_lastCursorSampleMs.load(std::memory_order_acquire);
+        if (lastMs != 0 && nowMs >= lastMs && (nowMs - lastMs) < Detail::kCursorSampleMinIntervalMs)
+            return;
+        Detail::g_lastCursorSampleMs.store(nowMs, std::memory_order_release);
+
+        int hx = 0, hy = 0, hw = 1920, hh = 1080;
+        uint64_t gafAddr = 0;
+        if (Detail::SampleCursorDma(hx, hy, hw, hh, gafAddr)) {
+            Detail::g_cachedCursor.Store(true, hx, hy, hw, hh, nowMs, gafAddr);
+        } else {
+            Detail::g_cachedCursor.Invalidate();
+        }
+    }
+
+    inline void EnsureBackgroundPollRegistered() noexcept {
+        KeyState::RegisterHostInputAuxPoll(&PollFromHostInputLane);
+    }
+
+    // Lock-free render-thread API: enqueues saved calibration restore for HostInputLane (0 DMA).
+    inline void RequestRestoreSaved(int64_t savedDelta, int hostWidth, int hostHeight) noexcept {
+        Detail::g_restoreRequestedHostW.store(hostWidth > 0 ? hostWidth : 1920, std::memory_order_relaxed);
+        Detail::g_restoreRequestedHostH.store(hostHeight > 0 ? hostHeight : 1080, std::memory_order_relaxed);
+        Detail::g_restoreRequestedDelta.store(savedDelta, std::memory_order_release);
+        if (savedDelta != 0)
+            EnsureBackgroundPollRegistered();
+    }
+
+    // Lock-free render-thread API: signals HostInputLane whether remote cursor sampling is needed (0 DMA).
+    inline void SetSamplingActive(bool active) noexcept {
+        Detail::g_samplingActive.store(active, std::memory_order_release);
+        KeyState::SetRemoteCursorActive(active);
+        if (active)
+            EnsureBackgroundPollRegistered();
+    }
+
+    // Lock-free render-thread API: reads the latest HostInputLane cached cursor sample (0 DMA).
+    inline bool ReadCachedCursor(CachedCursorSample& out) noexcept {
         if (!KeyState::IsDmaKeyStateReady())
             return false;
-        uint64_t va = 0;
-        int w = 1920, h = 1080;
-        {
-            std::lock_guard<std::mutex> lock(Detail::g_mutex);
-            if (Detail::g_state != State::Locked || Detail::g_cursorAddress == 0)
-                return false;
-            const uint64_t gafAddr = KeyState::gafAsyncKeyStateAddr.load(std::memory_order_acquire);
-            if (gafAddr != Detail::g_boundGafAddress) {
-                Detail::g_state = State::Idle;
-                Detail::g_cursorAddress = 0;
-                return false;
-            }
-            va = Detail::g_cursorAddress;
-            w = Detail::g_hostWidth;
-            h = Detail::g_hostHeight;
-        }
-        int32_t pt[2]{};
-        if (!Detail::ReadKernelBytes(va, pt, sizeof(pt)))
+        const uint64_t gafAddr = KeyState::gafAsyncKeyStateAddr.load(std::memory_order_acquire);
+        if (gafAddr == 0)
             return false;
-        outX = std::clamp(static_cast<int>(pt[0]), 0, w);
-        outY = std::clamp(static_cast<int>(pt[1]), 0, h);
+        return Detail::g_cachedCursor.Load(out, gafAddr, GetTickCount64());
+    }
+
+    // Backwards-compatible lock-free cached cursor accessor (0 DMA).
+    inline bool SampleCursor(int& outX, int& outY) noexcept {
+        CachedCursorSample sample{};
+        if (!ReadCachedCursor(sample))
+            return false;
+        outX = sample.x;
+        outY = sample.y;
         return true;
     }
 

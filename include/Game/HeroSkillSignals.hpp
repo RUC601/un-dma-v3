@@ -30,6 +30,9 @@ struct Sample {
     int localAmmo = -1;               // -1 unknown or infinite-ammo hero
     bool localAmmoKnown = false;
     uint32_t localAmmoTick = 0;
+    bool reloading = false;
+    bool reloadingKnown = false;
+    uint32_t reloadingTick = 0;
     uint32_t sampledTick = 0;
     bool dvaMechKnown = false;
     bool dvaInMech = false;
@@ -44,6 +47,7 @@ struct WeaponChargeCache {
     static constexpr size_t kEntriesPerTick = 64;    // max 2 chunks (8 KB) per discovery tick
     static constexpr size_t kMaxScanEntries = 512;
     static constexpr uint32_t kExhaustedRetryMs = 5000u;
+    static constexpr uint32_t kContainerVerifyIntervalMs = 250u;
 
     uint64_t skillBase = 0;
     uint64_t heroId = 0;
@@ -53,6 +57,7 @@ struct WeaponChargeCache {
         SkillRead::Header header{};
         uint64_t nodeAddr = 0;
         uint16_t scalarId = 0;
+        uint32_t lastVerifyTick = 0;
         bool bound = false;
     };
     std::array<BoundSlot, 3> slots{}; // 0: 0xC9, 1: 0xA1, 2: 0xF6
@@ -241,17 +246,24 @@ bool ReadSojournRailCharge(uint64_t skillBase, float& fraction, Reader&& read,
 }
 
 template<class Reader>
-inline bool TryReadBoundChargeSlot(const WeaponChargeCache::BoundSlot& slot, float& outValue, Reader&& read) {
+inline bool TryReadBoundChargeSlot(WeaponChargeCache::BoundSlot& slot, float& outValue, Reader&& read,
+                                   uint32_t nowTick = 0) {
     if (!slot.bound || !slot.nodeAddr || !slot.containerPtrAddr)
         return false;
-    uint64_t currentContainer = 0;
-    SkillRead::Header currentHeader{};
-    if (!read(slot.containerPtrAddr, &currentContainer, sizeof(currentContainer)) ||
-        currentContainer != slot.container ||
-        !read(slot.container + 0x10, &currentHeader, sizeof(currentHeader)) ||
-        currentHeader.entries != slot.header.entries ||
-        currentHeader.count != slot.header.count) {
-        return false;
+    const bool needsContainerVerify =
+        nowTick == 0 || slot.lastVerifyTick == 0 ||
+        static_cast<uint32_t>(nowTick - slot.lastVerifyTick) >= WeaponChargeCache::kContainerVerifyIntervalMs;
+    if (needsContainerVerify) {
+        uint64_t currentContainer = 0;
+        SkillRead::Header currentHeader{};
+        if (!read(slot.containerPtrAddr, &currentContainer, sizeof(currentContainer)) ||
+            currentContainer != slot.container ||
+            !read(slot.container + 0x10, &currentHeader, sizeof(currentHeader)) ||
+            currentHeader.entries != slot.header.entries ||
+            currentHeader.count != slot.header.count) {
+            return false;
+        }
+        slot.lastVerifyTick = nowTick;
     }
     std::array<uint8_t, 0x34> node{};
     if (!read(slot.nodeAddr, node.data(), node.size()))
@@ -373,6 +385,7 @@ inline void StepDiscoverWeaponChargeSlots(uint64_t heroId, uint64_t skillBase, u
                     cache.slots[j].header = cache.activeHeader;
                     cache.slots[j].nodeAddr = cache.activeHeader.entries + (cache.activeScanOffset + i) * 0x80;
                     cache.slots[j].scalarId = id;
+                    cache.slots[j].lastVerifyTick = nowTick;
                     cache.slots[j].bound = true;
                 }
             }
@@ -417,17 +430,17 @@ inline bool ReadLocalWeaponCharge(uint64_t heroId, uint64_t skillBase, uint32_t 
 
     auto tryHeroRead = [&]() -> bool {
         if (heroId == 0x02E00000000001ECULL) { // Sojourn: prefer 0xF6 (0..1.5), fallback 0xC9
-            if (cache.slots[2].bound && TryReadBoundChargeSlot(cache.slots[2], outFraction, read))
+            if (cache.slots[2].bound && TryReadBoundChargeSlot(cache.slots[2], outFraction, read, nowTick))
                 return true;
-            if (cache.slots[0].bound && TryReadBoundChargeSlot(cache.slots[0], outFraction, read))
+            if (cache.slots[0].bound && TryReadBoundChargeSlot(cache.slots[0], outFraction, read, nowTick))
                 return true;
             return false;
         }
         if (heroId == 0x02E000000000000AULL) { // Widowmaker: 0xA1
-            return cache.slots[1].bound && TryReadBoundChargeSlot(cache.slots[1], outFraction, read);
+            return cache.slots[1].bound && TryReadBoundChargeSlot(cache.slots[1], outFraction, read, nowTick);
         }
         if (heroId == 0x02E0000000000005ULL) { // Hanzo: 0xC9
-            return cache.slots[0].bound && TryReadBoundChargeSlot(cache.slots[0], outFraction, read);
+            return cache.slots[0].bound && TryReadBoundChargeSlot(cache.slots[0], outFraction, read, nowTick);
         }
         return false;
     };
