@@ -60,157 +60,6 @@ namespace OW {
         return (x << bits) | (x >> (64 - bits));
     }
 
-    inline bool GetGlobalKey() {
-        Diagnostics::SetKeyStatus(Diagnostics::KeyStatus::Resolving);
-        Diagnostics::Info("GetGlobalKey resolution started.");
-
-        auto markResolved = [](const char* method) {
-            Diagnostics::SetKeyStatus(
-                Diagnostics::KeyStatus::Resolved,
-                SDK->GlobalKey1,
-                SDK->GlobalKey2);
-            Diagnostics::Info("GetGlobalKey succeeded via %s: key1=0x%llX key2=0x%llX",
-                method,
-                static_cast<unsigned long long>(SDK->GlobalKey1),
-                static_cast<unsigned long long>(SDK->GlobalKey2));
-            return true;
-        };
-
-        static const uint8_t key_sig[] =
-            "\x00\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x24\x00\x00\x00"
-            "\x01\x00\x00\x00\x29\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-            "\x00\x00\x00\x00\x00\x00";
-        static const char* key_mask = "xxxxxxxxxxxxx?xxxxxxxxxxxxxxxxxxxxxxxx";
-
-        int pattern_attempts = 0;
-        while (RuntimeWorkersRunning() && ProcessConnection::IsConnected()) {
-            if (pattern_attempts < 3) {
-                uint64_t Key = SDK->FindPatternExReg(
-                    reinterpret_cast<const uint8_t*>(key_sig),
-                    key_mask,
-                    0x100000
-                );
-                if (Key && Key < 0xF000000000000000 &&
-                    SDK->RPM<uint64_t>(Key + 0x38) > 0x1000000000000000 &&
-                    SDK->RPM<uint64_t>(Key + 0xB8) > 0x1000000000000000) {
-                    SDK->GlobalKey1 = SDK->RPM<uint64_t>(Key + 0x38);
-                    SDK->GlobalKey2 = SDK->RPM<uint64_t>(Key + 0xB8);
-                    printf("[Decrypt] GlobalKey1: 0x%llX\n", SDK->GlobalKey1.load());
-                    printf("[Decrypt] GlobalKey2: 0x%llX\n", SDK->GlobalKey2.load());
-                    return markResolved("pattern scan");
-                }
-                pattern_attempts++;
-            }
-
-            {
-                uint64_t gk_addr = SDK->dwGameBase + offset::GetGlobalKey_RVA;
-                uint8_t code[128] = {};
-                if (!SDK->read_buf(gk_addr, (char*)code, sizeof(code))) {
-                    Diagnostics::Warn("GetGlobalKey instruction read failed at 0x%llX.",
-                        static_cast<unsigned long long>(gk_addr));
-                    Diagnostics::SetKeyStatus(Diagnostics::KeyStatus::Failed);
-                    RuntimeWorkerSleep(2000);
-                    continue;
-                }
-
-                uint64_t lea_target = 0;
-                for (int i = 0; i < 120; i++) {
-                    if (code[i] == 0x48 && code[i+1] == 0x8D &&
-                        (code[i+2] & 0xC7) == 0x05) {
-                        int32_t disp = *(int32_t*)&code[i+3];
-                        lea_target = gk_addr + i + 7 + disp;
-                        break;
-                    }
-                }
-
-                uint64_t const1 = 0, const2 = 0, const3 = 0;
-                for (int i = 0; i < 120; i++) {
-                    if (code[i] == 0x48 && code[i+1] == 0xB9 && !const1) {
-                        memcpy(&const1, code + i + 2, 8);
-                        i += 9;
-                    } else if (code[i] == 0x48 && code[i+1] == 0xB8) {
-                        uint64_t val;
-                        memcpy(&val, code + i + 2, 8);
-                        if (!const2) { const2 = val; }
-                        else if (!const3 && val != const2) { const3 = val; }
-                        i += 9;
-                    }
-                }
-
-                if (lea_target && const1 && const2 && const3) {
-                    uint64_t decoded = const1 + ROR64(lea_target, 0x0A);
-                    decoded ^= const2;
-                    decoded -= const3;
-
-                    printf("[Decrypt] IDA method: decoded struct ptr = 0x%llX (RVA 0x%llX)\n",
-                           decoded, decoded - SDK->dwGameBase);
-
-                    bool decoded_in_range = (decoded >= SDK->dwGameBase &&
-                                             decoded < SDK->dwGameBase + 0x4000000);
-
-                    if (decoded_in_range || decoded > 0x10000) {
-                        uint64_t k1 = SDK->RPM<uint64_t>(decoded + 0x38);
-                        uint64_t k2 = SDK->RPM<uint64_t>(decoded + 0xB8);
-
-                        if (k1 > 0x1000000000000000 && k2 > 0x1000000000000000) {
-                            SDK->GlobalKey1 = k1;
-                            SDK->GlobalKey2 = k2;
-                            printf("[Decrypt] GlobalKey1: 0x%llX (from decoded struct)\n", k1);
-                            printf("[Decrypt] GlobalKey2: 0x%llX (from decoded struct)\n", k2);
-                            return markResolved("decoded struct");
-                        }
-
-                        int found = 0;
-                        for (int64_t off = -0x200; off <= 0x200 && found < 2; off += 8) {
-                            uint64_t v = SDK->RPM<uint64_t>(decoded + off);
-                            if (v > 0x1000000000000000) {
-                                if (!SDK->GlobalKey1) { SDK->GlobalKey1 = v; found++; }
-                                else if (!SDK->GlobalKey2 && v != SDK->GlobalKey1) { SDK->GlobalKey2 = v; found++; }
-                            }
-                        }
-                        if (found >= 2) {
-                            printf("[Decrypt] GlobalKey1: 0x%llX (scanned struct)\n", SDK->GlobalKey1.load());
-                            printf("[Decrypt] GlobalKey2: 0x%llX (scanned struct)\n", SDK->GlobalKey2.load());
-                            return markResolved("struct scan");
-                        }
-                        SDK->GlobalKey1 = SDK->GlobalKey2 = 0;
-                    }
-
-                    for (int i = 0; i < 120; i++) {
-                        if (code[i] == 0x48 && code[i+1] == 0x89 && code[i+2] == 0x05) {
-                            int32_t disp = *(int32_t*)&code[i+3];
-                            uint64_t global_rva = (gk_addr + i + 7 + disp) - SDK->dwGameBase;
-                            uint64_t global_val = SDK->RPM<uint64_t>(SDK->dwGameBase + global_rva);
-                            printf("[Decrypt] Global store at RVA 0x%llX = 0x%llX\n",
-                                   global_rva, global_val);
-
-                            if (global_val > 0x1000000000000000) {
-                                SDK->GlobalKey1 = global_val;
-                                for (int64_t d = -0x1000; d <= 0x1000; d += 8) {
-                                    if (d == 0) continue;
-                                    uint64_t v = SDK->RPM<uint64_t>(SDK->dwGameBase + global_rva + d);
-                                    if (v > 0x1000000000000000 && v != global_val) {
-                                        SDK->GlobalKey2 = v;
-                                        printf("[Decrypt] GlobalKey1: 0x%llX (global store)\n", SDK->GlobalKey1.load());
-                                        printf("[Decrypt] GlobalKey2: 0x%llX (near global)\n", SDK->GlobalKey2.load());
-                                        return markResolved("global store");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                SDK->GlobalKey1 = SDK->GlobalKey2 = 0;
-            }
-
-            Diagnostics::SetKeyStatus(Diagnostics::KeyStatus::Failed);
-            Diagnostics::Warn("GetGlobalKey resolution attempt failed; retrying in 2s.");
-            printf("[Decrypt] Key resolution failed, retrying in 2s...\n");
-            RuntimeWorkerSleep(2000);
-        }
-        return false;
-    }
-
     inline uint64_t GetParent(uint64_t encrypted) {
         if (offset::Active().componentTransform == offset::ComponentTransformMode::Cn155284)
             return Cn155284::Parent(encrypted);
@@ -5851,15 +5700,6 @@ namespace OW {
         return false;
     }
 
-    inline float GetSkill(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, uint16_t offset) {
-        __m128 skillStruct{};
-        uint16_t skillId[15] = { skillIdx, skillIdx2 };
-        skillStruct.m128_u64[1] = base + 0xD0;
-        uint64_t skill = FnSkillStruct(&skillStruct, skillId);
-        if (!skill) return 0.f;
-        return SDK->RPM<float>(skill + offset);
-    }
-
     // Formal V2 uses active-edge timers. The proven per-hero direct-CD reader is
     // preserved, in full and intentionally non-executable, in DirectCooldownResearch.hpp.
     // Do not restore the old fixed-index CD helpers or the ambiguous 1.f ready sentinel.
@@ -5934,33 +5774,6 @@ namespace OW {
                 return false;
         }
         return false;
-    }
-
-    inline float readult(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2) {
-        float ultimate = 0.0f;
-        return TryReadUlt(base, skillIdx, skillIdx2, ultimate) ? ultimate : 0.0f;
-    }
-
-    inline int readammo(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2) {
-        __m128 skillStruct{};
-        uint16_t skillId[15] = { skillIdx, skillIdx2 };
-        skillStruct.m128_u64[1] = base + 0xD0;
-        const uint64_t skill = FnSkillStruct(&skillStruct, skillId);
-        if (!skill) return -1;
-
-        float typedValue = -1.0f;
-        if (TryReadSkillTypedScalar(skill, typedValue) &&
-            std::isfinite(typedValue) && typedValue >= 0.0f && typedValue <= 300.0f) {
-            return static_cast<int>(std::lround(typedValue));
-        }
-
-        // Legacy fallback when type tags are absent.
-        float rawFloat = 0.0f;
-        if (SDK->read_range(skill + 0x60, &rawFloat, sizeof(rawFloat)) &&
-            std::isfinite(rawFloat) && rawFloat >= 0.0f && rawFloat <= 300.0f) {
-            return static_cast<int>(std::lround(rawFloat));
-        }
-        return -1;
     }
 
     // Discovers the active hero's StateScript ammo node (variable 0x35) across indexed containers

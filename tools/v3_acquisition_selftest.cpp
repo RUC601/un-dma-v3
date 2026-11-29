@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -366,6 +367,163 @@ void TestHostInputLaneAndChunking() {
         "RemoteMenuCursor lock-free cache clears on Invalidate");
 }
 
+void TestDmaAdmissionHardening() {
+    std::atomic<bool> cancel{false};
+
+    // 1. Self-deadlock guard: calling ExecuteDrained/CloseAndDrain/WaitDrained while holding a ticket.
+    {
+        V2::Memory::DmaAdmissionController ctrl;
+        ctrl.Open(true);
+        ctrl.SetSerializedPriorityMode(true);
+        auto ticket = ctrl.Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel);
+        Check(static_cast<bool>(ticket) && ctrl.CurrentThreadNestDepth() == 1,
+            "DmaAdmission tracks nest depth 1 for held ticket");
+
+        bool actionRan = false;
+        const bool drainedOk = ctrl.ExecuteDrained(true, [&] { actionRan = true; });
+        const uint64_t closeRes = ctrl.CloseAndDrain();
+        const uint64_t waitRes = ctrl.WaitDrained();
+        const auto stats = ctrl.SnapshotStats();
+        Check(!drainedOk && !actionRan && closeRes == 0 && waitRes == 0 &&
+              stats.open && stats.rejectedSelfDrain == 3,
+            "DmaAdmission self-deadlock guard rejects drain calls from ticket holder without closing");
+
+        ticket.Release();
+        Check(ctrl.CurrentThreadNestDepth() == 0, "DmaAdmission nest depth returns to 0 on release");
+        const bool afterReleaseOk = ctrl.ExecuteDrained(true, [&] { actionRan = true; });
+        Check(afterReleaseOk && actionRan,
+            "DmaAdmission ExecuteDrained succeeds once ticket is released");
+    }
+
+    // 2. ThreadNestStore overflow (> 8 controllers simultaneously nested on one thread).
+    {
+        constexpr size_t kControllers = 12;
+        std::vector<std::unique_ptr<V2::Memory::DmaAdmissionController>> ctrls;
+        std::vector<V2::Memory::DmaAdmissionController::Ticket> outerTickets;
+        std::vector<V2::Memory::DmaAdmissionController::Ticket> innerTickets;
+        for (size_t i = 0; i < kControllers; ++i) {
+            auto c = std::make_unique<V2::Memory::DmaAdmissionController>();
+            c->Open(true);
+            c->SetSerializedPriorityMode(true);
+            outerTickets.push_back(c->Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel));
+            ctrls.push_back(std::move(c));
+        }
+        bool allNestedOk = true;
+        for (size_t i = 0; i < kControllers; ++i) {
+            auto nested = ctrls[i]->Acquire({V2::Memory::DmaReadClass::Cold, 0, 0}, cancel);
+            if (!nested || ctrls[i]->CurrentThreadNestDepth() != 2)
+                allNestedOk = false;
+            innerTickets.push_back(std::move(nested));
+        }
+        innerTickets.clear();
+        outerTickets.clear();
+        bool allZero = true;
+        for (size_t i = 0; i < kControllers; ++i) {
+            if (ctrls[i]->CurrentThreadNestDepth() != 0)
+                allZero = false;
+        }
+        Check(allNestedOk && allZero,
+            "DmaAdmission ThreadNestStore handles >8 nested controllers without dropping nest state");
+    }
+
+    // 3. Control anti-starvation fairness & Cold/Ray progress under continuous Control + Hot load.
+    {
+        V2::Memory::DmaAdmissionController ctrl;
+        ctrl.Open(true);
+        ctrl.SetSerializedPriorityMode(true);
+        std::atomic<bool> stopLoad{false};
+        std::atomic<uint64_t> controlGrants{0};
+        std::atomic<uint64_t> hotGrants{0};
+        std::atomic<uint64_t> coldGrants{0};
+        std::atomic<uint64_t> rayGrants{0};
+
+        auto hold = ctrl.Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel);
+
+        std::thread controlWorker([&] {
+            while (!stopLoad.load(std::memory_order_acquire)) {
+                auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Control, 0, 0}, cancel);
+                if (t) {
+                    controlGrants.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                }
+            }
+        });
+        std::thread hotWorker([&] {
+            while (!stopLoad.load(std::memory_order_acquire)) {
+                auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel);
+                if (t) {
+                    hotGrants.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                }
+            }
+        });
+        std::thread coldWorker([&] {
+            for (int i = 0; i < 6; ++i) {
+                auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Cold, 0, 0}, cancel);
+                if (t) coldGrants.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        std::thread rayWorker([&] {
+            for (int i = 0; i < 6; ++i) {
+                auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Ray, 0, 0}, cancel);
+                if (t) rayGrants.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        hold.Release();
+        coldWorker.join();
+        rayWorker.join();
+        stopLoad.store(true, std::memory_order_release);
+        controlWorker.join();
+        hotWorker.join();
+        Check(coldGrants.load() == 6 && rayGrants.load() == 6 &&
+              controlGrants.load() > 0 && hotGrants.load() > 0,
+            "DmaAdmission bounds Control/Hot fairness so Cold and Ray never starve under contention");
+    }
+
+    // 4. Targeted wakeup handoff when a higher-priority waiter expires on deadline.
+    {
+        V2::Memory::DmaAdmissionController ctrl;
+        ctrl.Open(true);
+        ctrl.SetSerializedPriorityMode(true);
+        auto hold = ctrl.Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel);
+
+        std::atomic<bool> expiredRejected{false};
+        std::atomic<bool> coldAcquired{false};
+        std::thread expiringControl([&] {
+            const uint64_t shortDeadline = V2::Memory::AdmissionNowUs() + 8000;
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Control, shortDeadline, 0}, cancel);
+            if (!t && t.RejectReason() == V2::Memory::DmaAdmissionRejectReason::DeadlineExpired)
+                expiredRejected.store(true, std::memory_order_release);
+        });
+        std::thread waitingCold([&] {
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Cold, 0, 0}, cancel);
+            if (t) coldAcquired.store(true, std::memory_order_release);
+        });
+
+        expiringControl.join();
+        hold.Release();
+        waitingCold.join();
+        Check(expiredRejected.load(std::memory_order_acquire) &&
+              coldAcquired.load(std::memory_order_acquire),
+            "DmaAdmission targeted wakeup hands off cleanly after higher-priority waiter expires");
+    }
+
+    // 5. Monotonic instanceId_ prevents address-reuse aliasing in ThreadNestStore.
+    {
+        alignas(V2::Memory::DmaAdmissionController) unsigned char storage[sizeof(V2::Memory::DmaAdmissionController)];
+        auto* first = new (storage) V2::Memory::DmaAdmissionController();
+        const uint64_t firstId = first->InstanceId();
+        first->~DmaAdmissionController();
+        auto* second = new (storage) V2::Memory::DmaAdmissionController();
+        const uint64_t secondId = second->InstanceId();
+        Check(firstId != 0 && secondId > firstId && second->CurrentThreadNestDepth() == 0,
+            "DmaAdmission assigns monotonic instanceId_ so recreated controllers at same address never alias");
+        second->~DmaAdmissionController();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -374,6 +532,7 @@ int main() {
     TestCaptureRaySetupSeedCancelAndDeadline();
     TestIncrementalSlotDiffAndDeadlineAntiStarvation();
     TestHostInputLaneAndChunking();
+    TestDmaAdmissionHardening();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

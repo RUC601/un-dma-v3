@@ -80,75 +80,6 @@ namespace OverlayRenderDetail {
         return true;
     }
 
-    inline bool ApplyPresentRenderMicroExtrapolation(
-        OW::c_entity& entity,
-        uint64_t nowUs,
-        RenderPredictionInfo* predictionInfo = nullptr) {
-        const DWORD maxLeadMs = OW::PresentRenderMicroExtrapolationMs();
-        if (maxLeadMs == 0 ||
-            entity.present_tick_us == 0 ||
-            nowUs <= entity.present_tick_us ||
-            entity.present_source == OW::PresentSnapshotSource::Hold ||
-            entity.present_confidence < 0.75f) {
-            return false;
-        }
-
-        const uint64_t ageUs = nowUs - entity.present_tick_us;
-        const uint64_t maxLeadUs = static_cast<uint64_t>(maxLeadMs) * 1000ULL;
-        if (ageUs == 0 || ageUs > maxLeadUs)
-            return false;
-        if (predictionInfo)
-            predictionInfo->shortExtrapolationCandidate = true;
-
-        const OW::Motion::EntityMotionEstimate motion = OW::Motion::EstimateEntityMotion(entity);
-        if (!motion.valid)
-            return false;
-
-        float speed = 0.0f;
-        if (!IsReasonableRenderVelocity(motion.effectiveVelocity, &speed))
-            return false;
-
-        float leadSeconds = static_cast<float>(ageUs) / 1000000.0f;
-        OW::Vector3 offset = motion.effectiveVelocity * leadSeconds;
-        float offsetSize = offset.Size();
-        if (!std::isfinite(offsetSize) || offsetSize < 0.002f)
-            return false;
-
-        constexpr float kMaxPresentRenderOffsetMeters = 0.20f;
-        if (offsetSize > kMaxPresentRenderOffsetMeters) {
-            const float scale = kMaxPresentRenderOffsetMeters / offsetSize;
-            offset = offset * scale;
-            offsetSize = kMaxPresentRenderOffsetMeters;
-            leadSeconds = (std::min)(leadSeconds, offsetSize / speed);
-        }
-
-        OffsetRenderPoint(entity.pos, offset);
-        OffsetRenderPoint(entity.head_pos, offset);
-        OffsetRenderPoint(entity.neck_pos, offset);
-        OffsetRenderPoint(entity.chest_pos, offset);
-        if (entity.cached_bot_chest_bone_valid)
-            OffsetRenderPoint(entity.cached_bot_chest_bone, offset);
-
-        for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
-            if (entity.skeleton_bone_valid[i])
-                OffsetRenderPoint(entity.skeleton_bones[i], offset);
-        }
-
-        if (predictionInfo) {
-            predictionInfo->velocityReasonable = true;
-            predictionInfo->applied = true;
-            predictionInfo->usedWorldDeltaFallback =
-                predictionInfo->usedWorldDeltaFallback || motion.usedWorldDeltaFallback;
-            const int totalLeadMs = static_cast<int>(std::lround(
-                entity.present_prediction_ms + leadSeconds * 1000.0f));
-            predictionInfo->leadMs = (std::max)(predictionInfo->leadMs, totalLeadMs);
-            predictionInfo->offsetCm = (std::max)(
-                predictionInfo->offsetCm,
-                static_cast<int>(std::lround(offsetSize * 100.0f)));
-        }
-        return true;
-    }
-
     inline RenderPredictionInfo ApplyTrainingBotRenderPrediction(OW::c_entity& entity, DWORD now) {
         RenderPredictionInfo info{};
         if (!OW::GameData::IsTrainingBotHeroId(entity.HeroID))
@@ -1328,7 +1259,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
     static int trainingBotPredictionLastDropToMs = 0;
     static int trainingBotPredictionLastDropOffsetCm = 0;
     const DWORD renderTick = GetTickCount();
-    const uint64_t renderTickUs = PresentSteadyNowUs();
     const OW::TargetingDetail::TargetLockRuntime targetLock =
         OW::TargetingDetail::SnapshotTargetLockRuntime();
     const uint64_t selectedTargetKey = targetLock.active ? targetLock.entityKey : 0;
@@ -1544,10 +1474,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             (std::max)(renderStats.renderPredictionMaxOffsetCm, info.offsetCm);
     };
 
-    const bool usingPresentEntitySnapshot =
-        OW::PresentUseForRenderEnabled() &&
-        !entity_snapshot.empty() &&
-        entity_snapshot.front().present_tick_ms != 0;
     const auto offscreenForward = renderViewMatrixXor.get_rotation();
     float offscreenRightX = renderViewMatrixXor.m11;
     float offscreenRightZ = renderViewMatrixXor.m31;
@@ -1588,28 +1514,13 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
 
     for (size_t index = 0; index < entity_snapshot.size(); ++index) {
         OverlayRenderDetail::RenderPredictionInfo predictionInfo{};
-        OW::c_entity presentedEntityStorage{};
-        const OW::c_entity* entityPtr = &entity_snapshot[index];
-        auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entityPtr->address,entityPtr->actor_generation);
-        if(!inserted && generationIt->second!=entityPtr->actor_generation) {
-            projectionJumpTracks.erase(entityPtr->address);
-            trainingBotPredictionTracks.erase(entityPtr->address);generationIt->second=entityPtr->actor_generation;
+        const OW::c_entity& entity = entity_snapshot[index];
+        auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entity.address,entity.actor_generation);
+        if(!inserted && generationIt->second!=entity.actor_generation) {
+            projectionJumpTracks.erase(entity.address);
+            trainingBotPredictionTracks.erase(entity.address);generationIt->second=entity.actor_generation;
         }
         if(renderedActorGenerations.size()>1024)renderedActorGenerations.clear();
-        if (usingPresentEntitySnapshot) {
-            presentedEntityStorage = entity_snapshot[index];
-            if (presentedEntityStorage.present_source == OW::PresentSnapshotSource::Extrap) {
-                predictionInfo.shortExtrapolationCandidate = true;
-                predictionInfo.applied = true;
-                predictionInfo.leadMs = static_cast<int>(std::lround(presentedEntityStorage.present_prediction_ms));
-            }
-            OverlayRenderDetail::ApplyPresentRenderMicroExtrapolation(
-                presentedEntityStorage,
-                renderTickUs,
-                &predictionInfo);
-            entityPtr = &presentedEntityStorage;
-        }
-        const OW::c_entity& entity = *entityPtr;
         trackRenderPrediction(entity.address, predictionInfo);
         trackTrainingBotPrediction(entity.address, predictionInfo);
         if (!entity.team_known || !entity.HasUsableBody(renderTick,OW::EntitySceneGeneration()) ||

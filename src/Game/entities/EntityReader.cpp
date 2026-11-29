@@ -1,5 +1,9 @@
 #include "Game/EntityMaintenance/HotFieldReads.hpp"
 #include "Game/EntityMaintenance/HotLifeTransition.hpp"
+#include "Game/EntityMaintenance/HotBatchContext.hpp"
+#include "Game/EntityMaintenance/ColdMaintenanceContext.hpp"
+#include "Game/EntityMaintenance/RosterStore.hpp"
+#include "Game/EntityMaintenance/SkillCadencePolicy.hpp"
 #include "Game/EntityMaintenance/ComponentRefresh.hpp"
 #include "Game/EntityMaintenance/RefreshBatch.hpp"
 #include "Game/EntityMaintenance/WorkSchedule.hpp"
@@ -399,99 +403,31 @@ void entity_thread() {
 
 #include "Game/EntityMaintenance/RescanRequest.inl"
 
-        struct HotFieldBatchItem {
-            uint64_t componentParent = 0;
-            uint64_t linkParent = 0;
-            EntityHotFieldReads reads{};
-            OW::Vector3 rotation{}, viewDirection{};
-            DWORD viewDirectionBytes=0;
-            DWORD rotationBytes = 0;
-            bool rotationRequested = false;
-            uint32_t observedMatchId=0;
-            DWORD matchIdBytes=0;
-            DWORD readStartedTick=0,readCompletedTick=0, skeletonReadStartedTick=0;
-            DWORD hotFieldsReadStartedTick=0,hotFieldsReadCompletedTick=0;
-            std::array<OW::Skeleton::PoseRange,19> boneRanges{};
-            std::array<uint8_t,19*0x60> boneData{};
-            std::array<bool,18> boneRequested{};
-            size_t boneRangeCount=0;
-            bool botChestRequested=false;
-            bool skeletonPrepared=false;
-            uint64_t skeletonRevision=0, rotationLeaf=0;
-            OW::Skeleton::LayoutGuard skeletonBefore{},skeletonAfter{};
-            std::vector<int> guardedBoneIndices;
-            OW::Skeleton::PointerGuard rotationGuard{};
-            std::vector<uint8_t> shapeBoneData;
-            DWORD shapeBoneBytes=0;
-            OW::NativeHitboxes::Capture nativeHitboxes{};
-            OW::NativeHitboxes::PosePlan geometryPoses{};
-            bool sharedGeometryPoses=false;
-            struct ExtraRead { DWORD* bytes; size_t expected; bool prepared; };
-            std::vector<ExtraRead> extraReads;
-            OW::EntityBodyObservation bodyObservation{};
-            bool prepared=false, applied=false;
-            uint64_t sampleTimeUs=0;
-
-            void Reset() {
-                // All scatter handles were executed before reuse. Keep allocation
-                // capacity; every completion counter and authority field resets.
-                auto shapeBuffer=std::move(shapeBoneData);
-                auto capture=std::move(nativeHitboxes);
-                auto plan=std::move(geometryPoses);
-                auto metrics=std::move(extraReads);
-                auto guardedIndices=std::move(guardedBoneIndices);
-                *this={};
-                shapeBoneData=std::move(shapeBuffer);shapeBoneData.clear();
-                nativeHitboxes=std::move(capture);nativeHitboxes.Reset({});
-                geometryPoses=std::move(plan);geometryPoses.Clear();
-                extraReads=std::move(metrics);extraReads.clear();
-                guardedBoneIndices=std::move(guardedIndices);guardedBoneIndices.clear();
-            }
-
-            bool RotationRead() const {
-                return rotationRequested &&
-                    rotationBytes == sizeof(OW::Vector3) &&
-                    std::isfinite(rotation.X) &&
-                    std::isfinite(rotation.Y) &&
-                    std::isfinite(rotation.Z);
-            }
-            bool RotationGuarded() const {
-                return rotationGuard.Matches(rotationLeaf);
-            }
-        };
-    struct ScatterOwner {
-        VMMDLL_SCATTER_HANDLE value = mem.CreateScatterHandle();
-        ~ScatterOwner() { if(value) mem.CloseScatterHandle(value); }
-    } hotScatterOwner,hotGuardScatterOwner;
-    const auto hotFieldScatter = hotScatterOwner.value;
-    const auto hotGuardScatter = hotGuardScatterOwner.value;
-    std::vector<HotFieldBatchItem> hotFieldBatchStorage;
-    std::unordered_map<uint64_t,size_t> hotFieldBatchIndex;
-    std::unordered_map<uint64_t,uint64_t> successfulSamples;
-    struct NativeHitboxLogSignature {
-        uint64_t modelBase = 0;
-        uint64_t hitboxSet = 0;
-        uint32_t sphereCount = 0;
-        uint32_t capsuleCount = 0;
-        size_t shapeCount = 0;
-        bool operator==(const NativeHitboxLogSignature&) const = default;
-    };
-    std::unordered_map<uint64_t,NativeHitboxLogSignature> nativeHitboxLogSignatures;
-    std::unordered_set<uint64_t> rawScanSeenComponents;
-    std::unordered_set<uint64_t> scheduledRawComponents;
-    std::unordered_set<uint64_t> scanMissHotReadComponents;
-    std::unordered_set<uint64_t> scanMissHotReadSucceededComponents;
-    std::unordered_set<uint64_t> hotScatterPages;
-    std::unordered_set<uint64_t> guardScatterPages;
-    std::unordered_map<uint64_t, const OW::c_entity*> previousEntityByAddress;
-    std::unordered_map<uint64_t, const OW::c_entity*> previousEntityByRosterKey;
-    std::unordered_map<uint64_t, RosterEntry*> rosterByAddress;
-    std::vector<uint8_t> needsReconciliation;
+    using HotFieldBatchItem = OW::EntityMaintenance::HotFieldBatchItem;
+    using NativeHitboxLogSignature = OW::EntityMaintenance::NativeHitboxLogSignature;
+    OW::EntityMaintenance::HotBatchContext<RosterEntry> hotBatch{};
+    OW::EntityMaintenance::ColdMaintenanceContext coldMaint{};
+    const auto hotFieldScatter = hotBatch.HotScatter();
+    const auto hotGuardScatter = hotBatch.GuardScatter();
+    auto& hotFieldBatchStorage = hotBatch.storage;
+    auto& hotFieldBatchIndex = hotBatch.index;
+    auto& successfulSamples = hotBatch.successfulSamples;
+    auto& nativeHitboxLogSignatures = hotBatch.nativeHitboxLogSignatures;
+    auto& hotScatterPages = hotBatch.hotScatterPages;
+    auto& guardScatterPages = hotBatch.guardScatterPages;
+    auto& rosterByAddress = hotBatch.rosterByAddress;
+    auto& rawScanSeenComponents = coldMaint.rawScanSeenComponents;
+    auto& scheduledRawComponents = coldMaint.scheduledRawComponents;
+    auto& scanMissHotReadComponents = coldMaint.scanMissHotReadComponents;
+    auto& scanMissHotReadSucceededComponents = coldMaint.scanMissHotReadSucceededComponents;
+    auto& previousEntityByAddress = coldMaint.previousEntityByAddress;
+    auto& previousEntityByRosterKey = coldMaint.previousEntityByRosterKey;
+    auto& needsReconciliation = coldMaint.needsReconciliation;
+    auto& consecutiveSkippedMaintenance = coldMaint.consecutiveSkippedMaintenance;
+    auto& lastAutoSensRefreshTick = coldMaint.lastAutoSensRefreshTick;
     auto measurementStart=std::chrono::steady_clock::now();
     size_t measuredCycles=0; double hotTotalMs=0, hotMaxMs=0;
     OW::AcquisitionTelemetry::PhaseWindow phaseWindow{};
-    uint32_t consecutiveSkippedMaintenance = 0;
-    DWORD lastAutoSensRefreshTick = 0;
     auto refreshAutoSensitivityCold = [&](DWORD nowTick) {
         if (!OW::ProcessConnection::IsConnected()) return;
         if (lastAutoSensRefreshTick != 0 && static_cast<DWORD>(nowTick - lastAutoSensRefreshTick) < 1000u)
@@ -535,7 +471,8 @@ void entity_thread() {
             }
             componentBaseCache.clear();
             healthLayoutBackoffMap.clear();
-            nativeHitboxLogSignatures.clear();
+            hotBatch.ResetForContext();
+            coldMaint.ResetForContext();
             dynamicEntityCache.clear();
             entityRoster.clear();
             retiredActors.clear();
@@ -546,10 +483,8 @@ void entity_thread() {
             previousProcessedValidCount = 0;
             lastTopologyRescanRequestTick = 0;
             lastRespawnTopologyRescanRequestTick = 0;
-            lastAutoSensRefreshTick = 0;
             lastLoggedRawCount = static_cast<size_t>(-1);
             lastLoggedValidatedCount = static_cast<size_t>(-1);
-            consecutiveSkippedMaintenance = 0;
             Diagnostics::Info(
                 "Entity owner reset: cbf_active_cn_ne=%d profile=%s connection_epoch=%llu.",
                 criticalBatchFusionActive ? 1 : 0,
@@ -2091,17 +2026,32 @@ void entity_thread() {
             auto skeletonIdentityOwner=coldRecord.entity;
             coldRecord.ApplyBases(skeletonIdentityOwner);
             const auto coldHero=coldRecord.heroValid?coldRecord.heroId:coldRecord.entity.HeroID;
-            const DWORD coldSkillInterval=skillObservationNeeds.Fast(coldHero) ||
-                V2::Alerts::ObserveSkillHero(coldHero) || V2::Alerts::ObserveUltimateHero(coldHero)
-                ? 50u : OW::Config::ult ? 100u : OW::kEntitySkillStatusIntervalMs;
+            const bool coldIsLocal = coldRecord.angle != 0;
+            const bool coldIsEnemy = coldRecord.confirmedTeam.known ? coldRecord.isEnemy : !coldIsLocal;
+            const auto coldSkillIntervalForSlot=[&](size_t slot){
+                return OW::EntityMaintenance::SkillCadencePolicy::IntervalForSlotMs(
+                    slot, coldHero, coldIsEnemy, coldIsLocal,
+                    skillObservationNeeds.Fast(coldHero),
+                    V2::Alerts::ObserveSkillHero(coldHero),
+                    V2::Alerts::ObserveUltimateHero(coldHero),
+                    OW::Config::ult);
+            };
             markCold(ColdStage::Identity,coldRecord.stat && !coldRecord.participantIdentityValid &&
                 (!coldRecord.participantIdentityUpdateTick || coldNow-coldRecord.participantIdentityUpdateTick>=1000));
             markCold(ColdStage::Skeleton,coldRecord.velocity && (!coldRecord.skeletonCache.valid ||
                 coldRecord.skeletonCache.identity!=skeletonIdentityOwner.SkeletonIdentity()));
             markCold(ColdStage::TeamName,!coldRecord.teamUpdateTick ||
                 coldNow-coldRecord.teamUpdateTick>=OW::kEntityDeadComponentRefreshMs);
-            markCold(ColdStage::Skill,coldRecord.skill && std::any_of(coldRecord.skillDeadlines.begin(),coldRecord.skillDeadlines.end(),
-                [&](const auto& deadline){return deadline.Due(coldNow,coldSkillInterval);}));
+            bool coldSkillDue = false;
+            if (coldRecord.skill) {
+                for (size_t slot = 0; slot < coldRecord.skillDeadlines.size(); ++slot) {
+                    if (coldRecord.skillDeadlines[slot].Due(coldNow, coldSkillIntervalForSlot(slot))) {
+                        coldSkillDue = true;
+                        break;
+                    }
+                }
+            }
+            markCold(ColdStage::Skill, coldSkillDue);
             markCold(ColdStage::LocalSkill,coldRecord.angle && coldRecord.skill &&
                 (!coldRecord.localSkillValid || coldNow-coldRecord.localSkillUpdateTick>=
                     (skillObservationNeeds.localSkills?25u:OW::kEntityLocalSkillIntervalMs)));
@@ -2112,9 +2062,9 @@ void entity_thread() {
             markCold(ColdStage::Stealth,OW::EntityMaintenance::CanObserveStealth(coldHero==OW::eHero::HERO_SOMBRA,
                 coldRecord.isEnemy,coldRecord.skill!=0) &&
                 (!coldRecord.stealthAttemptTick || coldNow-coldRecord.stealthAttemptTick>=50));
-            // Admission needs a current team before optional names, skills and
-            // skeleton mapping. Finish that started initialization visit even
-            // if its mandatory health reads consumed the cooperative budget.
+            // Admission needs a current team and participant identity (when stat is present)
+            // before optional names, skills and skeleton mapping, so swapped-hero bodies
+            // resolve their participant_key on Cycle 1 and replace the old seat immediately.
             const bool initializingBody=needsReconciliation[i]!=0;
             const bool essentialTeam=initializingBody && coldRecord.team && !coldRecord.confirmedTeam.known;
             const auto selectedCold=initializingBody
@@ -2122,6 +2072,12 @@ void entity_thread() {
                 : coldRecord.coldSchedule.Select(coldDue);
             bool coldStarted=false;
             const auto startCold=[&](ColdStage stage) {
+                if(initializingBody && stage==ColdStage::Identity &&
+                   coldRecord.stat && !coldRecord.participantIdentityValid &&
+                   (!coldRecord.participantIdentityUpdateTick ||
+                    processLoopTick - coldRecord.participantIdentityUpdateTick >= 1000)) {
+                    return true;
+                }
                 if(essentialTeam && stage==ColdStage::TeamName && !coldStarted) {coldStarted=true;return true;}
                 if(coldStarted || !coldRecord.coldSchedule.Start(selectedCold,stage,maintenanceBudget,RuntimeTrace::NowUs()))return false;
                 coldStarted=true;return true;
@@ -2890,16 +2846,25 @@ void entity_thread() {
                 slowNow - slowCache.nameTeamUpdateTick >= OW::kEntityTeamNameIntervalMs;
             // Hero names (including the skeleton-form D.Va branch below) are
             // local lookup work. New admission must not wait behind a DMA budget.
-            const DWORD skillInterval =
-                skillObservationNeeds.Fast(entity.HeroID) ||
-                (entity.HeroID == OW::eHero::HERO_SOMBRA && entity.Team) ||
-                V2::Alerts::ObserveSkillHero(entity.HeroID) || V2::Alerts::ObserveUltimateHero(entity.HeroID)
-                    ? 50u : OW::Config::ult ? 100u : OW::kEntitySkillStatusIntervalMs;
+            // Every skill slot (0, 1, 2) is always read; cadence classification only
+            // adjusts polling interval for non-monitored heroes (never skips slots).
+            const bool skillIsLocal = entity.AngleBase != 0 || slowCache.angle != 0;
+            const bool skillIsEnemy = slowCache.confirmedTeam.known
+                ? (entity.Team || slowCache.isEnemy)
+                : !skillIsLocal;
+            const auto skillIntervalForSlot = [&](size_t slot) {
+                return OW::EntityMaintenance::SkillCadencePolicy::IntervalForSlotMs(
+                    slot, entity.HeroID, skillIsEnemy, skillIsLocal,
+                    skillObservationNeeds.Fast(entity.HeroID),
+                    V2::Alerts::ObserveSkillHero(entity.HeroID),
+                    V2::Alerts::ObserveUltimateHero(entity.HeroID),
+                    OW::Config::ult);
+            };
             size_t skillField = slowCache.skillRefreshCursor % 3;
             bool refreshSkillStatus = false;
             for (size_t offset = 0; offset < 3; ++offset) {
                 const size_t candidate = (slowCache.skillRefreshCursor + offset) % 3;
-                if (slowCache.skillDeadlines[candidate].Due(slowNow, skillInterval)) {
+                if (slowCache.skillDeadlines[candidate].Due(slowNow, skillIntervalForSlot(candidate))) {
                     skillField = candidate;
                     refreshSkillStatus = true;
                     break;
@@ -3121,7 +3086,7 @@ void entity_thread() {
                     break;
                 }
                 }
-                slowCache.skillDeadlines[skillField].Schedule(GetTickCount(), skillInterval);
+                slowCache.skillDeadlines[skillField].Schedule(GetTickCount(), skillIntervalForSlot(skillField));
                 slowCache.skillRefreshCursor = (skillField + 1) % 3;
                 pipelineStats.skillReadCount++;
                 if (slowCache.skillRefreshCursor == 0) {

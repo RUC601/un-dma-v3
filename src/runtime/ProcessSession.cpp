@@ -121,7 +121,6 @@ bool StartBackgroundThreads()
                 entries.push_back({"hero skills",HeroSkillRuntimeThread});
                 entries.push_back({"alerts",V2::Alerts::SkillWorker});
             }
-            if(OW::PresentInterpolationEnabled())entries.push_back({"presentation",present_interp_thread});
             g_Workers.Start(entries, [] {
                 OW::SetRuntimeOutputSessionEnabled(false);
                 OW::SetRuntimeWorkersRunning(false);

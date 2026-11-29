@@ -129,37 +129,6 @@ namespace OW {
         return defaultValue;
     }
 
-    inline DWORD ReadPresentEnvDword(const char* name, DWORD fallback, DWORD minValue, DWORD maxValue)
-    {
-        char buffer[32]{};
-        const DWORD length = GetEnvironmentVariableA(name, buffer, static_cast<DWORD>(sizeof(buffer)));
-        if (length == 0)
-            return fallback;
-        if (length >= sizeof(buffer))
-            return fallback;
-
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(buffer, &end, 10);
-        if (end == buffer)
-            return fallback;
-
-        return std::clamp<DWORD>(static_cast<DWORD>(parsed), minValue, maxValue);
-    }
-
-    inline bool PresentInterpolationEnabled()
-    {
-        static const bool enabled = ReadPresentEnvFlagState("UN_DMA_PRESENT_INTERP", 0) == 1;
-        return enabled;
-    }
-
-    inline bool PresentUseForRenderEnabled()
-    {
-        static const bool enabled =
-            PresentInterpolationEnabled() &&
-            ReadPresentEnvFlagState("UN_DMA_PRESENT_USE_FOR_RENDER", 1) == 1;
-        return enabled;
-    }
-
     // Sample visibility on every hot scatter batch (8B/entity, zero extra round trips)
     // so triggerbot/aimbot do not sit behind a 16-31ms corner-peek visibility blind spot.
     inline bool HotVisibilityEveryCycleEnabled()
@@ -199,40 +168,6 @@ namespace OW {
         if (offsetLength > kMaxTriggerSampleOffsetMeters)
             offset = offset * (kMaxTriggerSampleOffsetMeters / offsetLength);
         return offset;
-    }
-
-    inline DWORD PresentEntityHz()
-    {
-        static const DWORD hz = ReadPresentEnvDword("UN_DMA_ENTITY_PRESENT_HZ", 120, 30, 144);
-        return hz;
-    }
-
-    inline DWORD PresentEntityDelayMs()
-    {
-        static const DWORD delayMs = ReadPresentEnvDword("UN_DMA_ENTITY_PRESENT_DELAY_MS", 16, 0, 48);
-        return delayMs;
-    }
-
-    inline DWORD PresentRenderEntityDelayMs()
-    {
-        static const DWORD delayMs = ReadPresentEnvDword(
-            "UN_DMA_ENTITY_PRESENT_RENDER_DELAY_MS",
-            24,
-            0,
-            64);
-        return delayMs;
-    }
-
-    inline DWORD PresentMaxExtrapolationMs()
-    {
-        static const DWORD maxMs = ReadPresentEnvDword("UN_DMA_PRESENT_MAX_EXTRAP_MS", 8, 0, 16);
-        return maxMs;
-    }
-
-    inline DWORD PresentRenderMicroExtrapolationMs()
-    {
-        static const DWORD maxMs = ReadPresentEnvDword("UN_DMA_RENDER_PRESENT_MICRO_EXTRAP_MS", 8, 0, 16);
-        return maxMs;
     }
 
     // =========================================================================
@@ -623,88 +558,163 @@ namespace OW {
             const EntityRegistry::Snapshot* registry=nullptr,
             uint64_t expectedScene=0, Tick tick = &::GetTickCount)
         {
+            // Stage 1: Construct the immutable ConsumptionFrame completely OUTSIDE authority locks.
+            if (expectedScene && expectedScene != EntitySceneGeneration()) {
+                ++rejectedEntitySceneResults;
+                return false;
+            }
+            if (expectedConnectionEpoch != 0 &&
+                (!RuntimeWorkersRunning() || !ProcessConnection::IsConnected() ||
+                 ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch)) {
+                return false;
+            }
+
             const size_t count = nextEntities.size();
+            auto frame = std::make_shared<ConsumptionFrame>();
+            uint64_t sampleUs = 0;
+            for (const auto& entity : nextEntities)
+                sampleUs = (std::max)(sampleUs, entity.sample_time_us);
+            frame->sampledAt = sampleUs
+                ? std::chrono::steady_clock::time_point(std::chrono::microseconds(sampleUs))
+                : std::chrono::steady_clock::now();
+            frame->entities = std::move(nextEntities);
+            frame->dynamic = std::move(nextDynamicEntities);
+
+            // Standalone leaf snapshots (never nested with authority locks).
+            // Capture sceneBeforeLeaf beforehand so Stage 2 rejects any ClearEntityScene()
+            // transition that interleaved with Stage 1 (even when expectedScene == 0).
+            const uint64_t sceneBeforeLeaf = EntitySceneGeneration();
             {
-                std::lock_guard<std::mutex> lock(::g_mutex);
-                if (expectedScene && expectedScene != EntitySceneGeneration()) {
-                    ++rejectedEntitySceneResults; return false;
-                }
+                std::lock_guard<std::mutex> localLock(::g_mutex);
+                frame->local = local_entity;
+            }
+            {
+                std::lock_guard<std::mutex> cameraLock(g_viewMatrixMutex);
+                frame->view = viewMatrix;
+                frame->camera = viewMatrix_xor;
+                frame->cameraSample = viewMatrixSampleState;
+            }
+            if (expectedConnectionEpoch != 0 &&
+                frame->cameraSample.connectionEpoch != expectedConnectionEpoch) {
+                frame->view = {};
+                frame->camera = {};
+                frame->cameraSample = {};
+            }
+
+            // Stage 2: Short authority validation & lock-free ConsumptionFrame pointer swap
+            // (holds ONLY registryLock -> bodyLock; no g_mutex, g_viewMatrixMutex,
+            // consumptionFrameWaitMutex, or CV notify_all under lock).
+            {
                 std::unique_lock<std::mutex> registryLock(entityRegistryMonitor.mutex);
-                if(registry && registry->generation) {
+                if (expectedScene && expectedScene != EntitySceneGeneration()) {
+                    ++rejectedEntitySceneResults;
+                    return false;
+                }
+                if (registry && registry->generation) {
                     // Invalidation must publish even when the source is unreadable.
-                    if(!entityRegistryMonitor.state.Accept(*registry) &&
-                        (!nextDynamicEntities.empty() || std::any_of(nextEntities.begin(),nextEntities.end(),
-                            [](const auto& value){return value.body_valid;}))) return false;
+                    if (!entityRegistryMonitor.state.Accept(*registry) &&
+                        (!frame->dynamic.empty() || std::any_of(frame->entities.begin(), frame->entities.end(),
+                            [](const auto& value) { return value.body_valid; }))) {
+                        return false;
+                    }
                 }
                 if (expectedConnectionEpoch != 0 &&
                     (!RuntimeWorkersRunning() || !ProcessConnection::IsConnected() ||
                      ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch)) {
                     return false;
                 }
+
                 std::lock_guard<std::mutex> bodyLock(entityBodyValidityMutex);
-                if(expectedScene && expectedScene!=EntitySceneGeneration())return false;
-                const auto previousFrame=SnapshotFrame();
-                const auto& previousEntities=previousFrame->entities;
-                for(const auto& value:nextEntities) {
-                    const auto current=std::find_if(previousEntities.begin(),previousEntities.end(),[&](const auto& old) {
-                        return old.address==value.address && old.connection_epoch==value.connection_epoch && old.scene_generation==value.scene_generation;
+                const uint64_t currentScene = EntitySceneGeneration();
+                if (expectedScene && expectedScene != currentScene)
+                    return false;
+                if (currentScene != sceneBeforeLeaf)
+                    return false;
+
+                const auto previousFrame = SnapshotFrame();
+                const auto& previousEntities = previousFrame->entities;
+                for (const auto& value : frame->entities) {
+                    const auto current = std::find_if(previousEntities.begin(), previousEntities.end(), [&](const auto& old) {
+                        return old.address == value.address &&
+                            old.connection_epoch == value.connection_epoch &&
+                            old.scene_generation == value.scene_generation;
                     });
-                    if(current!=previousEntities.end() && int32_t(value.anchor_sample_tick_ms-current->anchor_sample_tick_ms)<0)return false;
-                    const auto authority=entityBodyAuthorities.find(value.address);
-                    if(value.body_valid && (authority==entityBodyAuthorities.end() || !authority->second.alive))return false;
+                    if (current != previousEntities.end() &&
+                        int32_t(value.anchor_sample_tick_ms - current->anchor_sample_tick_ms) < 0) {
+                        return false;
+                    }
+                    const auto authority = entityBodyAuthorities.find(value.address);
+                    if (value.body_valid && (authority == entityBodyAuthorities.end() || !authority->second.alive))
+                        return false;
                     // Revoked seats may publish unavailable metadata; they cannot displace an admitted successor.
-                    const bool invalidation=!value.body_valid && (authority==entityBodyAuthorities.end() ||
-                        (value.body_authority_revision && !authority->second.admitted && authority->second.generation==value.actor_generation &&
-                        authority->second.epoch==value.connection_epoch && authority->second.scene==value.scene_generation));
-                    if((value.body_authority_revision || value.body_valid || authority!=entityBodyAuthorities.end()) && !invalidation &&
-                        !EntityBodyAuthorityMatchesLocked({value.address,value.LinkParent,value.HeroID,value.match_id,value.last_discovered_tick_ms},
-                            value.actor_generation,value.body_authority_revision,value.connection_epoch,value.scene_generation,value.body_absence_revision))return false;
-                    if(authority!=entityBodyAuthorities.end() && registry && authority->second.registry!=registry->generation)return false;
-                }
-                {
-                    activeEntityBodies.clear();
-                    for(auto& value:nextEntities) {
-                        if(value.body_valid && value.roster_state==EntityRosterState::Fresh &&
-                            value.Alive && value.HasFreshLifeState(tick()) && value.scene_generation==EntitySceneGeneration() &&
-                            PresentationTiming::Fresh(value.anchor_sample_tick_ms,tick())) {
-                            value.body_valid=TryActivateEntityBodyLocked({value.address,value.LinkParent,value.HeroID,value.match_id,
-                                value.last_discovered_tick_ms},value.actor_generation,value.scene_generation,tick(),value.body_absence_revision,
-                                value.body_authority_revision,value.connection_epoch);
-                        } else value.body_valid=false;
-                        if(!value.body_valid && value.roster_state==EntityRosterState::Fresh) {
-                            value.roster_state=EntityRosterState::Missing;value.Alive=false;value.Vis=false;
-                        }
+                    const bool invalidation = !value.body_valid && (authority == entityBodyAuthorities.end() ||
+                        (value.body_authority_revision && !authority->second.admitted &&
+                         authority->second.generation == value.actor_generation &&
+                         authority->second.epoch == value.connection_epoch &&
+                         authority->second.scene == value.scene_generation));
+                    if ((value.body_authority_revision || value.body_valid || authority != entityBodyAuthorities.end()) &&
+                        !invalidation &&
+                        !EntityBodyAuthorityMatchesLocked(
+                            {value.address, value.LinkParent, value.HeroID, value.match_id, value.last_discovered_tick_ms},
+                            value.actor_generation, value.body_authority_revision, value.connection_epoch,
+                            value.scene_generation, value.body_absence_revision)) {
+                        return false;
+                    }
+                    if (authority != entityBodyAuthorities.end() && registry &&
+                        authority->second.registry != registry->generation) {
+                        return false;
                     }
                 }
-                auto frame=std::make_shared<ConsumptionFrame>();
-                frame->sequence=previousFrame->sequence+1;
-                uint64_t sampleUs=0;
-                for(const auto& entity:nextEntities)sampleUs=(std::max)(sampleUs,entity.sample_time_us);
-                frame->sampledAt=sampleUs ? std::chrono::steady_clock::time_point(std::chrono::microseconds(sampleUs)) : std::chrono::steady_clock::now();
-                frame->local=local_entity;
+
+                activeEntityBodies.clear();
+                for (auto& value : frame->entities) {
+                    if (value.body_valid && value.roster_state == EntityRosterState::Fresh &&
+                        value.Alive && value.HasFreshLifeState(tick()) && value.scene_generation == currentScene &&
+                        PresentationTiming::Fresh(value.anchor_sample_tick_ms, tick())) {
+                        value.body_valid = TryActivateEntityBodyLocked(
+                            {value.address, value.LinkParent, value.HeroID, value.match_id, value.last_discovered_tick_ms},
+                            value.actor_generation, value.scene_generation, tick(), value.body_absence_revision,
+                            value.body_authority_revision, value.connection_epoch);
+                    } else {
+                        value.body_valid = false;
+                    }
+                    if (!value.body_valid && value.roster_state == EntityRosterState::Fresh) {
+                        value.roster_state = EntityRosterState::Missing;
+                        value.Alive = false;
+                        value.Vis = false;
+                    }
+                }
+
                 // Only verified local observations populate local_entity. Its confirmed affiliation
                 // belongs to this scene, not to the current body's life/death authority revision.
-                const bool localTeamKnown=local_entity.team_known && local_entity.address && local_entity.actor_generation &&
-                    local_entity.connection_epoch==ProcessConnection::ConnectionEpoch() &&
-                    local_entity.scene_generation==EntitySceneGeneration();
-                frame->local.team_known=localTeamKnown;
-                for(auto& value:nextEntities) {
-                    value.team_known=value.team_known && localTeamKnown;
-                    value.Team=value.team_known && value.address!=local_entity.address &&
-                        (value.team_key==(1u<<0x1B) || value.team_key!=local_entity.team_key);
-                    if(GameData::IsFriendlyTrainingBotHeroId(value.HeroID))value.Team=false;
+                const bool localTeamKnown = frame->local.team_known && frame->local.address &&
+                    frame->local.actor_generation &&
+                    frame->local.connection_epoch == ProcessConnection::ConnectionEpoch() &&
+                    frame->local.scene_generation == currentScene;
+                frame->local.team_known = localTeamKnown;
+                for (auto& value : frame->entities) {
+                    value.team_known = value.team_known && localTeamKnown;
+                    value.Team = value.team_known && value.address != frame->local.address &&
+                        (value.team_key == (1u << 0x1B) || value.team_key != frame->local.team_key);
+                    if (GameData::IsFriendlyTrainingBotHeroId(value.HeroID))
+                        value.Team = false;
                 }
-                frame->entities=std::move(nextEntities);frame->dynamic=std::move(nextDynamicEntities);
-                { std::lock_guard<std::mutex> cameraLock(g_viewMatrixMutex);
-                    frame->view=viewMatrix;frame->camera=viewMatrix_xor;frame->cameraSample=viewMatrixSampleState; }
-                PublishFrame(std::move(frame));
-#ifdef UNLEASHED_SELF_TESTS
-                entities=SnapshotFrame()->entities;hp_dy_entities=SnapshotFrame()->dynamic;
-#endif
-                SetPublishedEntityCount(count);
-                Diagnostics::SetEntityCount(count);
+
+                frame->sequence = previousFrame->sequence + 1;
+                StorePublishedFrame(frame);
             }
 
+            // Stage 3: ALL locks released — broadcast frameSeq wakeup & record publish telemetry.
+            NotifyFramePublished();
+#ifdef UNLEASHED_SELF_TESTS
+            {
+                std::lock_guard<std::mutex> lock(::g_mutex);
+                entities = frame->entities;
+                hp_dy_entities = frame->dynamic;
+            }
+#endif
+            SetPublishedEntityCount(count);
+            Diagnostics::SetEntityCount(count);
             publishedCount = count;
             return true;
         }
@@ -725,49 +735,9 @@ namespace OW {
             return frame->entities;
         }
 
-        inline std::vector<c_entity> SnapshotPresentEntities() {
-            std::vector<c_entity> snapshot;
-            if (!OW::PresentInterpolationEnabled())
-                return snapshot;
-
-            std::lock_guard<std::mutex> lock(OW::g_presentEntityMutex);
-            snapshot = OW::present_entities;
-            return snapshot;
-        }
-
-        inline std::vector<c_entity> SnapshotPresentRenderEntities() {
-            std::vector<c_entity> snapshot;
-            if (!OW::PresentUseForRenderEnabled())
-                return snapshot;
-
-            std::lock_guard<std::mutex> lock(OW::g_presentRenderEntityMutex);
-            snapshot = OW::present_render_entities;
-            return snapshot;
-        }
-
         inline std::vector<hpanddy> SnapshotDynamicEntities() {
             const auto frame=consumerFrame?consumerFrame:SnapshotFrame();
             return frame->dynamic;
-        }
-
-        inline std::vector<hpanddy> SnapshotPresentDynamicEntities() {
-            std::vector<hpanddy> snapshot;
-            if (!OW::PresentInterpolationEnabled())
-                return snapshot;
-
-            std::lock_guard<std::mutex> lock(OW::g_presentEntityMutex);
-            snapshot = OW::present_hp_dy_entities;
-            return snapshot;
-        }
-
-        inline std::vector<hpanddy> SnapshotPresentRenderDynamicEntities() {
-            std::vector<hpanddy> snapshot;
-            if (!OW::PresentUseForRenderEnabled())
-                return snapshot;
-
-            std::lock_guard<std::mutex> lock(OW::g_presentRenderEntityMutex);
-            snapshot = OW::present_render_hp_dy_entities;
-            return snapshot;
         }
 
         inline c_entity SnapshotLocalEntity() {
@@ -1956,29 +1926,6 @@ namespace OW {
         if (Distance < 0.0001f) Distance = 0.0001f;
         XMStoreFloat3(&Result, (XMLoadFloat3(&Target) - XMLoadFloat3(&CameraPos)) / Distance);
         return Result;
-    }
-
-    // =========================================================================
-    // Skill lookup (hanzo projectile speed)
-    // =========================================================================
-
-    inline float GetLookUpSkill(uint16_t a1) {
-        const uint64_t localSkillBase = SnapshotLocalSkillBase();
-        if (!localSkillBase)
-            return 0.f;
-
-        __try {
-            uint64_t pSkill = SDK->RPM<uint64_t>(localSkillBase + 0x1848);
-            uint64_t SkillRawList = SDK->RPM<uint64_t>(pSkill + 0x10);
-            uint32_t SkillSize = SDK->RPM<uint32_t>(pSkill + 0x18);
-            for (uint32_t i = 0; i < SkillSize; i++) {
-                if (SDK->RPM<uint16_t>(SkillRawList + (i * 0x80)) == a1) {
-                    float val = SDK->RPM<float>(SkillRawList + (i * 0x80) + 0x30);
-                    if (val >= 0.5f) return val;
-                }
-            }
-        } __except (1) {}
-        return 0.f;
     }
 
     // =========================================================================

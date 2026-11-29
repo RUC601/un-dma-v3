@@ -42,7 +42,7 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "Game/HeroSkills.hpp"    // generic hero skill primitives
 #include "output/InputOrchestrator.hpp" // shared generated-output ownership
 #include "Game/SDK.hpp"           // OW::SDK
-#include "Game/Decrypt.hpp"       // OW::GetGlobalKey, OW::DecryptComponent
+#include "Game/Decrypt.hpp"       // OW::DecryptComponent
 #include "game/profiles/ProfileState.hpp"
 #include "runtime/ProcessSession.hpp"
 #include "output/DeviceConnection.hpp"
@@ -709,15 +709,9 @@ int main(int argc, char** argv)
     // ---------------------------------------------------------------
     OW::ProcessConnection::SetStatus(false, false, 0, 0, "Waiting for DMA device");
 
-    // ---------------------------------------------------------------
-    // Step 3 -- Resolve global encryption keys (SKIP: vestigial)
-    // May 2026 DecryptComponent reads key material directly from game
-    // memory and does not use GlobalKey1/2.  GetGlobalKey() is kept
-    // as a no-op for diagnostic probes but no longer blocks startup.
-    // ---------------------------------------------------------------
-    std::printf("[MAIN] Skipping global key resolution (not used by current decrypt).\n\n");
+    // Current decrypt reads key material directly from game memory (no global key scan).
+    // Preserve KeyStatus::Skipped for diagnostic JSON compatibility.
     Diagnostics::SetKeyStatus(Diagnostics::KeyStatus::Skipped);
-    Diagnostics::Info("Global key resolution skipped; current decrypt path reads key material directly.");
 
     // ---------------------------------------------------------------
     // Step 4 -- Initialise the DX11 overlay windows

@@ -2,13 +2,6 @@
 #include "Game/Overwatch.hpp"
 #include "runtime/Acquisition.hpp"
 
-DWORD ViewMatrixPollSleepMs() { return 0; }
-DWORD ViewMatrixScanBackoffMs() { return 0; }
-DWORD ViewMatrixScanDueGuardMs() { return 0; }
-uint64_t CriticalMatrixPollPeriodUs() { return 1000000 / V2::Acquisition::kTargetHz; }
-uint64_t CriticalMatrixSpinTailUs() { return 0; }
-bool CriticalMatrixAboveNormalRequested() { return false; }
-
 namespace {
 struct CameraState {
     VMMDLL_SCATTER_HANDLE scatter = mem.CreateScatterHandle();
@@ -52,6 +45,7 @@ bool PrepareAcquisitionCameraPointers(uint64_t& cameraAddr, uint64_t& projection
         state.nextResolveAllowedAt = 0;
         state.epoch = epoch;
         state.scene = scene;
+        OW::ClearCriticalMatrixReadPlan();
     }
     const bool unresolved = !state.camera || !state.projection;
     if (unresolved && state.nextResolveAllowedAt != 0 &&
@@ -61,6 +55,8 @@ bool PrepareAcquisitionCameraPointers(uint64_t& cameraAddr, uint64_t& projection
         return false;
     }
     if (contextChanged || unresolved || now - state.resolvedAt >= 500) {
+        const uint64_t prevCamera = state.camera;
+        const uint64_t prevProjection = state.projection;
         const uint64_t root=OW::SDK->RPM<uint64_t>(OW::SDK->dwGameBase+offsets.Address_viewmatrix_base);
         const uint64_t decoded=OW::offset::DecodeCameraRoot(offsets, root);
         const uint64_t p1=root ? OW::SDK->RPM<uint64_t>(decoded+offsets.VM_P1) : 0;
@@ -76,9 +72,15 @@ bool PrepareAcquisitionCameraPointers(uint64_t& cameraAddr, uint64_t& projection
         state.resolvedAt=now;
         if (state.camera != 0 && state.projection != 0) {
             state.nextResolveAllowedAt = 0;
+            if (contextChanged || state.camera != prevCamera || state.projection != prevProjection) {
+                OW::SetCriticalMatrixReadPlan(state.camera, state.projection, epoch);
+            }
         } else {
             if (state.resolveFailStreak < 16) ++state.resolveFailStreak;
             state.nextResolveAllowedAt = now + CameraResolveBackoffMs(state.resolveFailStreak);
+            if (prevCamera != 0 || prevProjection != 0) {
+                OW::ClearCriticalMatrixReadPlan();
+            }
         }
     }
     cameraAddr = state.camera;
@@ -93,6 +95,7 @@ bool CommitAcquisitionCameraSample(const OW::Matrix& camera, const OW::Matrix& p
     if(!readOk) {
         state.camera=0;
         state.projection=0;
+        OW::ClearCriticalMatrixReadPlan();
         if (state.resolveFailStreak < 16) ++state.resolveFailStreak;
         // First failure retries immediately on next cycle for fast relocation recovery;
         // repeated failures back off exponentially up to 1000ms.
@@ -110,6 +113,7 @@ bool CommitAcquisitionCameraSample(const OW::Matrix& camera, const OW::Matrix& p
     if(!published) {
         state.camera=0;
         state.projection=0;
+        OW::ClearCriticalMatrixReadPlan();
         if (state.resolveFailStreak < 16) ++state.resolveFailStreak;
         state.nextResolveAllowedAt = state.resolveFailStreak <= 1
             ? 0

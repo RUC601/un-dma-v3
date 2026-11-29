@@ -2173,17 +2173,22 @@ std::string BuildDiagnosticsJson()
         << (V2::Acquisition::kLatestWins ? "true" : "false")
         << ",\"cold_topology_scan_enabled\":"
         << (V2::Acquisition::kColdTopology ? "true" : "false")
-        << ",\"viewmatrix_poll_sleep_ms\":" << ViewMatrixPollSleepMs()
+        << ",\"viewmatrix_poll_sleep_ms\":0"
         << ",\"viewmatrix_effective_poll_sleep_ms\":";
     AppendNumberOrNull(out, 1000.0f / V2::Acquisition::kTargetHz);
+    // Telemetry reflects V3's live fused hot-scatter camera read plan (CameraWorker),
+    // distinct from OW::CriticalBatchFusionActive() which retains historical LegacyLong/short-chain profile semantics.
+    const bool fusedCameraScatterActive =
+        criticalMatrixPlan.valid &&
+        OW::ProcessConnection::IsConnected() &&
+        criticalMatrixPlan.connectionEpoch == OW::ProcessConnection::ConnectionEpoch();
     out << ",\"viewmatrix_effective_poll_period_us\":" << 1000000 / V2::Acquisition::kTargetHz
         << ",\"acquisition_target_hz\":" << V2::Acquisition::kTargetHz
         << ",\"steady_entity_scheduler_enabled\":"
         << "true"
-        << ",\"critical_batch_fusion_enabled\":"
-        << (OW::CriticalBatchFusionEnabled() ? "true" : "false")
+        << ",\"critical_batch_fusion_enabled\":true"
         << ",\"critical_batch_fusion_active\":"
-        << (OW::CriticalBatchFusionActive() ? "true" : "false")
+        << (fusedCameraScatterActive ? "true" : "false")
         << ",\"critical_matrix_plan_valid\":"
         << (criticalMatrixPlan.valid ? "true" : "false")
         << ",\"critical_matrix_plan_generation\":"
@@ -2192,8 +2197,8 @@ std::string BuildDiagnosticsJson()
         << OW::ProcessConnection::ConnectionEpoch()
         << ",\"critical_matrix_plan_connection_epoch\":"
         << criticalMatrixPlan.connectionEpoch
-        << ",\"viewmatrix_scan_backoff_ms\":" << ViewMatrixScanBackoffMs()
-        << ",\"viewmatrix_scan_due_guard_ms\":" << ViewMatrixScanDueGuardMs()
+        << ",\"viewmatrix_scan_backoff_ms\":0"
+        << ",\"viewmatrix_scan_due_guard_ms\":0"
         << ",\"viewmatrix_scan_backoff_count\":" << OW::ViewMatrixScanBackoffCount()
         << ",\"viewmatrix_scan_due_guard_count\":" << OW::ViewMatrixScanDueGuardCount()
         << ",\"viewmatrix_publish_age_ms\":" << snapshot.viewMatrixPublish.ageMs
@@ -2260,7 +2265,7 @@ std::string BuildDiagnosticsJson()
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.avgMs));
     out << ",\"entity_present_prediction_ms_max\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.maxMs));
-    out << ",\"entity_present_delay_ms\":" << OW::PresentEntityDelayMs()
+    out << ",\"entity_present_delay_ms\":0"
         << ",\"entity_render_present_hz\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresent.hz));
     out << ",\"entity_render_present_source_counts\":{\"raw\":" << snapshot.entityRenderPresentSources.raw
@@ -2271,11 +2276,11 @@ std::string BuildDiagnosticsJson()
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.avgMs));
     out << ",\"entity_render_present_prediction_ms_max\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.maxMs));
-    out << ",\"entity_render_present_delay_ms\":" << OW::PresentRenderEntityDelayMs()
-        << ",\"render_present_micro_extrap_ms\":" << OW::PresentRenderMicroExtrapolationMs()
-        << ",\"present_interp_enabled\":" << (OW::PresentInterpolationEnabled() ? "true" : "false")
+    out << ",\"entity_render_present_delay_ms\":0"
+        << ",\"render_present_micro_extrap_ms\":0"
+        << ",\"present_interp_enabled\":false"
         << ",\"present_for_aim_enabled\":false"
-        << ",\"present_for_render_enabled\":" << (OW::PresentUseForRenderEnabled() ? "true" : "false")
+        << ",\"present_for_render_enabled\":false"
         << ",\"entity_publish_age_ms\":" << snapshot.entityPublish.ageMs
         << ",\"entity_publish_cycles\":" << snapshot.entityPublish.cycles
         << ",\"entity_publish_count\":" << snapshot.entityPublish.lastCount

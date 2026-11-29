@@ -91,6 +91,13 @@ struct DiscoveryState {
     std::vector<std::pair<uint64_t, uint64_t>> midSweepSelfRenewalPairs;
     std::vector<std::pair<uint64_t, OW::PriorityProbeUnresolvedKind>> unresolvedValidationCandidates;
     bool hadPartialProofBinding = false;
+    struct KnownLinkRecoveryState {
+        DWORD unusableSince = 0;
+        uint64_t lastObservedBody = 0;
+        uint32_t lastObservedMatchId = 0;
+        uint64_t lastObservedHeroId = 0;
+    };
+    std::unordered_map<uint64_t, KnownLinkRecoveryState> knownLinkRecovery;
 
     void ClosePositiveScatter() { positiveHeaderScatter.Reset(); }
     VMMDLL_SCATTER_HANDLE EnsurePositiveScatter() { return positiveHeaderScatter.Ensure(); }
@@ -104,6 +111,7 @@ struct DiscoveryState {
         registry = nextRegistry;
         profile = nextProfile;
         slotDiff.ResetForContext(nextEpoch, nextScene, nextRegistry.generation, nextProfile);
+        knownLinkRecovery.clear();
         if (!handoff)
             handoff = std::make_unique<OW::EntityDiscovery::SingleWriterHandoff>();
         handoff->ResetForContext(nextEpoch, nextScene, nextRegistry.generation, nextProfile);
@@ -185,7 +193,7 @@ bool PublishDiscovery(DiscoveryState& state,
         delta->scanToken = state.activeScanToken.Valid()
             ? state.activeScanToken
             : OW::EntityDiscovery::ScanTransactionToken{
-                0, state.validationRevision, state.epoch, state.scene,
+                ++state.scanTokenSequence, state.validationRevision, state.epoch, state.scene,
                 state.registry.generation, state.profile };
         delta->authoritativeComplete = authoritative;
         delta->bindingComplete = bindingComplete;
@@ -606,25 +614,65 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         rescanRequested = OW::entity_topology_rescan_request_count !=
             OW::entity_topology_rescan_completed_request_count;
     }
+    constexpr DWORD kKnownLinkUrgentRecoveryWindowMs = 2500;
     bool knownLinkNeedsRecovery = false;
     if (state.localLink != 0 &&
         !(local.LinkParent == state.localLink && local.HasUsableBody(now, scene))) {
         knownLinkNeedsRecovery = true;
     }
-    if (!knownLinkNeedsRecovery) {
-        for (uint64_t link : state.knownLinks) {
-            bool usable = (local.LinkParent == link && local.HasUsableBody(now, scene));
-            if (!usable) {
-                for (const auto& entity : frame->entities) {
-                    if (entity.LinkParent == link && entity.HasUsableBody(now, scene)) {
+    for (auto it = state.knownLinkRecovery.begin(); it != state.knownLinkRecovery.end();) {
+        if (std::find(state.knownLinks.begin(), state.knownLinks.end(), it->first) == state.knownLinks.end())
+            it = state.knownLinkRecovery.erase(it);
+        else
+            ++it;
+    }
+    for (uint64_t link : state.knownLinks) {
+        bool usable = false;
+        uint64_t observedBody = 0;
+        uint32_t observedMatchId = 0;
+        uint64_t observedHeroId = 0;
+        if (local.LinkParent == link) {
+            observedBody = local.address;
+            observedMatchId = local.match_id;
+            observedHeroId = local.HeroID;
+            usable = local.HasUsableBody(now, scene);
+        }
+        if (!usable) {
+            for (const auto& entity : frame->entities) {
+                if (entity.LinkParent == link) {
+                    if (entity.HasUsableBody(now, scene)) {
+                        observedBody = entity.address;
+                        observedMatchId = entity.match_id;
+                        observedHeroId = entity.HeroID;
                         usable = true;
                         break;
                     }
+                    if (observedBody == 0) {
+                        observedBody = entity.address;
+                        observedMatchId = entity.match_id;
+                        observedHeroId = entity.HeroID;
+                    }
                 }
             }
-            if (!usable) {
+        }
+        auto& rec = state.knownLinkRecovery[link];
+        const bool targetChanged =
+            (observedBody != 0 && rec.lastObservedBody != 0 && observedBody != rec.lastObservedBody) ||
+            (observedMatchId != 0 && rec.lastObservedMatchId != 0 && observedMatchId != rec.lastObservedMatchId) ||
+            (observedHeroId != 0 && rec.lastObservedHeroId != 0 && observedHeroId != rec.lastObservedHeroId);
+        if (observedBody != 0) rec.lastObservedBody = observedBody;
+        if (observedMatchId != 0) rec.lastObservedMatchId = observedMatchId;
+        if (observedHeroId != 0) rec.lastObservedHeroId = observedHeroId;
+        if (usable) {
+            rec.unusableSince = 0;
+        } else {
+            // If a chronically unusable link genuinely changes target/body/hero (respawn or hero swap),
+            // immediately reset backoff so we run a 250ms urgent sweep instead of waiting 900ms.
+            if (rec.unusableSince == 0 || targetChanged) {
+                rec.unusableSince = now;
+            }
+            if (static_cast<DWORD>(now - rec.unusableSince) < kKnownLinkUrgentRecoveryWindowMs) {
                 knownLinkNeedsRecovery = true;
-                break;
             }
         }
     }
@@ -750,6 +798,20 @@ static void AdvanceDiscovery(DiscoveryState& state) {
             state.EnsureWaveScatter(),nullptr,&scatterPoisoned);
         if (scatterPoisoned)
             state.CloseWaveScatter();
+        for (const auto& proof : proofs) {
+            if (proof.link == 0)
+                continue;
+            auto& rec = state.knownLinkRecovery[proof.link];
+            const bool proofChanged =
+                (proof.address != 0 && rec.lastObservedBody != 0 && proof.address != rec.lastObservedBody) ||
+                (proof.match != 0 && rec.lastObservedMatchId != 0 && proof.match != rec.lastObservedMatchId) ||
+                (proof.hero != 0 && rec.lastObservedHeroId != 0 && proof.hero != rec.lastObservedHeroId);
+            if (proof.address != 0) rec.lastObservedBody = proof.address;
+            if (proof.match != 0) rec.lastObservedMatchId = proof.match;
+            if (proof.hero != 0) rec.lastObservedHeroId = proof.hero;
+            if (proofChanged && rec.unusableSince != 0)
+                rec.unusableSince = now;
+        }
         if(!pairs.empty())PublishDiscovery(state,std::move(pairs),std::move(proofs),false,complete,
             std::move(bindings),false,usePositiveTopology,nullptr,state.unifiedSweepActive);
         return;

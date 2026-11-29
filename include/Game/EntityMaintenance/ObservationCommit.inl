@@ -55,81 +55,7 @@
                 entity.missing_since_tick_ms = 0;
                 if (entity.roster_state == OW::EntityRosterState::Dead)
                     sanitizeStaleRosterEntity(entity);
-                if (entity.participant_key != 0) {
-                    const auto legacyActorIt = std::find_if(
-                        entityRoster.begin(),
-                        entityRoster.end(),
-                        [&](const auto& rosterPair) {
-                            return rosterPair.first != entity.roster_key &&
-                                (rosterPair.second->entity.address == ComponentParent ||
-                                 (!rosterPair.second->entity.participant_key &&
-                                  rosterPair.second->entity.LinkParent==LinkParent &&
-                                  rosterPair.second->participantControllerUid==cacheIt->second->participantControllerUid));
-                        });
-                    if (legacyActorIt != entityRoster.end() &&
-                        entityRoster.find(entity.roster_key) == entityRoster.end()) {
-                        auto promotedEntry = legacyActorIt->second;
-                        entityRoster.erase(legacyActorIt);
-                        entityRoster.emplace(
-                            entity.roster_key,
-                            std::move(promotedEntry));
-                    }
-                }
-                auto existingRosterIt = entityRoster.find(entity.roster_key);
-                const auto* incomingDiscovery = cycleDiscoveries.Find(
-                    entity.address, entity.LinkParent, entityAdmissionNow());
-                const bool currentMapProof = incomingDiscovery && incomingDiscovery->current_map;
-                OW::EntityRosterPolicy::VerifiedDeadParticipantReplacement deadReplacement;
-                if (entity.participant_key != 0 &&
-                    existingRosterIt != entityRoster.end() &&
-                    existingRosterIt->second->entity.address != entity.address) {
-                    const bool existingFresh =
-                        existingRosterIt->second->entity.roster_state ==
-                            OW::EntityRosterState::Fresh &&
-                        existingRosterIt->second->entity.Alive;
-                    const bool incomingFresh =
-                        entity.roster_state == OW::EntityRosterState::Fresh &&
-                        entity.Alive;
-                    if(existingRosterIt->second->entity.participant_key &&
-                       existingRosterIt->second->participantLabel!=cacheIt->second->participantLabel) {
-                        entity.participant_key=0;
-                        entity.roster_key=makeRosterKey(entity.match_id,LinkParent,ComponentParent);
-                        existingRosterIt=entityRoster.find(entity.roster_key);
-                    } else {
-                    const bool sameController=existingRosterIt->second->entity.LinkParent==LinkParent &&
-                        existingRosterIt->second->participantControllerUid==cacheIt->second->participantControllerUid;
-                    uint32_t pairedUid=0;
-                    const bool incomingPaired=sameController && (liveBindingConfirmed || (entity.LinkBase &&
-                        OW::ResolveCnLinkTargetMapBase(entity.LinkBase,offset::Link_UniqueId,&pairedUid)==entity.address &&
-                        pairedUid==entity.match_id));
-                    const char* replacementFailure="none";
-                    if(!sameController && !existingFresh && incomingFresh && completeActorMembershipKnown &&
-                        latestCompleteActorMembers.contains(existingRosterIt->second->entity.address) &&
-                        latestCompleteActorMembers.contains(entity.address)) {
-                        const auto& previous=*existingRosterIt->second;
-                        deadReplacement=OW::EntityMaintenance::ParticipantReplacementVerifier::Verify(
-                            previous.entity,previous.participantControllerUid,previous.participantLabel,previous.participantBindingContext,
-                            entity,admissionRecord.participantControllerUid,admissionRecord.participantLabel,
-                            processRegistry,processSceneGeneration,entityAdmissionNow,&replacementFailure);
-                    }
-                    switch (OW::EntityRosterPolicy::ResolveSameParticipantObservation(
-                        existingRosterIt->second->seenThisCycle || existingFresh,
-                        false,
-                        existingFresh,
-                        incomingFresh,
-                        completeActorMembershipKnown,
-                        latestCompleteActorMembers.contains(existingRosterIt->second->entity.address),
-                        latestCompleteActorMembers.contains(entity.address),sameController,incomingPaired,
-                        currentMapProof,deadReplacement)) {
-                    case OW::EntityRosterPolicy::SameParticipantObservationAction::KeepExisting:
-                        rejectAdmission(1,!incomingFresh?"incoming_not_alive":sameController?"controller_pair_unconfirmed":"participant_ambiguous",replacementFailure);
-                        continue;
-                    case OW::EntityRosterPolicy::SameParticipantObservationAction::ReplaceExisting:
-                    default:
-                        break;
-                    }
-                    }
-                }
+
                 const auto resolveCnMapOwner = [](const OW::c_entity& candidate, OW::CnLinkTargetMapIdentity& outMap) -> bool {
                     outMap = {};
                     if (!candidate.LinkBase || !candidate.address || !candidate.match_id ||
@@ -166,6 +92,227 @@
                     outMap = cachedIncomingMap;
                     return incomingMapValid;
                 };
+                auto eraseFallbackSeatsForIncomingAddress = [&]() {
+                    for (auto it = entityRoster.begin(); it != entityRoster.end();) {
+                        if (it->first != entity.roster_key && it->second &&
+                            it->second->entity.participant_key == 0 &&
+                            it->second->entity.address == entity.address) {
+                            it = entityRoster.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                };
+
+                if (entity.participant_key != 0) {
+                    const auto legacyActorIt = std::find_if(
+                        entityRoster.begin(),
+                        entityRoster.end(),
+                        [&](const auto& rosterPair) {
+                            return rosterPair.first != entity.roster_key &&
+                                (rosterPair.second->entity.address == ComponentParent ||
+                                 (!rosterPair.second->entity.participant_key &&
+                                  rosterPair.second->entity.LinkParent==LinkParent &&
+                                  rosterPair.second->participantControllerUid==cacheIt->second->participantControllerUid));
+                        });
+                    if (legacyActorIt != entityRoster.end() &&
+                        entityRoster.find(entity.roster_key) == entityRoster.end()) {
+                        auto promotedEntry = legacyActorIt->second;
+                        entityRoster.erase(legacyActorIt);
+                        entityRoster.emplace(
+                            entity.roster_key,
+                            std::move(promotedEntry));
+                    }
+                }
+                auto existingRosterIt = entityRoster.find(entity.roster_key);
+                const auto* incomingDiscovery = cycleDiscoveries.Find(
+                    entity.address, entity.LinkParent, entityAdmissionNow());
+                const bool currentMapProof = incomingDiscovery && incomingDiscovery->current_map;
+
+                const auto isSameControllerSeat = [&](const RosterEntry& seat) -> bool {
+                    if (LinkParent == 0 || seat.entity.LinkParent != LinkParent)
+                        return false;
+                    const uint32_t incomingUid = admissionRecord.participantControllerUid;
+                    const uint32_t seatUid = seat.participantControllerUid;
+                    if (incomingUid != 0 && seatUid != 0)
+                        return incomingUid == seatUid;
+                    // Transient controllerUid == 0 on same LinkParent: still arbitrate via
+                    // Link_UniqueId/Link_TargetId/currentMapProof so two bodies cannot coexist.
+                    return true;
+                };
+                const auto invalidateRetiredCacheEntry = [&](uint64_t staleAddress) {
+                    const auto staleCacheIt = componentBaseCache.find(staleAddress);
+                    if (staleCacheIt == componentBaseCache.end() || !staleCacheIt->second)
+                        return;
+                    auto& staleEntry = *staleCacheIt->second;
+                    staleEntry.healthValid = false;
+                    staleEntry.alive = false;
+                    staleEntry.playerHealth = 0.0f;
+                    staleEntry.participantControllerUidCached = false;
+                    staleEntry.participantBindingContext = {};
+                    staleEntry.fallbackMapOwner = 0;
+                    staleEntry.fallbackMapLinkBase = 0;
+                    staleEntry.fallbackMapOwnerAttemptTick = 0;
+                    staleEntry.entity.body_valid = false;
+                    staleEntry.entity.Alive = false;
+                };
+
+                // Fast-reject retired predecessors whose successor is still seated so an
+                // unfreed old hero body lingering in cycleMemberPairs cannot re-submit/thrash.
+                if (const auto earlyRetiredIt = retiredActors.find(entity.address);
+                    earlyRetiredIt != retiredActors.end() &&
+                    !liveBindingConfirmed &&
+                    earlyRetiredIt->second.replacedByAddress != 0) {
+                    const bool successorStillSeated = std::any_of(
+                        entityRoster.begin(), entityRoster.end(),
+                        [&](const auto& pair) {
+                            return pair.second &&
+                                pair.second->entity.address == earlyRetiredIt->second.replacedByAddress;
+                        });
+                    if (successorStillSeated &&
+                        !OW::EntityRosterPolicy::CanReturnRetiredActor(
+                            earlyRetiredIt->second.matchId == entity.match_id &&
+                                earlyRetiredIt->second.link == entity.LinkParent,
+                            earlyRetiredIt->second.absent ||
+                                OW::EntityBodyAbsenceRevision(entity.address) > earlyRetiredIt->second.absenceRevision,
+                            latestCompleteActorMembers.contains(entity.address))) {
+                        rejectAdmission(2, "retired_body_unconfirmed", "successor_seated");
+                        eraseFallbackSeatsForIncomingAddress();
+                        continue;
+                    }
+                }
+
+                // Unconditional same-controller seat uniqueness guard:
+                // A single player controller (LinkParent, participantControllerUid — or LinkParent
+                // alone during transient controllerUid == 0) cannot own two simultaneous hero
+                // bodies in entityRoster (e.g. during an enemy hero swap).
+                if (LinkParent != 0) {
+                    bool sameControllerRejected = false;
+                    for (const auto& [ctrlKey, ctrlPtr] : entityRoster) {
+                        if (ctrlKey == entity.roster_key || !ctrlPtr ||
+                            ctrlPtr->entity.address == 0 ||
+                            ctrlPtr->entity.address == entity.address) {
+                            continue;
+                        }
+                        if (!isSameControllerSeat(*ctrlPtr)) {
+                            continue;
+                        }
+                        const auto& ctrlEntry = *ctrlPtr;
+                        const auto& ctrlEntity = ctrlEntry.entity;
+                        const bool ctrlFresh =
+                            ctrlEntity.roster_state == OW::EntityRosterState::Fresh &&
+                            ctrlEntity.Alive;
+                        const bool incomingFresh =
+                            entity.roster_state == OW::EntityRosterState::Fresh &&
+                            entity.Alive;
+                        const bool ctrlMember = latestCompleteActorMembers.contains(ctrlEntity.address);
+                        const bool incomingMember = latestCompleteActorMembers.contains(entity.address);
+                        OW::CnLinkTargetMapIdentity incomingMap{};
+                        const bool incomingMapped = getIncomingMap(incomingMap);
+                        const bool cnTransform =
+                            OW::offset::Active().componentTransform == OW::offset::ComponentTransformMode::Cn155284;
+                        const bool incomingPaired = liveBindingConfirmed || currentMapProof || incomingMapped ||
+                            ((!cnTransform || entity.LinkBase == 0) &&
+                             (!ctrlFresh || (completeActorMembershipKnown && !ctrlMember && incomingMember)));
+                        if (OW::EntityRosterPolicy::ResolveSameParticipantObservation(
+                                ctrlEntry.seenThisCycle || ctrlFresh,
+                                false,
+                                ctrlFresh,
+                                incomingFresh,
+                                completeActorMembershipKnown,
+                                ctrlMember,
+                                incomingMember,
+                                true,
+                                incomingPaired,
+                                currentMapProof) ==
+                            OW::EntityRosterPolicy::SameParticipantObservationAction::KeepExisting) {
+                            rejectAdmission(1,
+                                !incomingFresh ? "incoming_not_alive" : "controller_pair_unconfirmed",
+                                "same_controller_seat");
+                            eraseFallbackSeatsForIncomingAddress();
+                            sameControllerRejected = true;
+                            break;
+                        }
+                    }
+                    if (sameControllerRejected)
+                        continue;
+                }
+
+                OW::EntityRosterPolicy::VerifiedDeadParticipantReplacement deadReplacement;
+                if (entity.participant_key != 0 &&
+                    existingRosterIt != entityRoster.end() &&
+                    existingRosterIt->second->entity.address != entity.address) {
+                    const bool existingFresh =
+                        existingRosterIt->second->entity.roster_state ==
+                            OW::EntityRosterState::Fresh &&
+                        existingRosterIt->second->entity.Alive;
+                    const bool incomingFresh =
+                        entity.roster_state == OW::EntityRosterState::Fresh &&
+                        entity.Alive;
+                    if(existingRosterIt->second->entity.participant_key &&
+                       existingRosterIt->second->participantLabel!=cacheIt->second->participantLabel) {
+                        entity.participant_key=0;
+                        entity.roster_key=makeRosterKey(entity.match_id,LinkParent,ComponentParent);
+                        existingRosterIt=entityRoster.find(entity.roster_key);
+                    } else {
+                    const auto& existingEntry = *existingRosterIt->second;
+                    const auto& existingEntity = existingEntry.entity;
+                    const bool sameController=existingEntity.LinkParent==LinkParent &&
+                        existingEntry.participantControllerUid==cacheIt->second->participantControllerUid;
+                    OW::CnLinkTargetMapIdentity incomingMap{};
+                    const bool incomingMapped = sameController ? getIncomingMap(incomingMap) : false;
+                    const bool incomingPaired = sameController && (liveBindingConfirmed || currentMapProof || incomingMapped);
+                    const bool existingMember = latestCompleteActorMembers.contains(existingEntity.address);
+                    const bool incomingMember = latestCompleteActorMembers.contains(entity.address);
+                    const char* replacementFailure="none";
+                    if(!sameController && !existingFresh && incomingFresh && completeActorMembershipKnown &&
+                        existingMember && incomingMember) {
+                        deadReplacement=OW::EntityMaintenance::ParticipantReplacementVerifier::Verify(
+                            existingEntity,existingEntry.participantControllerUid,existingEntry.participantLabel,existingEntry.participantBindingContext,
+                            entity,admissionRecord.participantControllerUid,admissionRecord.participantLabel,
+                            processRegistry,processSceneGeneration,entityAdmissionNow,&replacementFailure);
+                    }
+                    // Verified same-world hero swap where both body and controller were recreated
+                    // while the unlinked previous body in spawn has not yet aged out of the table.
+                    bool sameWorldHeroSwapConfirmed = false;
+                    if (!sameController && existingFresh && incomingFresh &&
+                        entity.HeroID != 0 && existingEntity.HeroID != 0 &&
+                        entity.HeroID != existingEntity.HeroID &&
+                        getIncomingMap(incomingMap) && incomingMap.owner != 0) {
+                        uint64_t existingOwner = entryMapOwner(existingEntry);
+                        bool existingStillMapped = false;
+                        if (existingMember || existingOwner == 0) {
+                            OW::CnLinkTargetMapIdentity liveExistingMap{};
+                            existingStillMapped = resolveCnMapOwner(existingEntity, liveExistingMap);
+                            if (existingOwner == 0 && existingStillMapped)
+                                existingOwner = liveExistingMap.owner;
+                        }
+                        if (existingOwner != 0 && incomingMap.owner == existingOwner &&
+                            (!existingMember || !existingStillMapped)) {
+                            sameWorldHeroSwapConfirmed = true;
+                        }
+                    }
+                    if (!sameWorldHeroSwapConfirmed) {
+                        switch (OW::EntityRosterPolicy::ResolveSameParticipantObservation(
+                            existingEntry.seenThisCycle || existingFresh,
+                            false,
+                            existingFresh,
+                            incomingFresh,
+                            completeActorMembershipKnown,
+                            existingMember,
+                            incomingMember,sameController,incomingPaired,
+                            currentMapProof,deadReplacement)) {
+                        case OW::EntityRosterPolicy::SameParticipantObservationAction::KeepExisting:
+                            rejectAdmission(1,!incomingFresh?"incoming_not_alive":sameController?"controller_pair_unconfirmed":"participant_ambiguous",replacementFailure);
+                            eraseFallbackSeatsForIncomingAddress();
+                            continue;
+                        case OW::EntityRosterPolicy::SameParticipantObservationAction::ReplaceExisting:
+                        default:
+                            break;
+                        }
+                    }
+                    }
+                }
 
                 // Symmetric cross-seat match_id duplicate guard across ALL seats in entityRoster:
                 // prevents a foreign-world clone (whether participant_key == 0 or != 0) sharing
@@ -448,6 +595,7 @@
                     const auto oldAddress=old->address,oldGeneration=old->actor_generation;
                     if(oldAddress!=entity.address) {
                         retireObservedBody(*old, entity.address);
+                        invalidateRetiredCacheEntry(oldAddress);
                         if(deadReplacement.Verified())Diagnostics::Info("[V3-DEAD-PARTICIPANT-REPLACEMENT] old=0x%llX actor=0x%llX generation=%llu",
                             oldAddress,entity.address,entity.actor_generation);
                     }
@@ -455,14 +603,20 @@
                     entity.has_previous_render_sample=false;
                     RuntimeTrace::Emit(RuntimeTrace::ActorReplace,oldAddress,entity.address,oldGeneration,entity.actor_generation);
                 }
-                // A match-key change must not leave an obsolete seat for the same body in this frame.
+                // A match-key change or hero swap must not leave an obsolete seat for the
+                // same body, same controller, or same verified participant in this frame.
                 for(auto it=entityRoster.begin();it!=entityRoster.end();) {
                     const auto stale=it->second->entity;
-                    const bool sameLegacyController=entity.participant_key && !stale.participant_key &&
-                        stale.LinkParent==LinkParent && it->second->participantControllerUid==cacheIt->second->participantControllerUid;
-                    if(it->first!=entity.roster_key && (stale.address==entity.address || sameLegacyController)) {
+                    const bool sameControllerSeat = isSameControllerSeat(*it->second);
+                    const bool sameParticipantSeat =
+                        entity.participant_key != 0 &&
+                        stale.participant_key == entity.participant_key &&
+                        it->second->participantLabel == admissionRecord.participantLabel;
+                    if(it->first!=entity.roster_key &&
+                       (stale.address==entity.address || sameControllerSeat || sameParticipantSeat)) {
                         if(stale.address!=entity.address) {
-                            retireObservedBody(stale);
+                            retireObservedBody(stale, entity.address);
+                            invalidateRetiredCacheEntry(stale.address);
                         }
                         it=entityRoster.erase(it);
                     } else ++it;
