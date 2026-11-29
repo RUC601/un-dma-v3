@@ -3216,239 +3216,34 @@ static void DrawNeverloseAccountPopup(
         closeSubStyle();
     }
 
-    // 3. Language
+    // 3. Overlay Mode (Dual-PC / Single-PC)
     {
         float rowY = 0.0f;
-        const bool subOpen = ImGui::IsPopupOpen("##SubLang", ImGuiPopupFlags_None);
-        if (drawMenuRow("##rowLang", zh ? "语言" : "Language", zh ? "中文" : "English",
-                        false, 0, true, subOpen, false,
-                        [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
-                            d->AddCircle(c, 5.5f * scale, col, 18, 1.25f);
-                            d->AddLine(ImVec2(c.x - 5.2f * scale, c.y), ImVec2(c.x + 5.2f * scale, c.y), col, 1.1f);
-                            d->AddEllipse(c, ImVec2(2.6f * scale, 5.5f * scale), col, 0.f, 16, 1.1f);
-                        }, &rowY)) {
-            ImGui::OpenPopup("##SubLang");
-        }
-        const float subW = 176.0f * scale;
-        placeSubPopup(rowY, subW, 112.0f * scale);
-        openSubStyle();
-        if (ImGui::BeginPopup("##SubLang", ImGuiWindowFlags_NoMove)) {
-            ImGui::TextDisabled("%s", zh ? "界面语言" : "Language");
-            ImGui::Spacing();
-            const int curLang = OW::Config::ClampUiLanguage(OW::Config::uiLanguage);
-            const char* langs[] = { "English", "简体中文" };
-            for (int l = 0; l < 2; ++l) {
-                const bool sel = (curLang == l);
-                if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(langs[l], sel, 0, ImVec2(0, 25.0f * scale))) {
-                    OW::Config::uiLanguage = l;
-                    UI::Preferences::values.language = l;
-                    UI::Preferences::Save();
-                }
-                if (sel) ImGui::PopStyleColor();
-            }
-            ImGui::EndPopup();
-        }
-        closeSubStyle();
-    }
-
-    // 4. Dual-color Appearance & Custom Theme Presets
-    {
-        float rowY = 0.0f;
-        const bool subOpen = ImGui::IsPopupOpen("##SubTheme", ImGuiPopupFlags_None);
-        const auto* activePreset = UI::Preferences::FindThemePreset(UI::Preferences::values.activeThemeId);
-        const char* themeLabel = activePreset ? activePreset->name.c_str() : (zh ? "自定义" : "Custom");
-        const ImU32 baseCol = ImGui::ColorConvertFloat4ToU32(UI::Theme::SanitizeBaseDarkColor(UI::Preferences::values.baseDark));
-        const ImU32 accCol = ImGui::ColorConvertFloat4ToU32(UI::Preferences::values.accent);
-        if (drawMenuRow("##rowTheme", zh ? "外观风格" : "Style", themeLabel,
-                        false, 0, true, subOpen, false,
-                        [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
-                            d->AddCircle(c, 5.4f * scale, col, 20, 1.3f);
-                            d->AddCircleFilled(ImVec2(c.x - 1.8f * scale, c.y - 1.4f * scale), 1.3f * scale, col);
-                            d->AddCircleFilled(ImVec2(c.x + 1.8f * scale, c.y - 1.4f * scale), 1.3f * scale, col);
-                            d->AddCircleFilled(ImVec2(c.x, c.y + 2.0f * scale), 1.3f * scale, col);
-                        },
-                        &rowY,
-                        [scale, baseCol, accCol](ImDrawList* d, float rightEdge, float cy) {
-                            const float r = 5.0f * scale;
-                            d->AddCircleFilled(ImVec2(rightEdge - r - 6.0f * scale, cy), r, baseCol, 18);
-                            d->AddCircle(ImVec2(rightEdge - r - 6.0f * scale, cy), r, IM_COL32(255, 255, 255, 70), 18, 1.0f);
-                            d->AddCircleFilled(ImVec2(rightEdge - r, cy), r, accCol, 18);
-                            d->AddCircle(ImVec2(rightEdge - r, cy), r, IM_COL32(255, 255, 255, 90), 18, 1.0f);
-                        })) {
-            ImGui::OpenPopup("##SubTheme");
-        }
-        const float subW = 262.0f * scale;
-        const float themeEstH = (240.0f + static_cast<float>(3 + UI::Preferences::values.customThemes.size()) * 29.0f) * scale;
-        placeSubPopup(rowY - 80.0f * scale, subW, themeEstH);
-        openSubStyle();
-        if (ImGui::BeginPopup("##SubTheme", ImGuiWindowFlags_NoMove)) {
-            auto& prefs = UI::Preferences::values;
-            ImGui::TextDisabled("%s", zh ? "外观预设" : "Theme presets");
-            ImGui::Spacing();
-
-            std::string pendingDeleteId;
-            auto drawPresetEntry = [&](const UI::Preferences::ThemePreset& preset) {
-                ImGui::PushID(preset.id.c_str());
-                const bool sel = (prefs.activeThemeId == preset.id);
-                const float delW = preset.builtin ? 0.0f : (22.0f * scale);
-                const float itemW = ImGui::GetContentRegionAvail().x - delW - (preset.builtin ? 0.0f : 4.0f * scale);
-                const ImVec2 p = ImGui::GetCursorScreenPos();
-                if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable("##presetRow", sel, ImGuiSelectableFlags_DontClosePopups, ImVec2(itemW, 25.0f * scale))) {
-                    UI::Preferences::ApplyThemePreset(preset.id);
-                    UI::Theme::Apply();
-                    UI::Preferences::Save();
-                }
-                if (sel) ImGui::PopStyleColor();
-                auto* dl = ImGui::GetWindowDrawList();
-                const float cy = p.y + 12.5f * scale;
-                const ImU32 pb = ImGui::ColorConvertFloat4ToU32(UI::Theme::SanitizeBaseDarkColor(preset.baseDark));
-                const ImU32 pa = ImGui::ColorConvertFloat4ToU32(preset.accent);
-                dl->AddCircleFilled(ImVec2(p.x + 8.0f * scale, cy), 4.5f * scale, pb, 16);
-                dl->AddCircle(ImVec2(p.x + 8.0f * scale, cy), 4.5f * scale, IM_COL32(255, 255, 255, 70), 16, 1.0f);
-                dl->AddCircleFilled(ImVec2(p.x + 14.0f * scale, cy), 4.5f * scale, pa, 16);
-                dl->AddCircle(ImVec2(p.x + 14.0f * scale, cy), 4.5f * scale, IM_COL32(255, 255, 255, 90), 16, 1.0f);
-                dl->PushClipRect(ImVec2(p.x + 24.0f * scale, p.y), ImVec2(p.x + itemW - 4.0f * scale, p.y + 25.0f * scale), true);
-                dl->AddText(ImVec2(p.x + 24.0f * scale, cy - ImGui::GetFontSize() * 0.5f), sel ? kColText : kColTextMuted, preset.name.c_str());
-                dl->PopClipRect();
-                if (!preset.builtin) {
-                    ImGui::SameLine(0, 4.0f * scale);
-                    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(242, 92, 110, 50));
-                    if (ImGui::Button("x##delTheme", ImVec2(delW, 25.0f * scale)))
-                        pendingDeleteId = preset.id;
-                    ImGui::PopStyleColor(2);
-                }
-                ImGui::PopID();
-            };
-
-            for (const auto& p : UI::Preferences::BuiltinThemePresets())
-                drawPresetEntry(p);
-            for (const auto& p : prefs.customThemes)
-                drawPresetEntry(p);
-            if (!pendingDeleteId.empty() && UI::Preferences::DeleteCustomThemePreset(pendingDeleteId)) {
-                UI::Preferences::Save();
-                SetPersistenceStatus(true, zh ? "已删除自定义外观预设" : "Deleted custom theme preset");
-            }
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            // Dual-color pickers: dark base + accent
-            bool colorsEdited = false;
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", zh ? "暗底色" : "Base dark");
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - UI::kColorSwatchWidth);
-            if (UI::ColorPicker("##popupBaseDark", prefs.baseDark)) {
-                prefs.baseDark.w = 1.0f;
-                prefs.activeThemeId.clear();
-                prefs.customAccent = true;
-                colorsEdited = true;
-            }
-
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", zh ? "强调色" : "Accent");
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - UI::kColorSwatchWidth);
-            if (UI::ColorPicker("##popupAccent", prefs.accent)) {
-                prefs.accent.w = 1.0f;
-                prefs.activeThemeId.clear();
-                prefs.customAccent = true;
-                colorsEdited = true;
-            }
-
-            // Quick accent dots
-            constexpr ImVec4 kQuickAccents[] = {
-                {228.f/255.f, 17.f/255.f, 67.f/255.f, 1.f},
-                {59.f/255.f, 130.f/255.f, 246.f/255.f, 1.f},
-                {46.f/255.f, 229.f/255.f, 168.f/255.f, 1.f},
-                {171.f/255.f, 147.f/255.f, 255.f/255.f, 1.f},
-                {245.f/255.f, 158.f/255.f, 11.f/255.f, 1.f},
-                {236.f/255.f, 72.f/255.f, 153.f/255.f, 1.f},
-            };
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", zh ? "快选" : "Quick");
-            for (int q = 0; q < IM_ARRAYSIZE(kQuickAccents); ++q) {
-                ImGui::SameLine(q == 0 ? 54.0f * scale : 0.0f, 6.0f * scale);
-                ImGui::PushID(q);
-                const ImVec2 qp = ImGui::GetCursorScreenPos();
-                const float qd = 16.0f * scale;
-                if (ImGui::InvisibleButton("##qAcc", ImVec2(qd, qd))) {
-                    prefs.accent = kQuickAccents[q];
-                    prefs.activeThemeId.clear();
-                    prefs.customAccent = true;
-                    colorsEdited = true;
-                }
-                auto* dl = ImGui::GetWindowDrawList();
-                dl->AddCircleFilled(ImVec2(qp.x + qd * 0.5f, qp.y + qd * 0.5f), qd * 0.48f,
-                    ImGui::ColorConvertFloat4ToU32(kQuickAccents[q]), 18);
-                dl->AddCircle(ImVec2(qp.x + qd * 0.5f, qp.y + qd * 0.5f), qd * 0.48f,
-                    ImGui::IsItemHovered() ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 65), 18, 1.0f);
-                ImGui::PopID();
-            }
-
-            if (colorsEdited) {
-                UI::Theme::Apply();
-                UI::Preferences::Save();
-            }
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            static char newThemeName[48] = "";
-            const bool full = prefs.customThemes.size() >= UI::Preferences::kMaxCustomThemePresets;
-            const char* savePresetTxt = zh ? "存预设" : "Save";
-            const float btnW = ImGui::CalcTextSize(savePresetTxt).x + 18.0f * scale;
-            ImGui::BeginDisabled(full);
-            ImGui::SetNextItemWidth((std::max)(80.0f * scale, ImGui::GetContentRegionAvail().x - btnW - 6.0f * scale));
-            const bool submitted = ImGui::InputTextWithHint("##newThemeName",
-                zh ? "新预设名称…" : "New preset name...", newThemeName, sizeof(newThemeName),
-                ImGuiInputTextFlags_EnterReturnsTrue);
-            ImGui::SameLine(0, 6.0f * scale);
-            if ((submitted || ImGui::Button(savePresetTxt, ImVec2(btnW, 0))) && !full) {
-                const std::string createdId = UI::Preferences::AddCustomThemePreset(
-                    newThemeName, prefs.baseDark, prefs.accent);
-                if (!createdId.empty()) {
-                    newThemeName[0] = '\0';
-                    UI::Theme::Apply();
-                    SetPersistenceStatus(UI::Preferences::Save(), zh ? "已保存自定义外观预设" : "Saved custom theme preset");
-                }
-            }
-            ImGui::EndDisabled();
-            ImGui::EndPopup();
-        }
-        closeSubStyle();
-    }
-
-    // 5. Overlay Canvas Background Mode
-    {
-        float rowY = 0.0f;
-        const bool subOpen = ImGui::IsPopupOpen("##SubCanvasBg", ImGuiPopupFlags_None);
-        const char* bgShort = OW::Config::overlayTransparentBackground
-            ? (zh ? "透明" : "Transp.")
-            : (zh ? "纯黑" : "Opaque");
-        if (drawMenuRow("##rowCanvasBg", zh ? "画布背景" : "Canvas", bgShort,
+        const bool subOpen = ImGui::IsPopupOpen("##SubOverlayMode", ImGuiPopupFlags_None);
+        const char* modeShort = OW::Config::overlayTransparentBackground
+            ? (zh ? "单机" : "Single")
+            : (zh ? "双机" : "Dual");
+        if (drawMenuRow("##rowOverlayMode", zh ? "运行模式" : "Mode", modeShort,
                         false, 0, true, subOpen, false,
                         [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
                             d->AddRect(ImVec2(c.x - 5.5f * scale, c.y - 4.2f * scale),
                                        ImVec2(c.x + 5.5f * scale, c.y + 4.2f * scale), col, 1.5f, 0, 1.3f);
                         }, &rowY)) {
-            ImGui::OpenPopup("##SubCanvasBg");
+            ImGui::OpenPopup("##SubOverlayMode");
         }
-        const float subW = 196.0f * scale;
-        placeSubPopup(rowY, subW, 112.0f * scale);
+        const float subW = 148.0f * scale;
+        placeSubPopup(rowY, subW, 92.0f * scale);
         openSubStyle();
-        if (ImGui::BeginPopup("##SubCanvasBg", ImGuiWindowFlags_NoMove)) {
-            ImGui::TextDisabled("%s", zh ? "画布背景模式" : "Canvas background");
-            ImGui::Spacing();
-            const char* modes[] = { zh ? "纯黑融合器" : "Opaque black", zh ? "透明背景" : "Transparent" };
+        if (ImGui::BeginPopup("##SubOverlayMode", ImGuiWindowFlags_NoMove)) {
+            const char* modes[] = {
+                zh ? "双机模式" : "Dual-PC",
+                zh ? "单机模式" : "Single-PC"
+            };
             const int cur = OW::Config::overlayTransparentBackground ? 1 : 0;
             for (int m = 0; m < 2; ++m) {
                 const bool sel = (cur == m);
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(modes[m], sel, 0, ImVec2(0, 25.0f * scale))) {
+                if (ImGui::Selectable(modes[m], sel, 0, ImVec2(0, 26.0f * scale))) {
                     const bool transparentBg = (m == 1);
                     if (!g_Overlay.SetCanvasTransparentBackground(transparentBg))
                         OW::Config::overlayTransparentBackground = g_Overlay.IsCanvasTransparentBackground();

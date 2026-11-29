@@ -155,7 +155,8 @@ namespace OW { namespace Config {
     inline constexpr int kUiLanguageCount = 2;
     inline int uiLanguage = kUiLanguageEnglish;
     inline int overlayFrameLimit = 0; // 0 = unlimited; canvas only, menu stays at ~60 Hz.
-    inline bool overlayTransparentBackground = false;
+    inline bool overlayTransparentBackground = false; // false = Dual-PC fuser (solid), true = Single-PC (transparent click-through)
+    inline ImVec4 overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
     inline int ClampUiLanguage(int value)
     {
         return std::clamp(value, 0, kUiLanguageCount - 1);
@@ -248,6 +249,12 @@ namespace OW { namespace Config {
     inline int togglekey   = 0;
     inline int MenuToggleKey = VK_HOME;
     inline int CacheRefreshKey = VK_F8;
+    inline int ReconnectKey = 0; // 0 = unbound; triggers ProcessConnection::RequestReconnect()
+    inline int remoteCursorMode = 0; // 0 = Off, 1 = Toggle, 2 = Hold (host mouse controls secondary menu)
+    inline int remoteCursorKey = VK_F2;
+    inline int64_t remoteCursorDelta = 0; // Saved offset from gafAsyncKeyState to host POINT cursor
+    inline int remoteCursorHostWidth = 0;
+    inline int remoteCursorHostHeight = 0;
 
     // ---- General aim ----
     inline float Fov        = kDefaultAimFovDeg;

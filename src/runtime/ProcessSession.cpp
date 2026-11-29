@@ -7,6 +7,7 @@
 #include "output/FerrumLab.hpp"
 #include "Memory/Memory.h"
 #include "Memory/KeyState.hpp"
+#include "Memory/RemoteMenuCursor.hpp"
 #include "Memory/DeviceRecovery.hpp"
 #include "Game/Overwatch.hpp"
 #include "Game/RayRuntime.hpp"
@@ -201,6 +202,7 @@ void DrainProcessRuntimeWorkers(const char* reason)
     OW::RuntimeOutputScheduler().CancelAllAndJoin(
         OW::OutputActionCancelReason::RuntimeChanged);
     ReleaseOutputMouseStateForShutdown(reason);
+    RemoteMenuCursor::CancelCalibration();
     KeyState::Stop();
     StopBackgroundThreads();
     OW::RayRuntime::DetachProbeForDisconnect();
@@ -251,6 +253,7 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         void DrainWorkers() { DrainProcessRuntimeWorkers("dma_device_rebuild"); }
         void ClearSnapshots() {
             ClearProcessRuntimeSnapshots();
+            RemoteMenuCursor::OnDmaReset();
             KeyState::ResetForDmaRecovery();
         }
         void CloseDevice() { mem.CloseDma(); }
@@ -271,6 +274,8 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         OW::ProcessConnection::SetStatus(false, false, 0, 0, ready
             ? "DMA rebuilt; waiting for Overwatch.exe"
             : "DMA rebuild failed; check device/configuration; retrying");
+        if (ready && !OW::RuntimeShutdownRequested())
+            KeyState::Start();
     }
     return result;
 }
@@ -297,6 +302,10 @@ static void MarkProcessDisconnected(const char* statusText)
     mem.DetachProcess();
     ResumeConnectionOperations();
     Diagnostics::SetProcessAttached(false);
+    // Keep host DMA KeyState online while waiting for the game so host menu/reconnect hotkeys work before attach.
+    if (mem.IsDmaInitialized() && !OW::RuntimeShutdownRequested() &&
+        g_ProcessConnectionThreadRunning.load(std::memory_order_acquire))
+        KeyState::Start();
 }
 
 static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
@@ -341,6 +350,9 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         Diagnostics::SetProcessAttached(false);
         OW::ProcessConnection::SetStatus(false, false, 0, 0,
             "Connect failed; waiting for Overwatch.exe");
+        if (mem.IsDmaInitialized() && !OW::RuntimeShutdownRequested() &&
+            g_ProcessConnectionThreadRunning.load(std::memory_order_acquire))
+            KeyState::Start();
         return false;
     }
 
@@ -452,6 +464,8 @@ void StartProcessConnectionThread()
                     OW::ProcessConnection::SetStatus(false, false, 0, 0, ready
                         ? "DMA ready; waiting for Overwatch.exe"
                         : "DMA unavailable; check device settings or retry connection");
+                    if (ready && !OW::RuntimeShutdownRequested())
+                        KeyState::Start();
                     lastAttemptTick = GetTickCount();
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));

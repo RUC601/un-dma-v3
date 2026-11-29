@@ -29,6 +29,7 @@ using namespace UI::ValueFormat;
 #include "Game/WeaponSpec.hpp"
 #include "Renderer/Overlay.hpp"
 #include "Renderer/Renderer.hpp"
+#include "Memory/RemoteMenuCursor.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -110,66 +111,15 @@ void UI::MiscPage() {
 // =====================================================================
 void DrawMiscGeneralPage() {
     const bool zh = OW::Config::uiLanguage == 1;
-    UIGroupBox(zh ? "可见性与射线" : "Visibility and rays");
-    SettingRow(zh ? "全局可见性模式" : "Visibility mode");
-    PushControlWidth();
-    const char* visModesZh[] = { "实体 (Lite)", "轮廓 (Vision)", "射线 (Ray)" };
-    const char* visModesEn[] = { "Entity (Lite)", "Contour (Vision)", "Ray (UniCore)" };
-    int visMode = UI::Preferences::ActiveVisibilityMode();
-    if (UISelect("##visibilityMode", &visMode, zh ? visModesZh : visModesEn, 3, false)) {
-        UI::Preferences::SetActiveVisibilityMode(visMode);
-        SetPersistenceStatus(UI::Preferences::Save(), T(UiText::SavedAllChanges));
-    }
-    ImGui::PopItemWidth();
-    // Ray mode requires BOTH an attached UniCore service and an established ray scene.
-    // Surface the exact cause right where the mode is configured.
-    {
-        const int activeVisMode = UI::Preferences::ActiveVisibilityMode();
-        const int activeRayBackend = UI::Preferences::ActiveRayBackend();
-        const bool serviceBound = OW::RayRuntime::HasAttachedService();
-        const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
-        if (OW::RayPolicyNeedsServiceNotice(activeRayBackend, serviceBound, sceneEpoch)) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
-            ImGui::TextWrapped("%s", !serviceBound
-                ? (zh ? "已选射线模式，但没有活动的 UniCore 射线服务：世界遮挡不可用，目标会被严格拒绝，表现为漏选。"
-                      : "Ray mode is selected but no UniCore ray service is attached: world occlusion is unavailable and targets are rejected.")
-                : (zh ? "已选射线模式，射线场景尚未建立（未进入对局或正在切换地图）：世界遮挡暂不可用。"
-                      : "Ray mode is selected but the ray scene is not established yet (not in a match, or switching maps): world occlusion is temporarily unavailable."));
-            ImGui::PopStyleColor();
-        }
-        const uint64_t worldMask = OW::RayRuntime::WorldRayMask();
-        const uint64_t barrierMask = OW::RayRuntime::BarrierRayMask();
-        const OW::VisibilityPolicy effectivePolicy = OW::ResolveVisibilityPolicyFromMode(
-            activeVisMode,
-            OW::ClampBarrierPolicy(OW::Config::aimBarrierPolicy),
-            barrierMask);
-        ImGui::TextDisabled(zh ? "当前有效策略: %s（也可在左下角名片快速切换）| 世界掩码: 0x%llX | 屏障掩码: %s"
-                               : "Effective policy: %s (also switchable in the bottom-left account menu) | World mask: 0x%llX | Barrier mask: %s",
-                            OW::VisibilityPolicyName(effectivePolicy),
-                            static_cast<unsigned long long>(worldMask),
-                            barrierMask != 0
-                                ? "configured"
-                                : (zh ? "未验证 (0)" : "unsupported (0)"));
-    }
-    SettingRow(zh ? "本地场景" : "Local scene");
-    static bool sceneOpenFailed = false;
-    if (ImGui::Button(zh ? "打开文件..." : "Open file...")) {
-        wchar_t path[32768]{};
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize = sizeof(dialog);
-        dialog.hwndOwner = GetActiveWindow();
-        dialog.lpstrFilter = L"Ray scene (*.json)\0*.json\0\0";
-        dialog.lpstrFile = path;
-        dialog.nMaxFile = static_cast<DWORD>(std::size(path));
-        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&dialog))
-            sceneOpenFailed = !V3::RayScene::Open(path);
-    }
-    if (V3::RayScene::IsOpen() && ImGui::Button(zh ? "关闭回放，返回实时画面" : "Close replay, return to live"))
-        V3::RayScene::Close();
-    if (sceneOpenFailed) ImGui::TextWrapped("%s",zh ? "场景文件无法读取。" : "Could not read the scene file.");
-    CloseGroupBox();
+    const float scale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
+    const float availWidth = ImGui::GetContentRegionAvail().x;
+    const bool twoColumns = availWidth >= 660.0f * scale;
+    const float colHeight = (std::max)(240.0f, ImGui::GetContentRegionAvail().y);
+    const float colWidth = twoColumns ? (availWidth - 16.0f) * 0.5f : 0.0f;
 
+    // ---- Left column: Profiles & Menu Appearance ----
+    ImGui::BeginChild("GeneralLeft", ImVec2(colWidth, twoColumns ? colHeight : 0.0f),
+                      twoColumns ? ImGuiChildFlags_None : ImGuiChildFlags_AutoResizeY);
     UIGroupBox(T(UiText::GroupConfigProfile));
     {
         static char profileName[kConfigProfileNameBufferSize] = "";
@@ -212,7 +162,7 @@ void DrawMiscGeneralPage() {
             std::snprintf(folderBuffer, sizeof(folderBuffer), "%s", configDirectory.c_str());
             const float spacing = ImGui::GetStyle().ItemSpacing.x + kControlRightPadding;
             const float folderWidth = MaxFloat(
-                120.0f,
+                90.0f,
                 ImGui::GetContentRegionAvail().x - profileActionButtonWidth - spacing);
             ImGui::PushItemWidth(folderWidth);
             ImGui::InputText("##configFolder", folderBuffer, IM_ARRAYSIZE(folderBuffer),
@@ -310,7 +260,7 @@ void DrawMiscGeneralPage() {
             const float btnW = (std::max)(82.0f, ImGui::CalcTextSize(saveBtnText).x + 20.0f);
             SettingRow(zh ? "新建外观预设" : "New theme preset");
             ImGui::BeginDisabled(full);
-            const float inputW = MaxFloat(90.0f, ImGui::GetContentRegionAvail().x - btnW - ImGui::GetStyle().ItemSpacing.x - kControlRightPadding);
+            const float inputW = MaxFloat(80.0f, ImGui::GetContentRegionAvail().x - btnW - ImGui::GetStyle().ItemSpacing.x - kControlRightPadding);
             ImGui::PushItemWidth(inputW);
             const bool enterSave = ImGui::InputText("##newThemePresetName", newThemeBuf, sizeof(newThemeBuf), ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::PopItemWidth();
@@ -342,65 +292,26 @@ void DrawMiscGeneralPage() {
             UI::Preferences::Save();
         }
         if (!UI::Preferences::Error().empty()) ImGui::TextWrapped("%s", UI::Preferences::Error().c_str());
-
     }
     CloseGroupBox();
+    ImGui::EndChild();
 
-    UIGroupBox(T(UiText::GroupApplication));
+    // ---- Right column: Overlay Mode, Host Mouse Passthrough & Visibility ----
+    if (twoColumns) ImGui::SameLine(0.0f, 16.0f);
+    ImGui::BeginChild("GeneralRight", ImVec2(0.0f, twoColumns ? colHeight : 0.0f),
+                      twoColumns ? ImGuiChildFlags_None : ImGuiChildFlags_AutoResizeY);
+
+    UIGroupBox(zh ? "覆盖层与运行" : "Overlay & runtime");
     {
-        const float appGap = ImGui::GetStyle().ItemSpacing.x;
-        const float appHalfWidth = 108.0f;
-        const float appFullWidth = appHalfWidth * 2.0f + appGap;
-        SettingRow(T(UiText::Unleashed));
-        if (ImGui::Button(T(UiText::CloseUn), ImVec2(appHalfWidth, ControlHeight())))
-            g_Overlay.RequestExit();
-        ImGui::SameLine();
-        const bool reconnectBusy = OW::ProcessConnection::IsRecoveryBusy();
-        if (reconnectBusy)
-            ImGui::BeginDisabled();
-        if (ImGui::Button(T(UiText::ReconnectUn), ImVec2(appHalfWidth, ControlHeight())))
-            OW::ProcessConnection::RequestReconnect();
-        if (reconnectBusy)
-            ImGui::EndDisabled();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T(UiText::TooltipReconnect));
+        const float availBtn = MaxFloat(120.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
 
-        SettingRow(L("Runtime cache"));
-        if (reconnectBusy)
-            ImGui::BeginDisabled();
-        if (ImGui::Button(L("Refresh caches"), ImVec2(appFullWidth, ControlHeight()))) {
-            StopFirePatternRecorder();
-            OW::ProcessConnection::RequestCacheRefresh();
-        }
-        if (reconnectBusy)
-            ImGui::EndDisabled();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", L("Stops current actions and acquisition, clears entity, camera and VMM caches, then reconnects and collects fresh data."));
-
-        SettingRow("DMA");
-        if (reconnectBusy)
-            ImGui::BeginDisabled();
-        if (ImGui::Button(L("Rebuild DMA connection"), ImVec2(appFullWidth, ControlHeight()))) {
-            StopFirePatternRecorder();
-            OW::ProcessConnection::RequestDmaRecovery();
-        }
-        if (reconnectBusy)
-            ImGui::EndDisabled();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", L("Stops the current session, reloads DMA device settings, and rebuilds the device connection. Old data and commands are discarded."));
-
-        SettingRow(T(UiText::Overlay));
-        if (ImGui::Button(T(UiText::MinimizeOverlay), ImVec2(appFullWidth, ControlHeight())))
-            g_Overlay.MinimizeToTaskbar();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T(UiText::TooltipMinimizeOverlay));
-
-        SettingRow(L("Overlay background mode"));
+        SettingRow(zh ? "运行模式" : "Overlay mode");
         PushControlWidth();
-        const char* bgModes[] = { "Opaque black", "Transparent background" };
-        int bgMode = OW::Config::overlayTransparentBackground ? 1 : 0;
-        if (UISelect("##overlayBackgroundMode", &bgMode, bgModes, 2)) {
-            const bool transparentBackground = (bgMode == 1);
+        const char* modeLabelsZh[] = { "双机模式", "单机模式" };
+        const char* modeLabelsEn[] = { "Dual-PC", "Single-PC" };
+        int overlayMode = OW::Config::overlayTransparentBackground ? 1 : 0;
+        if (UISelect("##overlayBackgroundMode", &overlayMode, zh ? modeLabelsZh : modeLabelsEn, 2, false)) {
+            const bool transparentBackground = (overlayMode == 1);
             if (!g_Overlay.SetCanvasTransparentBackground(transparentBackground))
                 OW::Config::overlayTransparentBackground = g_Overlay.IsCanvasTransparentBackground();
             else
@@ -408,19 +319,38 @@ void DrawMiscGeneralPage() {
         }
         ImGui::PopItemWidth();
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", L("Opaque black keeps a solid black canvas for fusers and maximum FPS. Transparent background uses DirectComposition so the desktop and underlying windows show through empty canvas pixels while HUD and boxes draw normally."));
+            ImGui::SetTooltip("%s", zh
+                ? "双机模式：全速实色全屏画布供融合器叠加，可自定义底色。\n单机模式：逐像素透明画布并自动穿透点击，适合同桌面叠加。"
+                : "Dual-PC: full-speed solid canvas for hardware fusers.\nSingle-PC: per-pixel transparent click-through overlay.");
+
+        if (!OW::Config::overlayTransparentBackground) {
+            if (UIColorEdit(zh ? "双机画布底色" : "Solid canvas color", &OW::Config::overlaySolidBackgroundColor)) {
+                OW::Config::overlaySolidBackgroundColor.w = 1.0f;
+            }
+            SettingRow(zh ? "默认纯黑" : "Reset solid color");
+            if (ImGui::Button(zh ? "恢复融合器纯黑" : "Reset to fuser black", ImVec2((std::min)(180.0f, availBtn), ControlHeight()))) {
+                OW::Config::overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
+            }
+        }
 
         SettingRow(L("Overlay frame limit"));
         PushControlWidth();
         UISlider("##overlayFrameLimit", &OW::Config::overlayFrameLimit, 0, 2000,
                  AtOrBelow(L("Unlimited"), 0, Number(0, " FPS")));
         ImGui::PopItemWidth();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", L("0 = unlimited. Changes apply immediately. Only limits canvas drawing; data acquisition stays at 300 Hz and the menu at about 60 FPS."));
 
         SettingRow(L("Actual overlay FPS"));
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%.0f FPS", Diagnostics::RenderFps());
+
+        const bool reconnectBusy = OW::ProcessConnection::IsRecoveryBusy();
+        SettingRow("DMA");
+        if (reconnectBusy) ImGui::BeginDisabled();
+        if (ImGui::Button(L("Rebuild DMA connection"), ImVec2((std::min)(180.0f, availBtn), ControlHeight()))) {
+            StopFirePatternRecorder();
+            OW::ProcessConnection::RequestDmaRecovery();
+        }
+        if (reconnectBusy) ImGui::EndDisabled();
 
         SettingRow(T(UiText::RuntimeVersion));
         ImGui::AlignTextToFramePadding();
@@ -428,10 +358,8 @@ void DrawMiscGeneralPage() {
         const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
         if (OW::ProcessConnection::IsConnected() && matched)
             ImGui::TextWrapped("%s %s", matched->region, matched->build);
-        else {
-            ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1 ? "未识别" : "Unrecognized");
-            SettingTooltip(L("No verified active layout. Open Diagnostics to choose or retry."));
-        }
+        else
+            ImGui::TextDisabled("%s", zh ? "未识别" : "Unrecognized");
 
         SettingRow(T(UiText::Process));
         ImGui::AlignTextToFramePadding();
@@ -451,6 +379,144 @@ void DrawMiscGeneralPage() {
         }
     }
     CloseGroupBox();
+
+    UIGroupBox(zh ? "主机鼠标控菜单" : "Host mouse menu control");
+    {
+        const char* passModesZh[] = { "关闭", "按键切换", "按住有效" };
+        const char* passModesEn[] = { "Off", "Toggle", "Hold" };
+        SettingRow(zh ? "鼠标直通" : "Mouse passthrough");
+        PushControlWidth();
+        UISelect("##remoteCursorMode", &OW::Config::remoteCursorMode, zh ? passModesZh : passModesEn, 3, false);
+        ImGui::PopItemWidth();
+        SettingTooltip(zh
+            ? "通过 DMA 读取游戏主机光标位置与鼠标按键，用主机鼠标直接隔空操作副机菜单。"
+            : "Reads the game PC cursor via DMA so your host mouse can operate this menu directly.");
+
+        if (OW::Config::remoteCursorMode != 0) {
+            SettingRow(zh ? "直通开关热键" : "Passthrough key");
+            PushControlWidth();
+            UIKeyBinding("##remoteCursorKey", &OW::Config::remoteCursorKey, KeyBindingStorage::VirtualKey);
+            ImGui::PopItemWidth();
+            if (OW::Config::remoteCursorKey == OW::Config::MenuToggleKey)
+                OW::Config::remoteCursorKey = 0;
+
+            const auto snap = RemoteMenuCursor::Snapshot();
+            const bool learning = snap.state == RemoteMenuCursor::State::Learning;
+            const bool dmaKeyReady = KeyState::IsDmaKeyStateReady();
+
+            SettingRow(zh ? "光标校准" : "Cursor calibration");
+            if (!learning) {
+                ImGui::BeginDisabled(!dmaKeyReady);
+                if (ImGui::Button(zh ? "自动配置光标" : "Auto-configure cursor", ImVec2(0, ControlHeight()))) {
+                    const int detectedW = OW::detectedScreenWidth.load();
+                    const int detectedH = OW::detectedScreenHeight.load();
+                    const int hostW = detectedW > 0 ? detectedW : OW::Config::manualScreenWidth;
+                    const int hostH = detectedH > 0 ? detectedH : OW::Config::manualScreenHeight;
+                    RemoteMenuCursor::StartCalibration(hostW, hostH);
+                }
+                ImGui::EndDisabled();
+                if (OW::Config::remoteCursorDelta != 0 || snap.state == RemoteMenuCursor::State::Locked) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(zh ? "清除" : "Clear", ImVec2(0, ControlHeight()))) {
+                        RemoteMenuCursor::ClearCalibration();
+                        OW::Config::remoteCursorDelta = 0;
+                        OW::Config::remoteCursorHostWidth = 0;
+                        OW::Config::remoteCursorHostHeight = 0;
+                    }
+                }
+            } else {
+                if (ImGui::Button(zh ? "取消学习" : "Cancel", ImVec2(0, ControlHeight())))
+                    RemoteMenuCursor::CancelCalibration();
+            }
+
+            SettingRow(zh ? "校准状态" : "Status");
+            ImGui::AlignTextToFramePadding();
+            if (!dmaKeyReady) {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f), "%s",
+                    zh ? "DMA 键鼠未就绪" : "DMA KeyState not ready");
+            } else if (snap.state == RemoteMenuCursor::State::Learning) {
+                ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f),
+                    zh ? "学习中（候选 %zu · 采样 %d），请在主机上画圈晃动鼠标..."
+                       : "Learning (%zu candidates, %d samples) - keep moving host mouse...",
+                    snap.candidates, snap.samples);
+            } else if (snap.state == RemoteMenuCursor::State::Locked) {
+                ImGui::TextColored(ImVec4(0.25f, 1.0f, 0.45f, 1.0f),
+                    zh ? "已锁定 (%dx%d · delta %lld)" : "Locked (%dx%d · delta %lld)",
+                    snap.hostWidth, snap.hostHeight, static_cast<long long>(snap.delta));
+            } else if (snap.state == RemoteMenuCursor::State::Failed) {
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s",
+                    snap.detail.empty() ? (zh ? "校准失败，请重试" : "Calibration failed") : snap.detail.c_str());
+            } else if (OW::Config::remoteCursorDelta != 0) {
+                ImGui::TextDisabled(zh ? "已有校准记录，等待恢复 (delta %lld)" : "Saved calibration pending restore (delta %lld)",
+                    static_cast<long long>(OW::Config::remoteCursorDelta));
+            } else {
+                ImGui::TextDisabled("%s", zh ? "未校准：点击「自动配置光标」并在主机晃动鼠标" : "Uncalibrated: click Auto-configure and move host mouse");
+            }
+        }
+    }
+    CloseGroupBox();
+
+    UIGroupBox(zh ? "可见性与射线" : "Visibility and rays");
+    {
+        SettingRow(zh ? "全局可见性模式" : "Visibility mode");
+        PushControlWidth();
+        const char* visModesZh[] = { "实体 (Lite)", "轮廓 (Vision)", "射线 (Ray)" };
+        const char* visModesEn[] = { "Entity (Lite)", "Contour (Vision)", "Ray (UniCore)" };
+        int visMode = UI::Preferences::ActiveVisibilityMode();
+        if (UISelect("##visibilityMode", &visMode, zh ? visModesZh : visModesEn, 3, false)) {
+            UI::Preferences::SetActiveVisibilityMode(visMode);
+            SetPersistenceStatus(UI::Preferences::Save(), T(UiText::SavedAllChanges));
+        }
+        ImGui::PopItemWidth();
+        {
+            const int activeVisMode = UI::Preferences::ActiveVisibilityMode();
+            const int activeRayBackend = UI::Preferences::ActiveRayBackend();
+            const bool serviceBound = OW::RayRuntime::HasAttachedService();
+            const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
+            if (OW::RayPolicyNeedsServiceNotice(activeRayBackend, serviceBound, sceneEpoch)) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
+                ImGui::TextWrapped("%s", !serviceBound
+                    ? (zh ? "已选射线模式，但没有活动的 UniCore 射线服务：世界遮挡不可用。"
+                          : "Ray mode is selected but no UniCore ray service is attached.")
+                    : (zh ? "已选射线模式，射线场景尚未建立（未进入对局或正在切换地图）。"
+                          : "Ray mode is selected but the ray scene is not established yet."));
+                ImGui::PopStyleColor();
+            }
+            const uint64_t worldMask = OW::RayRuntime::WorldRayMask();
+            const uint64_t barrierMask = OW::RayRuntime::BarrierRayMask();
+            const OW::VisibilityPolicy effectivePolicy = OW::ResolveVisibilityPolicyFromMode(
+                activeVisMode,
+                OW::ClampBarrierPolicy(OW::Config::aimBarrierPolicy),
+                barrierMask);
+            ImGui::TextDisabled(zh ? "有效策略: %s | 世界掩码: 0x%llX | 屏障: %s"
+                                   : "Effective: %s | World: 0x%llX | Barrier: %s",
+                                OW::VisibilityPolicyName(effectivePolicy),
+                                static_cast<unsigned long long>(worldMask),
+                                barrierMask != 0 ? "OK" : (zh ? "未验证" : "0"));
+        }
+        SettingRow(zh ? "本地场景" : "Local scene");
+        static bool sceneOpenFailed = false;
+        if (ImGui::Button(zh ? "打开文件..." : "Open file...", ImVec2(0, ControlHeight()))) {
+            wchar_t path[32768]{};
+            OPENFILENAMEW dialog{};
+            dialog.lStructSize = sizeof(dialog);
+            dialog.hwndOwner = GetActiveWindow();
+            dialog.lpstrFilter = L"Ray scene (*.json)\0*.json\0\0";
+            dialog.lpstrFile = path;
+            dialog.nMaxFile = static_cast<DWORD>(std::size(path));
+            dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&dialog))
+                sceneOpenFailed = !V3::RayScene::Open(path);
+        }
+        if (V3::RayScene::IsOpen()) {
+            ImGui::SameLine();
+            if (ImGui::Button(zh ? "关闭回放" : "Close replay", ImVec2(0, ControlHeight())))
+                V3::RayScene::Close();
+        }
+        if (sceneOpenFailed) ImGui::TextWrapped("%s", zh ? "场景文件无法读取。" : "Could not read the scene file.");
+    }
+    CloseGroupBox();
+    ImGui::EndChild();
 }
 
 void DrawMiscDiagnosticsPage() {
@@ -1249,6 +1315,16 @@ void DrawHeroKeyPage() {
         ImGui::PopItemWidth();
         if (OW::Config::CacheRefreshKey == OW::Config::MenuToggleKey)
             OW::Config::CacheRefreshKey = 0;
+
+        SettingRow(zh ? "重连进程热键" : "Reconnect process key");
+        PushControlWidth();
+        UIKeyBinding("##globalReconnectKey", &OW::Config::ReconnectKey, KeyBindingStorage::VirtualKey);
+        ImGui::PopItemWidth();
+        if (OW::Config::ReconnectKey == OW::Config::MenuToggleKey ||
+            (OW::Config::CacheRefreshKey != 0 && OW::Config::ReconnectKey == OW::Config::CacheRefreshKey))
+            OW::Config::ReconnectKey = 0;
+        SettingTooltip(zh ? "可选热键，按下后重新附加到游戏进程（0 为未绑定）。"
+                          : "Optional hotkey to reattach to the game process (unbound by default).");
     });
 }
 

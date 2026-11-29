@@ -1083,8 +1083,10 @@ namespace OverlayRenderDetail {
         const float thickness = wire.thickness * uiScale;
         const Vector2 fillOffset{fill.offsetX * uiScale, fill.offsetY * uiScale};
         const Vector2 contourOffset{contour.offsetX * uiScale, contour.offsetY * uiScale};
-        const bool classifiedFill = display.hitboxFill && display.hitboxFillByClass;
-        const bool uniformFill = display.hitboxFill && !display.hitboxFillByClass;
+        const bool isEnemy = entity.Team;
+        const bool allowFill = display.hitboxFill && (isEnemy || display.hitboxFillAllies);
+        const bool classifiedFill = allowFill && display.hitboxFillByClass && isEnemy;
+        const bool uniformFill = allowFill && (!display.hitboxFillByClass || !isEnemy) && fillColor.w > 0.001f;
         const bool drawWire = OW::Config::draw_hitbox;
         const auto project = [&](Vector3 p, Vector2& screen) {
             return view.WorldToScreen(p, &screen, OW::ScreenSizeSnapshot());
@@ -1541,9 +1543,42 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         !entity_snapshot.empty() &&
         entity_snapshot.front().present_tick_ms != 0;
     const auto offscreenForward = renderViewMatrixXor.get_rotation();
-    const float offscreenYaw = std::atan2(offscreenForward.x, offscreenForward.z);
-    const float offscreenCosYaw = std::cos(offscreenYaw);
-    const float offscreenSinYaw = std::sin(offscreenYaw);
+    float offscreenRightX = renderViewMatrixXor.m11;
+    float offscreenRightZ = renderViewMatrixXor.m31;
+    float offscreenFwdX = offscreenForward.x;
+    float offscreenFwdZ = offscreenForward.z;
+    const float offscreenRightLenSq = offscreenRightX * offscreenRightX + offscreenRightZ * offscreenRightZ;
+    const float offscreenFwdLenSq = offscreenFwdX * offscreenFwdX + offscreenFwdZ * offscreenFwdZ;
+    bool offscreenBasisValid = false;
+    if (offscreenRightLenSq > 1e-6f && offscreenFwdLenSq > 1e-6f) {
+        const float invR = 1.0f / std::sqrt(offscreenRightLenSq);
+        const float invF = 1.0f / std::sqrt(offscreenFwdLenSq);
+        offscreenRightX *= invR;
+        offscreenRightZ *= invR;
+        offscreenFwdX *= invF;
+        offscreenFwdZ *= invF;
+        // Align column-0 horizontal right with the forward vector's right-hand screen convention.
+        if (offscreenRightX * offscreenFwdZ - offscreenRightZ * offscreenFwdX < 0.0f) {
+            offscreenRightX = -offscreenRightX;
+            offscreenRightZ = -offscreenRightZ;
+        }
+        offscreenBasisValid = true;
+    } else if (offscreenRightLenSq > 1e-6f) {
+        // Looking nearly straight up/down: horizontal right stays well-defined; derive perpendicular forward.
+        const float invR = 1.0f / std::sqrt(offscreenRightLenSq);
+        offscreenRightX *= invR;
+        offscreenRightZ *= invR;
+        offscreenFwdX = -offscreenRightZ;
+        offscreenFwdZ = offscreenRightX;
+        offscreenBasisValid = true;
+    } else if (offscreenFwdLenSq > 1e-6f) {
+        const float invF = 1.0f / std::sqrt(offscreenFwdLenSq);
+        offscreenFwdX *= invF;
+        offscreenFwdZ *= invF;
+        offscreenRightX = offscreenFwdZ;
+        offscreenRightZ = -offscreenFwdX;
+        offscreenBasisValid = true;
+    }
 
     for (size_t index = 0; index < entity_snapshot.size(); ++index) {
         OverlayRenderDetail::RenderPredictionInfo predictionInfo{};
@@ -1620,35 +1655,146 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         const ImVec2 canvasSize = Render::CanvasSize();
         const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : OW::ScreenWidth();
         const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : OW::ScreenHeight();
-        auto arrow=[&] {
-            if(!display.offscreen || !local_snapshot.HasUsableBody(renderTick,OW::EntitySceneGeneration()) || !OverlayRenderDetail::IsFiniteVector(local_snapshot.pos))return;
-            const float dx=entity.pos.X-local_snapshot.pos.X,dz=entity.pos.Z-local_snapshot.pos.Z;
-            float x=dx*offscreenCosYaw-dz*offscreenSinYaw,y=-(dx*offscreenSinYaw+dz*offscreenCosYaw);
-            const float length=std::sqrt(x*x+y*y);if(length<.001f)return;x/=length;y/=length;
-            const auto& style=elementStyle(VisualElement::Offscreen);
-            const float cx=canvasW*.5f,cy=canvasH*.5f;
-            const float margin = 30.0f * canvasScale;
-            const float reach=(std::min)((std::max)(0.0f, cx - margin)/(std::max)(.001f,std::abs(x)),(std::max)(0.0f, cy - margin)/(std::max)(.001f,std::abs(y)));
-            const ImVec2 tip(cx+x*reach+style.offsetX*canvasScale,cy+y*reach+style.offsetY*canvasScale);
-            const float size=style.size*canvasScale;
-            ImGui::GetForegroundDrawList()->AddTriangleFilled(tip,ImVec2(tip.x-x*size-y*size*.5f,tip.y-y*size+x*size*.5f),ImVec2(tip.x-x*size+y*size*.5f,tip.y-y*size-x*size*.5f),elementColor(VisualElement::Offscreen));
-        };
-        auto centerArrow=[&](float screenX,float screenY)->bool {
-            if(!display.centerArrow || !std::isfinite(screenX) || !std::isfinite(screenY))return false;
-            const auto& style=elementStyle(VisualElement::CenterArrow);
-            const ImVec2 targetCanvas = Render::ToCanvas(ImVec2(screenX, screenY));
-            const float centerX=canvasW*.5f+style.offsetX*canvasScale,centerY=canvasH*.5f+style.offsetY*canvasScale;
-            float x=targetCanvas.x-centerX,y=targetCanvas.y-centerY;const float length=std::sqrt(x*x+y*y);if(length<1.f)return false;x/=length;y/=length;
-            const float size=style.size*canvasScale;
-            const float maxRadius=(std::min)(canvasW,canvasH)*.5f-(std::max)(8.f*canvasScale,size);
-            const float radius=(std::max)(0.f,(std::min)(style.radius*canvasScale,maxRadius));
-            const ImVec2 tip(centerX+x*radius,centerY+y*radius);const ImVec2 back(tip.x-x*size,tip.y-y*size);const ImVec2 side(-y*size*.5f,x*size*.5f);
-            ImGui::GetForegroundDrawList()->AddTriangleFilled(tip,ImVec2(back.x+side.x,back.y+side.y),ImVec2(back.x-side.x,back.y-side.y),elementColor(VisualElement::CenterArrow));
+        auto drawDirectionIndicator = [&](bool isOnScreen, float screenX, float screenY) -> bool {
+            const bool indicatorEnabled = display.offscreen || display.centerArrow;
+            if (!indicatorEnabled) return false;
+            const auto& ind = display.indicator;
+            const auto scope = static_cast<V2::VisualSettings::IndicatorScope>(
+                std::clamp(ind.scope, 0, int(V2::VisualSettings::IndicatorScope::Count) - 1));
+            const auto orbit = static_cast<V2::VisualSettings::IndicatorOrbit>(
+                std::clamp(ind.orbit, 0, int(V2::VisualSettings::IndicatorOrbit::Count) - 1));
+
+            if (isOnScreen && scope != V2::VisualSettings::IndicatorScope::AllTargets)
+                return false;
+
+            const auto& style = elementStyle(VisualElement::Offscreen);
+            const float ringCenterX = canvasW * 0.5f + style.offsetX * canvasScale;
+            const float ringCenterY = canvasH * 0.5f + style.offsetY * canvasScale;
+
+            float dirX = 0.0f, dirY = 1.0f;
+            if (isOnScreen && std::isfinite(screenX) && std::isfinite(screenY)) {
+                const ImVec2 targetCanvas = Render::ToCanvas(ImVec2(screenX, screenY));
+                const float vx = targetCanvas.x - ringCenterX;
+                const float vy = targetCanvas.y - ringCenterY;
+                const float len = std::sqrt(vx * vx + vy * vy);
+                if (len < 1.0f) return false;
+                dirX = vx / len;
+                dirY = vy / len;
+            } else {
+                if (!offscreenBasisValid) return false;
+                const bool hasLocal = local_snapshot.HasUsableBody(renderTick, OW::EntitySceneGeneration()) &&
+                    OverlayRenderDetail::IsFiniteVector(local_snapshot.pos);
+                const Vector3 origin = hasLocal ? local_snapshot.pos
+                    : (cameraDistanceOriginValid ? cameraDistanceOrigin : Vector3{});
+                if (!hasLocal && !cameraDistanceOriginValid) return false;
+                const float dx = entity.pos.X - origin.X;
+                const float dz = entity.pos.Z - origin.Z;
+                const float side = dx * offscreenRightX + dz * offscreenRightZ;
+                const float front = dx * offscreenFwdX + dz * offscreenFwdZ;
+                if (scope == V2::VisualSettings::IndicatorScope::BehindOnly && front > 0.0f)
+                    return false;
+                const float lenSq = side * side + front * front;
+                if (lenSq < 1e-4f) {
+                    dirX = 0.0f;
+                    dirY = 1.0f;
+                } else {
+                    const float invLen = 1.0f / std::sqrt(lenSq);
+                    dirX = side * invLen;
+                    dirY = -front * invLen;
+                }
+            }
+
+            const float refMaxDist = OW::Config::visualMaxDist > 1.0f ? OW::Config::visualMaxDist : 50.0f;
+            const float distScale = ind.scaleByDistance
+                ? (0.7f + 0.6f * std::clamp(1.0f - dist / refMaxDist, 0.0f, 1.0f))
+                : 1.0f;
+            const float arrowSize = (std::max)(4.0f, style.size * canvasScale * distScale);
+            const float halfWidth = arrowSize * 0.56f;
+            const float avatarDim = ind.showAvatar ? (ind.avatarSize * canvasScale * distScale) : 0.0f;
+            ID3D11ShaderResourceView* avatarTex = ind.showAvatar ? OverlayRenderDetail::FindEntityHeroIcon(entity) : nullptr;
+            const float extraAttachment = (avatarTex ? (avatarDim + 6.0f * canvasScale) : 0.0f)
+                + (ind.showDistance ? (14.0f * canvasScale) : 0.0f);
+
+            ImVec2 tip{};
+            ImVec2 anchor{};
+            if (orbit == V2::VisualSettings::IndicatorOrbit::Ring) {
+                float radius = style.radius * canvasScale;
+                if (ind.clampToCanvas) {
+                    const float pad = arrowSize + extraAttachment + 6.0f * canvasScale;
+                    const float availX = (std::min)(ringCenterX, canvasW - ringCenterX) - pad;
+                    const float availY = (std::min)(ringCenterY, canvasH - ringCenterY) - pad;
+                    const float maxR = (std::max)(0.0f, (std::min)(availX, availY));
+                    radius = (std::min)(radius, maxR);
+                }
+                radius = (std::max)(0.0f, radius);
+                anchor = ImVec2(ringCenterX + dirX * radius, ringCenterY + dirY * radius);
+                tip = ImVec2(anchor.x + dirX * (arrowSize * 0.6f), anchor.y + dirY * (arrowSize * 0.6f));
+            } else {
+                const float cx = canvasW * 0.5f;
+                const float cy = canvasH * 0.5f;
+                const float margin = (std::max)(30.0f * canvasScale, arrowSize + extraAttachment + 8.0f * canvasScale);
+                const float reach = (std::min)(
+                    (std::max)(0.0f, cx - margin) / (std::max)(0.001f, std::abs(dirX)),
+                    (std::max)(0.0f, cy - margin) / (std::max)(0.001f, std::abs(dirY)));
+                tip = ImVec2(cx + dirX * reach + style.offsetX * canvasScale,
+                             cy + dirY * reach + style.offsetY * canvasScale);
+                anchor = ImVec2(tip.x - dirX * (arrowSize * 0.6f), tip.y - dirY * (arrowSize * 0.6f));
+            }
+
+            const ImVec2 perp(-dirY, dirX);
+            const ImVec2 tailLeft(tip.x - dirX * arrowSize + perp.x * halfWidth,
+                                  tip.y - dirY * arrowSize + perp.y * halfWidth);
+            const ImVec2 tailRight(tip.x - dirX * arrowSize - perp.x * halfWidth,
+                                   tip.y - dirY * arrowSize - perp.y * halfWidth);
+            const ImVec2 notch(tip.x - dirX * (arrowSize * 0.76f),
+                               tip.y - dirY * (arrowSize * 0.76f));
+
+            auto* draw = ImGui::GetForegroundDrawList();
+            const ImU32 fillCol = elementColor(VisualElement::Offscreen);
+            const ImU32 outlineCol = IM_COL32(0, 0, 0, static_cast<int>(185.0f * distanceOpacity));
+            // Crisp dart arrow: two filled halves forming a notched chevron + dark hairline outline.
+            draw->AddTriangleFilled(tip, tailLeft, notch, fillCol);
+            draw->AddTriangleFilled(tip, notch, tailRight, fillCol);
+            const ImVec2 poly[4] = { tip, tailLeft, notch, tailRight };
+            draw->AddPolyline(poly, 4, outlineCol, ImDrawFlags_Closed, (std::max)(1.0f, 1.2f * canvasScale));
+
+            ImVec2 labelAnchor(anchor.x - dirX * (arrowSize * 0.85f), anchor.y - dirY * (arrowSize * 0.85f));
+            if (avatarTex && avatarDim >= 4.0f) {
+                const float avatarOffset = (orbit == V2::VisualSettings::IndicatorOrbit::Ring)
+                    ? (arrowSize * 0.6f + avatarDim * 0.5f + 5.0f * canvasScale)
+                    : -(arrowSize + avatarDim * 0.5f + 4.0f * canvasScale);
+                const ImVec2 avCenter(anchor.x + dirX * avatarOffset, anchor.y + dirY * avatarOffset);
+                const ImVec2 avMin(avCenter.x - avatarDim * 0.5f, avCenter.y - avatarDim * 0.5f);
+                const ImVec2 avMax(avCenter.x + avatarDim * 0.5f, avCenter.y + avatarDim * 0.5f);
+                const float rounding = avatarDim * 0.25f;
+                draw->AddRectFilled(ImVec2(avMin.x - 1.0f, avMin.y - 1.0f),
+                                    ImVec2(avMax.x + 1.0f, avMax.y + 1.0f),
+                                    outlineCol, rounding + 1.0f);
+                draw->AddImageRounded(reinterpret_cast<ImTextureID>(avatarTex), avMin, avMax,
+                                      ImVec2(0, 0), ImVec2(1, 1),
+                                      IM_COL32(255, 255, 255, static_cast<int>(255.0f * distanceOpacity)),
+                                      rounding);
+                draw->AddRect(avMin, avMax, fillCol, rounding, 0, (std::max)(1.0f, 1.1f * canvasScale));
+                labelAnchor = ImVec2(avCenter.x, avMax.y + 2.0f * canvasScale);
+            } else if (orbit == V2::VisualSettings::IndicatorOrbit::Ring) {
+                labelAnchor = ImVec2(tip.x + dirX * (6.0f * canvasScale), tip.y + dirY * (6.0f * canvasScale));
+            }
+
+            if (ind.showDistance) {
+                char distBuf[16]{};
+                std::snprintf(distBuf, sizeof(distBuf), "%.0fm", dist);
+                const float fontSize = (std::max)(10.0f, 11.5f * canvasScale * (0.85f + 0.15f * distScale));
+                const ImVec2 tsz = ImGui::GetFont()->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, distBuf);
+                const ImVec2 tpos(labelAnchor.x - tsz.x * 0.5f,
+                                  avatarTex ? labelAnchor.y : (labelAnchor.y - tsz.y * 0.5f));
+                draw->AddText(ImGui::GetFont(), fontSize, ImVec2(tpos.x + 1.0f, tpos.y + 1.0f), outlineCol, distBuf);
+                draw->AddText(ImGui::GetFont(), fontSize, tpos, fillCol, distBuf);
+            }
             return true;
         };
         OverlayRenderDetail::ProjectedEntityBounds bounds{};
         if (!OverlayRenderDetail::TryBuildProjectedBounds(entity, bounds, &renderViewMatrix)) {
-            arrow();
+            drawDirectionIndicator(false, 0.0f, 0.0f);
             RuntimeTrace::Emit(RuntimeTrace::RenderSkip,9,entity.address,renderCameraSequence);
             renderStats.skippedWorldToScreen++;
             continue;
@@ -1665,13 +1811,13 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         }
         renderStats.projected++;
 
-        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){arrow();continue;}
+        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){drawDirectionIndicator(false,0.0f,0.0f);continue;}
         float top = bounds.top;
         float bottom = bounds.bottom;
         float centerX = bounds.centerX;
         const float centerY = (top + bottom) * 0.5f;
         float left = bounds.left;
-        const bool centerArrowDrawn=centerArrow(centerX,centerY);
+        const bool centerArrowDrawn=drawDirectionIndicator(true,centerX,centerY);
         trackProjectionJump(entity, centerX, centerY);
         captureProjectedSample(entity, left, top, width, height, centerX, bottom, dist);
 

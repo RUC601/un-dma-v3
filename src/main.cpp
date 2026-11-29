@@ -33,7 +33,8 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 
 #include "Memory/Memory.h"        // ::mem   (global DMA instance)
 #include "Memory/TransportBenchmark.hpp"
-#include "Memory/KeyState.hpp"    // host keyboard/mouse state via DMA
+#include "Memory/KeyState.hpp"
+#include "Memory/RemoteMenuCursor.hpp"    // host keyboard/mouse state via DMA
 #include "Memory/DeviceRecovery.hpp"
 #include "Game/AbilityIcons.hpp"  // ability icon lookup table
 #include "Game/FovGeometry.hpp"   // shared angular FOV and overlay projection rules
@@ -308,6 +309,7 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     OW::RayRuntime::StopProbe();
     OW::RayRuntime::Stop();
     TestServer::Stop();
+    RemoteMenuCursor::OnDmaReset();
     KeyState::Stop();
     OW::ProcessConnection::SetStatus(false, false, 0, 0, "Shutting down");
     StopDiagnosticStatusThread();

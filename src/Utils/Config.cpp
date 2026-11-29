@@ -3080,6 +3080,12 @@ namespace OW { namespace Config {
             eyeray = false;               // default: false
             MenuToggleKey = VK_HOME;      // default: VK_HOME
             CacheRefreshKey = VK_F8;
+            ReconnectKey = 0;
+            remoteCursorMode = 0;
+            remoteCursorKey = VK_F2;
+            remoteCursorDelta = 0;
+            remoteCursorHostWidth = 0;
+            remoteCursorHostHeight = 0;
             lastConfigProfile = "config.ini";
 
             enargb = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);       // current box theme: visible fill red
@@ -3112,6 +3118,7 @@ namespace OW { namespace Config {
             manualScreenHeight = 1080;     // default: 1080 px
             overlayFrameLimit = 0;
             overlayTransparentBackground = false;
+            overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
 
             locx = 0;                     // default: 0
             locy = 0;                     // default: 0
@@ -6520,9 +6527,17 @@ namespace OW { namespace Config {
             targetPriority = ReadInt(ini, section, "targetPriority", targetPriority);
             MenuToggleKey = ReadInt(ini, section, "MenuToggleKey", MenuToggleKey);
             CacheRefreshKey = ReadInt(ini, section, "CacheRefreshKey", CacheRefreshKey);
+            ReconnectKey = ReadInt(ini, section, "ReconnectKey", ReconnectKey);
+            remoteCursorMode = ReadInt(ini, section, "remoteCursorMode", remoteCursorMode);
+            remoteCursorKey = ReadInt(ini, section, "remoteCursorKey", remoteCursorKey);
+            remoteCursorDelta = std::strtoll(ReadString(ini, section, "remoteCursorDelta", "0").c_str(), nullptr, 10);
+            remoteCursorHostWidth = ReadInt(ini, section, "remoteCursorHostWidth", remoteCursorHostWidth);
+            remoteCursorHostHeight = ReadInt(ini, section, "remoteCursorHostHeight", remoteCursorHostHeight);
             uiLanguage = ReadInt(ini, section, "uiLanguage", uiLanguage);
             overlayFrameLimit = ReadInt(ini, section, "overlayFrameLimit", overlayFrameLimit);
             overlayTransparentBackground = ReadBool(ini, section, "overlayTransparentBackground", overlayTransparentBackground);
+            LoadColor(ini, section, "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
+            overlaySolidBackgroundColor.w = 1.0f;
             manualScreenWidth = ReadInt(ini, section, "manualScreenWidth", manualScreenWidth);
             manualScreenHeight = ReadInt(ini, section, "manualScreenHeight", manualScreenHeight);
 
@@ -6721,6 +6736,19 @@ namespace OW { namespace Config {
             ClampSetting("CacheRefreshKey", CacheRefreshKey, 0, 255, VK_F8);
             if (CacheRefreshKey == MenuToggleKey)
                 CacheRefreshKey = 0;
+            ClampSetting("ReconnectKey", ReconnectKey, 0, 255, 0);
+            if (ReconnectKey == MenuToggleKey || (CacheRefreshKey != 0 && ReconnectKey == CacheRefreshKey))
+                ReconnectKey = 0;
+            ClampSetting("remoteCursorMode", remoteCursorMode, 0, 2, 0);
+            ClampSetting("remoteCursorKey", remoteCursorKey, 0, 255, VK_F2);
+            if (remoteCursorKey == MenuToggleKey)
+                remoteCursorKey = 0;
+            ClampSetting("remoteCursorHostWidth", remoteCursorHostWidth, 0, 7680, 0);
+            ClampSetting("remoteCursorHostHeight", remoteCursorHostHeight, 0, 4320, 0);
+            overlaySolidBackgroundColor.x = std::clamp(std::isfinite(overlaySolidBackgroundColor.x) ? overlaySolidBackgroundColor.x : 1.0f / 255.0f, 0.0f, 1.0f);
+            overlaySolidBackgroundColor.y = std::clamp(std::isfinite(overlaySolidBackgroundColor.y) ? overlaySolidBackgroundColor.y : 1.0f / 255.0f, 0.0f, 1.0f);
+            overlaySolidBackgroundColor.z = std::clamp(std::isfinite(overlaySolidBackgroundColor.z) ? overlaySolidBackgroundColor.z : 1.0f / 255.0f, 0.0f, 1.0f);
+            overlaySolidBackgroundColor.w = 1.0f;
             ClampSetting("aimDryRunLogIntervalMs", aimDryRunLogIntervalMs, 50, 1000, 100);
             if (ultimateDisplayMode != 1) {
                 LogConfig(Diagnostics::LogLevel::Warn,
@@ -7360,10 +7388,17 @@ namespace OW { namespace Config {
             WriteIntValue(path, "Global", "targetPriority", targetPriority);
             WriteIntValue(path, "Global", "MenuToggleKey", MenuToggleKey);
             WriteIntValue(path, "Global", "CacheRefreshKey", CacheRefreshKey);
+            WriteIntValue(path, "Global", "ReconnectKey", ReconnectKey);
+            WriteIntValue(path, "Global", "remoteCursorMode", std::clamp(remoteCursorMode, 0, 2));
+            WriteIntValue(path, "Global", "remoteCursorKey", remoteCursorKey);
+            WriteStringValue(path, "Global", "remoteCursorDelta", std::to_string(remoteCursorDelta).c_str());
+            WriteIntValue(path, "Global", "remoteCursorHostWidth", remoteCursorHostWidth);
+            WriteIntValue(path, "Global", "remoteCursorHostHeight", remoteCursorHostHeight);
             DeleteValue(path, "Global", "lastConfigProfile");
             WriteIntValue(path, "Global", "uiLanguage", ClampUiLanguage(uiLanguage));
             WriteIntValue(path, "Global", "overlayFrameLimit", std::clamp(overlayFrameLimit, 0, 2000));
             WriteBoolValue(path, "Global", "overlayTransparentBackground", overlayTransparentBackground);
+            WriteColor(path, "Global", "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
             WriteIntValue(path, "Global", "manualScreenWidth", manualScreenWidth);
             WriteIntValue(path, "Global", "manualScreenHeight", manualScreenHeight);
             WriteColor(path, "Global", "EnemyCol", EnemyCol);
