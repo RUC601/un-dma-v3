@@ -2806,6 +2806,7 @@ void entity_thread() {
             // local lookup work. New admission must not wait behind a DMA budget.
             const DWORD skillInterval =
                 skillObservationNeeds.Fast(entity.HeroID) ||
+                (entity.HeroID == OW::eHero::HERO_SOMBRA && entity.Team) ||
                 V2::Alerts::ObserveSkillHero(entity.HeroID) || V2::Alerts::ObserveUltimateHero(entity.HeroID)
                     ? 50u : OW::Config::ult ? 100u : OW::kEntitySkillStatusIntervalMs;
             size_t skillField = slowCache.skillRefreshCursor % 3;
@@ -3075,10 +3076,32 @@ void entity_thread() {
                 slowCache.stealthSampleTick=slowCache.stealthKnown?GetTickCount():0;
             }
             if(entity.HeroID==OW::eHero::HERO_SOMBRA && entity.Team && entity.SkillBase) {
-                entity.sombraStealthKnown=slowCache.stealthKnown && slowCache.stealthSampleTick &&
-                    DWORD(GetTickCount()-slowCache.stealthSampleTick)<=100;
-                entity.sombraStealth=entity.sombraStealthKnown && slowCache.stealthActive;
-                entity.Vis=entity.Vis && !entity.sombraStealth;
+                const DWORD stealthNow = GetTickCount();
+                const bool directKnown = slowCache.stealthKnown && slowCache.stealthSampleTick &&
+                    DWORD(stealthNow - slowCache.stealthSampleTick) <= 100;
+                const bool directActive = directKnown && slowCache.stealthActive;
+
+                // Pure 1106 11B14E..11B23A rule: Translocator (slot 1 / 0x28E9) active
+                // or within the 5-second post-Translocator stealth window (duration >= 5 && duration - current < 5).
+                const bool translocatorActKnown = slowCache.skillActiveTick[1] != 0 &&
+                    DWORD(stealthNow - slowCache.skillActiveTick[1]) <= 1000;
+                const bool translocatorActive = translocatorActKnown && slowCache.skill2act;
+                const float translocatorDuration = cooldownRules[1].seconds;
+                const bool translocatorCdKnown = entity.display_cooldowns[1].valid;
+                const float translocatorCurrent = translocatorCdKnown
+                    ? entity.display_cooldowns[1].Remaining(OW::OverlayStatus::MonotonicSeconds())
+                    : -1.0f;
+                const bool translocatorStealthWindow =
+                    translocatorCdKnown &&
+                    translocatorCurrent >= 0.0f &&
+                    translocatorDuration >= 5.0f &&
+                    (translocatorDuration - translocatorCurrent) < 5.0f;
+                const bool pureKnown = translocatorActKnown || translocatorCdKnown;
+                const bool pureActive = translocatorActive || translocatorStealthWindow;
+
+                entity.sombraStealthKnown = directKnown || pureKnown;
+                entity.sombraStealth = directActive || pureActive;
+                entity.Vis = entity.Vis && !entity.sombraStealth;
                 slowCache.vis = entity.Vis;
             }
 
@@ -3194,6 +3217,11 @@ void entity_thread() {
                             float fraction = -1.0f;
                             sample.sojournRailChargeKnown = OW::HeroSkillSignals::ReadSojournRailCharge(
                                 entity.SkillBase, fraction, read, &slowCache.heroSkillScalarCache);
+                            float maxCap = 100.0f;
+                            if (OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xD, 0x3CB, maxCap) &&
+                                std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
+                                sample.sojournRailMaxCharge = maxCap;
+                            }
                             if (sample.sojournRailChargeKnown) {
                                 sample.sojournRailCharge = fraction;
                                 sample.sojournRailChargeTick = slowNow;

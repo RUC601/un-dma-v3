@@ -3104,55 +3104,60 @@ static void DrawNeverloseAccountPopup(
                         }, &rowY)) {
             ImGui::OpenPopup("##SubVisMode");
         }
-        const float subW = 224.0f * scale;
+        const float subW = 168.0f * scale;
         const bool isVision = UI::Preferences::ActiveVisibilityMode() == static_cast<int>(UI::Preferences::VisibilityMode::Vision);
-        placeSubPopup(rowY, subW, (isVision ? 270.0f : 200.0f) * scale);
+        placeSubPopup(rowY, subW, (isVision ? 208.0f : 148.0f) * scale);
         openSubStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopup("##SubVisMode", ImGuiWindowFlags_NoMove)) {
-            ImGui::TextDisabled("%s", zh ? "全局可见性来源" : "Global visibility source");
-            ImGui::Spacing();
             const int curMode = UI::Preferences::ActiveVisibilityMode();
             const char* labels[] = {
-                zh ? "实体 (Lite)" : "Entity (Lite)",
-                zh ? "轮廓 (Vision)" : "Contour (Vision)",
-                zh ? "射线 (Ray)" : "Ray (UniCore)"
-            };
-            const char* hints[] = {
-                zh ? "仅读实体" : "Vis only",
-                zh ? "全局 Aim+Trigger" : "Aim + Trigger",
-                zh ? "6 引擎射线" : "6-engine ray"
+                zh ? "实体" : "Lite",
+                zh ? "轮廓" : "Vision",
+                zh ? "射线" : "Ray"
             };
             for (int m = 0; m < 3; ++m) {
                 ImGui::PushID(m);
                 const bool sel = (curMode == m);
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(labels[m], sel, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 26.0f * scale))) {
+                if (ImGui::Selectable(labels[m], sel, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 27.0f * scale))) {
                     UI::Preferences::SetActiveVisibilityMode(m);
                     SetPersistenceStatus(UI::Preferences::Save(), T(UiText::SavedAllChanges));
                 }
                 if (sel) ImGui::PopStyleColor();
-                const ImVec2 itemMax = ImGui::GetItemRectMax();
-                const ImVec2 itemMin = ImGui::GetItemRectMin();
-                const float hfs = ImGui::GetFontSize() * 0.80f;
-                const float hw = ImGui::GetFont()->CalcTextSizeA(hfs, FLT_MAX, 0.f, hints[m]).x;
-                ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), hfs,
-                    ImVec2(itemMax.x - hw - 4.0f * scale, (itemMin.y + itemMax.y - hfs) * 0.5f),
-                    kColTextDim, hints[m]);
                 ImGui::PopID();
             }
             ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
             const auto latest = BuildVisibilityStatusSummary(zh);
-            const ImVec2 sp = ImGui::GetCursorScreenPos();
-            ImGui::GetWindowDrawList()->AddCircleFilled(
-                ImVec2(sp.x + 4.0f * scale, sp.y + ImGui::GetFontSize() * 0.5f), 3.2f * scale, latest.dotColor, 16);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 13.0f * scale);
-            ImGui::TextWrapped("%s", latest.detail.c_str());
+            const float pillH = 26.0f * scale;
+            const float pillW = ImGui::GetContentRegionAvail().x;
+            const ImVec2 pillMin = ImGui::GetCursorScreenPos();
+            const ImVec2 pillMax(pillMin.x + pillW, pillMin.y + pillH);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(pillMin, pillMax, IM_COL32(255, 255, 255, 10), 6.0f * scale);
+            dl->AddRect(pillMin, pillMax, IM_COL32(255, 255, 255, 22), 6.0f * scale, 0, 1.0f);
+            const float statusFs = ImGui::GetFontSize() * 0.82f;
+            const float dotR = 3.0f * scale;
+            const float gap = 6.0f * scale;
+            const ImVec2 txtSize = ImGui::GetFont()->CalcTextSizeA(statusFs, pillW - 20.0f * scale, 0.0f, latest.detail.c_str());
+            const float totalW = (std::min)(pillW - 12.0f * scale, dotR * 2.0f + gap + txtSize.x);
+            const float startX = pillMin.x + (pillW - totalW) * 0.5f;
+            const float midY = (pillMin.y + pillMax.y) * 0.5f;
+            dl->AddCircleFilled(ImVec2(startX + dotR, midY), dotR, latest.dotColor, 16);
+            dl->PushClipRect(ImVec2(pillMin.x + 6.0f * scale, pillMin.y), ImVec2(pillMax.x - 6.0f * scale, pillMax.y), true);
+            dl->AddText(ImGui::GetFont(), statusFs,
+                        ImVec2(startX + dotR * 2.0f + gap, midY - statusFs * 0.5f),
+                        kColTextMuted, latest.detail.c_str());
+            dl->PopClipRect();
+            ImGui::Dummy(ImVec2(pillW, pillH));
+            if (ImGui::IsItemHovered() && txtSize.x > pillW - 22.0f * scale)
+                ImGui::SetTooltip("%s", latest.detail.c_str());
             if (UI::Preferences::ActiveVisibilityMode() == static_cast<int>(UI::Preferences::VisibilityMode::Vision)) {
                 ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
                 if (!latest.captureActive) {
-                    if (ImGui::Selectable(zh ? "启动采集卡" : "Start capture", false, ImGuiSelectableFlags_DontClosePopups)) {
+                    if (ImGui::Selectable(zh ? "启动采集卡" : "Start capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 25.0f * scale))) {
                         auto cfg = V2::Vision::GetService().GetSettings();
                         cfg.enabled = true;
                         V2::Vision::GetService().Configure(cfg);
@@ -3161,11 +3166,11 @@ static void DrawNeverloseAccountPopup(
                         else
                             SetPersistenceStatus(true, zh ? "采集卡已启动" : "Capture started");
                     }
-                    if (ImGui::Selectable(zh ? "打开采集与轮廓设置..." : "Open capture settings...")) {
+                    if (ImGui::Selectable(zh ? "采集设置..." : "Capture settings...", false, 0, ImVec2(0, 25.0f * scale))) {
                         if (navigateToPage) navigateToPage(13);
                         ImGui::CloseCurrentPopup();
                     }
-                } else if (ImGui::Selectable(zh ? "停止采集卡" : "Stop capture", false, ImGuiSelectableFlags_DontClosePopups)) {
+                } else if (ImGui::Selectable(zh ? "停止采集卡" : "Stop capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 25.0f * scale))) {
                     V2::Vision::GetService().Stop();
                     auto cfg = V2::Vision::GetService().GetSettings();
                     cfg.enabled = false;
@@ -3176,6 +3181,7 @@ static void DrawNeverloseAccountPopup(
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleVar();
         closeSubStyle();
     }
 
@@ -3192,18 +3198,22 @@ static void DrawNeverloseAccountPopup(
                         }, &rowY)) {
             ImGui::OpenPopup("##SubProfile");
         }
-        const float subW = 216.0f * scale;
-        placeSubPopup(rowY, subW, 220.0f * scale);
+        const std::vector<std::string> profiles = EnumerateConfigProfiles();
+        float maxNameW = 104.0f * scale;
+        for (const std::string& p : profiles)
+            maxNameW = (std::max)(maxNameW, ImGui::CalcTextSize(p.c_str()).x + 36.0f * scale);
+        const float subW = (std::clamp)(maxNameW, 136.0f * scale, 224.0f * scale);
+        const float estH = (std::clamp)(static_cast<float>(profiles.size()) * 31.0f * scale + 18.0f * scale,
+                                        48.0f * scale, 240.0f * scale);
+        placeSubPopup(rowY, subW, estH);
         openSubStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopup("##SubProfile", ImGuiWindowFlags_NoMove)) {
-            ImGui::TextDisabled("%s", zh ? "切换配置档" : "Switch profile");
-            ImGui::Spacing();
-            const std::vector<std::string> profiles = EnumerateConfigProfiles();
             static char profileBuf[kConfigProfileNameBufferSize] = "";
             for (const std::string& p : profiles) {
                 const bool sel = (p == OW::Config::configFileName);
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(p.c_str(), sel, 0, ImVec2(0, 25.0f * scale))) {
+                if (ImGui::Selectable(p.c_str(), sel, 0, ImVec2(0, 27.0f * scale))) {
                     if (SelectConfigProfile(p.c_str(), profileBuf))
                         SetPersistenceStatus(PersistLastConfigProfile(), T(UiText::SavedAllChanges));
                     else
@@ -3213,6 +3223,7 @@ static void DrawNeverloseAccountPopup(
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleVar();
         closeSubStyle();
     }
 
@@ -3231,9 +3242,10 @@ static void DrawNeverloseAccountPopup(
                         }, &rowY)) {
             ImGui::OpenPopup("##SubOverlayMode");
         }
-        const float subW = 148.0f * scale;
-        placeSubPopup(rowY, subW, 92.0f * scale);
+        const float subW = 104.0f * scale;
+        placeSubPopup(rowY, subW, 82.0f * scale);
         openSubStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopup("##SubOverlayMode", ImGuiWindowFlags_NoMove)) {
             const char* modes[] = {
                 zh ? "双机模式" : "Dual-PC",
@@ -3254,6 +3266,7 @@ static void DrawNeverloseAccountPopup(
             }
             ImGui::EndPopup();
         }
+        ImGui::PopStyleVar();
         closeSubStyle();
     }
 

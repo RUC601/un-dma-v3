@@ -1805,6 +1805,8 @@ namespace OW { namespace Config {
                 preset.maxAimTime = spec.maxAimTime;
             if (spec.smooth >= 0.0f)
                 preset.smooth = spec.smooth;
+            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOJOURN))
+                preset.maxCharge = 150.0f;
             return ValidateHeroPresetValueForHero(heroId, preset);
         }
 
@@ -1820,6 +1822,10 @@ namespace OW { namespace Config {
             preset.trigger.mode = 0;
             preset.trigger.chargeAware = spec.chargeAware;
             preset.trigger.minCharge = spec.minCharge;
+            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOJOURN)) {
+                preset.maxCharge = 150.0f;
+                preset.trigger.maxCharge = 150.0f;
+            }
             return ValidateHeroPresetValueForHero(heroId, preset);
         }
 
@@ -1827,6 +1833,7 @@ namespace OW { namespace Config {
         {
             if (!std::isfinite(preset.shotInterval)) preset.shotInterval = 0.0f;
             if (!std::isfinite(preset.minCharge)) preset.minCharge = 30.0f;
+            if (!std::isfinite(preset.maxCharge)) preset.maxCharge = 100.0f;
 
             preset.action = std::clamp(preset.action, 0, 7);
             preset.mode = std::clamp(preset.mode, 0, 2);
@@ -1834,7 +1841,8 @@ namespace OW { namespace Config {
             if (preset.mode == 2)
                 preset.key = OW::Labels::kAimActivationKeyNoneIndex;
             preset.shotInterval = std::clamp(preset.shotInterval, 0.0f, 100.0f);
-            preset.minCharge = std::clamp(preset.minCharge, 0.0f, 100.0f);
+            preset.minCharge = std::clamp(preset.minCharge, 0.0f, 150.0f);
+            preset.maxCharge = std::clamp(preset.maxCharge, preset.minCharge, 150.0f);
             preset.boneMask = NormalizeTriggerBoneMask(preset.boneMask);
             return preset;
         }
@@ -1942,8 +1950,8 @@ namespace OW { namespace Config {
             preset.allyBoneMask = NormalizeSkeletonBoneMask(preset.allyBoneMask);
             preset.targetTeam = std::clamp(preset.targetTeam, 0, 2);
             preset.maxAimTime = std::clamp(preset.maxAimTime, 0.0f, 100.0f);
-            preset.minCharge = std::clamp(preset.minCharge, 0.0f, 100.0f);
-            preset.maxCharge = std::clamp(preset.maxCharge, 0.0f, 100.0f);
+            preset.minCharge = std::clamp(preset.minCharge, 0.0f, 150.0f);
+            preset.maxCharge = std::clamp(preset.maxCharge, preset.minCharge, 150.0f);
             preset.traceCondition = std::clamp(preset.traceCondition, 0, 2);
             preset.unlockCondition = std::clamp(preset.unlockCondition, 0, 2);
             preset.lockTime = std::clamp(preset.lockTime, 0.0f, 5000.0f);
@@ -2092,8 +2100,9 @@ namespace OW { namespace Config {
             settings.fireDelayMs = std::clamp(settings.fireDelayMs, 0, 100);
             settings.jumpKeyCode = std::clamp(settings.jumpKeyCode, 0, 255);
             settings.ammoGuardReserve = std::clamp(settings.ammoGuardReserve, 0, 50);
-            settings.zaryaAmmoSource = settings.zaryaAmmoSource == kZaryaAmmoHudRecognition
-                ? kZaryaAmmoHudRecognition : kZaryaAmmoLeftHoldEstimate;
+            settings.zaryaAmmoSource = (settings.zaryaAmmoSource >= kZaryaAmmoLeftHoldEstimate &&
+                                        settings.zaryaAmmoSource <= kZaryaAmmoDmaMemory)
+                ? settings.zaryaAmmoSource : kZaryaAmmoLeftHoldEstimate;
             settings.zaryaAmmoThreshold = std::clamp(settings.zaryaAmmoThreshold, 1, 100);
             settings.zaryaAmmoJitter = std::clamp(settings.zaryaAmmoJitter, 0, 99);
             settings.projectileSpeed = std::clamp(settings.projectileSpeed, 0.0f, 300.0f);
@@ -2284,6 +2293,7 @@ namespace OW { namespace Config {
                 SameFloatForDefaultMigration(lhs.shotInterval, rhs.shotInterval) &&
                 lhs.chargeAware == rhs.chargeAware &&
                 SameFloatForDefaultMigration(lhs.minCharge, rhs.minCharge) &&
+                SameFloatForDefaultMigration(lhs.maxCharge, rhs.maxCharge) &&
                 lhs.disableWhileReloading == rhs.disableWhileReloading &&
                 lhs.ignoreInvisible == rhs.ignoreInvisible &&
                 lhs.boneMask == rhs.boneMask &&
@@ -2971,6 +2981,7 @@ namespace OW { namespace Config {
             triggerbotShotInterval = 0.0f;
             triggerbotChargeAware = false;
             triggerbotMinCharge = 30.0f;
+            triggerbotMaxCharge = 100.0f;
             triggerbotDisableWhileReloading = false;
             triggerbotIgnoreInvisible = true;
             triggerbotBoneMask = kDefaultTriggerBoneMask;
@@ -2979,6 +2990,7 @@ namespace OW { namespace Config {
             triggerbotShotInterval2 = 0.0f;
             triggerbotChargeAware2 = false;
             triggerbotMinCharge2 = 30.0f;
+            triggerbotMaxCharge2 = 100.0f;
             triggerbotDisableWhileReloading2 = false;
             triggerbotIgnoreInvisible2 = true;
             triggerbotBoneMask2 = kDefaultTriggerBoneMask;
@@ -3239,6 +3251,7 @@ namespace OW { namespace Config {
             preset.trigger.shotInterval = triggerbotShotInterval;
             preset.trigger.chargeAware = triggerbotChargeAware;
             preset.trigger.minCharge = triggerbotMinCharge;
+            preset.trigger.maxCharge = triggerbotMaxCharge;
             preset.trigger.disableWhileReloading = triggerbotDisableWhileReloading;
             preset.trigger.ignoreInvisible = triggerbotIgnoreInvisible;
             preset.trigger.boneMask = triggerbotBoneMask;
@@ -3350,6 +3363,7 @@ namespace OW { namespace Config {
             triggerbotShotInterval = preset.trigger.shotInterval;
             triggerbotChargeAware = preset.trigger.chargeAware;
             triggerbotMinCharge = preset.trigger.minCharge;
+            triggerbotMaxCharge = preset.trigger.maxCharge;
             triggerbotDisableWhileReloading = preset.trigger.disableWhileReloading;
             triggerbotIgnoreInvisible = preset.trigger.ignoreInvisible;
             triggerbotBoneMask = preset.trigger.boneMask;
@@ -3453,6 +3467,7 @@ namespace OW { namespace Config {
             AddJsonFloat(value, "shotInterval", preset.shotInterval, allocator);
             AddJsonBool(value, "chargeAware", preset.chargeAware, allocator);
             AddJsonFloat(value, "minCharge", preset.minCharge, allocator);
+            AddJsonFloat(value, "maxCharge", preset.maxCharge, allocator);
             AddJsonBool(value, "disableWhileReloading", preset.disableWhileReloading, allocator);
             AddJsonInt(value, "visibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(preset.ignoreInvisible)), allocator);
@@ -4573,6 +4588,7 @@ namespace OW { namespace Config {
             defaults.shotInterval = ReadJsonFloat(value, "shotInterval", defaults.shotInterval);
             defaults.chargeAware = ReadJsonBool(value, "chargeAware", defaults.chargeAware);
             defaults.minCharge = ReadJsonFloat(value, "minCharge", defaults.minCharge);
+            defaults.maxCharge = ReadJsonFloat(value, "maxCharge", defaults.maxCharge);
             defaults.disableWhileReloading = ReadJsonBool(
                 value,
                 "disableWhileReloading",
@@ -5315,6 +5331,7 @@ namespace OW { namespace Config {
             slot.preset.trigger.shotInterval = ReadFixedFloat(ini, section, "triggerShotInterval", slot.preset.trigger.shotInterval);
             slot.preset.trigger.chargeAware = ReadBool(ini, section, "triggerChargeAware", slot.preset.trigger.chargeAware);
             slot.preset.trigger.minCharge = ReadFixedFloat(ini, section, "triggerMinCharge", slot.preset.trigger.minCharge);
+            slot.preset.trigger.maxCharge = ReadFixedFloat(ini, section, "triggerMaxCharge", slot.preset.trigger.maxCharge);
             slot.preset.trigger.disableWhileReloading = ReadBool(
                 ini,
                 section,
@@ -5724,6 +5741,7 @@ namespace OW { namespace Config {
             triggerbotShotInterval = ReadFixedFloat(ini, section, "triggerbotShotInterval", triggerbotShotInterval);
             triggerbotChargeAware = ReadBool(ini, section, "triggerbotChargeAware", triggerbotChargeAware);
             triggerbotMinCharge = ReadFixedFloat(ini, section, "triggerbotMinCharge", triggerbotMinCharge);
+            triggerbotMaxCharge = ReadFixedFloat(ini, section, "triggerbotMaxCharge", triggerbotMaxCharge);
             triggerbotDisableWhileReloading = ReadBool(
                 ini,
                 section,
@@ -5739,6 +5757,7 @@ namespace OW { namespace Config {
             triggerbotShotInterval2 = ReadFixedFloat(ini, section, "triggerbotShotInterval2", triggerbotShotInterval2);
             triggerbotChargeAware2 = ReadBool(ini, section, "triggerbotChargeAware2", triggerbotChargeAware2);
             triggerbotMinCharge2 = ReadFixedFloat(ini, section, "triggerbotMinCharge2", triggerbotMinCharge2);
+            triggerbotMaxCharge2 = ReadFixedFloat(ini, section, "triggerbotMaxCharge2", triggerbotMaxCharge2);
             triggerbotDisableWhileReloading2 = ReadBool(
                 ini,
                 section,
@@ -6188,6 +6207,7 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, section, "triggerbotShotInterval", triggerbotShotInterval);
             WriteBoolValue(path, section, "triggerbotChargeAware", triggerbotChargeAware);
             WriteFixedFloatValue(path, section, "triggerbotMinCharge", triggerbotMinCharge);
+            WriteFixedFloatValue(path, section, "triggerbotMaxCharge", triggerbotMaxCharge);
             WriteBoolValue(path, section, "triggerbotDisableWhileReloading", triggerbotDisableWhileReloading);
             WriteIntValue(path, section, "triggerVisibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(triggerbotIgnoreInvisible)));
@@ -6198,6 +6218,7 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, section, "triggerbotShotInterval2", triggerbotShotInterval2);
             WriteBoolValue(path, section, "triggerbotChargeAware2", triggerbotChargeAware2);
             WriteFixedFloatValue(path, section, "triggerbotMinCharge2", triggerbotMinCharge2);
+            WriteFixedFloatValue(path, section, "triggerbotMaxCharge2", triggerbotMaxCharge2);
             WriteBoolValue(path, section, "triggerbotDisableWhileReloading2", triggerbotDisableWhileReloading2);
             WriteIntValue(path, section, "triggerVisibilityMode2",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(triggerbotIgnoreInvisible2)));
@@ -6852,7 +6873,8 @@ namespace OW { namespace Config {
                 triggerbotToggleActive = false;
             }
             ClampFloatSetting("triggerbotShotInterval", triggerbotShotInterval, 0.0f, 100.0f, 0.0f);
-            ClampFloatSetting("triggerbotMinCharge", triggerbotMinCharge, 0.0f, 100.0f, 30.0f);
+            ClampFloatSetting("triggerbotMinCharge", triggerbotMinCharge, 0.0f, 150.0f, 30.0f);
+            ClampFloatSetting("triggerbotMaxCharge", triggerbotMaxCharge, triggerbotMinCharge, 150.0f, 100.0f);
             ClampSetting("triggerbotMode2", triggerbotMode2, 0, 2, 0);
             ClampSetting("triggerbotKey2", triggerbotKey2, 0, MaxActivationKeyIndex(), 1);
             if (triggerbotMode2 == 2) {
@@ -6860,7 +6882,8 @@ namespace OW { namespace Config {
                 triggerbotToggleActive2 = false;
             }
             ClampFloatSetting("triggerbotShotInterval2", triggerbotShotInterval2, 0.0f, 100.0f, 0.0f);
-            ClampFloatSetting("triggerbotMinCharge2", triggerbotMinCharge2, 0.0f, 100.0f, 30.0f);
+            ClampFloatSetting("triggerbotMinCharge2", triggerbotMinCharge2, 0.0f, 150.0f, 30.0f);
+            ClampFloatSetting("triggerbotMaxCharge2", triggerbotMaxCharge2, triggerbotMinCharge2, 150.0f, 100.0f);
             triggerbotBoneMask = NormalizeTriggerBoneMask(triggerbotBoneMask);
             triggerbotBoneMask2 = NormalizeTriggerBoneMask(triggerbotBoneMask2);
             aimbotBoneMask = NormalizeSkeletonBoneMask(aimbotBoneMask);
@@ -8151,6 +8174,7 @@ namespace OW { namespace Config {
             View_triggerbotShotInterval() = preset.trigger.shotInterval;
             View_triggerbotChargeAware() = preset.trigger.chargeAware;
             View_triggerbotMinCharge() = preset.trigger.minCharge;
+            View_triggerbotMaxCharge() = preset.trigger.maxCharge;
             View_triggerbotDisableWhileReloading() = preset.trigger.disableWhileReloading;
             View_triggerbotIgnoreInvisible() = preset.trigger.ignoreInvisible;
             View_triggerbotBoneMask() = preset.trigger.boneMask;

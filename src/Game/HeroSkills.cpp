@@ -3264,8 +3264,9 @@ namespace {
                                Clock::time_point now, bool leftDown, bool rightDown,
                                bool reloading, const V2::Vision::ZaryaAmmoSnapshot& hud)
     {
-        const int source = settings.zaryaAmmoSource == Config::kZaryaAmmoHudRecognition
-            ? Config::kZaryaAmmoHudRecognition : Config::kZaryaAmmoLeftHoldEstimate;
+        const int source = (settings.zaryaAmmoSource >= Config::kZaryaAmmoLeftHoldEstimate &&
+                            settings.zaryaAmmoSource <= Config::kZaryaAmmoDmaMemory)
+            ? settings.zaryaAmmoSource : Config::kZaryaAmmoLeftHoldEstimate;
         const double nowMs = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count();
         if (runtime.source != source) {
             // Switching sources cancels the old observation, but must not issue
@@ -3286,7 +3287,7 @@ namespace {
             runtime.lastHudAmmo = lastHudAmmo;
             runtime.hudNotBeforeMs = nowMs;
         }
-        const bool useHud = source == Config::kZaryaAmmoHudRecognition;
+        const bool useHud = source == Config::kZaryaAmmoHudRecognition || source == Config::kZaryaAmmoDmaMemory;
         const auto previousObserved = runtime.lastObserved;
         const bool previousLeft = runtime.leftWasDown;
         const bool previousRight = runtime.rightWasDown;
@@ -3381,8 +3382,9 @@ namespace {
     {
         auto& runtime = g_zaryaAmmoProbes[runtimeKey];
         const auto now = Clock::now();
-        const int source = settings.zaryaAmmoSource == Config::kZaryaAmmoHudRecognition
-            ? Config::kZaryaAmmoHudRecognition : Config::kZaryaAmmoLeftHoldEstimate;
+        const int source = (settings.zaryaAmmoSource >= Config::kZaryaAmmoLeftHoldEstimate &&
+                            settings.zaryaAmmoSource <= Config::kZaryaAmmoDmaMemory)
+            ? settings.zaryaAmmoSource : Config::kZaryaAmmoLeftHoldEstimate;
         if (runtime.source != source)
             TimedOutputScheduler().Cancel(runtimeKey + ":auto_right");
         const bool leftDown = AimbotDetail::IsInputVkDown(
@@ -3391,9 +3393,23 @@ namespace {
             V2::HeroSettings::Key(local.HeroID, V2::HeroSettings::Action::Secondary));
         bool reloading = false;
         (void)ReadLocalReloadingFast(local, reloading);
-        const auto hud = source == Config::kZaryaAmmoHudRecognition
-            ? V2::Vision::ReadZaryaAmmo(local.HeroID == eHero::HERO_ZARYA)
-            : V2::Vision::ZaryaAmmoSnapshot{};
+        V2::Vision::ZaryaAmmoSnapshot hud{};
+        if (source == Config::kZaryaAmmoHudRecognition) {
+            hud = V2::Vision::ReadZaryaAmmo(local.HeroID == eHero::HERO_ZARYA);
+        } else if (source == Config::kZaryaAmmoDmaMemory && local.HeroID == eHero::HERO_ZARYA && local.SkillBase != 0) {
+            int dmaAmmo = -1;
+            if (OW::TryReadAutoIndexedAmmo(local.SkillBase, dmaAmmo) &&
+                dmaAmmo >= 0 && dmaAmmo <= kZaryaAmmoClipSize) {
+                static uint64_t s_dmaAmmoSeq = 0;
+                hud.known = true;
+                hud.remaining = dmaAmmo;
+                hud.confidence = 1.0;
+                hud.epoch = ProcessConnection::ConnectionEpoch() + 1;
+                hud.sequence = ++s_dmaAmmoSeq;
+                hud.arrivalMs = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count();
+                hud.ageMs = 0.0;
+            }
+        }
         const bool ready = AdvanceZaryaAmmoProbe(runtime, settings, now,
             leftDown, rightDown, reloading, hud);
         if (source == Config::kZaryaAmmoHudRecognition && !runtime.captureRequested) {
@@ -3405,13 +3421,15 @@ namespace {
         const auto timing = PickZaryaAutoRightTiming();
         if (StartZaryaAutoRightPulse(runtimeKey + ":auto_right", true, timing)) {
             // A refused scheduler submission does not consume this magazine's
-            // one automatic attempt. HUD ammo is never decremented by output.
+            // one automatic attempt. HUD/DMA ammo is never decremented by output.
             runtime.autoRightSent = true;
             if (source == Config::kZaryaAmmoLeftHoldEstimate)
                 runtime.ammo = (std::max)(0.0, runtime.ammo - kZaryaSecondaryAmmoCost);
             MarkActionExecuted(runtimeKey);
+            const char* sourceLabel = source == Config::kZaryaAmmoDmaMemory ? "dma"
+                : (source == Config::kZaryaAmmoHudRecognition ? "hud" : "left_hold");
             Diagnostics::Aim("zarya.ammo_probe auto_right skill=%s source=%s threshold=%d base=%d jitter=%d xMs=%lld yMs=%lld ammo=%.1f frame=%llu epoch=%llu ageMs=%.2f",
-                runtimeKey.c_str(), source == Config::kZaryaAmmoHudRecognition ? "hud" : "left_hold",
+                runtimeKey.c_str(), sourceLabel,
                 runtime.autoRightThreshold, settings.zaryaAmmoThreshold, settings.zaryaAmmoJitter,
                 static_cast<long long>(timing.rightHold.count()),
                 static_cast<long long>(timing.leftReleaseDelay.count()), runtime.ammo,
@@ -3794,6 +3812,14 @@ namespace {
         sample.heroId = local.HeroID;
         if (!local.SkillBase)
             return sample;
+
+        int autoAmmo = -1;
+        if (OW::TryReadAutoIndexedAmmo(local.SkillBase, autoAmmo) && autoAmmo >= 0) {
+            sample.stateAmmo = autoAmmo;
+            sample.ammo = autoAmmo;
+            sample.source = 6;
+            return sample;
+        }
 
         const uint64_t base = local.SkillBase + 0x40;
         sample.stateAmmo = OW::readammo(base, 0, kStateScriptAmmo);

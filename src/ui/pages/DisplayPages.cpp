@@ -156,7 +156,7 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
     ImGui::PopID();return changed;
 }
 bool CustomStyleRow(const char* label,const char* id,Style& style,bool& enabled, bool stateColors=true,
-                    bool showThickness=true) {
+                    bool showThickness=true, const std::function<void()>& extraDetails = {}) {
     ImGui::PushID(id);
     EspSettingRow(label);
     bool changed=UICheckbox("##enabled",&enabled);
@@ -174,6 +174,7 @@ bool CustomStyleRow(const char* label,const char* id,Style& style,bool& enabled,
     ImGui::SetItemTooltip("%s",OW::Config::uiLanguage==1?"更多设置":"More settings");
     if(ImGui::BeginPopup("##details")) {
         ImGui::TextUnformatted(L(label));ImGui::Spacing();
+        if (extraDetails) extraDetails();
         changed|=StyleDetails(style,showThickness ? Element::Hitbox : Element::Count);
         ImGui::EndPopup();
     }
@@ -182,43 +183,66 @@ bool CustomStyleRow(const char* label,const char* id,Style& style,bool& enabled,
 void HitboxControls(Settings& settings, bool& changed) {
     const bool zh = OW::Config::uiLanguage == 1;
     auto& wireStyle = settings.elements[int(Element::Hitbox)];
-    changed |= CustomStyleRow("Hitbox wireframe", "hitboxWire", wireStyle, OW::Config::draw_hitbox, false);
+    changed |= CustomStyleRow("Hitbox wireframe", "hitboxWire", wireStyle, OW::Config::draw_hitbox,
+                              !settings.hitboxFillByClass, true);
     changed |= CustomStyleRow(zh ? "碰撞体轮廓" : "Hitbox contour", "hitboxContour",
                               settings.hitboxContourStyle, settings.hitboxContour);
-    SettingRow(zh ? "按分类填色" : "Fill by class");
-    changed |= UICheckbox("##fillByClass", &settings.hitboxFillByClass);
     changed |= CustomStyleRow(zh ? "碰撞体填色" : "Hitbox fill", "hitboxFill",
-                              settings.hitboxFillStyle, settings.hitboxFill, !settings.hitboxFillByClass, false);
-    SettingRow(zh ? "队友碰撞体填色" : "Fill ally hitboxes");
-    changed |= UICheckbox("##hitboxFillAllies", &settings.hitboxFillAllies);
+                              settings.hitboxFillStyle, settings.hitboxFill, !settings.hitboxFillByClass, false,
+                              [&]() {
+                                  SettingRow(zh ? "包含队友" : "Include allies", 92.0f);
+                                  changed |= UICheckbox("##hitboxFillAllies", &settings.hitboxFillAllies);
+                              });
+    SettingRow(zh ? "按分类着色" : "Color by class");
+    changed |= UICheckbox("##fillByClass", &settings.hitboxFillByClass);
     if (settings.hitboxFillByClass) {
-        ImGui::SameLine();
-        changed |= UI::ColorPicker("##hitboxFillAllyColor", settings.hitboxFillStyle.ally);
-        ImGui::SetItemTooltip("%s", L("Ally"));
-    }
-    if (ImGui::BeginTable("##hitboxClassColors", 3, ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn(zh ? "碰撞体分类" : "Shape class");
-        ImGui::TableSetupColumn(zh ? "线框" : "Wire");
-        ImGui::TableSetupColumn(zh ? "填充" : "Fill");
-        ImGui::TableHeadersRow();
-        const auto row = [&](const char* name, ImVec4& wire, ImVec4& fill) {
-            ImGui::PushID(name);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(name);
-            ImGui::TableSetColumnIndex(1);
-            changed |= UI::ColorPicker("wire", wire);
-            ImGui::TableSetColumnIndex(2);
-            changed |= UI::ColorPicker("fill", fill);
-            ImGui::PopID();
-        };
-        auto& wires = settings.hitboxWireColors;
-        auto& fills = settings.hitboxFillColors;
-        row("Critical", wires.critical, fills.critical);
-        row("Ordinary", wires.ordinary, fills.ordinary);
-        row("Unknown", wires.unknown, fills.unknown);
-        ImGui::EndTable();
+        ImGui::Spacing();
+        if (ImGui::BeginTable("##hitboxClassColors", 3, ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn(zh ? "碰撞体分类" : "Shape class", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+            ImGui::TableSetupColumn(zh ? "线框 (可见/不可见/队友)" : "Wire (Vis/Invis/Ally)", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableSetupColumn(zh ? "填充 (可见/不可见/队友)" : "Fill (Vis/Invis/Ally)", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+            ImGui::TableHeadersRow();
+            const auto row = [&](const char* id, const char* name,
+                                 ImVec4& wireVis, ImVec4& wireHid, ImVec4& wireAlly,
+                                 ImVec4& fillVis, ImVec4& fillHid, ImVec4& fillAlly) {
+                ImGui::PushID(id);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(name);
+                ImGui::TableSetColumnIndex(1);
+                changed |= UI::ColorPicker("wv", wireVis);
+                ImGui::SetItemTooltip("%s", L("Enemy"));
+                ImGui::SameLine();
+                changed |= UI::ColorPicker("wh", wireHid);
+                ImGui::SetItemTooltip("%s", L("Invisible Enemy"));
+                ImGui::SameLine();
+                changed |= UI::ColorPicker("wa", wireAlly);
+                ImGui::SetItemTooltip("%s", L("Ally"));
+                ImGui::TableSetColumnIndex(2);
+                changed |= UI::ColorPicker("fv", fillVis);
+                ImGui::SetItemTooltip("%s", L("Enemy"));
+                ImGui::SameLine();
+                changed |= UI::ColorPicker("fh", fillHid);
+                ImGui::SetItemTooltip("%s", L("Invisible Enemy"));
+                ImGui::SameLine();
+                changed |= UI::ColorPicker("fa", fillAlly);
+                ImGui::SetItemTooltip("%s", L("Ally"));
+                ImGui::PopID();
+            };
+            auto& w = settings.hitboxWireColors;
+            auto& f = settings.hitboxFillColors;
+            row("critical", zh ? "要害" : "Critical",
+                w.critical, w.criticalHidden, w.criticalAlly,
+                f.critical, f.criticalHidden, f.criticalAlly);
+            row("ordinary", zh ? "普通" : "Ordinary",
+                w.ordinary, w.ordinaryHidden, w.ordinaryAlly,
+                f.ordinary, f.ordinaryHidden, f.ordinaryAlly);
+            row("unknown", zh ? "未知" : "Unknown",
+                w.unknown, w.unknownHidden, w.unknownAlly,
+                f.unknown, f.unknownHidden, f.unknownAlly);
+            ImGui::EndTable();
+        }
     }
 }
 bool CrosshairRow(Settings& settings,bool& enabled) {
@@ -231,27 +255,25 @@ bool CrosshairRow(Settings& settings,bool& enabled) {
     ImGui::PushID("crosshair");
     EspSettingRow("Crosshair");
     changed|=UICheckbox("##enabled",&enabled);
-    ImGui::SameLine();changed|=UI::ColorPicker("##color",crosshair.color);
-    ImGui::SetItemTooltip("%s",zh?"颜色":"Color");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-kEspDetailsWidth - ImGui::GetStyle().ItemSpacing.x);
-    changed |= UISelect("##style", &crosshair.style, styles, int(V2::VisualSettings::CrosshairStyle::Count), false);
     ImGui::SameLine();if(ImGui::Button("...##details",ImVec2(kEspDetailsWidth,ControlHeight())))ImGui::OpenPopup("##details");
-    ImGui::SetItemTooltip("%s",zh?"调整样式、间隙、粗细、旋转和轮廓":"Adjust style, gap, thickness, rotation and outline");
+    ImGui::SetItemTooltip("%s",zh?"调整样式、颜色、间隙、粗细、旋转和轮廓":"Adjust style, color, gap, thickness, rotation and outline");
     if(ImGui::BeginPopup("##details")) {
+        const float popupScale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
+        ImGui::Dummy(ImVec2(310.0f * popupScale, 0.0f));
         ImGui::TextUnformatted(zh?"准星样式":"Crosshair style");ImGui::Spacing();
-        SettingRow(zh?"样式":"Style");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISelect("##popupStyle",&crosshair.style,styles,int(V2::VisualSettings::CrosshairStyle::Count),false);
-        SettingRow(zh?"颜色":"Color");changed|=UI::ColorPicker("##popupColor",crosshair.color);
-        SettingRow(zh?"轮廓颜色":"Outline color");changed|=UI::ColorPicker("##outlineColor",crosshair.outlineColor);
-        SettingRow(zh?"显示轮廓":"Show outline");changed|=UICheckbox("##outline",&crosshair.outline);
-        SettingRow(zh?"整体尺寸":"Size");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##size",&crosshair.size,2,80,Number(0," px"));
-        SettingRow(zh?"线条粗细":"Thickness");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##thickness",&crosshair.thickness,.5f,8,Number(1," px"));
-        SettingRow(zh?"中心间隙":"Center gap");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##gap",&crosshair.gap,0,40,Number(0," px"));
-        SettingRow(zh?"点大小":"Dot size");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##dotSize",&crosshair.dotSize,1,24,Number(1," px"));
-        SettingRow(zh?"旋转角度":"Rotation");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##rotation",&crosshair.rotation,0,360,Number(0," deg"));
-        SettingRow(zh?"轮廓粗细":"Outline thickness");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##outlineThickness",&crosshair.outlineThickness,0,6,Number(1," px"));
-        SettingRow("X");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetX",&crosshair.offsetX,-300,300,Number(0," px"));
-        SettingRow("Y");ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetY",&crosshair.offsetY,-300,300,Number(0," px"));
+        constexpr float kCrossLabel = 108.0f;
+        SettingRow(zh?"样式":"Style", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISelect("##popupStyle",&crosshair.style,styles,int(V2::VisualSettings::CrosshairStyle::Count),false);
+        SettingRow(zh?"颜色":"Color", kCrossLabel);changed|=UI::ColorPicker("##popupColor",crosshair.color);
+        SettingRow(zh?"轮廓颜色":"Outline color", kCrossLabel);changed|=UI::ColorPicker("##outlineColor",crosshair.outlineColor);
+        SettingRow(zh?"显示轮廓":"Show outline", kCrossLabel);changed|=UICheckbox("##outline",&crosshair.outline);
+        SettingRow(zh?"整体尺寸":"Size", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##size",&crosshair.size,2,80,Number(0," px"));
+        SettingRow(zh?"线条粗细":"Thickness", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##thickness",&crosshair.thickness,.5f,8,Number(1," px"));
+        SettingRow(zh?"中心间隙":"Center gap", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##gap",&crosshair.gap,0,40,Number(0," px"));
+        SettingRow(zh?"点大小":"Dot size", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##dotSize",&crosshair.dotSize,1,24,Number(1," px"));
+        SettingRow(zh?"旋转角度":"Rotation", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##rotation",&crosshair.rotation,0,360,Number(0," deg"));
+        SettingRow(zh?"轮廓粗细":"Outline thickness", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##outlineThickness",&crosshair.outlineThickness,0,6,Number(1," px"));
+        SettingRow("X", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetX",&crosshair.offsetX,-300,300,Number(0," px"));
+        SettingRow("Y", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetY",&crosshair.offsetY,-300,300,Number(0," px"));
         ImGui::EndPopup();
     }
     ImGui::PopID();
@@ -416,22 +438,27 @@ void Preview(const Settings& settings) {
     if(OW::Config::skillinfo){const float size=style(Element::Skills).size;for(int i=0;i<2;++i){const auto a=position(Element::Skills,right+8+i*(size+3),top+20);draw->AddRect(a,ImVec2(a.x+size,a.y+size),color(Element::Skills),3,0,style(Element::Skills).thickness);draw->AddText(ImGui::GetFont(),size*.67f,ImVec2(a.x+2,a.y+2),color(Element::Skills),i?"--":"4");}}
     if(OW::Config::dist)text(Element::Distance,cx,bottom+4,"14 m");
     if(settings.prediction)draw->AddCircle(position(Element::Prediction,cx+25,top+75),style(Element::Prediction).size*.25f,color(Element::Prediction),20,style(Element::Prediction).thickness);
-    const auto sampleShape = [&](float y, float radius, const ImVec4& wire, const ImVec4& fill) {
+    const auto sampleShape = [&](float y, float radius, const ImVec4& wireClass, const ImVec4& fillClass) {
         const auto center = position(Element::Hitbox, cx, y);
         if (settings.hitboxFill) {
             const auto& fillStyle = settings.hitboxFillStyle;
-            const ImVec4& rgba = settings.hitboxFillByClass
-                ? fill : V2::VisualSettings::Color(fillStyle, true, visible);
+            const ImVec4 rgba = settings.hitboxFillByClass
+                ? fillClass : V2::VisualSettings::Color(fillStyle, true, visible);
             draw->AddCircleFilled(ImVec2(center.x + fillStyle.offsetX, center.y + fillStyle.offsetY),
                                   radius, ImGui::ColorConvertFloat4ToU32(rgba));
         }
-        if (OW::Config::draw_hitbox)
-            draw->AddCircle(center, radius, ImGui::ColorConvertFloat4ToU32(wire),
+        if (OW::Config::draw_hitbox) {
+            const ImVec4 wireRgba = settings.hitboxFillByClass
+                ? wireClass : V2::VisualSettings::Color(style(Element::Hitbox), true, visible);
+            draw->AddCircle(center, radius, ImGui::ColorConvertFloat4ToU32(wireRgba),
                             24, style(Element::Hitbox).thickness);
+        }
     };
-    sampleShape(top+30, 16, settings.hitboxWireColors.critical, settings.hitboxFillColors.critical);
-    sampleShape(top+66, 18, settings.hitboxWireColors.ordinary, settings.hitboxFillColors.ordinary);
-    sampleShape(top+100, 14, settings.hitboxWireColors.unknown, settings.hitboxFillColors.unknown);
+    const auto& pw = settings.hitboxWireColors;
+    const auto& pf = settings.hitboxFillColors;
+    sampleShape(top+30, 16, visible ? pw.critical : pw.criticalHidden, visible ? pf.critical : pf.criticalHidden);
+    sampleShape(top+66, 18, visible ? pw.ordinary : pw.ordinaryHidden, visible ? pf.ordinary : pf.ordinaryHidden);
+    sampleShape(top+100, 14, visible ? pw.unknown : pw.unknownHidden, visible ? pf.unknown : pf.unknownHidden);
     if(OW::Config::drawline)draw->AddLine(ImVec2(cx,p.y+315),position(Element::Snapline,cx,bottom),color(Element::Snapline),style(Element::Snapline).thickness);
     if(OW::Config::eyeray)draw->AddLine(position(Element::EyeRay,cx,top+30),position(Element::EyeRay,right+30,top+40),color(Element::EyeRay),style(Element::EyeRay).thickness);
     if(settings.offscreen || settings.centerArrow){

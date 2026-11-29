@@ -18,8 +18,16 @@ struct HitboxPalette {
     explicit HitboxPalette(float alpha)
         : critical(1.f, 64.f/255.f, 32.f/255.f, alpha),
           ordinary(1.f, 1.f, 0.f, alpha),
-          unknown(165.f/255.f, 175.f/255.f, 186.f/255.f, alpha) {}
+          unknown(165.f/255.f, 175.f/255.f, 186.f/255.f, alpha),
+          criticalHidden(0.76f, 0.14f, 0.22f, alpha),
+          ordinaryHidden(0.85f, 0.62f, 0.14f, alpha),
+          unknownHidden(0.47f, 0.51f, 0.57f, alpha),
+          criticalAlly(0.22f, 0.92f, 0.86f, alpha),
+          ordinaryAlly(0.30f, 1.f, 0.60f, alpha),
+          unknownAlly(0.45f, 0.78f, 0.72f, alpha) {}
     ImVec4 critical, ordinary, unknown;
+    ImVec4 criticalHidden, ordinaryHidden, unknownHidden;
+    ImVec4 criticalAlly, ordinaryAlly, unknownAlly;
 };
 using WorldObjects::ObjectType;
 using WorldObjects::kObjects;

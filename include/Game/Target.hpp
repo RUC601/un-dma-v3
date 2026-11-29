@@ -26,6 +26,7 @@
 #include "Game/AimFirePhase.hpp"
 #include "Game/AimHybridController.hpp"
 #include "Game/AimSmoothingTiming.hpp"
+#include "Game/BarrierGeometry.hpp"
 #include "Game/CalibrationPolicy.hpp"
 #include "Game/Entity.hpp"
 #include "Game/IntentEngine.hpp"
@@ -3242,57 +3243,119 @@ namespace OW {
                     if (currentRank == 0 && rayDecision.WorldClear()) {
                         top1WorldClearForBatch = true;
                     }
-                    // Phase 3 (§6.3 Slot 3, §8.1, §8.2, Decision #4): when VisibilityPolicy is
-                    // Ray[World+Barrier] (WaitBarrierDrop + live-verified barrierMask != 0) and
-                    // the world path is Clear, evaluate the dynamic barrier layer.
-                    if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
-                        liveRayScene != 0 && rayDecision.WorldClear()) {
-                        const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
-                            RayRuntime::Broker(),
-                            slotVisibilityPolicy,
-                            slotBarrierPolicy,
-                            barrierRayMask,
-                            true,
-                            fovContext.camera,
-                            chordPlan.impactPoint,
-                            frame.sequence,
-                            entity.connection_epoch,
-                            liveRayScene,
-                            candidateKey,
-                            entity.actor_generation,
-                            candidateBoneId,
-                            entity.native_hitboxes.tick,
-                            candidateRayMaxAgeMs,
-                            /*submitImmediately=*/false,
-                            entity.body_authority_revision);
-                        if (barrierEval.barrierActive) {
-                            rayDecision.barrierCheckRequired = true;
-                            rayDecision.barrier = barrierEval.barrierDecision.world;
-                            rayDecision.barrierAgeMs = barrierEval.barrierDecision.ageMs;
-                            if (currentRank == 0 && barrierEval.slot3Query.has_value() &&
-                                (!batchInput.top1BarrierQuery.has_value() || barrierEval.slot3Urgent)) {
-                                batchInput.top1BarrierQuery = barrierEval.slot3Query;
-                                batchInput.top1BarrierUrgent = barrierEval.slot3Urgent;
+                    // Phase 3 (§6.3 Slot 3, §8.1, §8.2, Decision #4): when WaitBarrierDrop is active
+                    // and the world path is Clear, evaluate engine Slot 3 barrier ray (if barrierRayMask != 0)
+                    // and Pure-style dynamic barrier geometry (spheres + OBBs from frame.dynamic).
+                    if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop && rayDecision.WorldClear()) {
+                        bool engineBarrierDecidedBlocked = false;
+                        bool engineBarrierActive = false;
+                        if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
+                            liveRayScene != 0) {
+                            const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
+                                RayRuntime::Broker(),
+                                slotVisibilityPolicy,
+                                slotBarrierPolicy,
+                                barrierRayMask,
+                                true,
+                                fovContext.camera,
+                                chordPlan.impactPoint,
+                                frame.sequence,
+                                entity.connection_epoch,
+                                liveRayScene,
+                                candidateKey,
+                                entity.actor_generation,
+                                candidateBoneId,
+                                entity.native_hitboxes.tick,
+                                candidateRayMaxAgeMs,
+                                /*submitImmediately=*/false,
+                                entity.body_authority_revision);
+                            if (barrierEval.barrierActive) {
+                                engineBarrierActive = true;
+                                rayDecision.barrierCheckRequired = true;
+                                rayDecision.barrier = barrierEval.barrierDecision.world;
+                                rayDecision.barrierAgeMs = barrierEval.barrierDecision.ageMs;
+                                if (currentRank == 0 && barrierEval.slot3Query.has_value() &&
+                                    (!batchInput.top1BarrierQuery.has_value() || barrierEval.slot3Urgent)) {
+                                    batchInput.top1BarrierQuery = barrierEval.slot3Query;
+                                    batchInput.top1BarrierUrgent = barrierEval.slot3Urgent;
+                                }
+                                if (barrierEval.barrierBlocked) {
+                                    engineBarrierDecidedBlocked = true;
+                                    allowedAsEngageable = false;
+                                    sawOccludedForCandidate = true;
+                                    stepHitKind = TraceHitKind::Barrier;
+                                } else if (barrierEval.barrierClear) {
+                                    stepHitKind = TraceHitKind::None;
+                                } else {
+                                    stepHitKind = TraceHitKind::Unknown;
+                                }
                             }
-                            if (barrierEval.barrierBlocked) {
+                        }
+
+                        if (!engineBarrierDecidedBlocked) {
+                            const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                fovContext.camera,
+                                chordPlan.impactPoint,
+                                frame.local,
+                                entities,
+                                frame.dynamic,
+                                now,
+                                EntitySceneGeneration());
+                            if (geoBarrierBlocked) {
+                                rayDecision.barrierCheckRequired = true;
+                                rayDecision.barrier = RayDecisionStatus::Occluded;
+                                rayDecision.barrierAgeMs = 0;
                                 allowedAsEngageable = false;
                                 sawOccludedForCandidate = true;
                                 stepHitKind = TraceHitKind::Barrier;
-                                if (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier) {
-                                    preAimSeedBoneId = candidateBoneId;
-                                    preAimSeedRoot = rootPosition;
-                                    preAimSeedAim = resolvedAimPoint;
-                                    preAimSeedDistance = distance;
-                                    preAimSeedAngleDeg = fovScoreDeg;
-                                    preAimSeedRay = rayDecision;
-                                    preAimSeedHitKind = TraceHitKind::Barrier;
-                                }
-                            } else if (barrierEval.barrierClear) {
+                            } else if (!engineBarrierActive) {
+                                rayDecision.barrierCheckRequired = true;
+                                rayDecision.barrier = RayDecisionStatus::Clear;
+                                rayDecision.barrierAgeMs = 0;
                                 stepHitKind = TraceHitKind::None;
-                            } else {
-                                stepHitKind = TraceHitKind::Unknown;
                             }
                         }
+
+                        if (stepHitKind == TraceHitKind::Barrier &&
+                            (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier)) {
+                            preAimSeedBoneId = candidateBoneId;
+                            preAimSeedRoot = rootPosition;
+                            preAimSeedAim = resolvedAimPoint;
+                            preAimSeedDistance = distance;
+                            preAimSeedAngleDeg = fovScoreDeg;
+                            preAimSeedRay = rayDecision;
+                            preAimSeedHitKind = TraceHitKind::Barrier;
+                        }
+                    }
+                } else if (allowedAsEngageable && !hybridLiveWorldGate && !contourFallback &&
+                           slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
+                    // Lite (native) pipeline: apply dynamic barrier geometry (spheres + OBBs).
+                    const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                        fovContext.camera,
+                        chordPlan.impactPoint,
+                        frame.local,
+                        entities,
+                        frame.dynamic,
+                        now,
+                        EntitySceneGeneration());
+                    rayDecision.barrierCheckRequired = true;
+                    rayDecision.barrierAgeMs = 0;
+                    if (geoBarrierBlocked) {
+                        rayDecision.barrier = RayDecisionStatus::Occluded;
+                        allowedAsEngageable = false;
+                        sawOccludedForCandidate = true;
+                        stepHitKind = TraceHitKind::Barrier;
+                        if (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier) {
+                            preAimSeedBoneId = candidateBoneId;
+                            preAimSeedRoot = rootPosition;
+                            preAimSeedAim = resolvedAimPoint;
+                            preAimSeedDistance = distance;
+                            preAimSeedAngleDeg = fovScoreDeg;
+                            preAimSeedRay = rayDecision;
+                            preAimSeedHitKind = TraceHitKind::Barrier;
+                        }
+                    } else {
+                        rayDecision.barrier = RayDecisionStatus::Clear;
                     }
                 } else if (!allowedAsEngageable && hybridLiveWorldGate && !contourFallback &&
                            rayDecision.IsObservationVacuum()) {
@@ -3338,14 +3401,15 @@ namespace OW {
                         rayDecision.fraction,
                         static_cast<unsigned>(chordPlan.segmentCount),
                         rayDecision.ageMs, rayDecision.latencyUs);
-                    // In Ray mode, if this bone is occluded (world or partial barrier) or still
+                    // In Ray or Lite mode, if this bone is occluded (world or partial barrier) or still
                     // pending its async ray verdict, continue walking the remaining fallback bones
-                    // so exposed leak-shot bones are either engaged immediately (if cached Clear)
+                    // so exposed leak-shot bones are either engaged immediately (if clear)
                     // or probed concurrently in the same 6-engine VisionProbe wave.
-                    if (hybridLiveWorldGate && !contourFallback &&
-                        (rayDecision.world == RayDecisionStatus::Occluded ||
-                         rayDecision.BarrierOccluded() ||
-                         rayDecision.IsObservationVacuum()) &&
+                    if (!contourFallback &&
+                        ((hybridLiveWorldGate &&
+                          (rayDecision.world == RayDecisionStatus::Occluded ||
+                           rayDecision.IsObservationVacuum())) ||
+                         rayDecision.BarrierOccluded()) &&
                         step + 1 < attemptCount) {
                         continue;
                     }
@@ -3441,6 +3505,8 @@ namespace OW {
                     hitAcceptance == HitAcceptance::AnyValidHitbox &&
                     next.acceptanceMask != 0 && fovContext.valid) {
                     const bool checkOffGuidanceBarrier =
+                        slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop;
+                    const bool checkOffGuidanceEngineBarrier =
                         slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
                         barrierRayMask != 0;
                     for (std::size_t slot = 0; slot < Plexies20260609::kSkeletonSlotCount; ++slot) {
@@ -3471,17 +3537,32 @@ namespace OW {
                                 if (!checkOffGuidanceBarrier) {
                                     next.barrierClearSlotMask |= slotBit;
                                 } else {
-                                    EngineTrace::Request slotBarReq = slotReq;
-                                    slotBarReq.mask = barrierRayMask;
-                                    if (const auto slotBarCached = RayRuntime::Broker().Latest(
-                                            slotBarReq, frame.sequence, entity.connection_epoch, liveRayScene,
-                                            candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
-                                            EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
-                                            RaySegmentKind::Barrier, 0, entity.body_authority_revision)) {
-                                        if (slotBarCached->world == RayDecisionStatus::Clear &&
-                                            slotBarCached->Fresh(candidateRayMaxAgeMs)) {
-                                            next.barrierClearSlotMask |= slotBit;
+                                    bool slotBarrierClear = true;
+                                    if (checkOffGuidanceEngineBarrier) {
+                                        slotBarrierClear = false;
+                                        EngineTrace::Request slotBarReq = slotReq;
+                                        slotBarReq.mask = barrierRayMask;
+                                        if (const auto slotBarCached = RayRuntime::Broker().Latest(
+                                                slotBarReq, frame.sequence, entity.connection_epoch, liveRayScene,
+                                                candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
+                                                EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
+                                                RaySegmentKind::Barrier, 0, entity.body_authority_revision)) {
+                                            if (slotBarCached->world == RayDecisionStatus::Clear &&
+                                                slotBarCached->Fresh(candidateRayMaxAgeMs)) {
+                                                slotBarrierClear = true;
+                                            }
                                         }
+                                    }
+                                    if (slotBarrierClear &&
+                                        !BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                            fovContext.camera,
+                                            predictedSlotPoint,
+                                            frame.local,
+                                            entities,
+                                            frame.dynamic,
+                                            now,
+                                            EntitySceneGeneration())) {
+                                        next.barrierClearSlotMask |= slotBit;
                                     }
                                 }
                             }
@@ -4339,37 +4420,66 @@ namespace OW {
                     TraceHitKind triggerHitKind = candidateRay.world == RayDecisionStatus::Clear
                         ? TraceHitKind::None
                         : (candidateRay.world == RayDecisionStatus::Occluded ? TraceHitKind::World : TraceHitKind::Unknown);
-                    // Phase 3 (§8.2, Decision #4): WaitBarrierDrop Trigger strictly checks Slot 3
-                    // barrier layer before authorizing fire so shots are never wasted into shields.
-                    if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
-                        hybridLiveWorldGate && liveTriggerRayScene != 0 &&
-                        candidateRay.WorldClear()) {
-                        const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
-                            RayRuntime::Broker(),
-                            slotVisibilityPolicy,
-                            slotBarrierPolicy,
-                            barrierRayMask,
-                            true,
-                            fovContext.camera,
-                            trigChordPlan.impactPoint,
-                            frame.sequence,
-                            entity.connection_epoch,
-                            liveTriggerRayScene,
-                            entityStableId,
-                            entity.actor_generation,
-                            boneId,
-                            entity.native_hitboxes.tick,
-                            RayDecision::kDefaultMaxAgeMs,
-                            /*submitImmediately=*/true,
-                            entity.body_authority_revision);
-                        if (barrierEval.barrierActive) {
-                            candidateRay.barrierCheckRequired = true;
-                            candidateRay.barrier = barrierEval.barrierDecision.world;
-                            candidateRay.barrierAgeMs = barrierEval.barrierDecision.ageMs;
-                            triggerHitKind = barrierEval.hitKind;
+                    // Phase 3 (§8.2, Decision #4): WaitBarrierDrop Trigger strictly checks engine
+                    // barrier layer (when available) + dynamic barrier geometry (Lite & Ray; skipped in Vision/Contour)
+                    // so shots are never wasted into shields.
+                    if (!contourFallback && slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
+                        bool engineBarrierActive = false;
+                        if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
+                            hybridLiveWorldGate && liveTriggerRayScene != 0 &&
+                            candidateRay.WorldClear()) {
+                            const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
+                                RayRuntime::Broker(),
+                                slotVisibilityPolicy,
+                                slotBarrierPolicy,
+                                barrierRayMask,
+                                true,
+                                fovContext.camera,
+                                trigChordPlan.impactPoint,
+                                frame.sequence,
+                                entity.connection_epoch,
+                                liveTriggerRayScene,
+                                entityStableId,
+                                entity.actor_generation,
+                                boneId,
+                                entity.native_hitboxes.tick,
+                                RayDecision::kDefaultMaxAgeMs,
+                                /*submitImmediately=*/true,
+                                entity.body_authority_revision);
+                            if (barrierEval.barrierActive) {
+                                engineBarrierActive = true;
+                                candidateRay.barrierCheckRequired = true;
+                                candidateRay.barrier = barrierEval.barrierDecision.world;
+                                candidateRay.barrierAgeMs = barrierEval.barrierDecision.ageMs;
+                                triggerHitKind = barrierEval.hitKind;
+                            }
+                        }
+                        const bool shouldCheckGeoBarrier =
+                            (!hybridLiveWorldGate || candidateRay.WorldClear()) &&
+                            !candidateRay.BarrierOccluded();
+                        if (shouldCheckGeoBarrier) {
+                            const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                fovContext.camera,
+                                trigChordPlan.impactPoint,
+                                localEntity,
+                                entities,
+                                frame.dynamic,
+                                now,
+                                EntitySceneGeneration());
+                            if (geoBarrierBlocked) {
+                                candidateRay.barrierCheckRequired = true;
+                                candidateRay.barrier = RayDecisionStatus::Occluded;
+                                candidateRay.barrierAgeMs = 0;
+                                triggerHitKind = TraceHitKind::Barrier;
+                            } else if (!engineBarrierActive) {
+                                candidateRay.barrierCheckRequired = true;
+                                candidateRay.barrier = RayDecisionStatus::Clear;
+                                candidateRay.barrierAgeMs = 0;
+                            }
                         }
                     }
-                    if (!RayDecisionAllowsAutoFire(candidateRay, contourFallback, activeRayBackend)) {
+                    if (!RayDecisionAllowsAutoFire(candidateRay, contourFallback, activeRayBackend) ||
+                        (!contourFallback && candidateRay.BarrierOccluded())) {
                         ++rayRejectedCandidates;
                         if (candidateRay.world == RayDecisionStatus::Occluded ||
                             (hybridLiveWorldGate && !entity.Vis && !candidateRay.BarrierOccluded())) {

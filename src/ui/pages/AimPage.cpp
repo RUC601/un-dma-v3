@@ -23,6 +23,7 @@ using namespace UI::ValueFormat;
 #include "Game/Overwatch.hpp"
 #include "Game/Target.hpp"
 #include "Game/Structs.hpp"
+#include "Game/WeaponCharge.hpp"
 #include "Game/WeaponSpec.hpp"
 #include "Renderer/Overlay.hpp"
 #include "Renderer/Renderer.hpp"
@@ -147,10 +148,10 @@ void UI::AimbotPage() {
             const int visMode = UI::Preferences::ActiveVisibilityMode();
             const char* modeDesc =
                 visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
-                    ? (zh ? "射线 (Ray) · UniCore 6 引擎" : "Ray (UniCore 6-engine)")
+                    ? (zh ? "射线" : "Ray")
                 : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)
-                    ? (zh ? "轮廓 (Vision) · 全局作用于 Aim & Trigger" : "Vision (Contour) · global for Aim & Trigger")
-                    : (zh ? "实体 (Lite) · 仅实体级可见性" : "Lite · entity Vis only");
+                    ? (zh ? "轮廓" : "Vision")
+                    : (zh ? "实体" : "Lite");
             SettingRow(zh ? "可见性来源" : "Visibility source");
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("%s", modeDesc);
@@ -233,6 +234,55 @@ void UI::AimbotPage() {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("0 means unlimited. Faster targets stay out of the Basic candidate set.");
         presetChanged |= UI::AimPlanEditor::HealthLimits(activePreset);
+        if (selectedHero->heroId == 0 ||
+            OW::HeroSupportsWeaponCharge(selectedHero->heroId, activePreset.trigger.action)) {
+            const bool zh = OW::Config::uiLanguage == 1;
+            const float chargeCap = OW::WeaponChargeSliderMax(selectedHero->heroId);
+            activePreset.minCharge = std::clamp(activePreset.minCharge, 0.0f, chargeCap);
+            activePreset.maxCharge = std::clamp(activePreset.maxCharge, activePreset.minCharge, chargeCap);
+
+            SettingRow(zh ? "最低蓄力" : "Min Charge");
+            PushControlWidth();
+            if (UISlider("##aimSlotMinCharge", &activePreset.minCharge, 0.0f, chargeCap,
+                         AtOrBelow(zh ? "不限" : "Off", 0, Number(0, " %")))) {
+                if (activePreset.maxCharge < activePreset.minCharge)
+                    activePreset.maxCharge = activePreset.minCharge;
+                presetChanged = true;
+            }
+            ImGui::PopItemWidth();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", zh
+                    ? "达到最低蓄力百分比后才允许开火（半藏开 E 岚自动视为 100%，索杰恩大招期间支持至 150%）。"
+                    : "Minimum weapon charge required before firing (Hanzo Storm Arrows counts as 100%; Sojourn Overclock supports up to 150%).");
+
+            SettingRow(zh ? "最高蓄力" : "Max Charge");
+            PushControlWidth();
+            if (UISlider("##aimSlotMaxCharge", &activePreset.maxCharge, 0.0f, chargeCap,
+                         AtOrAbove(zh ? "不限" : "Max", chargeCap, Number(0, " %")))) {
+                if (activePreset.maxCharge < activePreset.minCharge)
+                    activePreset.minCharge = activePreset.maxCharge;
+                presetChanged = true;
+            }
+            ImGui::PopItemWidth();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", zh
+                    ? "限制开火的最高蓄力上限；拉到最右表示不设上限。"
+                    : "Upper charge bound for firing; maximum value means unlimited.");
+
+            if (selectedHero->heroId != 0) {
+                const OW::c_entity localSnap = OW::TargetingDetail::SnapshotLocalEntity();
+                if (localSnap.HeroID == selectedHero->heroId) {
+                    const float liveCharge = OW::ReadWeaponChargePercent(localSnap, activePreset.trigger.action);
+                    SettingRow(zh ? "当前蓄力" : "Live Charge");
+                    ImGui::AlignTextToFramePadding();
+                    if (liveCharge >= 0.0f) {
+                        ImGui::TextColored(ImVec4(0.32f, 0.92f, 0.56f, 1.0f), "%.0f %%", liveCharge);
+                    } else {
+                        ImGui::TextDisabled("%s", zh ? "待读取" : "N/A");
+                    }
+                }
+            }
+        }
     }, "Behavior", [&]() {
         SettingRow(L("Behavior mode"));PushControlWidth();
         int chosenMode=activePreset.aimBehaviorPresetId;
@@ -272,8 +322,8 @@ void UI::AimbotPage() {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", L("Controls whether firing requires the selected guidance bone or accepts any allowed hitbox."));
 
-        if (UI::Preferences::ActiveVisibilityMode() ==
-            static_cast<int>(UI::Preferences::VisibilityMode::Ray)) {
+        if (UI::Preferences::ActiveVisibilityMode() !=
+            static_cast<int>(UI::Preferences::VisibilityMode::Vision)) {
             SettingRow(L("Barrier policy"));
             const char* barrierPolicies[] = { L("Ignore barrier"), L("Wait barrier drop") };
             activePreset.barrierPolicy = static_cast<int>(OW::ClampBarrierPolicy(activePreset.barrierPolicy));
@@ -282,19 +332,7 @@ void UI::AimbotPage() {
                                       barrierPolicies, IM_ARRAYSIZE(barrierPolicies));
             ImGui::PopItemWidth();
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", L("Wait barrier drop holds PreAim on dynamic shields (Slot 3) and fires once the barrier drops."));
-            const uint64_t barrierMask = OW::RayRuntime::BarrierRayMask();
-            const int activeRayBackend = UI::Preferences::ActiveRayBackend();
-            if (OW::RayPolicyNeedsBarrierNotice(activeRayBackend,
-                                                OW::ClampBarrierPolicy(activePreset.barrierPolicy),
-                                                barrierMask)) {
-                const bool zh = OW::Config::uiLanguage == 1;
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
-                ImGui::TextWrapped("%s",
-                    zh ? "当前构建尚无实机验证的动态屏障掩码（rayBarrierMask=0），Slot 3 将让渡给次候选并仅执行世界层射线。"
-                       : "Active build has no live-verified barrier mask yet (rayBarrierMask=0); Slot 3 yields and world-only ray checks remain active.");
-                ImGui::PopStyleColor();
-            }
+                ImGui::SetTooltip("%s", L("Wait barrier drop blocks targets behind enemy barriers (sphere + oriented shield geometry, plus engine barrier ray when available)."));
         }
 
         SettingRow(L("Role utility"));
@@ -384,8 +422,11 @@ void UI::AimbotPage() {
                 ImGui::PopItemWidth();
             }
 
-            presetChanged |= UIPredictionAlgorithmSelect("##aimPredictionAlgorithm",
-                &activePreset.predictionAlgorithm);
+            if (selectedHero->heroId == 0 ||
+                OW::ActionUsesBallisticPrediction(selectedHero->heroId, activePreset.trigger.action)) {
+                presetChanged |= UIPredictionAlgorithmSelect("##aimPredictionAlgorithm",
+                    &activePreset.predictionAlgorithm);
+            }
 
         }, "Target Switching", [&]() {
             const char* const kTraceLabels[] = { L("Strict"), L("Relaxed"), L("Off") };

@@ -29,6 +29,12 @@ template<class Allocator> inline rapidjson::Value Encode(const Settings& setting
         value.AddMember("critical", color(colors.critical), allocator);
         value.AddMember("ordinary", color(colors.ordinary), allocator);
         value.AddMember("unknown", color(colors.unknown), allocator);
+        value.AddMember("criticalHidden", color(colors.criticalHidden), allocator);
+        value.AddMember("ordinaryHidden", color(colors.ordinaryHidden), allocator);
+        value.AddMember("unknownHidden", color(colors.unknownHidden), allocator);
+        value.AddMember("criticalAlly", color(colors.criticalAlly), allocator);
+        value.AddMember("ordinaryAlly", color(colors.ordinaryAlly), allocator);
+        value.AddMember("unknownAlly", color(colors.unknownAlly), allocator);
         return value;
     };
     boolean("hitboxFillByClass", settings.hitboxFillByClass);
@@ -100,6 +106,12 @@ inline Settings Decode(const rapidjson::Value& root,Settings settings={}) {
         color(value, "critical", colors.critical);
         color(value, "ordinary", colors.ordinary);
         color(value, "unknown", colors.unknown);
+        color(value, "criticalHidden", colors.criticalHidden);
+        color(value, "ordinaryHidden", colors.ordinaryHidden);
+        color(value, "unknownHidden", colors.unknownHidden);
+        color(value, "criticalAlly", colors.criticalAlly);
+        color(value, "ordinaryAlly", colors.ordinaryAlly);
+        color(value, "unknownAlly", colors.unknownAlly);
     };
     boolean(root, "hitboxFillByClass", settings.hitboxFillByClass);
     palette("hitboxWireColors", settings.hitboxWireColors);

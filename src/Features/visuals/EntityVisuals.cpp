@@ -1073,7 +1073,7 @@ namespace OverlayRenderDetail {
 
     inline bool DrawHitboxes(const OW::c_entity& entity, const OW::Matrix& view,
                              const V2::VisualSettings::Settings& display, float opacity,
-                             const ImVec4& contourColor, const ImVec4& fillColor) {
+                             const ImVec4& wireColor, const ImVec4& contourColor, const ImVec4& fillColor) {
         using OW::ModelShapes::CriticalState;
         const auto& wire = display.elements[int(V2::VisualSettings::Element::Hitbox)];
         const auto& fill = display.hitboxFillStyle;
@@ -1084,9 +1084,10 @@ namespace OverlayRenderDetail {
         const Vector2 fillOffset{fill.offsetX * uiScale, fill.offsetY * uiScale};
         const Vector2 contourOffset{contour.offsetX * uiScale, contour.offsetY * uiScale};
         const bool isEnemy = entity.Team;
+        const bool isVisible = entity.Vis;
         const bool allowFill = display.hitboxFill && (isEnemy || display.hitboxFillAllies);
-        const bool classifiedFill = allowFill && display.hitboxFillByClass && isEnemy;
-        const bool uniformFill = allowFill && (!display.hitboxFillByClass || !isEnemy) && fillColor.w > 0.001f;
+        const bool classifiedFill = allowFill && display.hitboxFillByClass;
+        const bool uniformFill = allowFill && !display.hitboxFillByClass && fillColor.w > 0.001f;
         const bool drawWire = OW::Config::draw_hitbox;
         const auto project = [&](Vector3 p, Vector2& screen) {
             return view.WorldToScreen(p, &screen, OW::ScreenSizeSnapshot());
@@ -1103,10 +1104,13 @@ namespace OverlayRenderDetail {
                     srcSize.X > 0.0f ? srcSize.X : Render::CanvasSize().x,
                     srcSize.Y > 0.0f ? srcSize.Y : Render::CanvasSize().y);
                 const bool use3DFill = isFill && Render::HitboxFill3D().IsReady();
+                const auto uniformWireColor = ToRenderColor(wireColor);
                 for (size_t i = 0; i < shapes.size(); ++i) {
                     if (!valid(i)) continue;
                     const auto state = classify(i);
-                    const auto color = V3::Visuals::ClassColor(palette, state, opacity);
+                    const auto color = (isFill || display.hitboxFillByClass)
+                        ? V3::Visuals::ClassColor(palette, state, isEnemy, isVisible, opacity)
+                        : uniformWireColor;
                     const auto world = [&](Vector3 p) { return worldPoint(i, p); };
                     bool submitted = false;
                     if (isFill) {
@@ -1198,7 +1202,9 @@ namespace OverlayRenderDetail {
         bool drewAny = false;
         const std::array<int, 18> renderBoneIds = entity.GetRenderSkel();
         if (!drawWire) return false;
-        const auto hitboxColor = V3::Visuals::ClassColor(display.hitboxWireColors, CriticalState::Unknown, opacity);
+        const auto hitboxColor = display.hitboxFillByClass
+            ? V3::Visuals::ClassColor(display.hitboxWireColors, CriticalState::Unknown, isEnemy, isVisible, opacity)
+            : ToRenderColor(wireColor);
         if (!hitboxColor.A) return false;
         BoneHitboxEllipse ellipses[18]{};
         bool ellipseReady[18]{};
@@ -1963,6 +1969,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
 
         if ((OW::Config::draw_hitbox || display.hitboxContour || display.hitboxFill) && !specialEntity)
             drewAny |= OverlayRenderDetail::DrawHitboxes(entity, renderViewMatrix, display, visualOpacity,
+                ImGui::ColorConvertU32ToFloat4(elementColor(VisualElement::Hitbox)),
                 ImGui::ColorConvertU32ToFloat4(customElementColor(display.hitboxContourStyle)),
                 ImGui::ColorConvertU32ToFloat4(customElementColor(display.hitboxFillStyle)));
 

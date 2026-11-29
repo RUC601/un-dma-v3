@@ -16,7 +16,8 @@ struct Sample {
     uint32_t mercyTargetId = 0;
     bool mercyBeamConnected = false;
     bool mercyBeamKnown = false;
-    float sojournRailCharge = -1.0f; // normalized rail charge, -1 unknown
+    float sojournRailCharge = -1.0f; // rail charge points / 100 (supports 0..1.5+ with Overclock 150 cap), -1 unknown
+    float sojournRailMaxCharge = 100.0f; // 100 normal, 150 with Overclock minor perk active
     bool sojournRailChargeKnown = false;
     uint32_t sojournRailChargeTick = 0;
     uint32_t sampledTick = 0;
@@ -179,19 +180,30 @@ int ReadLucioSong(uint64_t skillBase, Reader&& read, ScalarCache* cache = nullpt
     return -1;
 }
 
-// Forum capture 516727/388 identifies Sojourn's continuously changing rail
-// resource as scalar script 0xC9 in component 0x36. The current reader uses
-// the retained flat scalar-list candidate at +0x1928 and publishes only a
-// finite normalized value in [0, 1]. This is a candidate until live CN
-// sampling confirms the current client layout.
+// Live-verified on CN 155284N (2026-11-29):
+// - Scalar 0xC9 is normalized against current cap (0..1 normally, briefly up to ~1.5 when 150 cap decays to 100).
+// - Scalar 0xF6 tracks absolute charge / 100 (0..1.5 directly during Overclock 150 cap).
 template<class Reader>
 bool ReadSojournRailCharge(uint64_t skillBase, float& fraction, Reader&& read,
                            ScalarCache* cache = nullptr) {
     fraction = -1.0f;
+    std::array<float, 2> pairValues{};
+    if (ReadScalars(skillBase, std::array<uint16_t, 2>{0xC9, 0xF6}, pairValues, read, cache)) {
+        // Prefer 0xF6 (absolute energy / 100, reaches 1.5 under 150 cap) when valid, fallback to 0xC9.
+        if (std::isfinite(pairValues[1]) && pairValues[1] >= 0.0f && pairValues[1] <= 2.0f) {
+            fraction = pairValues[1];
+            return true;
+        }
+        if (std::isfinite(pairValues[0]) && pairValues[0] >= 0.0f && pairValues[0] <= 2.0f) {
+            fraction = pairValues[0];
+            return true;
+        }
+        return false;
+    }
     std::array<float, 1> values{};
     if (!ReadScalars(skillBase, std::array<uint16_t, 1>{0xC9}, values, read, cache))
         return false;
-    if (!std::isfinite(values[0]) || values[0] < 0.0f || values[0] > 1.0f)
+    if (!std::isfinite(values[0]) || values[0] < 0.0f || values[0] > 2.0f)
         return false;
     fraction = values[0];
     return true;

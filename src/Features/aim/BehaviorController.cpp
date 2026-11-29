@@ -3050,6 +3050,7 @@ namespace AimbotDetail {
         const float shotInterval = secondary ? OW::Config::triggerbotShotInterval2 : OW::Config::View_triggerbotShotInterval();
         const bool chargeAware = secondary ? OW::Config::triggerbotChargeAware2 : OW::Config::View_triggerbotChargeAware();
         const float minCharge = secondary ? OW::Config::triggerbotMinCharge2 : OW::Config::View_triggerbotMinCharge();
+        const float maxCharge = secondary ? OW::Config::triggerbotMaxCharge2 : OW::Config::View_triggerbotMaxCharge();
         const bool disableWhileReloading = secondary
             ? OW::Config::triggerbotDisableWhileReloading2
             : OW::Config::View_triggerbotDisableWhileReloading();
@@ -3144,23 +3145,23 @@ namespace AimbotDetail {
         if (InputSequenceBlocksAim(secondary ? "triggerbot2_fire" : "triggerbot_fire", ExecutionSource::Trigger))
             return;
 
-        // 6. Charge awareness
-        if (chargeAware) {
-            c_entity local = LocalEntity();
-            float charge = 100.0f;
-
-            if (local.HeroID == OW::eHero::HERO_HANJO) {
-                charge = readult(local.SkillBase + 0x40, 0xB, 0x2A5) * 100.0f;
-            } else if (local.HeroID == OW::eHero::HERO_WIDOWMAKER) {
-                charge = IsInputVkDown(V2::HeroSettings::Key(local.HeroID, V2::HeroSettings::Action::Secondary))
-                    ? readult(local.SkillBase + 0x40, 0xB, 0x2567) * 100.0f
-                    : 0.0f;
-            } else if (local.HeroID == OW::eHero::HERO_SOJOURN && secondary) {
-                charge = OW::ReadSojournRailChargePercent(local, 1);
-                if (charge < 0.0f) return;
+        // 6. Charge awareness & empty-magazine guard (Hanzo incl. Storm Arrows 100%, Widowmaker, Sojourn 0..150)
+        {
+            const c_entity local = LocalEntity();
+            if (disableWhileReloading && local.SkillBase != 0) {
+                int remainingAmmo = -1;
+                if (OW::TryReadAutoIndexedAmmo(local.SkillBase, remainingAmmo) && remainingAmmo == 0)
+                    return;
             }
-
-            if (charge < minCharge) return;
+            if (chargeAware) {
+                const int attackAction = secondary ? 1 : OW::Config::View_aimbotAttack();
+                if (OW::HeroSupportsWeaponCharge(local.HeroID, attackAction)) {
+                    const float heroCap = OW::WeaponChargeSliderMax(local.HeroID);
+                    const float charge = OW::ReadWeaponChargePercent(local, attackAction);
+                    if (!OW::WeaponChargeWithinRange(charge, minCharge, maxCharge, heroCap))
+                        return;
+                }
+            }
         }
 
         // 7. Fire
@@ -3639,8 +3640,24 @@ namespace AimbotDetail {
                 } else {
                     ApplyAiAimNoise(aim.smoothed_angle, 500.f, true);
                 }
+                bool trackingChargeAllows = true;
+                {
+                    const auto* slotTuning = OW::Config::ActiveSlotBehaviorTuning();
+                    const int attackAction = OW::Config::View_aimbotAttack();
+                    if (slotTuning && !slotTuning->releaseToFire &&
+                        OW::HeroSupportsWeaponCharge(localForWeapon.HeroID, attackAction)) {
+                        const float heroCap = OW::WeaponChargeSliderMax(localForWeapon.HeroID);
+                        const bool chargeGateActive = slotTuning->minCharge > 0.0f ||
+                            (slotTuning->maxCharge > 0.0f && slotTuning->maxCharge < heroCap - 0.01f);
+                        if (chargeGateActive) {
+                            const float curCharge = OW::ReadWeaponChargePercent(localForWeapon, attackAction);
+                            if (!OW::WeaponChargeWithinRange(curCharge, slotTuning->minCharge, slotTuning->maxCharge, heroCap))
+                                trackingChargeAllows = false;
+                        }
+                    }
+                }
                 holdThisTick = OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
-                    autoFireRayAllowed && ShouldHoldFireWhileTracking(holdFireButton);
+                    autoFireRayAllowed && trackingChargeAllows && ShouldHoldFireWhileTracking(holdFireButton);
                 if (holdThisTick && !fireHeld && holdFireButton >= 0) {
                     synchronizeHeldFireState();
                     fireHeld = OW::ActionOutputSucceeded(
@@ -4648,7 +4665,29 @@ namespace AimbotDetail {
                         !OW::ShouldBlockForActiveSequence(ExecutionSource::GlobalAim);
                     const bool cadenceAllows = !ordinaryFlick || FlickRepeat::AllowsFire(
                         OrdinaryFlickPhase(state), flickFireEvidence, fireSafetyAllows, hitBeforeMove);
-                    const bool fireEligible = firePolicyAllows && hitBeforeMove && stageAllows && cadenceAllows;
+                    bool chargeAndAmmoAllows = true;
+                    {
+                        const c_entity localFlick = LocalEntity();
+                        const int attackAction = OW::Config::View_aimbotAttack();
+                        const auto* slotTuning = OW::Config::ActiveSlotBehaviorTuning();
+                        if (slotTuning && !slotTuning->releaseToFire &&
+                            OW::HeroSupportsWeaponCharge(localFlick.HeroID, attackAction)) {
+                            const float heroCap = OW::WeaponChargeSliderMax(localFlick.HeroID);
+                            const bool chargeGateActive = slotTuning->minCharge > 0.0f ||
+                                (slotTuning->maxCharge > 0.0f && slotTuning->maxCharge < heroCap - 0.01f);
+                            if (chargeGateActive) {
+                                const float curCharge = OW::ReadWeaponChargePercent(localFlick, attackAction);
+                                if (!OW::WeaponChargeWithinRange(curCharge, slotTuning->minCharge, slotTuning->maxCharge, heroCap))
+                                    chargeAndAmmoAllows = false;
+                            }
+                        }
+                        if (chargeAndAmmoAllows && localFlick.SkillBase != 0) {
+                            int remainingAmmo = -1;
+                            if (OW::TryReadAutoIndexedAmmo(localFlick.SkillBase, remainingAmmo) && remainingAmmo == 0)
+                                chargeAndAmmoAllows = false;
+                        }
+                    }
+                    const bool fireEligible = firePolicyAllows && hitBeforeMove && stageAllows && cadenceAllows && chargeAndAmmoAllows;
                     if (!hitBeforeMove) {
                         const float errDeg = RAD2DEG((aim.target_angle - aim.local_angle).Size());
                         if (std::isfinite(errDeg) && errDeg <= 0.8f) {

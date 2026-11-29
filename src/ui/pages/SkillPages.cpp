@@ -228,13 +228,18 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
     }
 
     if (hasControl(OW::HeroSkillControls::LowAmmoRightClick)) {
-        const char* sources[] = { "Estimate From Left Hold", "Read Ammo From Capture" };
-        SettingRow("Ammo Source");
+        const bool zh = OW::Config::uiLanguage == 1;
+        const char* sourcesEn[] = { "Estimate From Left Hold", "Read Ammo From Capture", "Read Ammo From DMA" };
+        const char* sourcesZh[] = { "左键时长估算", "采集卡 HUD 识别", "DMA 内存读取" };
+        SettingRow(zh ? "弹药来源" : "Ammo Source");
         PushControlWidth();
-        changed |= UISelect("##zaryaAmmoSource", &settings.zaryaAmmoSource, sources, IM_ARRAYSIZE(sources));
-        SettingTooltip(L(settings.zaryaAmmoSource == OW::Config::kZaryaAmmoHudRecognition
-            ? "Reads current ammo from the capture card. Waits when the number is unavailable; does not switch to time estimation."
-            : "After a completed reload, estimates remaining ammo from how long primary fire is held."));
+        changed |= UISelect("##zaryaAmmoSource", &settings.zaryaAmmoSource, zh ? sourcesZh : sourcesEn, 3, false);
+        SettingTooltip(settings.zaryaAmmoSource == OW::Config::kZaryaAmmoDmaMemory
+            ? (zh ? "直接通过 DMA 读取游戏内查莉娅实时弹药数（155284 +0xC8 精确路径），零延迟且无需采集卡。"
+                  : "Reads Zarya's live magazine count directly from game memory via DMA (no capture card needed).")
+            : L(settings.zaryaAmmoSource == OW::Config::kZaryaAmmoHudRecognition
+                ? "Reads current ammo from the capture card. Waits when the number is unavailable; does not switch to time estimation."
+                : "After a completed reload, estimates remaining ammo from how long primary fire is held."));
         ImGui::PopItemWidth();
 
         SettingRow("Base Threshold (ammo)");

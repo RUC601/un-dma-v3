@@ -65,7 +65,7 @@ inline void NormalizeBehaviorTuning(AimBehaviorTuning& t) {
     t.smooth=Finite(t.smooth,20,0,100); t.baseSpeed=Finite(t.baseSpeed,100,0,100);
     t.firePolicy=(std::clamp)(t.firePolicy,0,6);
     t.pitchScale=Finite(t.pitchScale,1,.1f,3); t.maxAimTime=Finite(t.maxAimTime,100,0,100);
-    t.minCharge=Finite(t.minCharge,5,0,100); t.maxCharge=Finite(t.maxCharge,100,t.minCharge,100);
+    t.minCharge=Finite(t.minCharge,5,0,150); t.maxCharge=Finite(t.maxCharge,100,t.minCharge,150);
     t.chargeFallbackMs=Finite(t.chargeFallbackMs,720,0,10000);
     t.releaseExecution=(std::clamp)(t.releaseExecution,0,1);
     t.releaseAimTimeoutMs=Finite(t.releaseAimTimeoutMs,1000,50,5000);

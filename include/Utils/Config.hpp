@@ -210,7 +210,9 @@ namespace OW { namespace Config {
     inline bool  triggerbotChargeAware  = false;
     inline decltype(triggerbotChargeAware)& View_triggerbotChargeAware();  // wait for charge before firing
     inline float triggerbotMinCharge    = 30.0f;
-    inline decltype(triggerbotMinCharge)& View_triggerbotMinCharge();  // minimum charge % (0-100, for charge-aware)
+    inline decltype(triggerbotMinCharge)& View_triggerbotMinCharge();  // minimum charge % (0-150, for charge-aware)
+    inline float triggerbotMaxCharge    = 100.0f;
+    inline decltype(triggerbotMaxCharge)& View_triggerbotMaxCharge();  // maximum charge % (0-150, for charge-aware)
     inline bool  triggerbotDisableWhileReloading = false;
     inline decltype(triggerbotDisableWhileReloading)& View_triggerbotDisableWhileReloading();
     inline bool  triggerbotIgnoreInvisible = true;
@@ -224,6 +226,7 @@ namespace OW { namespace Config {
     inline float triggerbotShotInterval2 = 0.0f;
     inline bool  triggerbotChargeAware2  = false;
     inline float triggerbotMinCharge2    = 30.0f;
+    inline float triggerbotMaxCharge2    = 100.0f;
     inline bool  triggerbotDisableWhileReloading2 = false;
     inline bool  triggerbotIgnoreInvisible2 = true;
     inline TriggerBoneMask triggerbotBoneMask2 = kDefaultTriggerBoneMask;
@@ -1624,6 +1627,7 @@ namespace OW { namespace Config {
         float shotInterval = 0.0f;
         bool chargeAware = false;
         float minCharge = 30.0f;
+        float maxCharge = 100.0f;
         bool disableWhileReloading = false;
         bool ignoreInvisible = true;
         TriggerBoneMask boneMask = kDefaultTriggerBoneMask;
@@ -1927,7 +1931,7 @@ namespace OW { namespace Config {
     };
 
     enum AutoMeleeHealthMode { kMeleeAnyHealth = 0, kMeleeHealthPercent = 1, kMeleeHealthAbsolute = 2 };
-    enum ZaryaAmmoSource { kZaryaAmmoLeftHoldEstimate = 0, kZaryaAmmoHudRecognition = 1 };
+    enum ZaryaAmmoSource { kZaryaAmmoLeftHoldEstimate = 0, kZaryaAmmoHudRecognition = 1, kZaryaAmmoDmaMemory = 2 };
     enum PunchStateSource { kPunchStateInferred = 0, kPunchStateDirect = 1 };
 
     struct HeroSkillSettings {
@@ -2253,6 +2257,7 @@ namespace OW { namespace Config {
         decltype(Config::triggerbotIgnoreInvisible) triggerbotIgnoreInvisible;
         decltype(Config::triggerbotKey) triggerbotKey;
         decltype(Config::triggerbotMinCharge) triggerbotMinCharge;
+        decltype(Config::triggerbotMaxCharge) triggerbotMaxCharge;
         decltype(Config::triggerbotMode) triggerbotMode;
         decltype(Config::triggerbotShotInterval) triggerbotShotInterval;
     };
@@ -2358,6 +2363,7 @@ namespace OW { namespace Config {
         value.triggerbotIgnoreInvisible = triggerbotIgnoreInvisible;
         value.triggerbotKey = triggerbotKey;
         value.triggerbotMinCharge = triggerbotMinCharge;
+        value.triggerbotMaxCharge = triggerbotMaxCharge;
         value.triggerbotMode = triggerbotMode;
         value.triggerbotShotInterval = triggerbotShotInterval;
         return value;
@@ -2486,6 +2492,7 @@ namespace OW { namespace Config {
     inline decltype(triggerbotIgnoreInvisible)& View_triggerbotIgnoreInvisible() { return configAuthority ? triggerbotIgnoreInvisible : CurrentConfigValues().triggerbotIgnoreInvisible; }
     inline decltype(triggerbotKey)& View_triggerbotKey() { return configAuthority ? triggerbotKey : CurrentConfigValues().triggerbotKey; }
     inline decltype(triggerbotMinCharge)& View_triggerbotMinCharge() { return configAuthority ? triggerbotMinCharge : CurrentConfigValues().triggerbotMinCharge; }
+    inline decltype(triggerbotMaxCharge)& View_triggerbotMaxCharge() { return configAuthority ? triggerbotMaxCharge : CurrentConfigValues().triggerbotMaxCharge; }
     inline decltype(triggerbotMode)& View_triggerbotMode() { return configAuthority ? triggerbotMode : CurrentConfigValues().triggerbotMode; }
     inline decltype(triggerbotShotInterval)& View_triggerbotShotInterval() { return configAuthority ? triggerbotShotInterval : CurrentConfigValues().triggerbotShotInterval; }
     inline int& View_nextAimBehaviorPresetId() {return configAuthority?nextAimBehaviorPresetId:CurrentConfigValues().nextAimBehaviorPresetId;}
@@ -2668,6 +2675,7 @@ namespace OW { namespace Config {
         assign(before.triggerbotIgnoreInvisible, after.triggerbotIgnoreInvisible, triggerbotIgnoreInvisible);
         assign(before.triggerbotKey, after.triggerbotKey, triggerbotKey);
         assign(before.triggerbotMinCharge, after.triggerbotMinCharge, triggerbotMinCharge);
+        assign(before.triggerbotMaxCharge, after.triggerbotMaxCharge, triggerbotMaxCharge);
         assign(before.triggerbotMode, after.triggerbotMode, triggerbotMode);
         assign(before.triggerbotShotInterval, after.triggerbotShotInterval, triggerbotShotInterval);
 

@@ -5508,7 +5508,12 @@ namespace OW {
         {
             uint64_t v7 = SkillStructCheck(v5, v4);
             if (!v7) return 0;
-            v6 = SDK->RPM<uint64_t>(v7 + 0xB8);
+            // CN/World/Nexon 155284 verified indexed bucket table at +0xC8 (migrated from legacy +0xB8).
+            v6 = SDK->RPM<uint64_t>(v7 + 0xC8);
+            if (!SkillRead::UserRange(v6, 0x220))
+                v6 = SDK->RPM<uint64_t>(v7 + 0xB8);
+            if (!SkillRead::UserRange(v6, 0x220))
+                return 0;
         }
     LABEL_6:
         const auto result = SkillRead::FindInBucket(v6 + 32 * ((v3[1] & 0xF) + 1), v3[1],
@@ -5539,6 +5544,47 @@ namespace OW {
     // preserved, in full and intentionally non-executable, in DirectCooldownResearch.hpp.
     // Do not restore the old fixed-index CD helpers or the ambiguous 1.f ready sentinel.
 
+    // Native value selector (CN 155284 RVA 0x2756210):
+    // dword[node+0x48] != 0 selects the dynamic/cached slot (+0x60), otherwise static slot (+0x50).
+    // Each 16-byte slot stores a type tag at +0xC: 2 = int32, 3 = float32.
+    inline bool TryReadSkillTypedScalar(uint64_t skillNode, float& outValue) {
+        if (!SkillRead::UserRange(skillNode, 0x70))
+            return false;
+        std::array<uint8_t, 0x28> raw{};
+        if (!SDK->read_range(skillNode + 0x48, raw.data(), raw.size()))
+            return false;
+        uint32_t selector = 0;
+        std::memcpy(&selector, raw.data(), sizeof(selector));
+        const uint8_t* slot = (selector != 0) ? (raw.data() + 0x18) : (raw.data() + 0x08);
+        uint32_t typeTag = 0;
+        std::memcpy(&typeTag, slot + 0x0C, sizeof(typeTag));
+        if (typeTag == 2) {
+            int32_t iv = 0;
+            std::memcpy(&iv, slot, sizeof(iv));
+            outValue = static_cast<float>(iv);
+            return true;
+        }
+        if (typeTag == 3) {
+            float fv = 0.0f;
+            std::memcpy(&fv, slot, sizeof(fv));
+            if (!std::isfinite(fv))
+                return false;
+            outValue = fv;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool TryReadSkillTypedValue(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, float& outValue) {
+        __m128 skillStruct{};
+        uint16_t skillId[15] = { skillIdx, skillIdx2 };
+        skillStruct.m128_u64[1] = base + 0xD0;
+        const uint64_t skill = FnSkillStruct(&skillStruct, skillId);
+        if (!skill)
+            return false;
+        return TryReadSkillTypedScalar(skill, outValue);
+    }
+
     inline bool TryReadUlt(uint64_t base, uint16_t skillIdx, uint16_t skillIdx2, float& ultimate) {
         __m128 skillStruct{};
         uint16_t skillId[15] = { skillIdx, skillIdx2 };
@@ -5561,46 +5607,88 @@ namespace OW {
         const uint64_t skill = FnSkillStruct(&skillStruct, skillId);
         if (!skill) return -1;
 
-        auto roundedAmmo = [](float value) -> int {
-            if (!std::isfinite(value) || value < 0.0f || value > 300.0f)
-                return -1;
-            if (value > 0.0f && value < 0.01f)
-                return -1;
-            return static_cast<int>(std::lround(value));
-        };
-
-        int zeroCandidate = -1;
-        auto chooseAmmo = [&zeroCandidate](int value) -> int {
-            if (value > 0)
-                return value;
-            if (value == 0)
-                zeroCandidate = 0;
-            return -1;
-        };
-
-        int ammo = chooseAmmo(roundedAmmo(SDK->RPM<float>(skill + 0x60)));
-        if (ammo > 0)
-            return ammo;
-
-        ammo = chooseAmmo(roundedAmmo(SDK->RPM<float>(skill + 0x50)));
-        if (ammo > 0)
-            return ammo;
-
-        const int rawAmmo50 = SDK->RPM<int>(skill + 0x50);
-        if (rawAmmo50 >= 0 && rawAmmo50 <= 300) {
-            ammo = chooseAmmo(rawAmmo50);
-            if (ammo > 0)
-                return ammo;
+        float typedValue = -1.0f;
+        if (TryReadSkillTypedScalar(skill, typedValue) &&
+            std::isfinite(typedValue) && typedValue >= 0.0f && typedValue <= 300.0f) {
+            return static_cast<int>(std::lround(typedValue));
         }
 
-        const int rawAmmo60 = SDK->RPM<int>(skill + 0x60);
-        if (rawAmmo60 >= 0 && rawAmmo60 <= 300) {
-            ammo = chooseAmmo(rawAmmo60);
-            if (ammo > 0)
-                return ammo;
+        // Legacy fallback when type tags are absent.
+        float rawFloat = 0.0f;
+        if (SDK->read_range(skill + 0x60, &rawFloat, sizeof(rawFloat)) &&
+            std::isfinite(rawFloat) && rawFloat >= 0.0f && rawFloat <= 300.0f) {
+            return static_cast<int>(std::lround(rawFloat));
+        }
+        return -1;
+    }
+
+    // Discovers the active hero's StateScript ammo node (variable 0x35) across indexed containers
+    // (e.g. 0xD for Sojourn, 0xB/0x9/0 or scanned child indices) and caches the matched index per SkillBase.
+    inline bool TryReadAutoIndexedAmmo(uint64_t skillBase, int& outAmmo) {
+        outAmmo = -1;
+        if (!SkillRead::UserRange(skillBase, 0x120))
+            return false;
+
+        constexpr uint16_t kAmmoVarId = 0x35;
+        const uint64_t base = skillBase + 0x40;
+
+        static std::mutex s_ammoIndexMutex;
+        static uint64_t s_cachedSkillBase = 0;
+        static uint16_t s_cachedIndex = 0xFFFF;
+
+        uint16_t cachedIdx = 0xFFFF;
+        {
+            std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+            if (s_cachedSkillBase == skillBase)
+                cachedIdx = s_cachedIndex;
         }
 
-        return zeroCandidate;
+        auto tryIndex = [&](uint16_t idx) -> bool {
+            float val = -1.0f;
+            if (!TryReadSkillTypedValue(base, idx, kAmmoVarId, val))
+                return false;
+            if (!std::isfinite(val) || val < 0.0f || val > 300.0f)
+                return false;
+            outAmmo = static_cast<int>(std::lround(val));
+            return true;
+        };
+
+        if (cachedIdx != 0xFFFF && tryIndex(cachedIdx))
+            return true;
+
+        constexpr uint16_t kCommonIndices[] = { 0x0D, 0x0B, 0x09, 0x00 };
+        for (uint16_t idx : kCommonIndices) {
+            if (idx == cachedIdx) continue;
+            if (tryIndex(idx)) {
+                std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+                s_cachedSkillBase = skillBase;
+                s_cachedIndex = idx;
+                return true;
+            }
+        }
+
+        // Bounded scan of SkillBase+0x110 child table (+0x2A0/+0x2A8) to discover hero-specific ammo index.
+        const uint64_t root = skillBase + 0x110;
+        const uint32_t count = SDK->RPM<uint32_t>(root + 0x2A8);
+        const uint64_t entries = SDK->RPM<uint64_t>(root + 0x2A0);
+        if (count > 0 && count < 0xFF && SkillRead::UserRange(entries, static_cast<size_t>(count) * 16)) {
+            std::vector<uint8_t> table(static_cast<size_t>(count) * 16);
+            if (SDK->read_range(entries, table.data(), table.size())) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint16_t idx = 0;
+                    std::memcpy(&idx, table.data() + i * 16 + 8, sizeof(idx));
+                    if (idx == 0 || idx == 0x0D || idx == 0x0B || idx == 0x09)
+                        continue;
+                    if (tryIndex(idx)) {
+                        std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+                        s_cachedSkillBase = skillBase;
+                        s_cachedIndex = idx;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
 } // namespace OW

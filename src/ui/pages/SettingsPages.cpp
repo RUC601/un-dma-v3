@@ -352,17 +352,6 @@ void DrawMiscGeneralPage() {
         }
         if (reconnectBusy) ImGui::EndDisabled();
 
-        SettingRow(T(UiText::RuntimeVersion));
-        ImGui::AlignTextToFramePadding();
-        const auto layout = V2::Profiles::Snapshot();
-        const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
-        if (OW::ProcessConnection::IsConnected() && matched)
-            ImGui::TextWrapped("%s %s", matched->region, matched->build);
-        else
-            ImGui::TextDisabled("%s", zh ? "未识别" : "Unrecognized");
-
-        SettingRow(T(UiText::Process));
-        ImGui::AlignTextToFramePadding();
         const bool connected = OW::ProcessConnection::IsConnected();
         const bool connecting = OW::ProcessConnection::IsConnecting();
         const ImVec4 statusColor = connected
@@ -370,13 +359,28 @@ void DrawMiscGeneralPage() {
             : connecting
                 ? ImVec4(1.0f, 0.75f, 0.25f, 1.0f)
                 : ImVec4(1.0f, 0.45f, 0.35f, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
-        ImGui::TextWrapped("%s", OW::ProcessConnection::StatusText().c_str());
-        ImGui::PopStyleColor();
-        if (connected) {
-            ImGui::SameLine(0, 8);
-            ImGui::TextDisabled("PID %d", OW::ProcessConnection::ConnectedPid());
+
+        SettingRow(T(UiText::RuntimeVersion));
+        ImGui::AlignTextToFramePadding();
+        const auto layout = V2::Profiles::Snapshot();
+        const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
+        if (connected && matched) {
+            ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
+            ImGui::Text("%s %s", matched->region, matched->build);
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::TextDisabled("%s", zh ? "未识别" : "Unrecognized");
         }
+
+        SettingRow(T(UiText::Process));
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
+        if (connected) {
+            ImGui::Text("PID %d", OW::ProcessConnection::ConnectedPid());
+        } else {
+            ImGui::TextUnformatted(connecting ? (zh ? "连接中..." : "Connecting...") : (zh ? "未连接" : "Disconnected"));
+        }
+        ImGui::PopStyleColor();
     }
     CloseGroupBox();
 
@@ -460,8 +464,8 @@ void DrawMiscGeneralPage() {
     {
         SettingRow(zh ? "全局可见性模式" : "Visibility mode");
         PushControlWidth();
-        const char* visModesZh[] = { "实体 (Lite)", "轮廓 (Vision)", "射线 (Ray)" };
-        const char* visModesEn[] = { "Entity (Lite)", "Contour (Vision)", "Ray (UniCore)" };
+        const char* visModesZh[] = { "实体", "轮廓", "射线" };
+        const char* visModesEn[] = { "Lite", "Vision", "Ray" };
         int visMode = UI::Preferences::ActiveVisibilityMode();
         if (UISelect("##visibilityMode", &visMode, zh ? visModesZh : visModesEn, 3, false)) {
             UI::Preferences::SetActiveVisibilityMode(visMode);
@@ -469,51 +473,19 @@ void DrawMiscGeneralPage() {
         }
         ImGui::PopItemWidth();
         {
-            const int activeVisMode = UI::Preferences::ActiveVisibilityMode();
             const int activeRayBackend = UI::Preferences::ActiveRayBackend();
             const bool serviceBound = OW::RayRuntime::HasAttachedService();
             const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
             if (OW::RayPolicyNeedsServiceNotice(activeRayBackend, serviceBound, sceneEpoch)) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
                 ImGui::TextWrapped("%s", !serviceBound
-                    ? (zh ? "已选射线模式，但没有活动的 UniCore 射线服务：世界遮挡不可用。"
-                          : "Ray mode is selected but no UniCore ray service is attached.")
-                    : (zh ? "已选射线模式，射线场景尚未建立（未进入对局或正在切换地图）。"
-                          : "Ray mode is selected but the ray scene is not established yet."));
+                    ? (zh ? "已选射线模式，但当前无活动射线服务。"
+                          : "Ray mode is selected but no ray service is attached.")
+                    : (zh ? "射线场景尚未建立（未进对局或切图中）。"
+                          : "Ray scene not ready yet (not in match or loading)."));
                 ImGui::PopStyleColor();
             }
-            const uint64_t worldMask = OW::RayRuntime::WorldRayMask();
-            const uint64_t barrierMask = OW::RayRuntime::BarrierRayMask();
-            const OW::VisibilityPolicy effectivePolicy = OW::ResolveVisibilityPolicyFromMode(
-                activeVisMode,
-                OW::ClampBarrierPolicy(OW::Config::aimBarrierPolicy),
-                barrierMask);
-            ImGui::TextDisabled(zh ? "有效策略: %s | 世界掩码: 0x%llX | 屏障: %s"
-                                   : "Effective: %s | World: 0x%llX | Barrier: %s",
-                                OW::VisibilityPolicyName(effectivePolicy),
-                                static_cast<unsigned long long>(worldMask),
-                                barrierMask != 0 ? "OK" : (zh ? "未验证" : "0"));
         }
-        SettingRow(zh ? "本地场景" : "Local scene");
-        static bool sceneOpenFailed = false;
-        if (ImGui::Button(zh ? "打开文件..." : "Open file...", ImVec2(0, ControlHeight()))) {
-            wchar_t path[32768]{};
-            OPENFILENAMEW dialog{};
-            dialog.lStructSize = sizeof(dialog);
-            dialog.hwndOwner = GetActiveWindow();
-            dialog.lpstrFilter = L"Ray scene (*.json)\0*.json\0\0";
-            dialog.lpstrFile = path;
-            dialog.nMaxFile = static_cast<DWORD>(std::size(path));
-            dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            if (GetOpenFileNameW(&dialog))
-                sceneOpenFailed = !V3::RayScene::Open(path);
-        }
-        if (V3::RayScene::IsOpen()) {
-            ImGui::SameLine();
-            if (ImGui::Button(zh ? "关闭回放" : "Close replay", ImVec2(0, ControlHeight())))
-                V3::RayScene::Close();
-        }
-        if (sceneOpenFailed) ImGui::TextWrapped("%s", zh ? "场景文件无法读取。" : "Could not read the scene file.");
     }
     CloseGroupBox();
     ImGui::EndChild();
@@ -1456,7 +1428,9 @@ void UI::DrawPredictionDataPage() {
             IMGUI_TEST_ENGINE_ITEM_INFO(ImGui::GetItemID(), title, g.LastItemData.StatusFlags);
 #endif
             if (active) ImGui::PopStyleColor();
-            ImGui::SetItemTooltip("%s", title);
+            const bool cardBallistic = card->profile->projectile.enabledByDefault;
+            ImGui::SetItemTooltip("%s  [%s]", title,
+                cardBallistic ? (zh ? "弹道投射" : "Projectile") : (zh ? "即时命中" : "Instant hit"));
             if (pressed) {
                 selected = card;
                 selectedProfileId = card->profile->profileId;
@@ -1472,15 +1446,61 @@ void UI::DrawPredictionDataPage() {
     SettingRow(zh ? "当前动作" : "Active action");
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(PredictionActionTitle(*selected));
-    ImGui::SameLine(0, 10);
-    ImGui::TextDisabled("(%s %d)", zh ? "配置版本" : "Config version", profile.configVersion);
+    ImGui::SameLine(0, 8);
+    ImGui::TextDisabled("· %s", profile.projectile.enabledByDefault
+        ? (zh ? "弹道投射" : "Projectile")
+        : (zh ? "即时命中" : "Instant hit"));
+    ImGui::SameLine(0, 12);
+    if (ImGui::SmallButton(zh ? "恢复默认" : "Reset")) {
+        OW::ResetPredictionProfile(profile.profileId);
+        ImGui::PopID();
+        CloseGroupBox();
+        return;
+    }
     bool changed = false;
 
-    SettingRow(zh ? "投射速度" : "Projectile speed");
+    SettingRow(zh ? "命中类型" : "Delivery type");
+    const char* deliveryTypes[] = {
+        zh ? "即时命中" : "Instant hit",
+        zh ? "弹道投射" : "Projectile"
+    };
+    int deliveryIdx = profile.projectile.enabledByDefault ? 1 : 0;
     PushControlWidth();
-    changed |= UISlider("##predictionSpeed", &profile.projectile.projectileSpeed, 0.0f, 500.0f, Number(2, " m/s"));
+    if (UISelect("##predictionDeliveryType", &deliveryIdx, deliveryTypes, IM_ARRAYSIZE(deliveryTypes), false)) {
+        const bool nextBallistic = (deliveryIdx == 1);
+        profile.projectile.enabledByDefault = nextBallistic;
+        if (!nextBallistic) {
+            profile.projectile.projectileSpeed = 0.0f;
+            profile.projectile.gravity = false;
+            profile.projectile.chargeMinSpeed = 0.0f;
+            profile.projectile.chargeMaxSpeed = 0.0f;
+            if (!profile.inheritInstantHitRadius.has_value())
+                profile.inheritInstantHitRadius = true;
+        } else {
+            profile.inheritInstantHitRadius.reset();
+            if (profile.projectile.projectileSpeed <= 0.0f) {
+                if (selected->weapon && selected->weapon->projectile.projectileSpeed > 0.0f)
+                    profile.projectile.projectileSpeed = selected->weapon->projectile.projectileSpeed;
+                else
+                    profile.projectile.projectileSpeed = 80.0f;
+            }
+        }
+        changed = true;
+    }
     ImGui::PopItemWidth();
-    if (profile.inheritInstantHitRadius.has_value()) {
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", zh
+            ? "维护该动作属于即时命中还是弹道投射。\n即时命中动作会在 Aim / Trigger 槽位自动隐藏弹道预判算法，仅保留命中半径与施法延迟。"
+            : "Classifies this action as Instant hit or Projectile.\nInstant-hit actions hide ballistic prediction algorithm selectors in Aim & Trigger slots.");
+
+    const bool isBallistic = profile.projectile.enabledByDefault;
+    if (isBallistic) {
+        SettingRow(zh ? "投射速度" : "Projectile speed");
+        PushControlWidth();
+        changed |= UISlider("##predictionSpeed", &profile.projectile.projectileSpeed, 0.0f, 500.0f, Number(2, " m/s"));
+        ImGui::PopItemWidth();
+    }
+    if (!isBallistic && profile.inheritInstantHitRadius.has_value()) {
         SettingRow(zh ? "半径来源" : "Radius source");
         const char* radiusSources[] = { zh ? "继承公共半径" : "Inherit default", zh ? "动作单独覆盖" : "Override for this action" };
         int source = *profile.inheritInstantHitRadius ? 0 : 1;
@@ -1492,8 +1512,9 @@ void UI::DrawPredictionDataPage() {
         }
         ImGui::PopItemWidth();
     }
-    SettingRow(zh ? "投射物半径" : "Projectile radius");
-    if (profile.inheritInstantHitRadius.value_or(false)) {
+    SettingRow(isBallistic ? (zh ? "投射物半径" : "Projectile radius") : (zh ? "命中半径" : "Hit radius"));
+    if (!isBallistic && profile.inheritInstantHitRadius.value_or(false)) {
+        ImGui::AlignTextToFramePadding();
         ImGui::Text("%.3f m", defaultRadius);
     } else {
         PushControlWidth();
@@ -1501,35 +1522,39 @@ void UI::DrawPredictionDataPage() {
                             OW::kMaxPredictionProjectileRadius, Number(3, " m"));
         ImGui::PopItemWidth();
     }
-    SettingRow(zh ? "重力" : "Gravity");
-    changed |= UICheckbox("##predictionGravity", &profile.projectile.gravity);
-    if (profile.projectile.gravity) {
-        SettingRow(zh ? "重力加速度" : "Gravity acceleration");
-        PushControlWidth();
-        changed |= UISlider("##predictionGravityAcceleration", &profile.projectile.gravityAcceleration, 0.0f, 30.0f, Number(2, " m/s²"));
-        ImGui::PopItemWidth();
+    if (isBallistic) {
+        SettingRow(zh ? "重力" : "Gravity");
+        changed |= UICheckbox("##predictionGravity", &profile.projectile.gravity);
+        if (profile.projectile.gravity) {
+            SettingRow(zh ? "重力加速度" : "Gravity acceleration");
+            PushControlWidth();
+            changed |= UISlider("##predictionGravityAcceleration", &profile.projectile.gravityAcceleration, 0.0f, 30.0f, Number(2, " m/s²"));
+            ImGui::PopItemWidth();
+        }
     }
     SettingRow(zh ? "施法延迟" : "Cast delay");
     PushControlWidth();
     changed |= UISlider("##predictionCastDelay", &profile.projectile.castDelayMs, 0.0f, 1000.0f, Number(0, " ms"));
     ImGui::PopItemWidth();
-    SettingRow(zh ? "发射方向修正" : "Launch direction bias");
-    PushControlWidth();
-    changed |= UISlider("##predictionUpBias", &profile.projectile.launchDirectionUpBias, -1.0f, 1.0f, Number(3));
-    ImGui::PopItemWidth();
-    const bool hasChargeSpeed = profile.projectile.chargeMinSpeed > 0.0f || profile.projectile.chargeMaxSpeed > 0.0f ||
-        (selected->weapon && selected->weapon->projectile.chargeMaxSpeed > 0.0f);
-    if (hasChargeSpeed) {
-        SettingRow(zh ? "最低蓄力速度" : "Minimum charge speed");
+    if (isBallistic) {
+        SettingRow(zh ? "发射方向修正" : "Launch direction bias");
         PushControlWidth();
-        changed |= UISlider("##predictionChargeMin", &profile.projectile.chargeMinSpeed, 0.0f, 500.0f, Number(2, " m/s"));
+        changed |= UISlider("##predictionUpBias", &profile.projectile.launchDirectionUpBias, -1.0f, 1.0f, Number(3));
         ImGui::PopItemWidth();
-        SettingRow(zh ? "最高蓄力速度" : "Maximum charge speed");
-        PushControlWidth();
-        changed |= UISlider("##predictionChargeMax", &profile.projectile.chargeMaxSpeed, 0.0f, 500.0f, Number(2, " m/s"));
-        ImGui::PopItemWidth();
-        if (profile.projectile.chargeMaxSpeed < profile.projectile.chargeMinSpeed)
-            profile.projectile.chargeMaxSpeed = profile.projectile.chargeMinSpeed;
+        const bool hasChargeSpeed = profile.projectile.chargeMinSpeed > 0.0f || profile.projectile.chargeMaxSpeed > 0.0f ||
+            (selected->weapon && selected->weapon->projectile.chargeMaxSpeed > 0.0f);
+        if (hasChargeSpeed) {
+            SettingRow(zh ? "最低蓄力速度" : "Minimum charge speed");
+            PushControlWidth();
+            changed |= UISlider("##predictionChargeMin", &profile.projectile.chargeMinSpeed, 0.0f, 500.0f, Number(2, " m/s"));
+            ImGui::PopItemWidth();
+            SettingRow(zh ? "最高蓄力速度" : "Maximum charge speed");
+            PushControlWidth();
+            changed |= UISlider("##predictionChargeMax", &profile.projectile.chargeMaxSpeed, 0.0f, 500.0f, Number(2, " m/s"));
+            ImGui::PopItemWidth();
+            if (profile.projectile.chargeMaxSpeed < profile.projectile.chargeMinSpeed)
+                profile.projectile.chargeMaxSpeed = profile.projectile.chargeMinSpeed;
+        }
     }
     if (changed)
         OW::UpdatePredictionProfile(profile);
