@@ -2825,7 +2825,8 @@ void entity_thread() {
             const bool refreshLocalSkillStatus =
                 (!slowCache.localSkillValid ||
                 slowNow - slowCache.localSkillUpdateTick >=
-                    (skillObservationNeeds.localSkills ? 25u : OW::kEntityLocalSkillIntervalMs));
+                    ((skillObservationNeeds.localSkills || entity.HeroID == OW::eHero::HERO_HANJO)
+                        ? 25u : OW::kEntityLocalSkillIntervalMs));
             std::string name;
             if (refreshNameTeam) {
                 const auto heroLookupStartedAt = std::chrono::steady_clock::now();
@@ -3181,55 +3182,145 @@ void entity_thread() {
                     const std::array<uint64_t,10> signalIdentity{entity.HeroID,entity.SkillBase,
                         slowCache.entity.actor_generation,connectionEpoch,processSceneGeneration,
                         entity.address,entity.LinkParent,entity.match_id,entity.body_absence_revision,entity.LinkBase};
-                    if (!needsHeroSignals || slowCache.heroSkillSignalIdentity != signalIdentity) {
+                    if (slowCache.heroSkillSignalIdentity != signalIdentity) {
                         slowCache.heroSkillSignals = {};
                         slowCache.heroSkillScalarCache.Reset();
+                        slowCache.localChargeCache.Reset();
                         slowCache.heroSkillSignalAttemptTick = 0;
+                        slowCache.localChargeAttemptTick = 0;
+                        slowCache.localChargeCapAttemptTick = 0;
+                        slowCache.localAmmoAttemptTick = 0;
                         slowCache.heroSkillSignalIdentity = signalIdentity;
                     }
-                    if (needsHeroSignals && (!slowCache.heroSkillSignalAttemptTick ||
+                    const auto readLocalRange = [](uint64_t address, void* bytes, size_t size) {
+                        return OW::SDK->read_range(address, bytes, size);
+                    };
+                    if (!needsHeroSignals) {
+                        slowCache.heroSkillSignals.lucioSong = -1;
+                        slowCache.heroSkillSignals.mercyBeamKnown = false;
+                        slowCache.heroSkillSignals.mercyBeamConnected = false;
+                        slowCache.heroSkillSignals.mercyTargetId = 0;
+                        slowCache.heroSkillSignals.dvaMechKnown = false;
+                        slowCache.heroSkillSignals.dvaInMech = false;
+                        slowCache.heroSkillSignals.dvaMechTick = 0;
+                        slowCache.heroSkillScalarCache.Reset();
+                        slowCache.heroSkillSignalAttemptTick = 0;
+                    } else if ((!slowCache.heroSkillSignalAttemptTick ||
                         uint32_t(slowNow-slowCache.heroSkillSignalAttemptTick) >= 50) && startCold(ColdStage::HeroSignal)) {
                         slowCache.heroSkillSignalAttemptTick = slowNow;
-                        OW::HeroSkillSignals::Sample sample{};
-                        const auto read = [](uint64_t address,void* bytes,size_t size) {
-                            return OW::SDK->read_range(address,bytes,size);
-                        };
                         if (entity.HeroID == OW::eHero::HERO_LUCIO) {
-                            sample.lucioSong = OW::HeroSkillSignals::ReadLucioSong(entity.SkillBase,read,&slowCache.heroSkillScalarCache);
-                            if (sample.lucioSong >= 0) sample.sampledTick = slowNow;
+                            slowCache.heroSkillSignals.lucioSong = OW::HeroSkillSignals::ReadLucioSong(entity.SkillBase,readLocalRange,&slowCache.heroSkillScalarCache);
+                            if (slowCache.heroSkillSignals.lucioSong >= 0) slowCache.heroSkillSignals.sampledTick = slowNow;
                         } else if (entity.HeroID == OW::eHero::HERO_MERCY) {
                             __m128 context{}; context.m128_u64[1] = entity.SkillBase + 0x110;
                             uint16_t ids[2]{0,0x217};
                             const auto targetState = OW::FnSkillStruct(&context,ids);
-                            sample = OW::HeroSkillSignals::ReadMercyBeam(entity.SkillBase,targetState,read,&slowCache.heroSkillScalarCache);
-                            if (sample.mercyBeamKnown && OW::FnSkillStruct(&context,ids) == targetState)
-                                sample.sampledTick = slowNow;
-                            else {
-                                // Keep an incomplete scalar discovery, but a changed target node
-                                // invalidates all addresses used by an otherwise complete sample.
-                                if (sample.mercyBeamKnown) slowCache.heroSkillScalarCache.Reset();
-                                sample = {};
+                            auto mercy = OW::HeroSkillSignals::ReadMercyBeam(entity.SkillBase,targetState,readLocalRange,&slowCache.heroSkillScalarCache);
+                            if (mercy.mercyBeamKnown && OW::FnSkillStruct(&context,ids) == targetState) {
+                                slowCache.heroSkillSignals.mercyBeamKnown = true;
+                                slowCache.heroSkillSignals.mercyBeamConnected = mercy.mercyBeamConnected;
+                                slowCache.heroSkillSignals.mercyTargetId = mercy.mercyTargetId;
+                                slowCache.heroSkillSignals.sampledTick = slowNow;
+                            } else {
+                                if (mercy.mercyBeamKnown) slowCache.heroSkillScalarCache.Reset();
+                                slowCache.heroSkillSignals.mercyBeamKnown = false;
+                                slowCache.heroSkillSignals.mercyBeamConnected = false;
+                                slowCache.heroSkillSignals.mercyTargetId = 0;
                             }
                         } else if (entity.HeroID == OW::eHero::HERO_DVA) {
-                            sample.dvaMechKnown=OW::HeroSkillSignals::ReadDvaMech(entity.LinkBase,sample.dvaInMech,read);
-                            if (sample.dvaMechKnown) sample.dvaMechTick=slowNow;
-                        } else if (entity.HeroID == OW::eHero::HERO_SOJOURN) {
-                            float fraction = -1.0f;
-                            sample.sojournRailChargeKnown = OW::HeroSkillSignals::ReadSojournRailCharge(
-                                entity.SkillBase, fraction, read, &slowCache.heroSkillScalarCache);
+                            slowCache.heroSkillSignals.dvaMechKnown = OW::HeroSkillSignals::ReadDvaMech(
+                                entity.LinkBase, slowCache.heroSkillSignals.dvaInMech, readLocalRange);
+                            if (slowCache.heroSkillSignals.dvaMechKnown) slowCache.heroSkillSignals.dvaMechTick = slowNow;
+                        }
+                    }
+
+                    // Dedicated fast 16ms local weapon charge path (Hanzo 0xC9, Widowmaker 0xA1, Sojourn 0xF6/0xC9).
+                    // Runs independently of ColdStage budget so charge never lags or starves behind enemy refreshes.
+                    const bool isChargeHero =
+                        entity.HeroID == OW::eHero::HERO_HANJO ||
+                        entity.HeroID == OW::eHero::HERO_WIDOWMAKER ||
+                        entity.HeroID == OW::eHero::HERO_SOJOURN;
+                    if (isChargeHero && entity.Alive && entity.SkillBase != 0 &&
+                        (!slowCache.localChargeAttemptTick ||
+                         static_cast<uint32_t>(slowNow - slowCache.localChargeAttemptTick) >= 16u)) {
+                        slowCache.localChargeAttemptTick = slowNow;
+                        float fraction = -1.0f;
+                        bool ok = OW::HeroSkillSignals::ReadLocalWeaponCharge(
+                            entity.HeroID, entity.SkillBase, slowNow,
+                            slowCache.localChargeCache, fraction, readLocalRange);
+                        if (!ok && entity.HeroID == OW::eHero::HERO_WIDOWMAKER) {
+                            float legacy = -1.0f;
+                            if ((OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xB, 0x2567, legacy) ||
+                                 OW::TryReadUlt(entity.SkillBase + 0x40, 0xB, 0x2567, legacy)) &&
+                                std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
+                                fraction = legacy;
+                                ok = true;
+                            }
+                        } else if (!ok && entity.HeroID == OW::eHero::HERO_HANJO) {
+                            float legacy = -1.0f;
+                            if ((OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xB, 0x2A5, legacy) ||
+                                 OW::TryReadUlt(entity.SkillBase + 0x40, 0xB, 0x2A5, legacy)) &&
+                                std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
+                                fraction = legacy;
+                                ok = true;
+                            }
+                        }
+                        if (entity.HeroID == OW::eHero::HERO_SOJOURN &&
+                            (!slowCache.localChargeCapAttemptTick ||
+                             static_cast<uint32_t>(slowNow - slowCache.localChargeCapAttemptTick) >= 100u)) {
+                            slowCache.localChargeCapAttemptTick = slowNow;
                             float maxCap = 100.0f;
                             if (OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xD, 0x3CB, maxCap) &&
                                 std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
-                                sample.sojournRailMaxCharge = maxCap;
+                                slowCache.heroSkillSignals.weaponChargeMax = maxCap;
+                                slowCache.heroSkillSignals.sojournRailMaxCharge = maxCap;
                             }
-                            if (sample.sojournRailChargeKnown) {
-                                sample.sojournRailCharge = fraction;
-                                sample.sojournRailChargeTick = slowNow;
-                                sample.sampledTick = slowNow;
+                        } else if (entity.HeroID != OW::eHero::HERO_SOJOURN) {
+                            slowCache.heroSkillSignals.weaponChargeMax = 100.0f;
+                        }
+                        if (ok) {
+                            slowCache.heroSkillSignals.weaponCharge = fraction;
+                            slowCache.heroSkillSignals.weaponChargeKnown = true;
+                            slowCache.heroSkillSignals.weaponChargeTick = slowNow;
+                            slowCache.heroSkillSignals.sampledTick = slowNow;
+                            if (entity.HeroID == OW::eHero::HERO_SOJOURN) {
+                                slowCache.heroSkillSignals.sojournRailCharge = fraction;
+                                slowCache.heroSkillSignals.sojournRailChargeKnown = true;
+                                slowCache.heroSkillSignals.sojournRailChargeTick = slowNow;
+                            }
+                        } else if (slowCache.heroSkillSignals.weaponChargeTick &&
+                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.weaponChargeTick) > 250u) {
+                            slowCache.heroSkillSignals.weaponCharge = -1.0f;
+                            slowCache.heroSkillSignals.weaponChargeKnown = false;
+                            if (entity.HeroID == OW::eHero::HERO_SOJOURN) {
+                                slowCache.heroSkillSignals.sojournRailCharge = -1.0f;
+                                slowCache.heroSkillSignals.sojournRailChargeKnown = false;
                             }
                         }
-                        // Failed reads are unknown. Publication never renews an old sample's time.
-                        slowCache.heroSkillSignals = sample;
+                    }
+
+                    // Cached 30ms local ammo telemetry (skip infinite-ammo heroes like Hanzo/Rein/D.Va/Sigma/Brig/Moira).
+                    const bool hasFiniteAmmo =
+                        entity.HeroID != OW::eHero::HERO_HANJO &&
+                        entity.HeroID != OW::eHero::HERO_REINHARDT &&
+                        entity.HeroID != OW::eHero::HERO_DVA &&
+                        entity.HeroID != OW::eHero::HERO_SIGMA &&
+                        entity.HeroID != OW::eHero::HERO_BRIGITTE &&
+                        entity.HeroID != OW::eHero::HERO_MOIRA;
+                    if (hasFiniteAmmo && entity.Alive && entity.SkillBase != 0 &&
+                        (!slowCache.localAmmoAttemptTick ||
+                         static_cast<uint32_t>(slowNow - slowCache.localAmmoAttemptTick) >= 30u)) {
+                        slowCache.localAmmoAttemptTick = slowNow;
+                        int ammo = -1;
+                        if (OW::TryReadAutoIndexedAmmo(entity.SkillBase, ammo)) {
+                            slowCache.heroSkillSignals.localAmmo = ammo;
+                            slowCache.heroSkillSignals.localAmmoKnown = true;
+                            slowCache.heroSkillSignals.localAmmoTick = slowNow;
+                        } else if (slowCache.heroSkillSignals.localAmmoTick &&
+                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.localAmmoTick) > 300u) {
+                            slowCache.heroSkillSignals.localAmmo = -1;
+                            slowCache.heroSkillSignals.localAmmoKnown = false;
+                        }
                     }
                     entity.hero_skill_signals = slowCache.heroSkillSignals;
                     if (refreshLocalSkillStatus && entity.SkillBase && startCold(ColdStage::LocalSkill)) {

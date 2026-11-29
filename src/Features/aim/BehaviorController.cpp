@@ -3145,12 +3145,12 @@ namespace AimbotDetail {
         if (InputSequenceBlocksAim(secondary ? "triggerbot2_fire" : "triggerbot_fire", ExecutionSource::Trigger))
             return;
 
-        // 6. Charge awareness & empty-magazine guard (Hanzo incl. Storm Arrows 100%, Widowmaker, Sojourn 0..150)
+        // 6. Charge awareness & empty-magazine guard (pure O(1) snapshot read, zero DMA in Trigger loop)
         {
             const c_entity local = LocalEntity();
-            if (disableWhileReloading && local.SkillBase != 0) {
+            if (disableWhileReloading) {
                 int remainingAmmo = -1;
-                if (OW::TryReadAutoIndexedAmmo(local.SkillBase, remainingAmmo) && remainingAmmo == 0)
+                if (OW::TryReadCachedLocalAmmo(local, remainingAmmo) && remainingAmmo == 0)
                     return;
             }
             if (chargeAware) {
@@ -4681,9 +4681,9 @@ namespace AimbotDetail {
                                     chargeAndAmmoAllows = false;
                             }
                         }
-                        if (chargeAndAmmoAllows && localFlick.SkillBase != 0) {
+                        if (chargeAndAmmoAllows) {
                             int remainingAmmo = -1;
-                            if (OW::TryReadAutoIndexedAmmo(localFlick.SkillBase, remainingAmmo) && remainingAmmo == 0)
+                            if (OW::TryReadCachedLocalAmmo(localFlick, remainingAmmo) && remainingAmmo == 0)
                                 chargeAndAmmoAllows = false;
                         }
                     }

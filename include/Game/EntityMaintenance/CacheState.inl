@@ -108,8 +108,12 @@
         std::array<uint32_t, 2> skillActiveTick{};
         OW::HeroSkillSignals::Sample heroSkillSignals{};
         OW::HeroSkillSignals::ScalarCache heroSkillScalarCache{};
+        OW::HeroSkillSignals::WeaponChargeCache localChargeCache{};
         std::array<uint64_t, 10> heroSkillSignalIdentity{};
         uint32_t heroSkillSignalAttemptTick = 0;
+        uint32_t localChargeAttemptTick = 0;
+        uint32_t localChargeCapAttemptTick = 0;
+        uint32_t localAmmoAttemptTick = 0;
         float ultimate = 0.0f;
         bool ultimateValid = false;
         DWORD displayUltimateTick = 0;

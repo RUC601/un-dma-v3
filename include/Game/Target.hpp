@@ -38,6 +38,7 @@
 #include "Game/RoleUtilityPlugin.hpp"
 #include "Game/PreAimState.hpp"
 #include "Game/TrajectoryRayPlanner.hpp"
+#include "Game/WeaponCharge.hpp"
 #include "output/InputOrchestrator.hpp"
 #include "Game/LeadPrediction.hpp"
 #include "Game/Motion.hpp"
@@ -1901,8 +1902,9 @@ namespace OW {
 
         inline void UpdateHanzoAutoSpeed(const c_entity& local) {
             if (!Config::hanzoautospeed || local.HeroID != eHero::HERO_HANJO) return;
-            Config::predit_level = readult(local.SkillBase + 0x40, 0xB, 0x2A5) * 85.f + 25.f;
-            if (local.skill2act) Config::predit_level = 110.f;
+            const float chargePct = OW::ReadHanzoChargePercent(local, 0);
+            const float charge = (chargePct >= 0.0f) ? std::clamp(chargePct * 0.01f, 0.0f, 1.0f) : 1.0f;
+            Config::predit_level = charge * 85.f + 25.f;
         }
     }
 

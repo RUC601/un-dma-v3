@@ -13,28 +13,32 @@ inline float WeaponChargePercentFromSample(bool available, float value, float ma
 }
 
 inline float ReadSojournRailChargePercent(const c_entity& local, int action) {
-    if (local.HeroID != eHero::HERO_SOJOURN || action != 1 ||
-        !local.hero_skill_signals.sojournRailChargeKnown ||
-        !local.hero_skill_signals.sojournRailChargeTick ||
-        static_cast<uint32_t>(GetTickCount() - local.hero_skill_signals.sojournRailChargeTick) > 250)
+    if (local.HeroID != eHero::HERO_SOJOURN || action != 1)
         return -1.f;
-    const float maxCap = (std::isfinite(local.hero_skill_signals.sojournRailMaxCharge) &&
-                          local.hero_skill_signals.sojournRailMaxCharge >= 100.f)
-        ? local.hero_skill_signals.sojournRailMaxCharge : 100.f;
-    const float raw = local.hero_skill_signals.sojournRailCharge;
+    const auto& sig = local.hero_skill_signals;
+    const uint32_t now = GetTickCount();
+    const bool useUnified = sig.weaponChargeKnown && sig.weaponChargeTick != 0 &&
+        static_cast<uint32_t>(now - sig.weaponChargeTick) <= 500u;
+    const bool useLegacy = !useUnified && sig.sojournRailChargeKnown && sig.sojournRailChargeTick != 0 &&
+        static_cast<uint32_t>(now - sig.sojournRailChargeTick) <= 500u;
+    if (!useUnified && !useLegacy)
+        return -1.f;
+    const float maxSource = useUnified ? sig.weaponChargeMax : sig.sojournRailMaxCharge;
+    const float maxCap = (std::isfinite(maxSource) && maxSource >= 100.f) ? maxSource : 100.f;
+    const float raw = useUnified ? sig.weaponCharge : sig.sojournRailCharge;
     if (!std::isfinite(raw) || raw < 0.f || raw > 1.6f)
         return -1.f;
     return (std::min)(raw * 100.f, maxCap);
 }
 
 inline float ReadWidowmakerChargePercent(const c_entity& local) {
-    if (local.HeroID != eHero::HERO_WIDOWMAKER || !local.SkillBase)
+    if (local.HeroID != eHero::HERO_WIDOWMAKER)
         return -1.f;
-    float value = -1.f;
-    bool ok = TryReadSkillTypedValue(local.SkillBase + 0x40, 0xB, 0x2567, value);
-    if (!ok)
-        ok = TryReadUlt(local.SkillBase + 0x40, 0xB, 0x2567, value);
-    return WeaponChargePercentFromSample(ok, value, 100.f);
+    const auto& sig = local.hero_skill_signals;
+    if (!sig.weaponChargeKnown || !sig.weaponChargeTick ||
+        static_cast<uint32_t>(GetTickCount() - sig.weaponChargeTick) > 500u)
+        return -1.f;
+    return WeaponChargePercentFromSample(true, sig.weaponCharge, 100.f);
 }
 
 inline float ReadHanzoChargePercent(const c_entity& local, int action) {
@@ -43,13 +47,21 @@ inline float ReadHanzoChargePercent(const c_entity& local, int action) {
     // Storm Arrows (E) fires full-strength arrows equivalent to 100% bow charge.
     if (local.skill2act)
         return 100.f;
-    if (!local.SkillBase)
+    const auto& sig = local.hero_skill_signals;
+    if (!sig.weaponChargeKnown || !sig.weaponChargeTick ||
+        static_cast<uint32_t>(GetTickCount() - sig.weaponChargeTick) > 500u)
         return -1.f;
-    float value = -1.f;
-    bool ok = TryReadSkillTypedValue(local.SkillBase + 0x40, 0xB, 0x2A5, value);
-    if (!ok)
-        ok = TryReadUlt(local.SkillBase + 0x40, 0xB, 0x2A5, value);
-    return WeaponChargePercentFromSample(ok, value, 100.f);
+    return WeaponChargePercentFromSample(true, sig.weaponCharge, 100.f);
+}
+
+inline bool TryReadCachedLocalAmmo(const c_entity& local, int& outAmmo) {
+    outAmmo = -1;
+    const auto& sig = local.hero_skill_signals;
+    if (!sig.localAmmoKnown || !sig.localAmmoTick ||
+        static_cast<uint32_t>(GetTickCount() - sig.localAmmoTick) > 500u)
+        return false;
+    outAmmo = sig.localAmmo;
+    return true;
 }
 
 inline bool HeroSupportsWeaponCharge(uint64_t heroId, int action) {

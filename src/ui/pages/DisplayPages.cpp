@@ -90,10 +90,11 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
     EspSettingRow(V2::VisualSettings::kElementNames[index]);
     bool changed=UICheckbox("##enabled",&enabled);
     auto& style=settings.elements[index];
+    const bool zh = OW::Config::uiLanguage == 1;
     ImGui::SameLine();changed|=UI::ColorPicker("visible",style.visible);
-    ImGui::SetItemTooltip("%s",L("Enemy"));
+    ImGui::SetItemTooltip("%s",zh?"可见敌人":"Visible Enemy");
     ImGui::SameLine();changed|=UI::ColorPicker("hidden",style.hidden);
-    ImGui::SetItemTooltip("%s",L("Invisible Enemy"));
+    ImGui::SetItemTooltip("%s",zh?"不可见敌人":"Invisible Enemy");
     ImGui::SameLine();changed|=UI::ColorPicker("target",style.target);
     ImGui::SetItemTooltip("%s",L("Target"));
     ImGui::SameLine();changed|=UI::ColorPicker("ally",style.ally);
@@ -156,25 +157,25 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
     ImGui::PopID();return changed;
 }
 bool CustomStyleRow(const char* label,const char* id,Style& style,bool& enabled, bool stateColors=true,
-                    bool showThickness=true, const std::function<void()>& extraDetails = {}) {
+                    bool showThickness=true) {
+    const bool zh = OW::Config::uiLanguage == 1;
     ImGui::PushID(id);
     EspSettingRow(label);
     bool changed=UICheckbox("##enabled",&enabled);
     if (stateColors) {
         ImGui::SameLine();changed|=UI::ColorPicker("visible",style.visible);
-        ImGui::SetItemTooltip("%s",L("Enemy"));
+        ImGui::SetItemTooltip("%s",zh?"可见敌人":"Visible Enemy");
         ImGui::SameLine();changed|=UI::ColorPicker("hidden",style.hidden);
-        ImGui::SetItemTooltip("%s",L("Invisible Enemy"));
+        ImGui::SetItemTooltip("%s",zh?"不可见敌人":"Invisible Enemy");
         ImGui::SameLine();changed|=UI::ColorPicker("target",style.target);
         ImGui::SetItemTooltip("%s",L("Target"));
         ImGui::SameLine();changed|=UI::ColorPicker("ally",style.ally);
         ImGui::SetItemTooltip("%s",L("Ally"));
     }
     ImGui::SameLine();if(ImGui::Button("...##details",ImVec2(kEspDetailsWidth,ControlHeight())))ImGui::OpenPopup("##details");
-    ImGui::SetItemTooltip("%s",OW::Config::uiLanguage==1?"更多设置":"More settings");
+    ImGui::SetItemTooltip("%s",zh?"更多设置":"More settings");
     if(ImGui::BeginPopup("##details")) {
         ImGui::TextUnformatted(L(label));ImGui::Spacing();
-        if (extraDetails) extraDetails();
         changed|=StyleDetails(style,showThickness ? Element::Hitbox : Element::Count);
         ImGui::EndPopup();
     }
@@ -188,61 +189,45 @@ void HitboxControls(Settings& settings, bool& changed) {
     changed |= CustomStyleRow(zh ? "碰撞体轮廓" : "Hitbox contour", "hitboxContour",
                               settings.hitboxContourStyle, settings.hitboxContour);
     changed |= CustomStyleRow(zh ? "碰撞体填色" : "Hitbox fill", "hitboxFill",
-                              settings.hitboxFillStyle, settings.hitboxFill, !settings.hitboxFillByClass, false,
-                              [&]() {
-                                  SettingRow(zh ? "包含队友" : "Include allies", 92.0f);
-                                  changed |= UICheckbox("##hitboxFillAllies", &settings.hitboxFillAllies);
-                              });
-    SettingRow(zh ? "按分类着色" : "Color by class");
+                              settings.hitboxFillStyle, settings.hitboxFill, !settings.hitboxFillByClass, false);
+    EspSettingRow(zh ? "按分类着色" : "Color by class");
     changed |= UICheckbox("##fillByClass", &settings.hitboxFillByClass);
     if (settings.hitboxFillByClass) {
-        ImGui::Spacing();
-        if (ImGui::BeginTable("##hitboxClassColors", 3, ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn(zh ? "碰撞体分类" : "Shape class", ImGuiTableColumnFlags_WidthStretch, 0.9f);
-            ImGui::TableSetupColumn(zh ? "线框 (可见/不可见/队友)" : "Wire (Vis/Invis/Ally)", ImGuiTableColumnFlags_WidthStretch, 1.15f);
-            ImGui::TableSetupColumn(zh ? "填充 (可见/不可见/队友)" : "Fill (Vis/Invis/Ally)", ImGuiTableColumnFlags_WidthStretch, 1.15f);
-            ImGui::TableHeadersRow();
-            const auto row = [&](const char* id, const char* name,
-                                 ImVec4& wireVis, ImVec4& wireHid, ImVec4& wireAlly,
-                                 ImVec4& fillVis, ImVec4& fillHid, ImVec4& fillAlly) {
-                ImGui::PushID(id);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(name);
-                ImGui::TableSetColumnIndex(1);
-                changed |= UI::ColorPicker("wv", wireVis);
-                ImGui::SetItemTooltip("%s", L("Enemy"));
-                ImGui::SameLine();
-                changed |= UI::ColorPicker("wh", wireHid);
-                ImGui::SetItemTooltip("%s", L("Invisible Enemy"));
-                ImGui::SameLine();
-                changed |= UI::ColorPicker("wa", wireAlly);
-                ImGui::SetItemTooltip("%s", L("Ally"));
-                ImGui::TableSetColumnIndex(2);
-                changed |= UI::ColorPicker("fv", fillVis);
-                ImGui::SetItemTooltip("%s", L("Enemy"));
-                ImGui::SameLine();
-                changed |= UI::ColorPicker("fh", fillHid);
-                ImGui::SetItemTooltip("%s", L("Invisible Enemy"));
-                ImGui::SameLine();
-                changed |= UI::ColorPicker("fa", fillAlly);
-                ImGui::SetItemTooltip("%s", L("Ally"));
-                ImGui::PopID();
-            };
-            auto& w = settings.hitboxWireColors;
-            auto& f = settings.hitboxFillColors;
-            row("critical", zh ? "要害" : "Critical",
-                w.critical, w.criticalHidden, w.criticalAlly,
-                f.critical, f.criticalHidden, f.criticalAlly);
-            row("ordinary", zh ? "普通" : "Ordinary",
-                w.ordinary, w.ordinaryHidden, w.ordinaryAlly,
-                f.ordinary, f.ordinaryHidden, f.ordinaryAlly);
-            row("unknown", zh ? "未知" : "Unknown",
-                w.unknown, w.unknownHidden, w.unknownAlly,
-                f.unknown, f.unknownHidden, f.unknownAlly);
-            ImGui::EndTable();
-        }
+        const auto classRow = [&](const char* id, const char* name,
+                                  ImVec4& wireVis, ImVec4& wireHid, ImVec4& wireAlly,
+                                  ImVec4& fillVis, ImVec4& fillHid, ImVec4& fillAlly) {
+            ImGui::PushID(id);
+            EspSettingRow(name);
+            changed |= UI::ColorPicker("wv", wireVis);
+            ImGui::SetItemTooltip("%s", zh ? "线框 · 可见敌人" : "Wireframe · Visible Enemy");
+            ImGui::SameLine();
+            changed |= UI::ColorPicker("wh", wireHid);
+            ImGui::SetItemTooltip("%s", zh ? "线框 · 不可见敌人" : "Wireframe · Invisible Enemy");
+            ImGui::SameLine();
+            changed |= UI::ColorPicker("wa", wireAlly);
+            ImGui::SetItemTooltip("%s", zh ? "线框 · 队友" : "Wireframe · Ally");
+            ImGui::SameLine(0.0f, 14.0f);
+            changed |= UI::ColorPicker("fv", fillVis);
+            ImGui::SetItemTooltip("%s", zh ? "填充 · 可见敌人" : "Fill · Visible Enemy");
+            ImGui::SameLine();
+            changed |= UI::ColorPicker("fh", fillHid);
+            ImGui::SetItemTooltip("%s", zh ? "填充 · 不可见敌人" : "Fill · Invisible Enemy");
+            ImGui::SameLine();
+            changed |= UI::ColorPicker("fa", fillAlly);
+            ImGui::SetItemTooltip("%s", zh ? "填充 · 队友" : "Fill · Ally");
+            ImGui::PopID();
+        };
+        auto& w = settings.hitboxWireColors;
+        auto& f = settings.hitboxFillColors;
+        classRow("critical", zh ? "要害" : "Critical",
+                 w.critical, w.criticalHidden, w.criticalAlly,
+                 f.critical, f.criticalHidden, f.criticalAlly);
+        classRow("ordinary", zh ? "普通" : "Ordinary",
+                 w.ordinary, w.ordinaryHidden, w.ordinaryAlly,
+                 f.ordinary, f.ordinaryHidden, f.ordinaryAlly);
+        classRow("unknown", zh ? "未知" : "Unknown",
+                 w.unknown, w.unknownHidden, w.unknownAlly,
+                 f.unknown, f.unknownHidden, f.unknownAlly);
     }
 }
 bool CrosshairRow(Settings& settings,bool& enabled) {

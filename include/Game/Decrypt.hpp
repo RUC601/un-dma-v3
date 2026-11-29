@@ -5623,25 +5623,52 @@ namespace OW {
     }
 
     // Discovers the active hero's StateScript ammo node (variable 0x35) across indexed containers
-    // (e.g. 0xD for Sojourn, 0xB/0x9/0 or scanned child indices) and caches the matched index per SkillBase.
+    // (e.g. 0xD for Sojourn, 0xB/0x9/0 or incrementally scanned child indices) and caches per SkillBase.
+    // Strictly bounded to <= 2 probe indices per call so cold maintenance never stalls hot acquisition.
     inline bool TryReadAutoIndexedAmmo(uint64_t skillBase, int& outAmmo) {
         outAmmo = -1;
         if (!SkillRead::UserRange(skillBase, 0x120))
             return false;
 
         constexpr uint16_t kAmmoVarId = 0x35;
+        constexpr uint16_t kAmmoIndexUnknown = 0xFFFF;
+        constexpr uint16_t kAmmoIndexNone = 0xFFFE;
+        constexpr size_t kMaxProbesPerCall = 2;
         const uint64_t base = skillBase + 0x40;
 
         static std::mutex s_ammoIndexMutex;
         static uint64_t s_cachedSkillBase = 0;
-        static uint16_t s_cachedIndex = 0xFFFF;
+        static uint16_t s_cachedIndex = kAmmoIndexUnknown;
+        static bool s_commonProbed = false;
+        static std::vector<uint16_t> s_childCandidates;
+        static size_t s_childCursor = 0;
+        static bool s_childTableLoaded = false;
 
-        uint16_t cachedIdx = 0xFFFF;
+        uint16_t cachedIdx = kAmmoIndexUnknown;
+        bool commonProbed = false;
+        bool childTableLoaded = false;
+        size_t childCursor = 0;
+        std::vector<uint16_t> candidates;
         {
             std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
-            if (s_cachedSkillBase == skillBase)
-                cachedIdx = s_cachedIndex;
+            if (s_cachedSkillBase != skillBase) {
+                s_cachedSkillBase = skillBase;
+                s_cachedIndex = kAmmoIndexUnknown;
+                s_commonProbed = false;
+                s_childCandidates.clear();
+                s_childCursor = 0;
+                s_childTableLoaded = false;
+            }
+            cachedIdx = s_cachedIndex;
+            commonProbed = s_commonProbed;
+            childTableLoaded = s_childTableLoaded;
+            childCursor = s_childCursor;
+            candidates = s_childCandidates;
         }
+
+        // Permanent per-SkillBase negative cache for infinite-ammo heroes (resets automatically on SkillBase change).
+        if (cachedIdx == kAmmoIndexNone)
+            return false;
 
         auto tryIndex = [&](uint16_t idx) -> bool {
             float val = -1.0f;
@@ -5653,39 +5680,86 @@ namespace OW {
             return true;
         };
 
-        if (cachedIdx != 0xFFFF && tryIndex(cachedIdx))
-            return true;
+        if (cachedIdx != kAmmoIndexUnknown) {
+            if (tryIndex(cachedIdx))
+                return true;
+            // Cached index became stale; allow rediscovery on subsequent ticks.
+            std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+            if (s_cachedSkillBase == skillBase) {
+                s_cachedIndex = kAmmoIndexUnknown;
+                s_commonProbed = false;
+                s_childCandidates.clear();
+                s_childCursor = 0;
+                s_childTableLoaded = false;
+            }
+            return false;
+        }
 
-        constexpr uint16_t kCommonIndices[] = { 0x0D, 0x0B, 0x09, 0x00 };
-        for (uint16_t idx : kCommonIndices) {
-            if (idx == cachedIdx) continue;
+        if (!commonProbed) {
+            constexpr uint16_t kCommonIndices[] = { 0x0D, 0x0B, 0x09, 0x00 };
+            for (uint16_t idx : kCommonIndices) {
+                if (tryIndex(idx)) {
+                    std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+                    if (s_cachedSkillBase == skillBase) {
+                        s_cachedIndex = idx;
+                        s_commonProbed = true;
+                    }
+                    return true;
+                }
+            }
+            std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+            if (s_cachedSkillBase == skillBase)
+                s_commonProbed = true;
+            return false;
+        }
+
+        if (!childTableLoaded) {
+            const uint64_t root = skillBase + 0x110;
+            const uint32_t count = SDK->RPM<uint32_t>(root + 0x2A8);
+            const uint64_t entries = SDK->RPM<uint64_t>(root + 0x2A0);
+            if (count > 0 && count < 0xFF && SkillRead::UserRange(entries, static_cast<size_t>(count) * 16)) {
+                std::vector<uint8_t> table(static_cast<size_t>(count) * 16);
+                if (SDK->read_range(entries, table.data(), table.size())) {
+                    candidates.reserve(count);
+                    for (uint32_t i = 0; i < count; ++i) {
+                        uint16_t idx = 0;
+                        std::memcpy(&idx, table.data() + i * 16 + 8, sizeof(idx));
+                        if (idx == 0 || idx == 0x0D || idx == 0x0B || idx == 0x09)
+                            continue;
+                        if (std::find(candidates.begin(), candidates.end(), idx) == candidates.end())
+                            candidates.push_back(idx);
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+            if (s_cachedSkillBase == skillBase) {
+                s_childCandidates = candidates;
+                s_childCursor = 0;
+                s_childTableLoaded = true;
+                if (s_childCandidates.empty())
+                    s_cachedIndex = kAmmoIndexNone;
+            }
+            return false;
+        }
+
+        const size_t endCursor = (std::min)(childCursor + kMaxProbesPerCall, candidates.size());
+        for (size_t i = childCursor; i < endCursor; ++i) {
+            const uint16_t idx = candidates[i];
             if (tryIndex(idx)) {
                 std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
-                s_cachedSkillBase = skillBase;
-                s_cachedIndex = idx;
+                if (s_cachedSkillBase == skillBase) {
+                    s_cachedIndex = idx;
+                    s_childCursor = i + 1;
+                }
                 return true;
             }
         }
-
-        // Bounded scan of SkillBase+0x110 child table (+0x2A0/+0x2A8) to discover hero-specific ammo index.
-        const uint64_t root = skillBase + 0x110;
-        const uint32_t count = SDK->RPM<uint32_t>(root + 0x2A8);
-        const uint64_t entries = SDK->RPM<uint64_t>(root + 0x2A0);
-        if (count > 0 && count < 0xFF && SkillRead::UserRange(entries, static_cast<size_t>(count) * 16)) {
-            std::vector<uint8_t> table(static_cast<size_t>(count) * 16);
-            if (SDK->read_range(entries, table.data(), table.size())) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    uint16_t idx = 0;
-                    std::memcpy(&idx, table.data() + i * 16 + 8, sizeof(idx));
-                    if (idx == 0 || idx == 0x0D || idx == 0x0B || idx == 0x09)
-                        continue;
-                    if (tryIndex(idx)) {
-                        std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
-                        s_cachedSkillBase = skillBase;
-                        s_cachedIndex = idx;
-                        return true;
-                    }
-                }
+        {
+            std::lock_guard<std::mutex> lock(s_ammoIndexMutex);
+            if (s_cachedSkillBase == skillBase) {
+                s_childCursor = endCursor;
+                if (s_childCursor >= s_childCandidates.size())
+                    s_cachedIndex = kAmmoIndexNone;
             }
         }
         return false;

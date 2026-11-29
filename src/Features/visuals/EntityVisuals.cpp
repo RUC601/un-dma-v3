@@ -1085,7 +1085,7 @@ namespace OverlayRenderDetail {
         const Vector2 contourOffset{contour.offsetX * uiScale, contour.offsetY * uiScale};
         const bool isEnemy = entity.Team;
         const bool isVisible = entity.Vis;
-        const bool allowFill = display.hitboxFill && (isEnemy || display.hitboxFillAllies);
+        const bool allowFill = display.hitboxFill;
         const bool classifiedFill = allowFill && display.hitboxFillByClass;
         const bool uniformFill = allowFill && !display.hitboxFillByClass && fillColor.w > 0.001f;
         const bool drawWire = OW::Config::draw_hitbox;
