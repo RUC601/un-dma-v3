@@ -1,6 +1,7 @@
 #include "runtime/LauncherBridge.hpp"
 #include "ui/FontFile.hpp"
 #include "Renderer/Overlay.hpp"
+#include "Renderer/HitboxFillRenderer.hpp"
 #include "Renderer/FrameSchedule.hpp"
 #include "Features/UI.hpp"
 #include "ui/vision/ContourPanel.hpp"
@@ -695,6 +696,7 @@ void Overlay::Shutdown() {
         m_uiResourcesInitialized = false;
     }
     Render::ShutdownIcons();
+    Render::HitboxFill3D().Shutdown();
 
     g_menuContext = nullptr;
     ShutdownImGuiContext(m_menuContext);
@@ -1592,6 +1594,7 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
     const ImGuiIO& io = ImGui::GetIO();
     Diagnostics::RecordOverlayCanvasFrame(m_canvasWidth, m_canvasHeight, io.DisplaySize.x, io.DisplaySize.y, false);
 
+    Render::HitboxFill3D().BeginFrame();
     {
         Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::RenderCanvas);
         if (renderCallback)
@@ -1610,6 +1613,7 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
     };
     m_pContext->OMSetRenderTargets(1, &m_canvasRenderTargetView, nullptr);
     m_pContext->ClearRenderTargetView(m_canvasRenderTargetView, clearColor);
+    Render::HitboxFill3D().Flush(m_canvasRenderTargetView);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     const UINT presentFlags = m_canvasAllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
     const HRESULT presentHr = m_canvasSwapChain->Present(0, presentFlags);

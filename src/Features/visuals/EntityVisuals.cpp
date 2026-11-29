@@ -4,6 +4,7 @@
 #include "Game/TrainingBotDisplay.hpp"
 #include "Game/ModelWireMesh.hpp"
 #include "ShapeWire.hpp"
+#include "Renderer/HitboxFillRenderer.hpp"
 #include "Features/visuals/HitboxContour.hpp"
 #include "Game/snapshots/Interpolation.hpp"
 #include <cfloat>
@@ -1095,13 +1096,31 @@ namespace OverlayRenderDetail {
                 drew |= drawUnion(false, fillColor, fill.thickness * uiScale, fillOffset);
             auto drawClassLayer = [&](bool isFill) {
                 const auto& palette = isFill ? display.hitboxFillColors : display.hitboxWireColors;
+                const auto srcSize = OW::ScreenSizeSnapshot();
+                const Vector2 fillSourceSize(
+                    srcSize.X > 0.0f ? srcSize.X : Render::CanvasSize().x,
+                    srcSize.Y > 0.0f ? srcSize.Y : Render::CanvasSize().y);
+                const bool use3DFill = isFill && Render::HitboxFill3D().IsReady();
                 for (size_t i = 0; i < shapes.size(); ++i) {
                     if (!valid(i)) continue;
-                    const auto color = V3::Visuals::ClassColor(palette, classify(i), opacity);
+                    const auto state = classify(i);
+                    const auto color = V3::Visuals::ClassColor(palette, state, opacity);
                     const auto world = [&](Vector3 p) { return worldPoint(i, p); };
-                    const bool submitted = isFill
-                        ? V3::Visuals::DrawShapeFill(shapes[i], world, project, color, fillOffset)
-                        : V3::Visuals::DrawShapeWire(shapes[i], world, project, color, thickness, offset);
+                    bool submitted = false;
+                    if (isFill) {
+                        if (use3DFill) {
+                            Render::Hitbox3DFillRenderer::Instance inst{};
+                            if (Render::BuildHitbox3DInstance(shapes[i], world, color, inst)) {
+                                submitted = Render::HitboxFill3D().Submit(
+                                    view, fillSourceSize, fillOffset, inst,
+                                    state == CriticalState::Critical);
+                            }
+                        } else {
+                            submitted = V3::Visuals::DrawShapeFill(shapes[i], world, project, color, fillOffset);
+                        }
+                    } else {
+                        submitted = V3::Visuals::DrawShapeWire(shapes[i], world, project, color, thickness, offset);
+                    }
                     drew |= submitted;
                     record(i, isFill, submitted, color);
                 }
