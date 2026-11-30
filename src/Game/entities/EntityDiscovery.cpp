@@ -91,6 +91,13 @@ struct DiscoveryState {
     std::vector<std::pair<uint64_t, uint64_t>> midSweepSelfRenewalPairs;
     std::vector<std::pair<uint64_t, OW::PriorityProbeUnresolvedKind>> unresolvedValidationCandidates;
     bool hadPartialProofBinding = false;
+    size_t lastCompletedProofCount = 0;
+    size_t peakCompletedProofCount = 0;
+    DWORD zeroProofsSinceTick = 0;
+    uint8_t convergenceFollowupPassesRemaining = 0;
+    DWORD nextConvergenceFollowupTick = 0;
+    DWORD lastHighWaterRecheckTick = 0;
+    size_t sweepConvergenceDrained = 0;
     struct KnownLinkRecoveryState {
         DWORD unusableSince = 0;
         uint64_t lastObservedBody = 0;
@@ -186,10 +193,12 @@ bool PublishDiscovery(DiscoveryState& state,
     sample.generation=++OW::raw_scan_publication_sequence;
     const bool authoritative=sample.complete;
 
-    // Pre-locked Phase B single-writer immutable handoff publication.
+    // Pre-locked Phase B/3 single-writer immutable handoff publication.
     {
+        static std::atomic<uint64_t> g_globalHandoffPublishSeq{ 0 };
         auto delta = std::make_shared<OW::EntityDiscovery::DiscoveryDelta>();
-        delta->publishSeq = ++state.handoffPublishSeq;
+        delta->publishSeq = g_globalHandoffPublishSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+        state.handoffPublishSeq = delta->publishSeq;
         delta->scanToken = state.activeScanToken.Valid()
             ? state.activeScanToken
             : OW::EntityDiscovery::ScanTransactionToken{
@@ -212,7 +221,11 @@ bool PublishDiscovery(DiscoveryState& state,
         if (!state.handoff)
             state.handoff = std::make_unique<OW::EntityDiscovery::SingleWriterHandoff>();
         state.handoff->ResetForContext(state.epoch, state.scene, state.registry.generation, state.profile);
-        state.handoff->PublishDelta(std::move(delta));
+        state.handoff->PublishDelta(delta);
+
+        auto& globalHandoff = OW::EntityDiscovery::GlobalAcquisitionHandoff();
+        globalHandoff.ResetForContext(state.epoch, state.scene, state.registry.generation, state.profile);
+        globalHandoff.PublishDelta(std::move(delta));
     }
 
     OW::latest_raw_scan_snapshot=std::move(sample);
@@ -676,6 +689,11 @@ static void AdvanceDiscovery(DiscoveryState& state) {
             }
         }
     }
+    const bool convergenceWindowActive =
+        state.slotDiff.PendingConvergenceHeaders() > 0 ||
+        (state.convergenceFollowupPassesRemaining > 0 &&
+         state.nextConvergenceFollowupTick != 0 &&
+         static_cast<int32_t>(now - state.nextConvergenceFollowupTick) >= 0);
     const bool steadyStateUnified =
         unifiedActive &&
         state.completed > 0 &&
@@ -684,6 +702,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         !rescanRequested &&
         !state.knownLinks.empty() &&
         !knownLinkNeedsRecovery &&
+        !convergenceWindowActive &&
         !state.slotDiff.HasUnverifiedHeaders() &&
         state.slotDiff.PendingProbes() == 0;
     const DWORD scanIntervalMs = steadyStateUnified
@@ -872,6 +891,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
             state.unifiedTableReading = true;
             state.unifiedTableExact = true;
             state.unifiedRollingDone = false;
+            state.sweepConvergenceDrained = 0;
             state.unifiedTableOffset = 0;
             state.slotDiff.BeginTableSweep(state.registry.capacity);
             { std::lock_guard<std::mutex> lock(g_mutex); state.scanRequest = OW::entity_topology_rescan_request_count; }
@@ -939,26 +959,43 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         }
 
         if (state.unifiedSweepActive && !state.validating) {
-            // Drain dirty/urgent headers once per sweep plus one bounded rolling recheck batch.
+            // Drain dirty/urgent headers + bounded match-entry convergence rechecks (<= 512/sweep
+            // in 64-header Cold quanta) + steady-state rolling recheck batch (48 headers in 1 batch).
             // Never loop on HasUnverifiedHeaders() here: a persistent short/unmapped slot must
             // degrade the sweep to partial (non-retiring) instead of livelocking scan_headers forever.
-            const bool needHeaders = state.slotDiff.PendingUrgentHeaders() > 0 || !state.unifiedRollingDone;
+            constexpr size_t kHeaderBatchLimit = 64;
+            constexpr size_t kSteadyRollingRecheckBudget = 32;
+            constexpr size_t kMaxConvergenceHeadersPerSweep = 512;
+            const bool moreConvergenceThisSweep =
+                state.slotDiff.PendingConvergenceHeaders() > 0 &&
+                state.sweepConvergenceDrained < kMaxConvergenceHeadersPerSweep;
+            const bool needHeaders =
+                state.slotDiff.PendingUrgentHeaders() > 0 ||
+                moreConvergenceThisSweep ||
+                !state.unifiedRollingDone;
             if (needHeaders) {
                 discoveryOperation = "scan_headers";
-                constexpr size_t kHeaderBatchLimit = 64;
-                constexpr size_t kRollingRecheckBudget = 16;
-                const auto batch = state.slotDiff.NextHeaderBatch(kHeaderBatchLimit, kRollingRecheckBudget);
+                const size_t rollingBudget = state.unifiedRollingDone ? 0 : kSteadyRollingRecheckBudget;
+                const size_t pendingConvBefore = state.slotDiff.PendingConvergenceHeaders();
+                const auto batch = state.slotDiff.NextHeaderBatch(kHeaderBatchLimit, rollingBudget);
+                const size_t pendingConvAfter = state.slotDiff.PendingConvergenceHeaders();
+                if (pendingConvBefore > pendingConvAfter)
+                    state.sweepConvergenceDrained += (pendingConvBefore - pendingConvAfter);
                 state.unifiedRollingDone = true;
                 if (!batch.empty()) {
                     if (!ReadUnifiedHeaderBatch(state, batch, now)) {
+                        state.slotDiff.RequeueConvergenceHeaders(batch);
                         state.unifiedTableExact = false;
                         state.unifiedSweepActive = false;
                         state.lastSweepComplete = false;
                         state.lastSweepAuthoritative = false;
                         return;
                     }
-                    // If more dirty/urgent headers remain in this sweep, yield cleanly to keep hot ticks smooth.
-                    if (state.slotDiff.PendingUrgentHeaders() > 0) {
+                    // Yield cleanly between 64-header quanta so Hot 300Hz is never delayed.
+                    const bool moreConvAfter =
+                        state.slotDiff.PendingConvergenceHeaders() > 0 &&
+                        state.sweepConvergenceDrained < kMaxConvergenceHeadersPerSweep;
+                    if (state.slotDiff.PendingUrgentHeaders() > 0 || moreConvAfter) {
                         state.allowSecondQuantum =
                             !steadyStateUnified && !localDue && !knownDue && !positiveDue;
                         return;
@@ -1203,11 +1240,14 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         OW::entity_topology_rescan_completed_request_count=(std::max)(
             OW::entity_topology_rescan_completed_request_count,state.scanRequest);
     }
+    const uint64_t prevCompleted = state.completed;
+    const size_t currentProofCount = state.validatedProofs.size();
+    const size_t currentMemberCount = state.topology.members.size();
     const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-state.started).count();
     Diagnostics::RecordEntityScanCycle(finalPairs.size(),elapsed>0?1.0/elapsed:0);
     const auto& diffStats = state.slotDiff.Stats();
     Diagnostics::Info("[UNDMA-V3-DISCOVERY] completed=%llu pairs=%zu members=%zu read_complete=%d roster_complete=%d proofs=%zu elapsed_ms=%.1f unified=%d marker_neg1_last=%llu marker_neg1_actors=%llu marker_neg1_objects=%llu dirty_hdrs=%llu rolling_hdrs=%llu incomplete_reason=%s unresolved=%zu",
-        ++state.completed,finalPairs.size(),state.topology.members.size(),readComplete,complete,state.validatedProofs.size(),elapsed*1000,
+        ++state.completed,finalPairs.size(),currentMemberCount,readComplete,complete,currentProofCount,elapsed*1000,
         state.unifiedSweepActive ? 1 : 0,
         static_cast<unsigned long long>(diffStats.markerTelemetry.lastSweepMarkerNeg1),
         static_cast<unsigned long long>(diffStats.markerTelemetry.markerNeg1ConfirmedActors),
@@ -1216,6 +1256,63 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         static_cast<unsigned long long>(diffStats.headerRollingRechecks),
         incompleteReason,
         blockingUnresolvedCount);
+
+    // Bounded match-entry & high-water-mark convergence trigger (never re-arms on combat
+    // projectile surges, transient kill/respawn proof dips, or suspectStaleScan rescans):
+    // 1) Genuine match entry (peakCompletedProofCount == 0 -> currentProofCount > 0):
+    //    1 immediate full-table pass + at most 1 delayed follow-up pass at t+2.5s, then STOP.
+    // 2) Mid-match attach on populated table (prevCompleted == 0 && members >= 256):
+    //    at most 1 delayed follow-up pass at t+2.5s (sweep 1 already read all headers fresh).
+    // 3) Genuine new roster high-water mark (currentProofCount > peakCompletedProofCount):
+    //    at most 1 single pass (cooldown >= 3s), NO repeating timer loop.
+    if (state.unifiedSweepActive && readComplete) {
+        constexpr DWORD kZeroProofsResetDelayMs = 4500u;
+        constexpr DWORD kConvergenceFollowupDelayMs = 2500u;
+        constexpr DWORD kHighWaterRecheckCooldownMs = 3000u;
+        if (currentProofCount == 0) {
+            if (state.zeroProofsSinceTick == 0)
+                state.zeroProofsSinceTick = now;
+            if (static_cast<DWORD>(now - state.zeroProofsSinceTick) >= kZeroProofsResetDelayMs) {
+                state.peakCompletedProofCount = 0;
+                state.convergenceFollowupPassesRemaining = 0;
+                state.nextConvergenceFollowupTick = 0;
+            }
+        } else {
+            state.zeroProofsSinceTick = 0;
+            if (prevCompleted == 0) {
+                state.peakCompletedProofCount = currentProofCount;
+                if (currentMemberCount >= 256) {
+                    state.convergenceFollowupPassesRemaining = 1;
+                    state.nextConvergenceFollowupTick = now + kConvergenceFollowupDelayMs;
+                    state.lastHighWaterRecheckTick = now;
+                }
+            } else if (state.peakCompletedProofCount == 0) {
+                state.peakCompletedProofCount = currentProofCount;
+                state.slotDiff.ScheduleFullHeaderRecheck(true);
+                state.convergenceFollowupPassesRemaining = 1;
+                state.nextConvergenceFollowupTick = now + kConvergenceFollowupDelayMs;
+                state.lastHighWaterRecheckTick = now;
+            } else if (currentProofCount > state.peakCompletedProofCount) {
+                state.peakCompletedProofCount = currentProofCount;
+                if (state.slotDiff.PendingConvergenceHeaders() == 0 &&
+                    (!state.lastHighWaterRecheckTick ||
+                     static_cast<DWORD>(now - state.lastHighWaterRecheckTick) >= kHighWaterRecheckCooldownMs)) {
+                    state.slotDiff.ScheduleFullHeaderRecheck(true);
+                    state.lastHighWaterRecheckTick = now;
+                }
+            } else if (state.convergenceFollowupPassesRemaining > 0 &&
+                       state.slotDiff.PendingConvergenceHeaders() == 0 &&
+                       state.nextConvergenceFollowupTick != 0 &&
+                       static_cast<int32_t>(now - state.nextConvergenceFollowupTick) >= 0) {
+                --state.convergenceFollowupPassesRemaining;
+                state.nextConvergenceFollowupTick = 0;
+                state.slotDiff.ScheduleFullHeaderRecheck(true);
+                state.lastHighWaterRecheckTick = now;
+            }
+        }
+        state.lastCompletedProofCount = currentProofCount;
+    }
+
     state.scan.reset();
     state.validating=false;
     state.unifiedSweepActive=false;
@@ -1228,23 +1325,83 @@ static void AdvanceDiscovery(DiscoveryState& state) {
     state.hadPartialProofBinding=false;
 }
 
+static thread_local DiscoveryState g_acquisitionDiscoveryState;
+static thread_local bool g_lastDiscoveryDidWork = false;
+static std::mutex g_discoveryExecMutex;
+static std::atomic<uint32_t> g_discoveryOwnerThreadId{ 0 };
+static std::atomic<uint64_t> g_discoveryForeignOwnerDrops{ 0 };
+
+void SetAcquisitionDiscoveryOwnerThread(uint32_t threadId) noexcept {
+    std::lock_guard<std::mutex> lock(g_discoveryExecMutex);
+    g_discoveryOwnerThreadId.store(threadId, std::memory_order_release);
+}
+
+uint32_t AcquisitionDiscoveryOwnerThread() noexcept {
+    return g_discoveryOwnerThreadId.load(std::memory_order_acquire);
+}
+
+uint64_t DiscoveryForeignOwnerDropCount() noexcept {
+    return g_discoveryForeignOwnerDrops.load(std::memory_order_acquire);
+}
+
+bool LastAcquisitionDiscoveryDidWork() noexcept {
+    return g_lastDiscoveryDidWork;
+}
+
+void ResetAcquisitionDiscoveryThreadState() {
+    std::lock_guard<std::mutex> lock(g_discoveryExecMutex);
+    g_acquisitionDiscoveryState.ClosePositiveScatter();
+    g_acquisitionDiscoveryState.CloseWaveScatter();
+    g_acquisitionDiscoveryState = DiscoveryState{};
+    g_lastDiscoveryDidWork = false;
+}
+
 void StepAcquisitionDiscoveryWithBudget(uint64_t deadlineUs) {
+    // Fail-closed non-blocking single-owner execution gate:
+    // Serializes ownership claim/release & reset with discovery execution without
+    // ever blocking the 300 Hz hot thread or allowing two DiscoveryStates concurrently.
+    std::unique_lock<std::mutex> execLock(g_discoveryExecMutex, std::try_to_lock);
+    if (!execLock.owns_lock()) {
+        const uint64_t drops = g_discoveryForeignOwnerDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (drops <= 3 || (drops % 1000) == 0) {
+            Diagnostics::Warn("[UNDMA-V3-DISCOVERY] blocked concurrent StepAcquisitionDiscovery call (busy) tid=%lu drops=%llu.",
+                static_cast<unsigned long>(GetCurrentThreadId()),
+                static_cast<unsigned long long>(drops));
+        }
+        g_lastDiscoveryDidWork = false;
+        return;
+    }
+    const uint32_t ownerTid = g_discoveryOwnerThreadId.load(std::memory_order_acquire);
+    if (ownerTid != 0 && ownerTid != GetCurrentThreadId()) {
+        const uint64_t drops = g_discoveryForeignOwnerDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (drops <= 3 || (drops % 1000) == 0) {
+            Diagnostics::Warn("[UNDMA-V3-DISCOVERY] blocked non-owner StepAcquisitionDiscovery call tid=%lu owner_tid=%lu drops=%llu.",
+                static_cast<unsigned long>(GetCurrentThreadId()),
+                static_cast<unsigned long>(ownerTid),
+                static_cast<unsigned long long>(drops));
+        }
+        g_lastDiscoveryDidWork = false;
+        return;
+    }
     // Always grant the mandatory single-step forward-progress quantum with an unbounded
     // in-flight DMA admission deadline so a tight nextProcessTick never aborts an active
     // scatter wave mid-operation; use deadlineUs solely to gate extra quanta.
     V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Cold, 0);
     const auto started=std::chrono::steady_clock::now();
     discoveryOperation="idle";
-    static thread_local DiscoveryState state;
+    DiscoveryState& state = g_acquisitionDiscoveryState;
     AdvanceDiscovery(state);
+    bool didWork = (discoveryOperation != nullptr && std::strcmp(discoveryOperation, "idle") != 0);
     // Only allow a second bounded quantum during non-steady-state sweep table/header draining
     // when generous slack (>= 600us) remains and no binding probe is due, protecting 300Hz hot cadence.
     if (deadlineUs != 0 && state.allowSecondQuantum) {
         const uint64_t nowUs = V2::Memory::AdmissionNowUs();
         if (nowUs + 600 < deadlineUs) {
             AdvanceDiscovery(state);
+            didWork = didWork || (discoveryOperation != nullptr && std::strcmp(discoveryOperation, "idle") != 0);
         }
     }
+    g_lastDiscoveryDidWork = didWork;
     const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
     static thread_local auto reportedAt=started;
     static thread_local double maximum=0;

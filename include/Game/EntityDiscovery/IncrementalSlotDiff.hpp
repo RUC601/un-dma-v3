@@ -78,6 +78,7 @@ public:
     struct HeaderRequest {
         uint64_t parent = 0;
         bool isRollingRecheck = false;
+        bool isConvergenceRecheck = false;
     };
 
     static constexpr uint32_t RetryBackoffMs(uint8_t failStreak) noexcept {
@@ -95,6 +96,8 @@ public:
         entries_.clear();
         urgentHeaders_.clear();
         urgentHeaderSet_.clear();
+        convergenceHeaders_.clear();
+        convergenceHeaderSet_.clear();
         probes_.clear();
         probeSet_.clear();
         worldObjects_.clear();
@@ -276,9 +279,10 @@ public:
         stats_.markerTelemetry.lastSweepMarkerNeg1 = sweepMarkerNeg1_;
     }
 
-    // Select up to `limit` parents for the next unified header batch:
-    // dirty/urgent slots first, then up to `rollingBudget` unchanged slots for
-    // low-rate in-place allocation reuse detection (e.g. same-address hero switch/respawn).
+        // Select up to `limit` parents for the next unified header batch:
+    // 1) dirty/urgent slots first,
+    // 2) match-entry / roster-growth convergence recheck slots next (bounded quanta),
+    // 3) up to `rollingBudget` unchanged slots for steady-state in-place reuse detection.
     std::vector<HeaderRequest> NextHeaderBatch(size_t limit, size_t rollingBudget) {
         std::vector<HeaderRequest> batch;
         batch.reserve(limit);
@@ -292,8 +296,20 @@ public:
             if (!Contains(parent))
                 continue;
             if (picked.insert(parent).second) {
-                batch.push_back({ parent, false });
+                batch.push_back({ parent, false, false });
                 ++stats_.headerDirtyReads;
+            }
+        }
+
+        while (!convergenceHeaders_.empty() && batch.size() < limit) {
+            const uint64_t parent = convergenceHeaders_.front();
+            convergenceHeaders_.pop_front();
+            convergenceHeaderSet_.erase(parent);
+            if (!Contains(parent))
+                continue;
+            if (picked.insert(parent).second) {
+                batch.push_back({ parent, true, true });
+                ++stats_.headerRollingRechecks;
             }
         }
 
@@ -303,12 +319,37 @@ public:
              ++visited) {
             const uint64_t parent = members_[rollingCursor_++ % members_.size()];
             if (picked.insert(parent).second) {
-                batch.push_back({ parent, true });
+                batch.push_back({ parent, true, false });
                 ++rollingAdded;
                 ++stats_.headerRollingRechecks;
             }
         }
         return batch;
+    }
+
+    // Requeues popped convergence headers after an aborted/failed Wave-1 batch read
+    // so transient DMA failures never drop unverified convergence slots.
+    void RequeueConvergenceHeaders(const std::vector<HeaderRequest>& batch) {
+        for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+            if (!it->isConvergenceRecheck || !Contains(it->parent))
+                continue;
+            if (convergenceHeaderSet_.insert(it->parent).second)
+                convergenceHeaders_.push_front(it->parent);
+        }
+    }
+
+    // Enqueues a bounded full-table header recheck pass across existing members
+    // (without marking headerDirty so CachedMemberIds / roster_complete stay intact)
+    // to catch in-place header mutations (e.g. delayed hero spawn on pre-existing slots).
+    void ScheduleFullHeaderRecheck(bool skipConfirmedWorldObjects = true) {
+        for (uint64_t parent : members_) {
+            if (urgentHeaderSet_.contains(parent))
+                continue;
+            if (skipConfirmedWorldObjects && worldObjects_.contains(parent))
+                continue;
+            if (convergenceHeaderSet_.insert(parent).second)
+                convergenceHeaders_.push_back(parent);
+        }
     }
 
     // Observe header fingerprint and optional pool ID classification.
@@ -537,6 +578,7 @@ public:
     const std::vector<uint64_t>& Members() const noexcept { return members_; }
     const std::unordered_set<uint64_t>& WorldObjects() const noexcept { return worldObjects_; }
     size_t PendingUrgentHeaders() const noexcept { return urgentHeaders_.size(); }
+    size_t PendingConvergenceHeaders() const noexcept { return convergenceHeaders_.size(); }
     size_t PendingProbes() const noexcept { return probes_.size(); }
     bool HasUnverifiedHeaders() const noexcept {
         for (uint64_t parent : members_) {
@@ -570,6 +612,8 @@ private:
     std::unordered_map<uint64_t, TrackedEntry> entries_;
     std::deque<uint64_t> urgentHeaders_;
     std::unordered_set<uint64_t> urgentHeaderSet_;
+    std::deque<uint64_t> convergenceHeaders_;
+    std::unordered_set<uint64_t> convergenceHeaderSet_;
     std::deque<uint64_t> probes_;
     std::unordered_set<uint64_t> probeSet_;
     std::unordered_set<uint64_t> worldObjects_;

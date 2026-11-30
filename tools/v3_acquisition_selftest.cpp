@@ -7,6 +7,7 @@
 #include "Memory/KeyState.hpp"
 #include "Memory/Memory.h"
 #include "Memory/RemoteMenuCursor.hpp"
+#include "Game/Entity.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -524,6 +525,158 @@ void TestDmaAdmissionHardening() {
     }
 }
 
+void TestDeathmatchSameTeamAs() {
+    constexpr uint32_t kRed = 1u << 0x17;
+    constexpr uint32_t kBlue = 1u << 0x18;
+    constexpr uint32_t kDeathmatch = 1u << 0x1B; // 0x08000000
+
+    OW::c_entity ffaA{};
+    ffaA.team_known = true;
+    ffaA.team_key = kDeathmatch;
+
+    OW::c_entity ffaB{};
+    ffaB.team_known = true;
+    ffaB.team_key = kDeathmatch;
+
+    Check(!ffaA.SameTeamAs(ffaB) && !ffaB.SameTeamAs(ffaA),
+        "FFA8 deathmatch players with shared 0x08000000 team_key are never SameTeamAs");
+
+    OW::c_entity red1{}, red2{}, blue1{}, unknown{}, zeroKey{};
+    red1.team_known = true; red1.team_key = kRed;
+    red2.team_known = true; red2.team_key = kRed;
+    blue1.team_known = true; blue1.team_key = kBlue;
+    unknown.team_known = false; unknown.team_key = kRed;
+    zeroKey.team_known = true; zeroKey.team_key = 0;
+
+    Check(red1.SameTeamAs(red2) && red2.SameTeamAs(red1),
+        "Regular same-team Red players return SameTeamAs == true");
+    Check(blue1.SameTeamAs(blue1),
+        "Regular same-team Blue players return SameTeamAs == true");
+    Check(!red1.SameTeamAs(blue1) && !blue1.SameTeamAs(red1),
+        "Opposing Red/Blue players return SameTeamAs == false");
+    Check(!red1.SameTeamAs(unknown) && !unknown.SameTeamAs(red1) && !unknown.SameTeamAs(unknown),
+        "Unknown team_known entities return SameTeamAs == false");
+    Check(!zeroKey.SameTeamAs(zeroKey),
+        "Zero team_key returns SameTeamAs == false");
+    Check(!ffaA.SameTeamAs(red1) && !red1.SameTeamAs(ffaA),
+        "Deathmatch entity vs regular team entity returns SameTeamAs == false");
+}
+
+void TestPhase3SerializedAdmissionTelemetryAndStress() {
+    V2::Memory::DmaAdmissionController ctrl;
+    ctrl.Open(true);
+    ctrl.SetSerializedPriorityMode(true);
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> stopWorkers{false};
+    std::atomic<uint64_t> hotGrants{0};
+    std::atomic<uint64_t> coldGrants{0};
+    std::atomic<uint64_t> controlGrants{0};
+    std::atomic<uint64_t> rayGrants{0};
+    std::atomic<bool> drainObservedZeroActive{false};
+    std::atomic<bool> selfDrainGuardTriggered{false};
+
+    // 300 Hz Hot thread + high-frequency Cold/Control/Ray contention.
+    std::thread hotThread([&] {
+        while (hotGrants.load(std::memory_order_acquire) < 35 &&
+               !stopWorkers.load(std::memory_order_acquire)) {
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Hot, 0, 0}, cancel);
+            if (t) {
+                if (hotGrants.load(std::memory_order_relaxed) == 10) {
+                    bool ran = false;
+                    if (!ctrl.ExecuteDrained(true, [&] { ran = true; }) && !ran)
+                        selfDrainGuardTriggered.store(true, std::memory_order_release);
+                }
+                hotGrants.fetch_add(1, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::microseconds(120));
+                t.Release();
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread coldThread([&] {
+        while (!stopWorkers.load(std::memory_order_acquire)) {
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Cold, 0, 0}, cancel);
+            if (t) {
+                coldGrants.fetch_add(1, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::microseconds(180));
+                t.Release();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread controlThread([&] {
+        while (!stopWorkers.load(std::memory_order_acquire)) {
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Control, 0, 0}, cancel);
+            if (t) {
+                controlGrants.fetch_add(1, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                t.Release();
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread rayThread([&] {
+        while (!stopWorkers.load(std::memory_order_acquire)) {
+            auto t = ctrl.Acquire({V2::Memory::DmaReadClass::Ray, 0, 0}, cancel);
+            if (t) {
+                rayGrants.fetch_add(1, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::microseconds(150));
+                t.Release();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    // Mid-run ExecuteDrained barrier while all 4 classes contend.
+    while (hotGrants.load(std::memory_order_acquire) < 15)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const uint64_t epochBefore = ctrl.Epoch();
+    const bool midDrainOk = ctrl.ExecuteDrained(true, [&] {
+        const auto s = ctrl.SnapshotStats();
+        drainObservedZeroActive.store(s.activeReads == 0 && !s.open, std::memory_order_release);
+    });
+    const uint64_t epochAfter = ctrl.Epoch();
+
+    hotThread.join();
+    stopWorkers.store(true, std::memory_order_release);
+    coldThread.join();
+    controlThread.join();
+    rayThread.join();
+
+    const auto p3 = ctrl.GetPhase3LatencyStats();
+    const auto full = ctrl.SnapshotStats();
+    Check(midDrainOk && drainObservedZeroActive.load(std::memory_order_acquire) &&
+          epochAfter == epochBefore + 1 && full.activeReads == 0 && full.open,
+        "Phase 3 mid-stress ExecuteDrained drains to 0 active reads, bumps epoch, and reopens cleanly");
+    Check(selfDrainGuardTriggered.load(std::memory_order_acquire) && full.rejectedSelfDrain >= 1,
+        "Phase 3 stress verifies self-deadlock guard from Hot ticket holder");
+    Check(hotGrants.load() >= 35 && coldGrants.load() > 0 && controlGrants.load() > 0 && rayGrants.load() > 0,
+        "Phase 3 serialized priority grants all 4 classes (Hot/Control/Cold/Ray) without starvation");
+    Check(p3.serializedPriorityEnabled &&
+          p3.hotWaitSamples >= 35 &&
+          p3.hotWaitUsP95 <= p3.hotWaitUsP99 && p3.hotWaitUsP99 <= p3.hotWaitUsMax &&
+          p3.coldQuantumSamples == coldGrants.load() &&
+          p3.coldQuantumUsP95 <= p3.coldQuantumUsP99 && p3.coldQuantumUsP99 <= p3.coldQuantumUsMax &&
+          p3.coldQuantumUsMax > 0 &&
+          p3.coldMaxWaitMs >= 0.0 && p3.rayMaxWaitMs >= 0.0,
+        "Phase 3 GetPhase3LatencyStats records ordered Hot wait and Cold quantum percentiles");
+
+    ctrl.ResetStats();
+    const auto afterReset = ctrl.GetPhase3LatencyStats();
+    Check(afterReset.hotWaitSamples == 0 && afterReset.coldQuantumSamples == 0 &&
+          afterReset.hotWaitUsMax == 0 && afterReset.coldQuantumUsMax == 0,
+        "DmaAdmissionController::ResetStats resets Phase 3 latency rings and counters");
+}
+
 } // namespace
 
 int main() {
@@ -533,6 +686,8 @@ int main() {
     TestIncrementalSlotDiffAndDeadlineAntiStarvation();
     TestHostInputLaneAndChunking();
     TestDmaAdmissionHardening();
+    TestDeathmatchSameTeamAs();
+    TestPhase3SerializedAdmissionTelemetryAndStress();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

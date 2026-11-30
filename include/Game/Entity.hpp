@@ -265,8 +265,20 @@ namespace OW {
             return OW::offset::TeamComparisonKeyFromFlags(GetTeamFlags());
         }
 
+        static constexpr uint32_t kDeathmatchTeamMask = 1u << 0x1B;
+
+        static constexpr bool IsDeathmatchTeamKey(uint32_t key) noexcept {
+            return (key & kDeathmatchTeamMask) != 0;
+        }
+
         bool SameTeamAs(const c_entity& other) const {
-            return team_known && other.team_known && team_key == other.team_key;
+            if (!team_known || !other.team_known)
+                return false;
+            // FFA / Deathmatch assigns all players the shared TEAM_DEATHMATCH bit (0x08000000);
+            // participants in deathmatch are never teammates.
+            if (IsDeathmatchTeamKey(team_key) || IsDeathmatchTeamKey(other.team_key))
+                return false;
+            return team_key != 0 && team_key == other.team_key;
         }
 
         eTeam GetTeam() const {

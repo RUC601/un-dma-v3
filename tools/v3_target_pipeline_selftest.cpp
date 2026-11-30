@@ -1,6 +1,7 @@
 #include "Game/AimArchitecture.hpp"
 #include "Game/AimFirePhase.hpp"
 #include "Game/AimPlan.hpp"
+#include "Game/BarrierGeometry.hpp"
 #include "Game/IntentEngine.hpp"
 #include "Game/LeadPrediction.hpp"
 #include "Game/Motion.hpp"
@@ -2110,6 +2111,104 @@ bool TestPublishBusDietAndConsistency()
     return true;
 }
 
+bool TestFfa8DeathmatchGenjiDeflectGate()
+{
+    constexpr uint32_t kFfaDeathmatchTeamKey = (1u << 0x1B); // 0x08000000 (TEAM_DEATHMATCH)
+    constexpr uint32_t kTeamRedKey = 0x00800000u;
+    constexpr uint32_t kTeamBlueKey = 0x01000000u;
+
+    auto computeEnemyFlag = [](const OW::c_entity& candidate, const OW::c_entity& local) {
+        return candidate.team_known && local.team_known &&
+            candidate.address != local.address &&
+            (OW::c_entity::IsDeathmatchTeamKey(candidate.team_key) ||
+             OW::c_entity::IsDeathmatchTeamKey(local.team_key) ||
+             candidate.team_key != local.team_key);
+    };
+    // Exact enemy Genji E (Deflect) gate predicate shared by Target.hpp:4266 and BehaviorController.cpp:2034.
+    auto genjiDeflectBlocked = [](const OW::c_entity& candidate, const OW::c_entity& local) {
+        return candidate.skill2act &&
+            candidate.HeroID == OW::eHero::HERO_GENJI &&
+            !candidate.SameTeamAs(local);
+    };
+
+    // 1. FFA8 Deathmatch: both local and enemy Genji share team_key == 0x08000000.
+    {
+        OW::c_entity local{};
+        local.address = 0x10000;
+        local.HeroID = OW::eHero::HERO_ASHE;
+        local.team_known = true;
+        local.team_key = kFfaDeathmatchTeamKey;
+
+        OW::c_entity ffaGenji{};
+        ffaGenji.address = 0x20000;
+        ffaGenji.HeroID = OW::eHero::HERO_GENJI;
+        ffaGenji.team_known = true;
+        ffaGenji.team_key = kFfaDeathmatchTeamKey;
+        ffaGenji.skill2act = true;
+        ffaGenji.Team = computeEnemyFlag(ffaGenji, local);
+
+        if (!OW::c_entity::IsDeathmatchTeamKey(kFfaDeathmatchTeamKey) ||
+            OW::c_entity::IsDeathmatchTeamKey(kTeamRedKey))
+            return false;
+        if (ffaGenji.SameTeamAs(local) || local.SameTeamAs(ffaGenji))
+            return false;
+        if (!ffaGenji.Team)
+            return false;
+        if (!genjiDeflectBlocked(ffaGenji, local))
+            return false;
+
+        // Non-deflecting FFA8 Genji remains an actionable enemy target.
+        ffaGenji.skill2act = false;
+        if (genjiDeflectBlocked(ffaGenji, local))
+            return false;
+
+        // Combined bitmask carrying TEAM_DEATHMATCH bit must also never be treated as SameTeamAs.
+        ffaGenji.team_key = kFfaDeathmatchTeamKey | kTeamRedKey;
+        local.team_key = kFfaDeathmatchTeamKey | kTeamRedKey;
+        ffaGenji.skill2act = true;
+        if (ffaGenji.SameTeamAs(local) || !computeEnemyFlag(ffaGenji, local) || !genjiDeflectBlocked(ffaGenji, local))
+            return false;
+    }
+
+    // 2. Standard team match: allied Genji (same non-deathmatch team_key) stays teammate.
+    {
+        OW::c_entity local{};
+        local.address = 0x30000;
+        local.HeroID = OW::eHero::HERO_ANA;
+        local.team_known = true;
+        local.team_key = kTeamRedKey;
+
+        OW::c_entity allyGenji{};
+        allyGenji.address = 0x40000;
+        allyGenji.HeroID = OW::eHero::HERO_GENJI;
+        allyGenji.team_known = true;
+        allyGenji.team_key = kTeamRedKey;
+        allyGenji.skill2act = true;
+        allyGenji.Team = computeEnemyFlag(allyGenji, local);
+
+        if (!allyGenji.SameTeamAs(local) || allyGenji.Team)
+            return false;
+        if (genjiDeflectBlocked(allyGenji, local))
+            return false;
+
+        // Opposing team Genji is blocked while deflecting.
+        OW::c_entity enemyGenji = allyGenji;
+        enemyGenji.address = 0x50000;
+        enemyGenji.team_key = kTeamBlueKey;
+        enemyGenji.Team = computeEnemyFlag(enemyGenji, local);
+        if (enemyGenji.SameTeamAs(local) || !enemyGenji.Team || !genjiDeflectBlocked(enemyGenji, local))
+            return false;
+
+        // Unknown team fails closed on deflecting Genji.
+        OW::c_entity unknownGenji = enemyGenji;
+        unknownGenji.team_known = false;
+        if (unknownGenji.SameTeamAs(local) || !genjiDeflectBlocked(unknownGenji, local))
+            return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2132,7 +2231,9 @@ int main()
         return Fail("LEG-011 multi-waiter WaitForPublishedFrame broadcast + stop wakeup + cached reloading");
     if (!TestPublishBusDietAndConsistency())
         return Fail("LEG-007 split StorePublishedFrame/NotifyFramePublished + lock-free SnapshotFrameWithSeq ordering");
+    if (!TestFfa8DeathmatchGenjiDeflectGate())
+        return Fail("FFA8 deathmatch Genji deflect SameTeamAs gate + regular team parity");
 
-    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC + MultiWaiterFrameWakeup + PublishBusDiet\n";
+    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC + MultiWaiterFrameWakeup + PublishBusDiet + Ffa8GenjiDeflect\n";
     return EXIT_SUCCESS;
 }

@@ -35,6 +35,7 @@
 #include "Game/GameData.hpp"
 #include "Game/HeroPerks.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/entities/EntityWorkers.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
 #include "Game/Target.hpp"
 #include "Memory/DmaAdmission.hpp"
@@ -2147,6 +2148,10 @@ std::string BuildDiagnosticsJson()
     const Diagnostics::StatusSnapshot snapshot = Diagnostics::Snapshot();
     const OW::CriticalMatrixReadPlan criticalMatrixPlan =
         OW::SnapshotCriticalMatrixReadPlan();
+    const V2::Memory::DmaPhase3LatencyStats phase3Admission =
+        mem.SnapshotPhase3LatencyStats();
+    const OW::ColdWorkerTelemetrySnapshot coldWorker =
+        OW::GetColdWorkerTelemetrySnapshot();
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out);
@@ -2900,6 +2905,59 @@ std::string BuildDiagnosticsJson()
         << "},\"local_entity\":{\"selected\":" << snapshot.localEntity.selected
         << ",\"selected_health\":" << snapshot.localEntity.selectedHealth
         << ",\"best_distance_cm\":" << snapshot.localEntity.bestDistanceCm
+        << "},\"serialized_priority_mode\":" << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
+        << ",\"dual_thread_split_active\":" << (coldWorker.dualThreadSplitActive ? "true" : "false")
+        << ",\"hot_wait_us_p99\":" << phase3Admission.hotWaitUsP99
+        << ",\"cold_quantum_us_p95\":" << phase3Admission.coldQuantumUsP95
+        << ",\"cold_quantum_us_p99\":" << phase3Admission.coldQuantumUsP99
+        << ",\"cold_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
+    out << ",\"ray_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
+    out << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
+        << ",\"handoff_read_us_p99\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
+    out << ",\"hot_deadline_miss_pct\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
+    out << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
+        << ",\"phase3\":{\"serialized_priority_mode\":"
+        << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
+        << ",\"dual_thread_split_enabled\":"
+        << (coldWorker.dualThreadSplitEnabled ? "true" : "false")
+        << ",\"dual_thread_split_active\":"
+        << (coldWorker.dualThreadSplitActive ? "true" : "false")
+        << ",\"hot_wait_us\":{\"samples\":" << phase3Admission.hotWaitSamples
+        << ",\"mean\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.hotWaitUsMean));
+    out << ",\"p95\":" << phase3Admission.hotWaitUsP95
+        << ",\"p99\":" << phase3Admission.hotWaitUsP99
+        << ",\"max\":" << phase3Admission.hotWaitUsMax
+        << "},\"cold_quantum_us\":{\"samples\":" << phase3Admission.coldQuantumSamples
+        << ",\"mean\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldQuantumUsMean));
+    out << ",\"p95\":" << phase3Admission.coldQuantumUsP95
+        << ",\"p99\":" << phase3Admission.coldQuantumUsP99
+        << ",\"max\":" << phase3Admission.coldQuantumUsMax
+        << "},\"cold_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
+    out << ",\"ray_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
+    out << ",\"cold_cycles\":" << coldWorker.coldCycles
+        << ",\"cold_discovery_steps\":" << coldWorker.coldDiscoverySteps
+        << ",\"cold_metadata_publishes\":" << coldWorker.coldMetadataPublishes
+        << ",\"cold_metadata_merges\":" << coldWorker.coldMetadataMerges
+        << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
+        << ",\"cold_queue_peak\":" << coldWorker.coldQueuePeak
+        << ",\"handoff_read_us_p99\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
+    out << ",\"handoff_read_us_max\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsMax));
+    out << ",\"handoff_read_samples\":" << coldWorker.handoffReadSamples
+        << ",\"hot_deadline_miss_pct\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
+    out << ",\"hot_cycles_total\":" << coldWorker.hotCyclesTotal
+        << ",\"hot_deadline_miss_count\":" << coldWorker.hotDeadlineMissCount
+        << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
         << "}}}";
     return out.str();
 }
@@ -4607,7 +4665,12 @@ int RunLifecycleSelfTest()
             const auto json = BuildDiagnosticsJson();
             for (const char* expected : {"\"entity_pipeline_v2_enabled\":true", "\"scan_latest_wins_enabled\":true",
                     "\"cold_topology_scan_enabled\":true", "\"steady_entity_scheduler_enabled\":true",
-                    "\"viewmatrix_effective_poll_period_us\":3333", "\"acquisition_target_hz\":300"}) {
+                    "\"viewmatrix_effective_poll_period_us\":3333", "\"acquisition_target_hz\":300",
+                    "\"serialized_priority_mode\":", "\"dual_thread_split_active\":",
+                    "\"phase3\":{", "\"hot_wait_us\":{", "\"cold_quantum_us\":{",
+                    "\"cold_max_wait_ms\":", "\"ray_max_wait_ms\":",
+                    "\"cold_queue_depth\":", "\"handoff_read_us_p99\":",
+                    "\"hot_deadline_miss_pct\":", "\"stale_epoch_drops\":"}) {
                 if (json.find(expected) == std::string::npos) {
                     std::fprintf(stderr, "Missing effective diagnostic: %s\n", expected);
                     return 1;

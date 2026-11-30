@@ -695,7 +695,9 @@ namespace OW {
                 for (auto& value : frame->entities) {
                     value.team_known = value.team_known && localTeamKnown;
                     value.Team = value.team_known && value.address != frame->local.address &&
-                        (value.team_key == (1u << 0x1B) || value.team_key != frame->local.team_key);
+                        (c_entity::IsDeathmatchTeamKey(value.team_key) ||
+                         c_entity::IsDeathmatchTeamKey(frame->local.team_key) ||
+                         value.team_key != frame->local.team_key);
                     if (GameData::IsFriendlyTrainingBotHeroId(value.HeroID))
                         value.Team = false;
                 }

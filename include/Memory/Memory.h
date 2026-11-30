@@ -123,9 +123,11 @@ public:
 		return m_admission.Acquire(context, m_cancelPending);
 	}
 	V2::Memory::DmaAdmissionStats SnapshotAdmissionStats() const { return m_admission.SnapshotStats(); }
+	V2::Memory::DmaPhase3LatencyStats SnapshotPhase3LatencyStats() const { return m_admission.GetPhase3LatencyStats(); }
 	void ResetAdmissionStats() { m_admission.ResetStats(); }
 	uint64_t AdmissionEpoch() const { return m_admission.Epoch(); }
 	void SetAdmissionSerializedPriority(bool enabled) { m_admission.SetSerializedPriorityMode(enabled); }
+	bool AdmissionSerializedPriority() const { return m_admission.SerializedPriorityMode(); }
 	// Enforces strict Drain -> Clear -> Action (Refresh/Fix/Close) lifecycle barrier.
 	bool ExecuteDrainedLifecycle(const char* reason,
 		const std::function<void()>& onClear,

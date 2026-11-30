@@ -1081,6 +1081,7 @@ namespace OverlayRenderDetail {
                                                color, width, shift, outline, !outline);
             };
             static std::unordered_map<uint64_t, DWORD> lastLog;
+            if (lastLog.size() > 256) lastLog.clear();
             const DWORD now = GetTickCount();
             auto& previous = lastLog[entity.address];
             const bool log = (drawWire || classifiedFill) && now - previous >= 1000;
@@ -1089,7 +1090,7 @@ namespace OverlayRenderDetail {
                 if (!log) return;
                 const auto& shape = native.shapes[i];
                 const int mapped = i < native.shapeMapped.size() ? native.shapeMapped[i] : -1;
-                Diagnostics::Info(
+                Diagnostics::Trace(
                     "[RAY-DRAW] entity=0x%llX model=0x%llX hitbox=0x%llX index=%zu "
                     "shapeMapped=%d bone=%d criticalRaw=0x%llX critical=%s "
                     "submitted=%d color=(%d,%d,%d,%d) pose_tick_ms=%u draw_tick_ms=%u "

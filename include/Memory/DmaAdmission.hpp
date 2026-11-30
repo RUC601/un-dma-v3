@@ -72,6 +72,22 @@ struct DmaAdmissionStats {
     bool serializedPriority = false;
 };
 
+struct DmaPhase3LatencyStats {
+    bool serializedPriorityEnabled = false;
+    uint64_t hotWaitSamples = 0;
+    double hotWaitUsMean = 0.0;
+    uint64_t hotWaitUsP95 = 0;
+    uint64_t hotWaitUsP99 = 0;
+    uint64_t hotWaitUsMax = 0;
+    uint64_t coldQuantumSamples = 0;
+    double coldQuantumUsMean = 0.0;
+    uint64_t coldQuantumUsP95 = 0;
+    uint64_t coldQuantumUsP99 = 0;
+    uint64_t coldQuantumUsMax = 0;
+    double coldMaxWaitMs = 0.0;
+    double rayMaxWaitMs = 0.0;
+};
+
 // Pre-locked Phase B boundary: unified DMA admission, priority arbitration,
 // deadline/cancel/epoch rejection, queue-wait telemetry, and drain barrier.
 // In single-threaded Phase A+, serializedPriority defaults to false so normal
@@ -84,9 +100,16 @@ public:
         DmaReadClass class_ = DmaReadClass::Cold;
         DmaAdmissionRejectReason rejectReason_ = DmaAdmissionRejectReason::None;
         uint64_t waitUs_ = 0;
+        uint64_t acquiredUs_ = 0;
+        bool outerTicket_ = false;
 
-        Ticket(DmaAdmissionController* owner, DmaReadClass readClass, uint64_t waitUs)
-            : owner_(owner), class_(readClass), waitUs_(waitUs) {}
+        Ticket(DmaAdmissionController* owner, DmaReadClass readClass, uint64_t waitUs,
+               uint64_t acquiredUs = 0, bool outerTicket = false)
+            : owner_(owner),
+              class_(readClass),
+              waitUs_(waitUs),
+              acquiredUs_(acquiredUs),
+              outerTicket_(outerTicket) {}
         explicit Ticket(DmaAdmissionRejectReason reason)
             : rejectReason_(reason) {}
 
@@ -98,7 +121,9 @@ public:
             : owner_(std::exchange(other.owner_, nullptr)),
               class_(other.class_),
               rejectReason_(other.rejectReason_),
-              waitUs_(other.waitUs_) {}
+              waitUs_(other.waitUs_),
+              acquiredUs_(std::exchange(other.acquiredUs_, 0)),
+              outerTicket_(std::exchange(other.outerTicket_, false)) {}
         Ticket& operator=(Ticket&& other) noexcept {
             if (this != &other) {
                 Release();
@@ -106,6 +131,8 @@ public:
                 class_ = other.class_;
                 rejectReason_ = other.rejectReason_;
                 waitUs_ = other.waitUs_;
+                acquiredUs_ = std::exchange(other.acquiredUs_, 0);
+                outerTicket_ = std::exchange(other.outerTicket_, false);
             }
             return *this;
         }
@@ -113,8 +140,10 @@ public:
 
         void Release() {
             if (owner_) {
-                owner_->ReleaseTicket(class_);
-                owner_ = nullptr;
+                auto* owner = std::exchange(owner_, nullptr);
+                const uint64_t acquiredUs = std::exchange(acquiredUs_, 0);
+                const bool outerTicket = std::exchange(outerTicket_, false);
+                owner->ReleaseTicket(class_, acquiredUs, outerTicket);
             }
         }
 
@@ -373,7 +402,14 @@ public:
         ++totalAdmitted_;
         totalWaitUs_ += waitUs;
         maxWaitUs_ = (std::max)(maxWaitUs_, waitUs);
-        return Ticket(this, context.readClass, waitUs);
+        if (context.readClass == DmaReadClass::Hot) {
+            hotWaitUsRing_[hotWaitCursor_ & (kLatencyRingCapacity - 1)] = waitUs;
+            ++hotWaitCursor_;
+            ++hotWaitSamples_;
+            hotWaitTotalUs_ += waitUs;
+            hotWaitMaxUs_ = (std::max)(hotWaitMaxUs_, waitUs);
+        }
+        return Ticket(this, context.readClass, waitUs, grantedUs, true);
     }
 
     DmaAdmissionStats SnapshotStats() const {
@@ -391,6 +427,56 @@ public:
         return stats;
     }
 
+    DmaPhase3LatencyStats GetPhase3LatencyStats() const {
+        DmaPhase3LatencyStats stats{};
+        std::vector<uint64_t> hotWindow;
+        std::vector<uint64_t> coldWindow;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats.serializedPriorityEnabled = serializedPriority_;
+            stats.hotWaitSamples = hotWaitSamples_;
+            stats.hotWaitUsMean = hotWaitSamples_ > 0
+                ? static_cast<double>(hotWaitTotalUs_) / static_cast<double>(hotWaitSamples_)
+                : 0.0;
+            stats.hotWaitUsMax = hotWaitMaxUs_;
+
+            stats.coldQuantumSamples = coldQuantumSamples_;
+            stats.coldQuantumUsMean = coldQuantumSamples_ > 0
+                ? static_cast<double>(coldQuantumTotalUs_) / static_cast<double>(coldQuantumSamples_)
+                : 0.0;
+            stats.coldQuantumUsMax = coldQuantumMaxUs_;
+
+            stats.coldMaxWaitMs = static_cast<double>(
+                telemetry_[ClassIndex(DmaReadClass::Cold)].maxWaitUs) / 1000.0;
+            stats.rayMaxWaitMs = static_cast<double>(
+                telemetry_[ClassIndex(DmaReadClass::Ray)].maxWaitUs) / 1000.0;
+
+            const size_t hotCount = static_cast<size_t>((std::min)(
+                hotWaitSamples_, static_cast<uint64_t>(kLatencyRingCapacity)));
+            if (hotCount > 0) {
+                hotWindow.resize(hotCount);
+                std::copy_n(hotWaitUsRing_.begin(), hotCount, hotWindow.begin());
+            }
+            const size_t coldCount = static_cast<size_t>((std::min)(
+                coldQuantumSamples_, static_cast<uint64_t>(kLatencyRingCapacity)));
+            if (coldCount > 0) {
+                coldWindow.resize(coldCount);
+                std::copy_n(coldQuantumUsRing_.begin(), coldCount, coldWindow.begin());
+            }
+        }
+        if (!hotWindow.empty()) {
+            std::sort(hotWindow.begin(), hotWindow.end());
+            stats.hotWaitUsP95 = PercentileFromSorted(hotWindow, 0.95);
+            stats.hotWaitUsP99 = PercentileFromSorted(hotWindow, 0.99);
+        }
+        if (!coldWindow.empty()) {
+            std::sort(coldWindow.begin(), coldWindow.end());
+            stats.coldQuantumUsP95 = PercentileFromSorted(coldWindow, 0.95);
+            stats.coldQuantumUsP99 = PercentileFromSorted(coldWindow, 0.99);
+        }
+        return stats;
+    }
+
     void ResetStats() {
         std::lock_guard<std::mutex> lock(mutex_);
         telemetry_ = {};
@@ -398,6 +484,16 @@ public:
         totalWaitUs_ = 0;
         maxWaitUs_ = 0;
         rejectedSelfDrain_ = 0;
+        hotWaitUsRing_ = {};
+        hotWaitCursor_ = 0;
+        hotWaitSamples_ = 0;
+        hotWaitTotalUs_ = 0;
+        hotWaitMaxUs_ = 0;
+        coldQuantumUsRing_ = {};
+        coldQuantumCursor_ = 0;
+        coldQuantumSamples_ = 0;
+        coldQuantumTotalUs_ = 0;
+        coldQuantumMaxUs_ = 0;
     }
 
 private:
@@ -556,9 +652,30 @@ private:
         }
     }
 
-    void ReleaseTicket(DmaReadClass /*readClass*/) {
+    static uint64_t PercentileFromSorted(const std::vector<uint64_t>& sorted, double fraction) noexcept {
+        if (sorted.empty())
+            return 0;
+        const double pos = fraction * static_cast<double>(sorted.size() - 1);
+        const size_t idx = (std::min)(sorted.size() - 1, static_cast<size_t>(pos + 0.5));
+        return sorted[idx];
+    }
+
+    void ReleaseTicket(DmaReadClass readClass, uint64_t acquiredUs, bool outerTicket) {
+        const bool recordColdQuantum = outerTicket && readClass == DmaReadClass::Cold && acquiredUs != 0;
+        uint64_t holdUs = 0;
+        if (recordColdQuantum) {
+            const uint64_t releasedUs = AdmissionNowUs();
+            holdUs = releasedUs >= acquiredUs ? (releasedUs - acquiredUs) : 0;
+        }
         DecrementThreadNestDepth(instanceId_);
         std::lock_guard<std::mutex> lock(mutex_);
+        if (recordColdQuantum) {
+            coldQuantumUsRing_[coldQuantumCursor_ & (kLatencyRingCapacity - 1)] = holdUs;
+            ++coldQuantumCursor_;
+            ++coldQuantumSamples_;
+            coldQuantumTotalUs_ += holdUs;
+            coldQuantumMaxUs_ = (std::max)(coldQuantumMaxUs_, holdUs);
+        }
         if (activeTotal_ > 0)
             --activeTotal_;
         if (activeTotal_ == 0) {
@@ -569,6 +686,7 @@ private:
 
     static constexpr uint32_t kMaxConsecutiveHotBeforeYield = 4;
     static constexpr uint32_t kMaxConsecutiveControlBeforeYield = 2;
+    static constexpr size_t kLatencyRingCapacity = 1024;
 
     const uint64_t instanceId_ = NextInstanceId();
     mutable std::mutex drainActionMutex_;
@@ -588,6 +706,16 @@ private:
     uint64_t totalWaitUs_ = 0;
     uint64_t maxWaitUs_ = 0;
     uint64_t rejectedSelfDrain_ = 0;
+    std::array<uint64_t, kLatencyRingCapacity> hotWaitUsRing_{};
+    size_t hotWaitCursor_ = 0;
+    uint64_t hotWaitSamples_ = 0;
+    uint64_t hotWaitTotalUs_ = 0;
+    uint64_t hotWaitMaxUs_ = 0;
+    std::array<uint64_t, kLatencyRingCapacity> coldQuantumUsRing_{};
+    size_t coldQuantumCursor_ = 0;
+    uint64_t coldQuantumSamples_ = 0;
+    uint64_t coldQuantumTotalUs_ = 0;
+    uint64_t coldQuantumMaxUs_ = 0;
 };
 
 } // namespace V2::Memory

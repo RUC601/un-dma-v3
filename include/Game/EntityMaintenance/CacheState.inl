@@ -161,6 +161,15 @@
         DWORD respawnWatchStartedTick = 0;
         DWORD respawnLastScanRequestTick = 0;
         bool respawnFirstScanRequested = false;
+        // Phase 3 lock-free RCU cold metadata merge watermarks (owned strictly by entity_thread).
+        uint64_t lastMergedHandoffEpoch = 0;
+        uint64_t lastMergedHandoffScene = 0;
+        uint64_t lastMergedHandoffRegGen = 0;
+        uint64_t lastMergedColdCommitSeq = 0;
+        std::array<uint64_t, 2> lastMergedSkillSlotSeq{};
+        uint64_t lastMergedUltimateSeq = 0;
+        uint64_t lastMergedStealthSeq = 0;
+        uint64_t lastMergedLocalSignalsSeq = 0;
     };
     // Two indexes reference the same owner record; no mirrored record store.
     std::unordered_map<uint64_t, std::shared_ptr<RosterEntry>> componentBaseCache{};

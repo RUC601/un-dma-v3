@@ -10,6 +10,7 @@
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Memory/DeviceRecovery.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/entities/EntityWorkers.hpp"
 #include "Game/RayRuntime.hpp"
 #include "Game/map/MapReader.hpp"
 #include "Game/ProductImageIdentity.hpp"
@@ -112,8 +113,13 @@ bool StartBackgroundThreads()
         const bool committed = OW::TryCommitRuntimeOperation([] {
             if(g_Workers.Running())return;
             OW::SetRuntimeWorkersRunning(true);
+            // Enable Phase 3 dual-thread hot/cold acquisition split and serialized
+            // priority DMA admission only for the active process session.
+            OW::SetDualThreadColdSplitEnabled(true);
+            mem.SetAdmissionSerializedPriority(true);
             std::vector<V2::Runtime::Worker> entries{
                 {"acquisition",entity_thread},
+                {"acquisition_cold",OW::entity_cold_thread},
             };
             if (!V2::Output::FerrumLabMotionEnabled()) {
                 entries.push_back({"UN behaviors",aimbot_thread});
@@ -124,16 +130,30 @@ bool StartBackgroundThreads()
             g_Workers.Start(entries, [] {
                 OW::SetRuntimeOutputSessionEnabled(false);
                 OW::SetRuntimeWorkersRunning(false);
+                OW::NotifyFrameWaiters();
+                OW::NotifyColdWorkerWake();
             });
             KeyState::Start();
         });
-        return committed && g_Workers.Running() && !g_Workers.Failed();
+        if (!committed || !g_Workers.Running() || g_Workers.Failed()) {
+            if (!g_Workers.Running()) {
+                OW::SetDualThreadColdSplitEnabled(false);
+                mem.SetAdmissionSerializedPriority(false);
+                OW::NotifyColdWorkerWake();
+            }
+            return false;
+        }
+        return true;
     } catch(const std::exception& error) {
         Diagnostics::Error("Runtime worker startup failed: %s",error.what());
         OW::SetRuntimeOutputSessionEnabled(false);
         // TryCommit lock has unwound: stopping here cannot deadlock its gate.
         OW::SetRuntimeWorkersRunning(false);
+        OW::NotifyFrameWaiters();
+        OW::NotifyColdWorkerWake();
         g_Workers.Join();
+        OW::SetDualThreadColdSplitEnabled(false);
+        mem.SetAdmissionSerializedPriority(false);
         KeyState::Stop();
         return false;
     }
@@ -142,7 +162,13 @@ bool StartBackgroundThreads()
 static void StopBackgroundThreads()
 {
     OW::SetRuntimeWorkersRunning(false);
+    OW::NotifyFrameWaiters();
+    OW::NotifyColdWorkerWake();
     g_Workers.Join();
+    // Restore admission & split flags only after both hot and cold workers have joined,
+    // preventing residual serialized-priority state across disconnect/reconnect.
+    OW::SetDualThreadColdSplitEnabled(false);
+    mem.SetAdmissionSerializedPriority(false);
 }
 
 static void ClearProcessRuntimeSnapshots()
@@ -198,6 +224,8 @@ void DrainProcessRuntimeWorkers(const char* reason)
         OW::SetRuntimeWorkersRunning(false);
         mem.CancelPendingOperations();
     }
+    OW::NotifyFrameWaiters();
+    OW::NotifyColdWorkerWake();
     OW::RuntimeOutputScheduler().CancelAllAndJoin(
         OW::OutputActionCancelReason::RuntimeChanged);
     ReleaseOutputMouseStateForShutdown(reason);
@@ -296,6 +324,11 @@ static void MarkProcessDisconnected(const char* statusText)
 
     if (wasConnected || g_Workers.Running())
         DrainProcessRuntimeWorkers("target_disconnect");
+    else {
+        OW::SetDualThreadColdSplitEnabled(false);
+        mem.SetAdmissionSerializedPriority(false);
+        OW::NotifyColdWorkerWake();
+    }
 
     ClearProcessRuntimeSnapshots();
     mem.DetachProcess();

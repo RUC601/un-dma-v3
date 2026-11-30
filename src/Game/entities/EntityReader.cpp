@@ -2,9 +2,11 @@
 #include "Game/EntityMaintenance/HotLifeTransition.hpp"
 #include "Game/EntityMaintenance/HotBatchContext.hpp"
 #include "Game/EntityMaintenance/ColdMaintenanceContext.hpp"
+#include "Game/EntityMaintenance/ColdWorkerBridge.hpp"
 #include "Game/EntityMaintenance/RosterStore.hpp"
 #include "Game/EntityMaintenance/SkillCadencePolicy.hpp"
 #include "Game/EntityMaintenance/ComponentRefresh.hpp"
+#include "Game/EntityDiscovery/DiscoveryContract.hpp"
 #include "Game/EntityMaintenance/RefreshBatch.hpp"
 #include "Game/EntityMaintenance/WorkSchedule.hpp"
 #include "Game/EntityMaintenance/DeadlineScheduler.hpp"
@@ -37,7 +39,698 @@ bool ModelHitboxRuntimeEnabled() {
     const auto settings = V2::HeroSettings::Snapshot();
     return OW::Config::draw_hitbox || settings->display.hitboxContour || settings->display.hitboxFill;
 }
+
+uint64_t SnapshotCurrentRegistryGeneration() {
+    std::lock_guard<std::mutex> lock(OW::entityRegistryMonitor.mutex);
+    return OW::entityRegistryMonitor.state.snapshot.generation;
 }
+
+void SampleGameResolutionCold(DWORD& lastSampleTick) {
+    const DWORD now = GetTickCount();
+    if (lastSampleTick != 0 && now - lastSampleTick < 2000)
+        return;
+    lastSampleTick = now;
+
+    const uint64_t epoch = OW::ProcessConnection::ConnectionEpoch();
+    if (!epoch || !OW::ProcessConnection::IsConnected() ||
+        !OW::SDK || !OW::SDK->IsInitialized() || OW::SDK->dwGameBase == 0) {
+        OW::ClearDetectedScreenSize();
+        return;
+    }
+
+    const auto& activeOffsets = OW::offset::Active();
+    if (!activeOffsets.GameResolutionWidth_RVA ||
+        !activeOffsets.GameResolutionHeight_RVA) {
+        OW::ClearDetectedScreenSize();
+        return;
+    }
+
+    const uint64_t base = OW::SDK->dwGameBase;
+    const uint32_t width = OW::SDK->RPM<uint32_t>(
+        base + activeOffsets.GameResolutionWidth_RVA +
+        OW::offset::GameResolutionCurrentValue_Offset);
+    const uint32_t height = OW::SDK->RPM<uint32_t>(
+        base + activeOffsets.GameResolutionHeight_RVA +
+        OW::offset::GameResolutionCurrentValue_Offset);
+    if (width < 800 || width > 7680 || height < 600 || height > 4320) {
+        OW::ClearDetectedScreenSize();
+        return;
+    }
+
+    const float aspectRatio = static_cast<float>(width) /
+        static_cast<float>(height);
+    if (aspectRatio < 1.0f || aspectRatio > 3.0f) {
+        OW::ClearDetectedScreenSize();
+        return;
+    }
+
+    if (!OW::ProcessConnection::IsConnected() ||
+        OW::ProcessConnection::ConnectionEpoch() != epoch) {
+        OW::ClearDetectedScreenSize();
+        return;
+    }
+
+    OW::SetDetectedScreenSize(static_cast<int>(width), static_cast<int>(height));
+}
+} // namespace
+
+namespace OW {
+
+void SetDualThreadColdSplitEnabled(bool enabled) noexcept {
+    OW::EntityMaintenance::ColdWorkerBridge::Global().SetDualThreadSplitEnabled(enabled);
+}
+
+bool IsDualThreadColdSplitEnabled() noexcept {
+    return OW::EntityMaintenance::ColdWorkerBridge::Global().IsDualThreadSplitEnabled();
+}
+
+bool IsDualThreadColdSplitActive() noexcept {
+    return OW::EntityMaintenance::ColdWorkerBridge::Global().IsDualThreadSplitActive();
+}
+
+ColdWorkerTelemetrySnapshot GetColdWorkerTelemetrySnapshot() {
+    const auto raw = OW::EntityMaintenance::ColdWorkerBridge::Global().TelemetrySnapshot();
+    ColdWorkerTelemetrySnapshot out{};
+    out.dualThreadSplitEnabled = raw.dualThreadSplitEnabled;
+    out.dualThreadSplitActive = raw.dualThreadSplitActive;
+    out.coldCycles = raw.coldCycles;
+    out.coldDiscoverySteps = raw.coldDiscoverySteps;
+    out.coldMetadataPublishes = raw.coldMetadataPublishes;
+    out.coldMetadataMerges = raw.coldMetadataMerges;
+    out.coldQueueDepth = raw.coldQueueDepth;
+    out.coldQueuePeak = raw.coldQueuePeak;
+    out.handoffReadUsP99 = raw.handoffReadUsP99;
+    out.handoffReadUsMax = raw.handoffReadUsMax;
+    out.handoffReadSamples = raw.handoffReadSamples;
+    out.hotDeadlineMissPct = raw.hotDeadlineMissPct;
+    out.hotCyclesTotal = raw.hotCyclesTotal;
+    out.hotDeadlineMissCount = raw.hotDeadlineMissCount;
+    out.staleEpochDrops = raw.staleEpochDrops;
+    return out;
+}
+
+void NotifyColdWorkerWake() noexcept {
+    OW::EntityMaintenance::ColdWorkerBridge::Global().NotifyWake();
+}
+
+void entity_cold_thread() {
+    Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::EntityDecrypt);
+    auto& bridge = OW::EntityMaintenance::ColdWorkerBridge::Global();
+    auto& handoff = OW::EntityDiscovery::GlobalAcquisitionHandoff();
+
+    const uint32_t coldThreadId = static_cast<uint32_t>(GetCurrentThreadId());
+    bool ownsDiscovery = false;
+    struct RunningGuard {
+        OW::EntityMaintenance::ColdWorkerBridge& b;
+        uint32_t tid;
+        bool& owns;
+        RunningGuard(OW::EntityMaintenance::ColdWorkerBridge& ref, uint32_t threadId, bool& ownsRef)
+            : b(ref), tid(threadId), owns(ownsRef) {
+            b.SetColdWorkerRunning(true);
+        }
+        ~RunningGuard() {
+            if (owns || AcquisitionDiscoveryOwnerThread() == tid) {
+                ResetAcquisitionDiscoveryThreadState();
+                SetAcquisitionDiscoveryOwnerThread(0);
+                owns = false;
+            }
+            b.SetColdWorkerRunning(false);
+        }
+    } runningGuard(bridge, coldThreadId, ownsDiscovery);
+
+    struct ColdActorState {
+        uint64_t actorGeneration = 0;
+        uint64_t bodyAuthorityRevision = 0;
+        uint64_t bodyAbsenceRevision = 0;
+        uint64_t heroId = 0;
+        uint64_t skillBase = 0;
+        uint64_t linkBase = 0;
+        uint32_t matchId = 0;
+
+        std::array<OW::FieldDeadline, 3> skillDeadlines{};
+        uint8_t skillRefreshCursor = 0;
+        DWORD localSkillUpdateTick = 0;
+        bool localSkillValid = false;
+        uint8_t localSkillRefreshCursor = 0;
+        DWORD stealthAttemptTick = 0;
+        DWORD identityAttemptTick = 0;
+        uint32_t heroSkillSignalAttemptTick = 0;
+        uint32_t localChargeAttemptTick = 0;
+        uint32_t localChargeCapAttemptTick = 0;
+        uint32_t localAmmoAttemptTick = 0;
+        uint32_t localReloadAttemptTick = 0;
+        OW::HeroSkillSignals::ScalarCache heroSkillScalarCache{};
+        OW::HeroSkillSignals::WeaponChargeCache localChargeCache{};
+        bool urgentPriority = false;
+
+        OW::EntityDiscovery::ColdActorMetadataDelta cumulative{};
+
+        void ResetForDescriptor(const OW::EntityMaintenance::ColdActorDescriptor& desc) {
+            *this = ColdActorState{};
+            actorGeneration = desc.actorGeneration;
+            bodyAuthorityRevision = desc.bodyAuthorityRevision;
+            bodyAbsenceRevision = desc.bodyAbsenceRevision;
+            heroId = desc.heroId;
+            skillBase = desc.skillBase;
+            linkBase = desc.linkBase;
+            matchId = desc.matchId;
+            cumulative.actorAddress = desc.actorAddress;
+            cumulative.linkParent = desc.linkParent;
+            cumulative.actor_generation = desc.actorGeneration;
+            cumulative.body_authority_revision = desc.bodyAuthorityRevision;
+            cumulative.bodyAbsenceRevision = desc.bodyAbsenceRevision;
+            cumulative.heroId = desc.heroId;
+            cumulative.skillBase = desc.skillBase;
+            cumulative.matchId = desc.matchId;
+        }
+    };
+
+    std::unordered_map<uint64_t, ColdActorState> actorStates;
+    actorStates.reserve(64);
+    std::vector<OW::EntityMaintenance::ColdWorkRequest> urgentBatch;
+    std::unordered_set<uint64_t> activeRosterAddresses;
+    activeRosterAddresses.reserve(64);
+
+    uint64_t coldEpoch = 0;
+    uint64_t coldScene = 0;
+    uint64_t coldRegGen = 0;
+    auto coldProfile = OW::offset::ActiveProfile();
+    bool coldContextInitialized = false;
+    DWORD lastMapSampleTick = 0;
+    DWORD lastResolutionSampleTick = 0;
+    DWORD lastAutoSensTick = 0;
+    size_t actorCursor = 0;
+
+    Diagnostics::Info("UNDMA V3 Phase 3: dedicated entity_cold_thread started.");
+
+    while (OW::RuntimeWorkersRunning()) {
+        if (!OW::ProcessConnection::IsConnected() || !OW::IsDualThreadColdSplitEnabled() ||
+            !OW::SDK || !OW::SDK->IsInitialized()) {
+            if (ownsDiscovery) {
+                ResetAcquisitionDiscoveryThreadState();
+                SetAcquisitionDiscoveryOwnerThread(0);
+                ownsDiscovery = false;
+            }
+            if (coldContextInitialized) {
+                actorStates.clear();
+                coldContextInitialized = false;
+                lastMapSampleTick = 0;
+                lastResolutionSampleTick = 0;
+                lastAutoSensTick = 0;
+            }
+            bridge.WaitForWork(std::chrono::milliseconds(50), [&]() {
+                return !OW::RuntimeWorkersRunning() ||
+                    (OW::ProcessConnection::IsConnected() && OW::IsDualThreadColdSplitEnabled());
+            });
+            continue;
+        }
+        if (!ownsDiscovery) {
+            SetAcquisitionDiscoveryOwnerThread(coldThreadId);
+            ownsDiscovery = true;
+        }
+
+        const uint64_t epoch = OW::ProcessConnection::ConnectionEpoch();
+        const uint64_t scene = OW::EntitySceneGeneration();
+        const auto profile = OW::offset::ActiveProfile();
+        const uint64_t regGen = SnapshotCurrentRegistryGeneration();
+
+        if (!coldContextInitialized ||
+            coldEpoch != epoch || coldScene != scene ||
+            coldRegGen != regGen || coldProfile != profile) {
+            actorStates.clear();
+            handoff.ResetForContext(epoch, scene, regGen, profile);
+            coldEpoch = epoch;
+            coldScene = scene;
+            coldRegGen = regGen;
+            coldProfile = profile;
+            coldContextInitialized = true;
+            lastMapSampleTick = 0;
+            lastResolutionSampleTick = 0;
+            lastAutoSensTick = 0;
+            actorCursor = 0;
+        }
+
+        // Drain urgent requests from Hot thread (context resets, actor bootstrap, force rescans).
+        bridge.PopUrgentRequests(urgentBatch);
+        for (const auto& req : urgentBatch) {
+            if (req.kind == OW::EntityMaintenance::ColdWorkKind::ContextReset) {
+                if (req.contextEpoch != epoch || req.sceneGeneration != scene) {
+                    bridge.RecordStaleEpochDrop();
+                    continue;
+                }
+                actorStates.clear();
+                handoff.ResetForContext(epoch, scene, regGen, profile);
+                continue;
+            }
+            if ((req.contextEpoch != 0 && req.contextEpoch != epoch) ||
+                (req.sceneGeneration != 0 && req.sceneGeneration != scene)) {
+                bridge.RecordStaleEpochDrop();
+                continue;
+            }
+            if ((req.kind == OW::EntityMaintenance::ColdWorkKind::ActorBootstrap ||
+                 req.kind == OW::EntityMaintenance::ColdWorkKind::CacheRebuild) &&
+                req.actorAddress != 0) {
+                auto& st = actorStates[req.actorAddress];
+                st.urgentPriority = true;
+                st.identityAttemptTick = 0;
+                st.stealthAttemptTick = 0;
+                for (auto& d : st.skillDeadlines) d = {};
+            }
+        }
+
+        // 1. Bounded discovery quantum strictly under DmaReadClass::Cold.
+        StepAcquisitionDiscoveryWithBudget(0);
+        const bool discDidWork = LastAcquisitionDiscoveryDidWork();
+        if (discDidWork)
+            bridge.RecordColdDiscoveryStep();
+
+        if (!OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected())
+            continue;
+
+        // Refresh context check after discovery (discovery may have updated registry generation).
+        const uint64_t postDiscRegGen = SnapshotCurrentRegistryGeneration();
+        if (OW::ProcessConnection::ConnectionEpoch() != epoch ||
+            OW::EntitySceneGeneration() != scene ||
+            OW::offset::ActiveProfile() != profile ||
+            postDiscRegGen != regGen) {
+            continue;
+        }
+
+        // 2. Throttled global cold system probes (each inside its own tiny Cold quantum).
+        const DWORD coldNow = GetTickCount();
+        if (lastMapSampleTick == 0 || static_cast<DWORD>(coldNow - lastMapSampleTick) >= 250u) {
+            lastMapSampleTick = coldNow;
+            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+            V2::Maps::Sample();
+        }
+        if (lastResolutionSampleTick == 0 || static_cast<DWORD>(coldNow - lastResolutionSampleTick) >= 2000u) {
+            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+            SampleGameResolutionCold(lastResolutionSampleTick);
+        }
+        if (lastAutoSensTick == 0 || static_cast<DWORD>(coldNow - lastAutoSensTick) >= 1000u) {
+            lastAutoSensTick = coldNow;
+            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+            OW::RefreshAutoGameMouseSensitivity(false);
+        }
+
+        // 3. Per-actor cold metadata probes using lock-free Hot->Cold work roster.
+        const auto roster = bridge.LoadWorkRoster();
+        const bool hasActiveRoster = roster && !roster->actors.empty();
+        size_t probesExecuted = 0;
+        if (hasActiveRoster) {
+            if (roster->contextEpoch != epoch ||
+                roster->sceneGeneration != scene ||
+                roster->registryGeneration != regGen ||
+                roster->profile != profile) {
+                bridge.RecordStaleEpochDrop();
+            } else {
+                activeRosterAddresses.clear();
+                for (const auto& desc : roster->actors)
+                    activeRosterAddresses.insert(desc.actorAddress);
+
+                for (auto it = actorStates.begin(); it != actorStates.end();) {
+                    if (!activeRosterAddresses.contains(it->first)) {
+                        handoff.RetractActor(it->first);
+                        it = actorStates.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                // Order: urgent actors & local player first, then round-robin over remaining actors.
+                std::vector<size_t> order;
+                order.reserve(roster->actors.size());
+                for (size_t idx = 0; idx < roster->actors.size(); ++idx) {
+                    const auto& desc = roster->actors[idx];
+                    const auto stIt = actorStates.find(desc.actorAddress);
+                    if (desc.isLocal || (stIt != actorStates.end() && stIt->second.urgentPriority))
+                        order.push_back(idx);
+                }
+                const size_t n = roster->actors.size();
+                const size_t start = n ? (actorCursor % n) : 0;
+                for (size_t offset = 0; offset < n; ++offset) {
+                    const size_t idx = (start + offset) % n;
+                    const auto& desc = roster->actors[idx];
+                    const auto stIt = actorStates.find(desc.actorAddress);
+                    if (desc.isLocal || (stIt != actorStates.end() && stIt->second.urgentPriority))
+                        continue;
+                    order.push_back(idx);
+                }
+                if (n > 0)
+                    actorCursor = (start + 1) % n;
+
+                constexpr size_t kMaxProbesPerColdCycle = 4;
+                const auto readLocalRange = [](uint64_t address, void* bytes, size_t size) {
+                    return OW::SDK->read_range(address, bytes, size);
+                };
+
+                for (const size_t idx : order) {
+                    if (probesExecuted >= kMaxProbesPerColdCycle)
+                        break;
+                    if (!OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected())
+                        break;
+                    if (OW::ProcessConnection::ConnectionEpoch() != epoch ||
+                        OW::EntitySceneGeneration() != scene ||
+                        OW::offset::ActiveProfile() != profile ||
+                        SnapshotCurrentRegistryGeneration() != regGen) {
+                        bridge.RecordStaleEpochDrop();
+                        break;
+                    }
+
+                    const auto& desc = roster->actors[idx];
+                    if (desc.actorAddress == 0)
+                        continue;
+
+                    auto& st = actorStates[desc.actorAddress];
+                    if (st.actorGeneration != desc.actorGeneration ||
+                        st.bodyAbsenceRevision != desc.bodyAbsenceRevision ||
+                        st.heroId != desc.heroId ||
+                        st.skillBase != desc.skillBase ||
+                        st.matchId != desc.matchId) {
+                        st.ResetForDescriptor(desc);
+                    } else {
+                        st.bodyAuthorityRevision = desc.bodyAuthorityRevision;
+                        st.linkBase = desc.linkBase;
+                        st.cumulative.body_authority_revision = desc.bodyAuthorityRevision;
+                        st.cumulative.linkParent = desc.linkParent;
+                    }
+                    st.urgentPriority = false;
+
+                    bool mutated = false;
+                    const DWORD probeNow = GetTickCount();
+
+                    // Probe A: Skill / Ultimate slot using Phase 2 SkillCadencePolicy (0 slots skipped!).
+                    if (desc.skillBase != 0 && probesExecuted < kMaxProbesPerColdCycle) {
+                        const bool skillIsEnemy = desc.confirmedTeamKnown ? desc.isEnemy : !desc.isLocal;
+                        const auto intervalForSlot = [&](size_t slot) {
+                            return OW::EntityMaintenance::SkillCadencePolicy::IntervalForSlotMs(
+                                slot, desc.heroId, skillIsEnemy, desc.isLocal,
+                                roster->skillNeeds.Fast(desc.heroId),
+                                V2::Alerts::ObserveSkillHero(desc.heroId),
+                                V2::Alerts::ObserveUltimateHero(desc.heroId),
+                                roster->ultHudEnabled);
+                        };
+                        size_t dueSlot = 3;
+                        for (size_t offset = 0; offset < 3; ++offset) {
+                            const size_t cand = (st.skillRefreshCursor + offset) % 3;
+                            if (st.skillDeadlines[cand].Due(probeNow, intervalForSlot(cand))) {
+                                dueSlot = cand;
+                                break;
+                            }
+                        }
+                        if (dueSlot < 3) {
+                            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                            const DWORD sampleTick = GetTickCount();
+                            if (dueSlot == 0) {
+                                bool readable = false;
+                                const bool active = OW::IsSkillActive(desc.skillBase + 0x40, 0, 0x28E3, &readable);
+                                st.cumulative.skill1Readable = readable;
+                                if (readable) st.cumulative.skill1act = active;
+                                st.cumulative.skill1TickMs = readable ? sampleTick : 0;
+                                ++st.cumulative.skillSlotSeq[0];
+                                st.cumulative.sampleTicks.skillMs = sampleTick;
+                                mutated = true;
+                            } else if (dueSlot == 1) {
+                                bool readable = false;
+                                const bool active = OW::IsSkillActive(desc.skillBase + 0x40, 0, 0x28E9, &readable);
+                                st.cumulative.skill2Readable = readable;
+                                if (readable) st.cumulative.skill2act = active;
+                                st.cumulative.skill2TickMs = readable ? sampleTick : 0;
+                                ++st.cumulative.skillSlotSeq[1];
+                                st.cumulative.sampleTicks.skillMs = sampleTick;
+                                mutated = true;
+                            } else {
+                                float ultimate = 0.0f;
+                                if (desc.alive && OW::TryReadUlt(desc.skillBase + 0x40, 0, 0x1e32, ultimate) &&
+                                    std::isfinite(ultimate)) {
+                                    st.cumulative.ultimate = ultimate;
+                                    st.cumulative.ultimateValid = true;
+                                    st.cumulative.ultimateTickMs = sampleTick;
+                                    ++st.cumulative.ultimateSeq;
+                                    st.cumulative.sampleTicks.skillMs = sampleTick;
+                                    mutated = true;
+                                }
+                            }
+                            st.skillDeadlines[dueSlot].Schedule(GetTickCount(), intervalForSlot(dueSlot));
+                            st.skillRefreshCursor = static_cast<uint8_t>((dueSlot + 1) % 3);
+                            ++probesExecuted;
+                        }
+                    }
+
+                    // Probe B: Enemy Sombra stealth (50ms).
+                    if (probesExecuted < kMaxProbesPerColdCycle &&
+                        OW::EntityMaintenance::CanObserveStealth(
+                            desc.heroId == OW::eHero::HERO_SOMBRA, desc.isEnemy, desc.skillBase != 0) &&
+                        (!st.stealthAttemptTick || static_cast<DWORD>(probeNow - st.stealthAttemptTick) >= 50u)) {
+                        st.stealthAttemptTick = probeNow;
+                        V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                        __m128 query{};
+                        uint16_t ids[15] = { 0, 0x7C5 };
+                        query.m128_u64[1] = desc.skillBase + 0x40 + 0xD0;
+                        const auto skill = OW::FnSkillStruct(&query, ids);
+                        uint8_t active = 0;
+                        const bool known = skill && SDK->read_range(skill + 0x48, &active, sizeof(active)) && active <= 1;
+                        st.cumulative.stealthKnown = known;
+                        st.cumulative.stealthActive = known && active == 1;
+                        st.cumulative.stealthSampleTickMs = known ? GetTickCount() : 0;
+                        ++st.cumulative.stealthSeq;
+                        mutated = true;
+                        ++probesExecuted;
+                    }
+
+                    // Probe C: Local fast signals (16ms weapon charge, 30ms ammo, 40ms reload, 50ms Lucio/Mercy/D.Va).
+                    if (desc.isLocal && desc.skillBase != 0) {
+                        bool localSigUpdated = false;
+                        const bool isChargeHero =
+                            desc.heroId == OW::eHero::HERO_HANJO ||
+                            desc.heroId == OW::eHero::HERO_WIDOWMAKER ||
+                            desc.heroId == OW::eHero::HERO_SOJOURN;
+                        if (desc.alive && isChargeHero &&
+                            (!st.localChargeAttemptTick ||
+                             static_cast<uint32_t>(probeNow - st.localChargeAttemptTick) >= 16u)) {
+                            st.localChargeAttemptTick = probeNow;
+                            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                            float fraction = -1.0f;
+                            bool ok = OW::HeroSkillSignals::ReadLocalWeaponCharge(
+                                desc.heroId, desc.skillBase, probeNow,
+                                st.localChargeCache, fraction, readLocalRange);
+                            if (!ok && desc.heroId == OW::eHero::HERO_WIDOWMAKER) {
+                                float legacy = -1.0f;
+                                if ((OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xB, 0x2567, legacy) ||
+                                     OW::TryReadUlt(desc.skillBase + 0x40, 0xB, 0x2567, legacy)) &&
+                                    std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
+                                    fraction = legacy;
+                                    ok = true;
+                                }
+                            } else if (!ok && desc.heroId == OW::eHero::HERO_HANJO) {
+                                float legacy = -1.0f;
+                                if ((OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xB, 0x2A5, legacy) ||
+                                     OW::TryReadUlt(desc.skillBase + 0x40, 0xB, 0x2A5, legacy)) &&
+                                    std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
+                                    fraction = legacy;
+                                    ok = true;
+                                }
+                            }
+                            if (desc.heroId == OW::eHero::HERO_SOJOURN &&
+                                (!st.localChargeCapAttemptTick ||
+                                 static_cast<uint32_t>(probeNow - st.localChargeCapAttemptTick) >= 200u)) {
+                                st.localChargeCapAttemptTick = probeNow;
+                                float maxCap = 100.0f;
+                                if (OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xD, 0x3CB, maxCap) &&
+                                    std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
+                                    st.cumulative.heroSkillSignals.weaponChargeMax = maxCap;
+                                    st.cumulative.heroSkillSignals.sojournRailMaxCharge = maxCap;
+                                }
+                            } else if (desc.heroId != OW::eHero::HERO_SOJOURN) {
+                                st.cumulative.heroSkillSignals.weaponChargeMax = 100.0f;
+                            }
+                            if (ok) {
+                                st.cumulative.heroSkillSignals.weaponCharge = fraction;
+                                st.cumulative.heroSkillSignals.weaponChargeKnown = true;
+                                st.cumulative.heroSkillSignals.weaponChargeTick = probeNow;
+                                st.cumulative.heroSkillSignals.sampledTick = probeNow;
+                                if (desc.heroId == OW::eHero::HERO_SOJOURN) {
+                                    st.cumulative.heroSkillSignals.sojournRailCharge = fraction;
+                                    st.cumulative.heroSkillSignals.sojournRailChargeKnown = true;
+                                    st.cumulative.heroSkillSignals.sojournRailChargeTick = probeNow;
+                                }
+                            } else if (st.cumulative.heroSkillSignals.weaponChargeTick &&
+                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.weaponChargeTick) > 250u) {
+                                st.cumulative.heroSkillSignals.weaponCharge = -1.0f;
+                                st.cumulative.heroSkillSignals.weaponChargeKnown = false;
+                                if (desc.heroId == OW::eHero::HERO_SOJOURN) {
+                                    st.cumulative.heroSkillSignals.sojournRailCharge = -1.0f;
+                                    st.cumulative.heroSkillSignals.sojournRailChargeKnown = false;
+                                }
+                            }
+                            localSigUpdated = true;
+                            ++probesExecuted;
+                        }
+
+                        const bool hasFiniteAmmo =
+                            desc.heroId != OW::eHero::HERO_HANJO &&
+                            desc.heroId != OW::eHero::HERO_REINHARDT &&
+                            desc.heroId != OW::eHero::HERO_DVA &&
+                            desc.heroId != OW::eHero::HERO_SIGMA &&
+                            desc.heroId != OW::eHero::HERO_BRIGITTE &&
+                            desc.heroId != OW::eHero::HERO_MOIRA;
+                        if (desc.alive && hasFiniteAmmo &&
+                            (!st.localAmmoAttemptTick ||
+                             static_cast<uint32_t>(probeNow - st.localAmmoAttemptTick) >= 30u)) {
+                            st.localAmmoAttemptTick = probeNow;
+                            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                            int ammo = -1;
+                            if (OW::TryReadAutoIndexedAmmo(desc.skillBase, ammo)) {
+                                st.cumulative.heroSkillSignals.localAmmo = ammo;
+                                st.cumulative.heroSkillSignals.localAmmoKnown = true;
+                                st.cumulative.heroSkillSignals.localAmmoTick = probeNow;
+                            } else if (st.cumulative.heroSkillSignals.localAmmoTick &&
+                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.localAmmoTick) > 300u) {
+                                st.cumulative.heroSkillSignals.localAmmo = -1;
+                                st.cumulative.heroSkillSignals.localAmmoKnown = false;
+                            }
+                            localSigUpdated = true;
+                            ++probesExecuted;
+                        }
+
+                        if (desc.alive &&
+                            (!st.localReloadAttemptTick ||
+                             static_cast<uint32_t>(probeNow - st.localReloadAttemptTick) >= 40u)) {
+                            st.localReloadAttemptTick = probeNow;
+                            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                            bool reloadReadable = false;
+                            const bool reloadingNow = OW::IsSkillActivate1(
+                                desc.skillBase + 0x40, 0, 0x4BF, &reloadReadable);
+                            if (reloadReadable) {
+                                st.cumulative.reloading = reloadingNow;
+                                st.cumulative.heroSkillSignals.reloading = reloadingNow;
+                                st.cumulative.heroSkillSignals.reloadingKnown = true;
+                                st.cumulative.heroSkillSignals.reloadingTick = probeNow;
+                            } else if (st.cumulative.heroSkillSignals.reloadingTick &&
+                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.reloadingTick) > 300u) {
+                                st.cumulative.reloading = false;
+                                st.cumulative.heroSkillSignals.reloading = false;
+                                st.cumulative.heroSkillSignals.reloadingKnown = false;
+                            }
+                            localSigUpdated = true;
+                            ++probesExecuted;
+                        } else if (!desc.alive && st.cumulative.reloading) {
+                            st.cumulative.reloading = false;
+                            st.cumulative.heroSkillSignals.reloading = false;
+                            st.cumulative.heroSkillSignals.reloadingKnown = false;
+                            localSigUpdated = true;
+                        }
+
+                        const bool needsHeroSignals = OW::EntityMaintenance::CanObserveHeroSignals(
+                            desc.angleBase != 0,
+                            roster->skillNeeds.heroSignals,
+                            roster->skillNeeds.localHero,
+                            desc.heroId,
+                            desc.alive,
+                            desc.heroId == OW::eHero::HERO_DVA,
+                            desc.linkBase != 0,
+                            desc.skillBase != 0);
+                        if (needsHeroSignals &&
+                            (!st.heroSkillSignalAttemptTick ||
+                             static_cast<uint32_t>(probeNow - st.heroSkillSignalAttemptTick) >= 50u)) {
+                            st.heroSkillSignalAttemptTick = probeNow;
+                            V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                            if (desc.heroId == OW::eHero::HERO_LUCIO) {
+                                st.cumulative.heroSkillSignals.lucioSong = OW::HeroSkillSignals::ReadLucioSong(
+                                    desc.skillBase, readLocalRange, &st.heroSkillScalarCache);
+                                if (st.cumulative.heroSkillSignals.lucioSong >= 0)
+                                    st.cumulative.heroSkillSignals.sampledTick = probeNow;
+                            } else if (desc.heroId == OW::eHero::HERO_MERCY) {
+                                __m128 context{};
+                                context.m128_u64[1] = desc.skillBase + 0x110;
+                                uint16_t ids[2]{ 0, 0x217 };
+                                const auto targetState = OW::FnSkillStruct(&context, ids);
+                                auto mercy = OW::HeroSkillSignals::ReadMercyBeam(
+                                    desc.skillBase, targetState, readLocalRange, &st.heroSkillScalarCache);
+                                if (mercy.mercyBeamKnown && OW::FnSkillStruct(&context, ids) == targetState) {
+                                    st.cumulative.heroSkillSignals.mercyBeamKnown = true;
+                                    st.cumulative.heroSkillSignals.mercyBeamConnected = mercy.mercyBeamConnected;
+                                    st.cumulative.heroSkillSignals.mercyTargetId = mercy.mercyTargetId;
+                                    st.cumulative.heroSkillSignals.sampledTick = probeNow;
+                                } else {
+                                    if (mercy.mercyBeamKnown) st.heroSkillScalarCache.Reset();
+                                    st.cumulative.heroSkillSignals.mercyBeamKnown = false;
+                                    st.cumulative.heroSkillSignals.mercyBeamConnected = false;
+                                    st.cumulative.heroSkillSignals.mercyTargetId = 0;
+                                }
+                            } else if (desc.heroId == OW::eHero::HERO_DVA) {
+                                st.cumulative.heroSkillSignals.dvaMechKnown = OW::HeroSkillSignals::ReadDvaMech(
+                                    desc.linkBase, st.cumulative.heroSkillSignals.dvaInMech, readLocalRange);
+                                if (st.cumulative.heroSkillSignals.dvaMechKnown)
+                                    st.cumulative.heroSkillSignals.dvaMechTick = probeNow;
+                            }
+                            localSigUpdated = true;
+                            ++probesExecuted;
+                        }
+
+                        if (localSigUpdated) {
+                            ++st.cumulative.localSignalsSeq;
+                            mutated = true;
+                        }
+                    }
+
+                    // Probe D: Deferred participant identity read if statBase present and not yet resolved.
+                    if (probesExecuted < kMaxProbesPerColdCycle &&
+                        desc.needsIdentity && desc.statBase != 0 &&
+                        (!st.identityAttemptTick || static_cast<DWORD>(probeNow - st.identityAttemptTick) >= 1000u)) {
+                        st.identityAttemptTick = probeNow;
+                        V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+                        std::string participantId;
+                        if (OW::ReadParticipantLabel(desc.statBase, readLocalRange, participantId)) {
+                            st.cumulative.participantKey = OW::EntityRosterPolicy::ParticipantRosterKey(participantId);
+                            st.cumulative.participantLabel = std::move(participantId);
+                            st.cumulative.participantIdentityValid = true;
+                            st.cumulative.identityTickMs = GetTickCount();
+                            st.cumulative.sampleTicks.identityMs = st.cumulative.identityTickMs;
+                            ++st.cumulative.identitySeq;
+                            mutated = true;
+                        }
+                        ++probesExecuted;
+                    }
+
+                    // INV-000 post-read context verification before RCU publication.
+                    if (mutated) {
+                        if (!OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected() ||
+                            OW::ProcessConnection::ConnectionEpoch() != epoch ||
+                            OW::EntitySceneGeneration() != scene ||
+                            OW::offset::ActiveProfile() != profile ||
+                            SnapshotCurrentRegistryGeneration() != regGen) {
+                            bridge.RecordStaleEpochDrop();
+                            break;
+                        }
+                        auto delta = std::make_shared<OW::EntityDiscovery::ColdActorMetadataDelta>(st.cumulative);
+                        delta->connection_epoch = epoch;
+                        delta->scene_generation = scene;
+                        delta->registry_generation = regGen;
+                        delta->profile = profile;
+                        delta->commitSeq = handoff.NextActorCommitSeq(desc.actorAddress);
+                        if (handoff.PublishMetadata(std::move(delta))) {
+                            bridge.RecordColdMetadataPublish();
+                        }
+                    }
+                }
+            }
+        }
+
+        bridge.RecordColdCycle();
+        const bool didWork = discDidWork || !urgentBatch.empty() || probesExecuted > 0;
+        const auto idleWait = didWork
+            ? std::chrono::milliseconds(1)
+            : (hasActiveRoster ? std::chrono::milliseconds(3) : std::chrono::milliseconds(10));
+        bridge.WaitForWork(idleWait, [&]() {
+            return !OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected();
+        });
+    }
+
+    Diagnostics::Info("UNDMA V3 Phase 3: dedicated entity_cold_thread stopped cleanly.");
+}
+
+} // namespace OW
 
 void entity_thread() {
     const auto entityAdmissionNow = [] { return GetTickCount(); };
@@ -436,6 +1129,11 @@ void entity_thread() {
         V2::Memory::DmaAdmissionController::ScopedContext coldSensScope(V2::Memory::DmaReadClass::Cold);
         OW::RefreshAutoGameMouseSensitivity(false);
     };
+    DWORD lastColdWorkRosterPublishTick = 0;
+    uint64_t lastColdWorkRosterSig = 0;
+    DWORD lastFallbackResolutionSampleTick = 0;
+    auto& coldBridge = OW::EntityMaintenance::ColdWorkerBridge::Global();
+    auto& globalHandoff = OW::EntityDiscovery::GlobalAcquisitionHandoff();
 
     while (OW::RuntimeWorkersRunning()) {
         if (!OW::ProcessConnection::IsConnected()) {
@@ -485,6 +1183,9 @@ void entity_thread() {
             lastRespawnTopologyRescanRequestTick = 0;
             lastLoggedRawCount = static_cast<size_t>(-1);
             lastLoggedValidatedCount = static_cast<size_t>(-1);
+            lastColdWorkRosterPublishTick = 0;
+            lastColdWorkRosterSig = 0;
+            coldBridge.NotifyContextReset(connectionEpoch, processSceneGeneration, processRegistryGeneration, runtimeProfile);
             Diagnostics::Info(
                 "Entity owner reset: cbf_active_cn_ne=%d profile=%s connection_epoch=%llu.",
                 criticalBatchFusionActive ? 1 : 0,
@@ -496,54 +1197,10 @@ void entity_thread() {
         }
 
         V2::Acquisition::Wait(nextProcessTick, entityProcessPeriod);
+        const bool dualThreadActive = OW::IsDualThreadColdSplitActive();
 
     auto sampleGameResolution = [&]() {
-        static DWORD lastGameResolutionSampleTick = 0;
-        const DWORD now = GetTickCount();
-        if (lastGameResolutionSampleTick != 0 && now - lastGameResolutionSampleTick < 2000)
-            return;
-        lastGameResolutionSampleTick = now;
-
-        const uint64_t epoch = OW::ProcessConnection::ConnectionEpoch();
-        if (!epoch || !OW::ProcessConnection::IsConnected() ||
-            !OW::SDK || !OW::SDK->IsInitialized() || OW::SDK->dwGameBase == 0) {
-            OW::ClearDetectedScreenSize();
-            return;
-        }
-
-        const auto& activeOffsets = OW::offset::Active();
-        if (!activeOffsets.GameResolutionWidth_RVA ||
-            !activeOffsets.GameResolutionHeight_RVA) {
-            OW::ClearDetectedScreenSize();
-            return;
-        }
-
-        const uint64_t base = OW::SDK->dwGameBase;
-        const uint32_t width = OW::SDK->RPM<uint32_t>(
-            base + activeOffsets.GameResolutionWidth_RVA +
-            OW::offset::GameResolutionCurrentValue_Offset);
-        const uint32_t height = OW::SDK->RPM<uint32_t>(
-            base + activeOffsets.GameResolutionHeight_RVA +
-            OW::offset::GameResolutionCurrentValue_Offset);
-        if (width < 800 || width > 7680 || height < 600 || height > 4320) {
-            OW::ClearDetectedScreenSize();
-            return;
-        }
-
-        const float aspectRatio = static_cast<float>(width) /
-            static_cast<float>(height);
-        if (aspectRatio < 1.0f || aspectRatio > 3.0f) {
-            OW::ClearDetectedScreenSize();
-            return;
-        }
-
-        if (!OW::ProcessConnection::IsConnected() ||
-            OW::ProcessConnection::ConnectionEpoch() != epoch) {
-            OW::ClearDetectedScreenSize();
-            return;
-        }
-
-        OW::SetDetectedScreenSize(static_cast<int>(width), static_cast<int>(height));
+        SampleGameResolutionCold(lastFallbackResolutionSampleTick);
     };
 
 #include "Game/EntityMaintenance/NativeOutlineBrightness.inl"
@@ -566,7 +1223,13 @@ void entity_thread() {
         bool consumedCompleteScan = false;
         const auto processRegistryState=OW::RefreshEntityRegistry(false);
         auto processRegistry=processRegistryState.snapshot;
+        const uint64_t prevRegistryGeneration = processRegistryGeneration;
 #include "Game/EntityMaintenance/RegistryGeneration.inl"
+        if (prevRegistryGeneration != processRegistryGeneration) {
+            lastColdWorkRosterPublishTick = 0;
+            lastColdWorkRosterSig = 0;
+            coldBridge.NotifyContextReset(connectionEpoch, processSceneGeneration, processRegistryGeneration, runtimeProfile);
+        }
         bool clearScene=false;
         {
             std::lock_guard<std::mutex> lock(OW::raw_scan_mutex);
@@ -708,9 +1371,19 @@ void entity_thread() {
         // No entities available
         if (raw_entities.empty()) {
             SampleAcquisitionCamera();
-            V2::Maps::Sample();
-            sampleGameResolution();
-            refreshAutoSensitivityCold(processLoopTick);
+            if (!dualThreadActive) {
+                V2::Maps::Sample();
+                sampleGameResolution();
+                refreshAutoSensitivityCold(processLoopTick);
+            } else if (lastColdWorkRosterSig != 0) {
+                lastColdWorkRosterSig = 0;
+                auto emptyRoster = std::make_shared<OW::EntityMaintenance::ColdActorWorkRoster>();
+                emptyRoster->contextEpoch = connectionEpoch;
+                emptyRoster->sceneGeneration = processSceneGeneration;
+                emptyRoster->registryGeneration = processRegistry.generation;
+                emptyRoster->profile = runtimeProfile;
+                coldBridge.PublishWorkRoster(std::move(emptyRoster));
+            }
             Diagnostics::EntityProcessStats stats{};
             Diagnostics::LocalEntityStats localStats{};
             std::vector<OW::c_entity> published_entities{};
@@ -782,7 +1455,11 @@ void entity_thread() {
             }
             recordEntityCycle();
             finalizePipelineProcessStats(pipelineStats, pipelineDmaStart, pipelineCycleStartedAt);
-            StepAcquisitionDiscovery();
+            if (!dualThreadActive && !OW::IsDualThreadColdSplitEnabled()) {
+                StepAcquisitionDiscovery();
+            } else {
+                coldBridge.NotifyWake();
+            }
             continue;
         }
         if (componentBaseCache.size() > 512) {
@@ -1548,6 +2225,8 @@ void entity_thread() {
                     item.reads.VisibilityRead(), item.hotFieldsReadStartedTick, item.hotFieldsReadCompletedTick);
             next.Vis = cached.visibility ? cached.visibilitySample.Visible(GetTickCount()) :
                 (offset::UsesProtectedEntityLayout() && !next.HeroBase && OW::GameData::IsTrainingBotHeroId(next.HeroID));
+            if (next.HeroID == OW::eHero::HERO_SOMBRA && next.Team && next.sombraStealth)
+                next.Vis = false;
             cached.vis = next.Vis;
             next.read_started_tick_ms=item.readStartedTick;next.read_completed_tick_ms=item.readCompletedTick;
             next.sample_time_us=item.sampleTimeUs;
@@ -1736,6 +2415,197 @@ void entity_thread() {
                 }
                 if(item.reads.VelocityRead()) ++successfulSamples[item.componentParent];
             }
+            const auto mergeColdHandoffMetadata = [&]() {
+                if (!dualThreadActive)
+                    return;
+                const uint64_t readStartUs = RuntimeTrace::NowUs();
+                const auto snap = globalHandoff.LoadSnapshot();
+                if (snap) {
+                    const bool contextMatch =
+                        snap->contextEpoch == connectionEpoch &&
+                        snap->contextScene == processSceneGeneration &&
+                        snap->contextRegistry == processRegistry.generation &&
+                        snap->contextProfile == runtimeProfile;
+                    if (!contextMatch) {
+                        if (snap->metadata && !snap->metadata->empty())
+                            coldBridge.RecordStaleEpochDrop();
+                    } else if (snap->metadata && !snap->metadata->empty()) {
+                        const double nowSec = OW::OverlayStatus::MonotonicSeconds();
+                        const DWORD mergeNow = GetTickCount();
+                        for (const auto& [actorAddr, delta] : *snap->metadata) {
+                            if (!delta)
+                                continue;
+                            const auto cacheIt = componentBaseCache.find(actorAddr);
+                            if (cacheIt == componentBaseCache.end() || !cacheIt->second)
+                                continue;
+                            auto& entry = *cacheIt->second;
+                            const uint64_t expectedSkillBase = entry.skill ? entry.skill : entry.entity.SkillBase;
+                            if (entry.entity.actor_generation == 0 ||
+                                entry.entity.body_authority_revision == 0 ||
+                                entry.entity.HeroID == 0 ||
+                                entry.entity.match_id == 0 ||
+                                !delta->MatchesContext(
+                                    connectionEpoch,
+                                    processSceneGeneration,
+                                    processRegistry.generation,
+                                    runtimeProfile,
+                                    entry.entity.actor_generation,
+                                    entry.entity.body_authority_revision) ||
+                                delta->actor_generation != entry.entity.actor_generation ||
+                                delta->body_authority_revision != entry.entity.body_authority_revision ||
+                                delta->heroId != entry.entity.HeroID ||
+                                delta->matchId != entry.entity.match_id ||
+                                delta->bodyAbsenceRevision != entry.entity.body_absence_revision ||
+                                delta->linkParent != entry.entity.LinkParent ||
+                                delta->skillBase != expectedSkillBase) {
+                                coldBridge.RecordStaleEpochDrop();
+                                continue;
+                            }
+                            if (entry.lastMergedHandoffEpoch != connectionEpoch ||
+                                entry.lastMergedHandoffScene != processSceneGeneration ||
+                                entry.lastMergedHandoffRegGen != processRegistry.generation) {
+                                entry.lastMergedHandoffEpoch = connectionEpoch;
+                                entry.lastMergedHandoffScene = processSceneGeneration;
+                                entry.lastMergedHandoffRegGen = processRegistry.generation;
+                                entry.lastMergedColdCommitSeq = 0;
+                                entry.lastMergedSkillSlotSeq = {};
+                                entry.lastMergedUltimateSeq = 0;
+                                entry.lastMergedStealthSeq = 0;
+                                entry.lastMergedLocalSignalsSeq = 0;
+                            }
+                            if (delta->commitSeq <= entry.lastMergedColdCommitSeq)
+                                continue;
+
+                            const auto cooldownRules = OW::CooldownTimers::ForHero(entry.entity.HeroID);
+                            const std::array<uint64_t, 4> cooldownIdentity{
+                                entry.entity.HeroID, entry.entity.actor_generation,
+                                connectionEpoch, processSceneGeneration
+                            };
+                            if (entry.cooldownIdentity != cooldownIdentity ||
+                                entry.entity.roster_state == OW::EntityRosterState::Dead) {
+                                entry.cooldownIdentity = cooldownIdentity;
+                                entry.cooldownTimers = {};
+                                entry.displayCooldowns = {};
+                                entry.skillActiveTick = {};
+                                entry.lastMergedSkillSlotSeq = {};
+                            }
+
+                            bool cooldownUpdated = false;
+                            if (delta->skillSlotSeq[0] > entry.lastMergedSkillSlotSeq[0]) {
+                                entry.lastMergedSkillSlotSeq[0] = delta->skillSlotSeq[0];
+                                if (delta->skill1Readable)
+                                    entry.skill1act = delta->skill1act;
+                                entry.skillActiveTick[0] = delta->skill1Readable ? delta->skill1TickMs : 0;
+                                for (size_t slot = 0; slot < cooldownRules.size(); ++slot) {
+                                    if (cooldownRules[slot].activeSlot == 0) {
+                                        entry.cooldownTimers[slot].Observe(
+                                            delta->skill1act, delta->skill1Readable,
+                                            cooldownRules[slot], nowSec, delta->skill1TickMs);
+                                    }
+                                }
+                                entry.entity.skill1act = entry.skill1act;
+                                entry.entity.skill_active_tick_ms[0] = entry.skillActiveTick[0];
+                                cooldownUpdated = true;
+                            }
+                            if (delta->skillSlotSeq[1] > entry.lastMergedSkillSlotSeq[1]) {
+                                entry.lastMergedSkillSlotSeq[1] = delta->skillSlotSeq[1];
+                                if (delta->skill2Readable)
+                                    entry.skill2act = delta->skill2act;
+                                entry.skillActiveTick[1] = delta->skill2Readable ? delta->skill2TickMs : 0;
+                                for (size_t slot = 0; slot < cooldownRules.size(); ++slot) {
+                                    if (cooldownRules[slot].activeSlot == 1) {
+                                        entry.cooldownTimers[slot].Observe(
+                                            delta->skill2act, delta->skill2Readable,
+                                            cooldownRules[slot], nowSec, delta->skill2TickMs);
+                                    }
+                                }
+                                entry.entity.skill2act = entry.skill2act;
+                                entry.entity.skill_active_tick_ms[1] = entry.skillActiveTick[1];
+                                cooldownUpdated = true;
+                            }
+                            if (cooldownUpdated) {
+                                for (size_t slot = 0; slot < cooldownRules.size(); ++slot) {
+                                    entry.displayCooldowns[slot] = entry.entity.SkillBase
+                                        ? entry.cooldownTimers[slot].Sample(nowSec, mergeNow, cooldownRules[slot])
+                                        : OW::OverlayStatus::CooldownSample{};
+                                }
+                                entry.entity.display_cooldowns = entry.displayCooldowns;
+                                entry.skillcd1 = entry.skillcd2 = 0.0f;
+                                for (size_t slot = 0; slot < cooldownRules.size(); ++slot) {
+                                    if (entry.entity.display_cooldowns[slot].valid) {
+                                        (cooldownRules[slot].activeSlot == 0 ? entry.skillcd1 : entry.skillcd2) =
+                                            entry.entity.display_cooldowns[slot].Remaining(nowSec);
+                                    }
+                                }
+                                entry.entity.skillcd1 = entry.skillcd1;
+                                entry.entity.skillcd2 = entry.skillcd2;
+                            }
+
+                            if (delta->ultimateSeq > entry.lastMergedUltimateSeq &&
+                                delta->ultimateValid && std::isfinite(delta->ultimate)) {
+                                entry.lastMergedUltimateSeq = delta->ultimateSeq;
+                                entry.ultimate = delta->ultimate;
+                                entry.ultimateValid = true;
+                                entry.displayUltimateTick = delta->ultimateTickMs;
+                                entry.entity.ultimate = delta->ultimate;
+                                entry.entity.display_ultimate_tick = delta->ultimateTickMs;
+                            }
+
+                            if (delta->stealthSeq > entry.lastMergedStealthSeq) {
+                                entry.lastMergedStealthSeq = delta->stealthSeq;
+                                entry.stealthKnown = delta->stealthKnown;
+                                entry.stealthActive = delta->stealthActive;
+                                entry.stealthSampleTick = delta->stealthSampleTickMs;
+                                if (entry.entity.HeroID == OW::eHero::HERO_SOMBRA && entry.entity.Team) {
+                                    const bool directKnown = entry.stealthKnown && entry.stealthSampleTick &&
+                                        DWORD(mergeNow - entry.stealthSampleTick) <= 100;
+                                    const bool directActive = directKnown && entry.stealthActive;
+                                    const bool translocatorActKnown = entry.skillActiveTick[1] != 0 &&
+                                        DWORD(mergeNow - entry.skillActiveTick[1]) <= 1000;
+                                    const bool translocatorActive = translocatorActKnown && entry.skill2act;
+                                    const float translocatorDuration = cooldownRules[1].seconds;
+                                    const bool translocatorCdKnown = entry.entity.display_cooldowns[1].valid;
+                                    const float translocatorCurrent = translocatorCdKnown
+                                        ? entry.entity.display_cooldowns[1].Remaining(nowSec)
+                                        : -1.0f;
+                                    const bool translocatorStealthWindow =
+                                        translocatorCdKnown && translocatorCurrent >= 0.0f &&
+                                        translocatorDuration >= 5.0f &&
+                                        (translocatorDuration - translocatorCurrent) < 5.0f;
+                                    entry.entity.sombraStealthKnown = directKnown || translocatorActKnown || translocatorCdKnown;
+                                    entry.entity.sombraStealth = directActive || translocatorActive || translocatorStealthWindow;
+                                }
+                            }
+
+                            if (delta->participantIdentityValid && delta->participantKey != 0 &&
+                                !entry.participantIdentityValid) {
+                                entry.participantKey = delta->participantKey;
+                                entry.participantLabel = delta->participantLabel;
+                                entry.participantIdentityValid = true;
+                                entry.participantIdentityUpdateTick = delta->identityTickMs;
+                            }
+
+                            if (delta->localSignalsSeq > entry.lastMergedLocalSignalsSeq) {
+                                entry.lastMergedLocalSignalsSeq = delta->localSignalsSeq;
+                                entry.heroSkillSignals = delta->heroSkillSignals;
+                                entry.reloading = delta->reloading;
+                                entry.entity.hero_skill_signals = delta->heroSkillSignals;
+                                if (entry.angle != 0)
+                                    OW::Config::reloading = entry.reloading;
+                            }
+
+                            entry.lastMergedColdCommitSeq = delta->commitSeq;
+                            coldBridge.RecordColdMetadataMerge();
+                        }
+                    }
+                }
+                const uint64_t readEndUs = RuntimeTrace::NowUs();
+                const uint32_t readElapsedUs = readEndUs >= readStartUs
+                    ? static_cast<uint32_t>((std::min<uint64_t>)(readEndUs - readStartUs, UINT32_MAX))
+                    : 0u;
+                coldBridge.RecordHandoffReadUs(readElapsedUs);
+            };
+            mergeColdHandoffMetadata();
             if(ok) publishHotActors();
             const double hotMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-hotStarted).count();
             hotTotalMs+=hotMs; hotMaxMs=(std::max)(hotMaxMs,hotMs); ++measuredCycles;
@@ -1749,7 +2619,7 @@ void entity_thread() {
         const OW::EntityMaintenance::CycleDeadlineBudget cycleDeadline{ nextTickUs };
         const uint64_t coldStartedUs=RuntimeTrace::NowUs();
         const uint64_t discoveryDeadlineUs = cycleDeadline.DiscoveryDeadlineUs(coldStartedUs, hasActiveHotBatch);
-        {
+        if (!dualThreadActive && !OW::IsDualThreadColdSplitEnabled()) {
             V2::Memory::DmaAdmissionController::ScopedContext coldDmaScope(V2::Memory::DmaReadClass::Cold);
             StepAcquisitionDiscoveryWithBudget(discoveryDeadlineUs);
         }
@@ -1759,7 +2629,7 @@ void entity_thread() {
         cycleTelemetry.coldDiscoveryMs = static_cast<double>(discoverySpentUs) / 1000.0;
         const uint64_t maintenanceBudgetUs = cycleDeadline.MaintenanceBudgetUsWithAntiStarvation(
             maintenanceStartedUs, hasActiveHotBatch, consecutiveSkippedMaintenance);
-        if (!hasActiveHotBatch || cycleDeadline.CanStartQuantum(maintenanceStartedUs, 300)) {
+        if (!dualThreadActive && (!hasActiveHotBatch || cycleDeadline.CanStartQuantum(maintenanceStartedUs, 300))) {
             V2::Memory::DmaAdmissionController::ScopedContext coldDmaScope(V2::Memory::DmaReadClass::Cold);
             V2::Maps::Sample();
             sampleGameResolution();
@@ -2036,14 +2906,18 @@ void entity_thread() {
                     V2::Alerts::ObserveUltimateHero(coldHero),
                     OW::Config::ult);
             };
-            markCold(ColdStage::Identity,coldRecord.stat && !coldRecord.participantIdentityValid &&
+            // When Phase 3 dual-thread split is active, steady-state Identity, Skill, LocalSkill,
+            // HeroSignal, and Stealth probes are owned by entity_cold_thread via RCU handoff.
+            // Cycle-1 initializingBody still resolves essentialIdentity + essentialTeam immediately
+            // so hero-swap deduplication and admission stay zero-latency.
+            markCold(ColdStage::Identity,!dualThreadActive && coldRecord.stat && !coldRecord.participantIdentityValid &&
                 (!coldRecord.participantIdentityUpdateTick || coldNow-coldRecord.participantIdentityUpdateTick>=1000));
             markCold(ColdStage::Skeleton,coldRecord.velocity && (!coldRecord.skeletonCache.valid ||
                 coldRecord.skeletonCache.identity!=skeletonIdentityOwner.SkeletonIdentity()));
             markCold(ColdStage::TeamName,!coldRecord.teamUpdateTick ||
                 coldNow-coldRecord.teamUpdateTick>=OW::kEntityDeadComponentRefreshMs);
             bool coldSkillDue = false;
-            if (coldRecord.skill) {
+            if (!dualThreadActive && coldRecord.skill) {
                 for (size_t slot = 0; slot < coldRecord.skillDeadlines.size(); ++slot) {
                     if (coldRecord.skillDeadlines[slot].Due(coldNow, coldSkillIntervalForSlot(slot))) {
                         coldSkillDue = true;
@@ -2052,14 +2926,14 @@ void entity_thread() {
                 }
             }
             markCold(ColdStage::Skill, coldSkillDue);
-            markCold(ColdStage::LocalSkill,coldRecord.angle && coldRecord.skill &&
+            markCold(ColdStage::LocalSkill,!dualThreadActive && coldRecord.angle && coldRecord.skill &&
                 (!coldRecord.localSkillValid || coldNow-coldRecord.localSkillUpdateTick>=
                     (skillObservationNeeds.localSkills?25u:OW::kEntityLocalSkillIntervalMs)));
-            markCold(ColdStage::HeroSignal,OW::EntityMaintenance::CanObserveHeroSignals(coldRecord.angle!=0,
+            markCold(ColdStage::HeroSignal,!dualThreadActive && OW::EntityMaintenance::CanObserveHeroSignals(coldRecord.angle!=0,
                 skillObservationNeeds.heroSignals,skillObservationNeeds.localHero,coldHero,coldRecord.alive,
                 coldHero==OW::eHero::HERO_DVA,coldRecord.link!=0,coldRecord.skill!=0) &&
                 (!coldRecord.heroSkillSignalAttemptTick || coldNow-coldRecord.heroSkillSignalAttemptTick>=50));
-            markCold(ColdStage::Stealth,OW::EntityMaintenance::CanObserveStealth(coldHero==OW::eHero::HERO_SOMBRA,
+            markCold(ColdStage::Stealth,!dualThreadActive && OW::EntityMaintenance::CanObserveStealth(coldHero==OW::eHero::HERO_SOMBRA,
                 coldRecord.isEnemy,coldRecord.skill!=0) &&
                 (!coldRecord.stealthAttemptTick || coldNow-coldRecord.stealthAttemptTick>=50));
             // Admission needs a current team and participant identity (when stat is present)
@@ -3287,8 +4161,9 @@ void entity_thread() {
                         }
                     }
 
-                    // Dedicated fast 16ms local weapon charge path (Hanzo 0xC9, Widowmaker 0xA1, Sojourn 0xF6/0xC9).
-                    // Runs independently of ColdStage budget so charge never lags or starves behind enemy refreshes.
+                    // Dedicated fast 16ms local weapon charge / 30ms ammo / 40ms reload paths.
+                    // In Phase 3 dual-thread mode these execute on entity_cold_thread via RCU handoff.
+                    if (!dualThreadActive) {
                     const bool isChargeHero =
                         entity.HeroID == OW::eHero::HERO_HANJO ||
                         entity.HeroID == OW::eHero::HERO_WIDOWMAKER ||
@@ -3399,6 +4274,7 @@ void entity_thread() {
                         slowCache.heroSkillSignals.reloading = false;
                         slowCache.heroSkillSignals.reloadingKnown = false;
                     }
+                    } // if (!dualThreadActive)
                     entity.hero_skill_signals = slowCache.heroSkillSignals;
                     if (refreshLocalSkillStatus && entity.SkillBase && startCold(ColdStage::LocalSkill)) {
                         pipelineStats.skillDueCount++;
@@ -3573,7 +4449,8 @@ void entity_thread() {
         }
 
         if (!hasActiveHotBatch || cycleDeadline.CanStartQuantum(RuntimeTrace::NowUs(), 250)) {
-            refreshAutoSensitivityCold(processLoopTick);
+            if (!dualThreadActive)
+                refreshAutoSensitivityCold(processLoopTick);
 #include "Game/EntityMaintenance/Outlines.inl"
 
         // Swap processed entities
@@ -3587,6 +4464,74 @@ void entity_thread() {
                 runBootstrapBatch();
             bootstrapFirst = !bootstrapFirst;
         }
+
+        // Publish lock-free Hot -> Cold actor work roster (every 8ms or immediately on topology/hero change).
+        if (dualThreadActive) {
+            uint64_t rosterSig = 14695981039346656037ull;
+            auto mixSig = [&](uint64_t v) {
+                rosterSig ^= v;
+                rosterSig *= 1099511628211ull;
+            };
+            mixSig(connectionEpoch);
+            mixSig(processSceneGeneration);
+            mixSig(processRegistry.generation);
+            mixSig(static_cast<uint64_t>(entityRoster.size()));
+            for (const auto& [rKey, rPtr] : entityRoster) {
+                if (!rPtr) continue;
+                mixSig(rPtr->entity.address);
+                mixSig(rPtr->entity.actor_generation);
+                mixSig(rPtr->entity.HeroID);
+                mixSig(rPtr->skill);
+                mixSig(rPtr->entity.Alive ? 1ull : 0ull);
+                mixSig(rPtr->isEnemy ? 1ull : 0ull);
+                mixSig(rPtr->participantIdentityValid ? 1ull : 0ull);
+            }
+            const DWORD rosterNow = GetTickCount();
+            const bool rosterChanged = rosterSig != lastColdWorkRosterSig;
+            if (rosterChanged || lastColdWorkRosterPublishTick == 0 ||
+                static_cast<DWORD>(rosterNow - lastColdWorkRosterPublishTick) >= 8u) {
+                auto workRoster = std::make_shared<OW::EntityMaintenance::ColdActorWorkRoster>();
+                workRoster->contextEpoch = connectionEpoch;
+                workRoster->sceneGeneration = processSceneGeneration;
+                workRoster->registryGeneration = processRegistry.generation;
+                workRoster->profile = runtimeProfile;
+                workRoster->skillNeeds = skillObservationNeeds;
+                workRoster->ultHudEnabled = OW::Config::ult;
+                workRoster->actors.reserve(entityRoster.size());
+                for (const auto& [rKey, rPtr] : entityRoster) {
+                    if (!rPtr || rPtr->entity.address == 0) continue;
+                    const auto& e = rPtr->entity;
+                    OW::EntityMaintenance::ColdActorDescriptor desc{};
+                    desc.actorAddress = e.address;
+                    desc.linkParent = e.LinkParent;
+                    desc.actorGeneration = e.actor_generation;
+                    desc.bodyAuthorityRevision = e.body_authority_revision;
+                    desc.bodyAbsenceRevision = e.body_absence_revision;
+                    desc.matchId = e.match_id;
+                    desc.heroId = e.HeroID;
+                    desc.skillBase = rPtr->skill ? rPtr->skill : e.SkillBase;
+                    desc.statBase = rPtr->stat ? rPtr->stat : e.statcombase;
+                    desc.linkBase = rPtr->link ? rPtr->link : e.LinkBase;
+                    desc.angleBase = rPtr->angle ? rPtr->angle : e.AngleBase;
+                    desc.alive = e.Alive;
+                    desc.isLocal = (desc.angleBase != 0) || (localCycleSnapshot.address != 0 && e.address == localCycleSnapshot.address);
+                    desc.confirmedTeamKnown = rPtr->confirmedTeam.known;
+                    desc.isEnemy = desc.isLocal ? false : (desc.confirmedTeamKnown ? (e.Team || rPtr->isEnemy) : true);
+                    desc.needsIdentity = (desc.statBase != 0 && !rPtr->participantIdentityValid);
+                    workRoster->actors.push_back(desc);
+                }
+                coldBridge.PublishWorkRoster(std::move(workRoster));
+                lastColdWorkRosterSig = rosterSig;
+                lastColdWorkRosterPublishTick = rosterNow;
+                if (rosterChanged) {
+                    coldBridge.EnqueueUrgentRequest(OW::EntityMaintenance::ColdWorkRequest{
+                        OW::EntityMaintenance::ColdWorkKind::ActorBootstrap,
+                        connectionEpoch, processSceneGeneration, processRegistry.generation, runtimeProfile, 0, 0
+                    });
+                }
+            }
+        }
+
         const uint64_t coldTailNowUs = RuntimeTrace::NowUs();
         const uint64_t cameraAgeUs = OW::EntityMaintenance::CameraAgeTailGuard::SampleAgeUs(
             LastAcquisitionCameraSampleUs(), coldTailNowUs);
@@ -3596,6 +4541,9 @@ void entity_thread() {
             V2::Memory::DmaAdmissionController::ScopedContext hotDmaScope(V2::Memory::DmaReadClass::Hot);
             SampleAcquisitionCamera();
             cycleTelemetry.tailCameraRefreshed = true;
+        }
+        if (hasActiveHotBatch) {
+            coldBridge.RecordHotCycle(std::chrono::steady_clock::now() > nextProcessTick);
         }
         const uint64_t coldFinishedUs = RuntimeTrace::NowUs();
         cycleTelemetry.coldMaintenanceMs =
@@ -3652,7 +4600,13 @@ void entity_thread() {
         }
         RuntimeTrace::Emit(RuntimeTrace::SlowWork,RuntimeTrace::NowUs()-maintenanceStartedUs,tmp_entities.size());
         if(missingTransitionNeedsScan) {
-            requestTopologyRescan(GetTickCount());missingTransitionNeedsScan=false;
+            if (requestTopologyRescan(GetTickCount()) && dualThreadActive) {
+                coldBridge.EnqueueUrgentRequest(OW::EntityMaintenance::ColdWorkRequest{
+                    OW::EntityMaintenance::ColdWorkKind::ForceRescan,
+                    connectionEpoch, processSceneGeneration, processRegistry.generation, runtimeProfile, 0, 0
+                });
+            }
+            missingTransitionNeedsScan=false;
         }
         const size_t valid_count = std::count_if(entityRoster.begin(),entityRoster.end(),[&](const auto& item) {
             return item.second->seenThisCycle && item.second->entity.roster_state==OW::EntityRosterState::Fresh;
@@ -3855,6 +4809,7 @@ void entity_thread() {
         }
         recordEntityCycle();
     }
+    coldBridge.NotifyWake();
 #ifndef UNLEASHED_OBSERVATION_ONLY
     OW::OutlineBrightness::Disable();
     if (nativeBrightnessState.owned) {

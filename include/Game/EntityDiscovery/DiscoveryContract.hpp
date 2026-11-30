@@ -1,13 +1,16 @@
 #pragma once
 
 #include "Game/EntityRosterPolicy.hpp"
+#include "Game/HeroSkillSignals.hpp"
 #include "Game/Offsets.hpp"
 #include "Game/SkeletonSemantics.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -116,7 +119,7 @@ struct ComponentPlan {
 };
 
 // Immutable cold-maintenance actor metadata delta carrying full generational tickets
-// so hot readers can merge cold metadata without races or cross-generation bleed.
+// so hot readers can merge cold metadata lock-free without races or cross-generation bleed.
 struct ColdActorMetadataDelta {
     struct SampleTicks {
         uint32_t healthMs = 0;
@@ -135,6 +138,41 @@ struct ColdActorMetadataDelta {
     OW::offset::RuntimeProfile profile = OW::offset::RuntimeProfile::Cn;
     uint64_t commitSeq = 0;
     SampleTicks sampleTicks{};
+
+    // Identity guard fields matching the actor generation at sample time.
+    uint64_t heroId = 0;
+    uint64_t skillBase = 0;
+    uint32_t matchId = 0;
+    uint64_t bodyAbsenceRevision = 0;
+
+    // Monotonic per-field sample sequences (incremented only when that field was actually sampled).
+    std::array<uint64_t, 2> skillSlotSeq{};
+    bool skill1act = false;
+    bool skill1Readable = false;
+    uint32_t skill1TickMs = 0;
+    bool skill2act = false;
+    bool skill2Readable = false;
+    uint32_t skill2TickMs = 0;
+
+    uint64_t ultimateSeq = 0;
+    float ultimate = 0.0f;
+    bool ultimateValid = false;
+    uint32_t ultimateTickMs = 0;
+
+    uint64_t stealthSeq = 0;
+    bool stealthKnown = false;
+    bool stealthActive = false;
+    uint32_t stealthSampleTickMs = 0;
+
+    uint64_t identitySeq = 0;
+    bool participantIdentityValid = false;
+    uint64_t participantKey = 0;
+    std::string participantLabel{};
+    uint32_t identityTickMs = 0;
+
+    uint64_t localSignalsSeq = 0;
+    bool reloading = false;
+    OW::HeroSkillSignals::Sample heroSkillSignals{};
 
     bool MatchesContext(uint64_t epoch,
                         uint64_t scene,
@@ -233,6 +271,10 @@ public:
     }
 
     std::shared_ptr<const HandoffSnapshot> Snapshot() const noexcept {
+        return snapshot_.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<const HandoffSnapshot> LoadSnapshot() const noexcept {
         return snapshot_.load(std::memory_order_acquire);
     }
 
@@ -430,5 +472,12 @@ private:
     std::unordered_map<uint64_t, uint64_t> actorCommitSeqGenerator_;
     std::atomic<std::shared_ptr<const HandoffSnapshot>> snapshot_;
 };
+
+// Process-wide single-writer RCU handoff store shared between the dedicated
+// cold discovery/maintenance writer (`entity_cold_thread`) and the 300 Hz hot reader.
+inline SingleWriterHandoff& GlobalAcquisitionHandoff() {
+    static SingleWriterHandoff instance;
+    return instance;
+}
 
 } // namespace OW::EntityDiscovery

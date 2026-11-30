@@ -232,7 +232,7 @@ bool DrawRuntimeProbe() {
         }
     }
     lastRuntimeBackend = selectedValue;
-    Diagnostics::Info("[RAY-RUNTIME] sequence=%llu policy=%s serviceBound=%d analytic=%u actorResult=%s worldResult=%s shape=%d source=native-hitbox.sample",
+    Diagnostics::Trace("[RAY-RUNTIME] sequence=%llu policy=%s serviceBound=%d analytic=%u actorResult=%s worldResult=%s shape=%d source=native-hitbox.sample",
         static_cast<unsigned long long>(frame.sequence), RayDecisionPolicyName(selectedValue),
         serviceBound ? 1 : 0, calls.analyticTests, V3Raycast::StatusName(hit.status),
         RayDecisionStatusName(worldStatus), hit.shapeIndex);
