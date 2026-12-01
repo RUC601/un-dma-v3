@@ -5,9 +5,13 @@
 #include "Game/EntityDiscovery/AcquisitionPolicy.hpp"
 #include "Game/EntityDiscovery/DiscoveryContract.hpp"
 #include "Game/EntityDiscovery/IncrementalSlotDiff.hpp"
+#include <deque>
 #include <memory>
+#include <mutex>
 
 namespace {
+std::mutex g_urgentLinkProbesMutex;
+std::deque<uint64_t> g_urgentLinkProbes;
 struct ScopedScatterHandle {
     VMMDLL_SCATTER_HANDLE handle = nullptr;
     ScopedScatterHandle() = default;
@@ -46,8 +50,11 @@ struct DiscoveryState {
     std::vector<std::pair<uint64_t,uint64_t>> pendingPairs;
     std::vector<uint64_t> knownLinks;
     std::vector<uint64_t> validationLinks;
+    size_t validationLinkedCount=0;
+    std::unordered_set<uint64_t> validatedLinkedActorBodies;
     std::unordered_set<uint64_t> worldObjects;
     std::vector<OW::EntityRosterPolicy::Discovery> validatedProofs;
+    double maxUnifiedSweepMs=0.0;
     size_t pairCursor=0, publishedPairCount=0;
     size_t validationCursor=0;
     uint64_t validationRevision=0;
@@ -555,7 +562,28 @@ static void AdvanceDiscovery(DiscoveryState& state) {
     const auto registry=OW::RefreshEntityRegistry(false);
     if(state.epoch!=epoch || state.scene!=scene || state.registry.generation!=registry.snapshot.generation ||
        state.profile!=currentProfile) {
+        const bool sameSceneRealloc = state.epoch==epoch && state.scene==scene &&
+            state.profile==currentProfile &&
+            state.registry.generation!=0 && state.registry.generation!=registry.snapshot.generation;
+        std::vector<uint64_t> preservedLinks;
+        uint64_t preservedLocalLink = 0;
+        if (sameSceneRealloc) {
+            preservedLinks = state.knownLinks;
+            preservedLocalLink = state.localLink;
+        }
         state.ResetForContext(epoch, scene, registry.snapshot, currentProfile);
+        {
+            std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
+            g_urgentLinkProbes.clear();
+        }
+        if (sameSceneRealloc) {
+            state.localLink = preservedLocalLink;
+            state.knownLinks = std::move(preservedLinks);
+            if (state.localLink)
+                RequestDiscoveryLinkProbe(state.localLink);
+            for (uint64_t link : state.knownLinks)
+                RequestDiscoveryLinkProbe(link);
+        }
     }
     if(!registry.available)return;
     const DWORD now=static_cast<DWORD>(OW::EntityRegistryNowMs());
@@ -564,6 +592,118 @@ static void AdvanceDiscovery(DiscoveryState& state) {
     const bool currentMapProfile=
         OW::offset::Active().contextMap==OW::offset::ContextMapMode::Protected155284 ||
         OW::offset::Active().contextMap==OW::offset::ContextMapMode::World155284;
+    auto hasUrgentProbes = [&]() {
+        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
+        return !g_urgentLinkProbes.empty();
+    };
+    auto popUrgentProbe = [&]() -> uint64_t {
+        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
+        if (g_urgentLinkProbes.empty()) return 0;
+        const uint64_t parent = g_urgentLinkProbes.front();
+        g_urgentLinkProbes.pop_front();
+        return parent;
+    };
+    if (hasUrgentProbes()) {
+        // After a registry_realloc, read the new pointer table first (~2-3ms) so
+        // ProbePriorityActor can validate every preserved link against the new registry.
+        if (!state.topology.complete && state.slotDiff.Members().empty() &&
+            (state.positive.members.empty() || state.positiveTableReading)) {
+            const auto tableStarted = std::chrono::steady_clock::now();
+            for (int chunk = 0; chunk < 4; ++chunk) {
+                discoveryOperation = "positive_table";
+                if (!state.positiveTableReading) {
+                    state.positiveTable.clear();
+                    state.positiveTableOffset = 0;
+                    state.positiveTableReading = true;
+                }
+                std::array<uint8_t, 0x8000> bytes{}; // 32 KB cold quantum
+                const size_t count = OW::EntityRegistry::ChunkBytes(state.registry, state.positiveTableOffset, bytes.size());
+                const bool exact = count && mem.ReadFreshExact(state.registry.root + state.positiveTableOffset, bytes.data(), count);
+                if (!exact || !OW::AcceptEntityRegistry(state.registry)) {
+                    state.positiveTableReading = false;
+                    state.positiveTableTick = now;
+                    break;
+                }
+                std::vector<uint64_t> blockMembers;
+                for (size_t offset = 0; offset + 16 <= count; offset += 16) {
+                    uint64_t parent = 0;
+                    std::memcpy(&parent, bytes.data() + offset, 8);
+                    if (OW::IsPlausibleUserPointer(parent) && OW::IsLikelyCnEntityParent(parent, state.registry.root,
+                        state.registry.Bytes(), OW::SDK->dwGameBase, OW::offset::Active().imageSize))
+                        blockMembers.push_back(parent);
+                }
+                OW::RefreshEntityRegistry(true);
+                if (!OW::AcceptEntityRegistry(state.registry)) {
+                    state.positiveTableReading = false;
+                    state.positiveTableTick = now;
+                    break;
+                }
+                state.positiveTable.insert(state.positiveTable.end(), blockMembers.begin(), blockMembers.end());
+                state.positive.ObserveAdditionalMembers(std::move(blockMembers));
+                state.positiveTableOffset += count;
+                if (state.positiveTableOffset >= state.registry.Bytes()) {
+                    state.positive.ObserveMembers(std::move(state.positiveTable));
+                    state.positiveTableReading = false;
+                    state.positiveTableTick = now;
+                }
+                if (!state.positiveTableReading ||
+                    std::chrono::steady_clock::now() - tableStarted >= std::chrono::microseconds(650))
+                    break;
+            }
+            if (state.positiveTableReading || state.positive.members.empty())
+                return;
+        }
+        const auto probeSliceStarted = std::chrono::steady_clock::now();
+        while (uint64_t parent = popUrgentProbe()) {
+            const bool inSlotDiff = !state.slotDiff.Members().empty() && state.slotDiff.Contains(parent);
+            const bool inPositive = state.positive.Contains(parent);
+            if (!state.topology.complete && !inSlotDiff && !inPositive)
+                continue;
+            discoveryOperation = "urgent_link_probe";
+            if (auto it = state.positive.entries.find(parent); it != state.positive.entries.end()) {
+                it->second.accepted = false;
+                it->second.attempted = 0;
+            }
+            OW::EntityTopologySample probeTopology;
+            bool useFreshIndex = false;
+            if (state.topology.complete) {
+                probeTopology = state.topology;
+            } else if (inSlotDiff) {
+                probeTopology.root = state.registry.root;
+                probeTopology.registry = state.registry;
+                probeTopology.complete = true;
+                probeTopology.members = state.slotDiff.Members();
+                useFreshIndex = state.slotDiff.CachedMemberIds(probeTopology.member_ids);
+                probeTopology.member_ids_complete = useFreshIndex;
+            } else {
+                probeTopology.root = state.registry.root;
+                probeTopology.registry = state.registry;
+                probeTopology.complete = true;
+                probeTopology.members = state.positive.members;
+                useFreshIndex = state.positive.FreshMemberIds(now, probeTopology.member_ids);
+                probeTopology.member_ids_complete = useFreshIndex;
+            }
+            std::vector<OW::EntityRosterPolicy::Discovery> proofs;
+            std::vector<std::pair<uint64_t, uint64_t>> bindings;
+            bool complete = false;
+            bool scatterPoisoned = false;
+            auto pairs = OW::ProbePriorityActor(
+                parent, probeTopology, true, &bindings, &complete, &proofs,
+                nullptr, nullptr, currentMapProfile, useFreshIndex,
+                state.EnsureWaveScatter(), nullptr, &scatterPoisoned);
+            if (scatterPoisoned)
+                state.CloseWaveScatter();
+            if (!pairs.empty() && !proofs.empty() && OW::AcceptEntityRegistry(state.registry)) {
+                if (std::find(state.knownLinks.begin(), state.knownLinks.end(), parent) == state.knownLinks.end())
+                    state.knownLinks.push_back(parent);
+                PublishDiscovery(state, std::move(pairs), std::move(proofs), false, complete,
+                    std::move(bindings), false, true, nullptr, state.unifiedSweepActive);
+            }
+            if (std::chrono::steady_clock::now() - probeSliceStarted >= std::chrono::microseconds(650))
+                break;
+        }
+        return;
+    }
     // Keep only a controller hint across body replacement; the probe still validates the entire new binding.
     if(local.LinkParent && local.AngleBase && local.connection_epoch==epoch && local.scene_generation==scene)
         state.localLink=local.LinkParent;
@@ -1029,18 +1169,27 @@ static void AdvanceDiscovery(DiscoveryState& state) {
                 state.worldObjects.insert(obj);
                 state.unifiedPairs.emplace_back(obj, obj);
             }
+            std::sort(linkedActors.begin(), linkedActors.end());
+            linkedActors.erase(std::unique(linkedActors.begin(), linkedActors.end()), linkedActors.end());
+            std::sort(noLinkActors.begin(), noLinkActors.end());
+            noLinkActors.erase(std::unique(noLinkActors.begin(), noLinkActors.end()), noLinkActors.end());
+            noLinkActors.erase(
+                std::remove_if(noLinkActors.begin(), noLinkActors.end(),
+                    [&](uint64_t parent) {
+                        return std::binary_search(linkedActors.begin(), linkedActors.end(), parent);
+                    }),
+                noLinkActors.end());
+
             state.validationLinks.clear();
             state.validationLinks.reserve(linkedActors.size() + noLinkActors.size());
             state.validationLinks.insert(state.validationLinks.end(), linkedActors.begin(), linkedActors.end());
+            state.validationLinkedCount = linkedActors.size();
             state.validationLinks.insert(state.validationLinks.end(), noLinkActors.begin(), noLinkActors.end());
-            std::sort(state.validationLinks.begin(), state.validationLinks.end());
-            state.validationLinks.erase(
-                std::unique(state.validationLinks.begin(), state.validationLinks.end()),
-                state.validationLinks.end());
 
             state.validating = true;
             state.validationCursor = 0;
             state.validatedProofs.clear();
+            state.validatedLinkedActorBodies.clear();
             state.bindingsComplete = OW::entityScanComplete && state.topology.member_ids_complete;
             // Fall through to validation or publish on next visit to keep slice bounded.
             if (!state.validationLinks.empty())
@@ -1055,7 +1204,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
             if(state.lastScan && now-state.lastScan<250)return;
             state.started=std::chrono::steady_clock::now();state.lastScan=now;
             state.proofs.clear();state.pendingPairs.clear();state.worldObjects.clear();state.pairCursor=0;state.publishedPairCount=0;
-            state.validationLinks.clear();state.validatedProofs.clear();state.validationCursor=0;
+            state.validationLinks.clear();state.validationLinkedCount=0;state.validatedLinkedActorBodies.clear();state.validatedProofs.clear();state.validationCursor=0;
             state.validating=false;state.bindingsComplete=false;
             state.midSweepSelfRenewalBumps=0;state.midSweepSelfRenewalPairs.clear();
             state.unresolvedValidationCandidates.clear();state.hadPartialProofBinding=false;
@@ -1095,17 +1244,33 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         if(!state.validating) {
             state.validating=true;
             state.bindingsComplete=OW::entityScanComplete && state.topology.member_ids_complete;
-            for(const auto& pair:pairs)if(!state.worldObjects.contains(pair.first))state.validationLinks.push_back(pair.second);
+            std::vector<uint64_t> linkedCandidates, noLinkCandidates;
+            for(const auto& pair:pairs)if(!state.worldObjects.contains(pair.first))linkedCandidates.push_back(pair.second);
             for(const auto& [parent,header]:OW::entityScanHeaders) {
                 if(state.worldObjects.contains(parent))continue;
                 uint64_t linkBits=0,heroBits=0;
                 const auto linkType=OW::offset::Active().typeLink,heroType=OW::offset::Active().typeHeroId;
-                if((header.ReadParentOffset(0x110+8ull*(linkType>>6),linkBits) && (linkBits&(1ull<<(linkType&63)))) ||
-                    (header.ReadParentOffset(0x110+8ull*(heroType>>6),heroBits) && (heroBits&(1ull<<(heroType&63)))))
-                    state.validationLinks.push_back(parent);
+                const bool hasLink = header.ReadParentOffset(0x110+8ull*(linkType>>6),linkBits) && (linkBits&(1ull<<(linkType&63)));
+                const bool hasHero = header.ReadParentOffset(0x110+8ull*(heroType>>6),heroBits) && (heroBits&(1ull<<(heroType&63)));
+                if(hasLink) linkedCandidates.push_back(parent);
+                else if(hasHero) noLinkCandidates.push_back(parent);
             }
-            std::sort(state.validationLinks.begin(),state.validationLinks.end());
-            state.validationLinks.erase(std::unique(state.validationLinks.begin(),state.validationLinks.end()),state.validationLinks.end());
+            std::sort(linkedCandidates.begin(),linkedCandidates.end());
+            linkedCandidates.erase(std::unique(linkedCandidates.begin(),linkedCandidates.end()),linkedCandidates.end());
+            std::sort(noLinkCandidates.begin(),noLinkCandidates.end());
+            noLinkCandidates.erase(std::unique(noLinkCandidates.begin(),noLinkCandidates.end()),noLinkCandidates.end());
+            noLinkCandidates.erase(
+                std::remove_if(noLinkCandidates.begin(),noLinkCandidates.end(),
+                    [&](uint64_t parent) {
+                        return std::binary_search(linkedCandidates.begin(),linkedCandidates.end(),parent);
+                    }),
+                noLinkCandidates.end());
+            state.validationLinks.clear();
+            state.validationLinks.reserve(linkedCandidates.size()+noLinkCandidates.size());
+            state.validationLinks.insert(state.validationLinks.end(),linkedCandidates.begin(),linkedCandidates.end());
+            state.validationLinkedCount=linkedCandidates.size();
+            state.validationLinks.insert(state.validationLinks.end(),noLinkCandidates.begin(),noLinkCandidates.end());
+            state.validatedLinkedActorBodies.clear();
         }
     }
 
@@ -1122,28 +1287,85 @@ static void AdvanceDiscovery(DiscoveryState& state) {
 #else
         constexpr size_t kValidationBatchMax = 4;
 #endif
+        const auto mergeProofs = [](std::vector<OW::EntityRosterPolicy::Discovery>& dst,
+                                    const std::vector<OW::EntityRosterPolicy::Discovery>& src) {
+            for (const auto& incoming : src) {
+                const bool incomingSelf = incoming.link == incoming.address;
+                auto it = std::find_if(dst.begin(), dst.end(),
+                    [&](const auto& existing) { return existing.address == incoming.address; });
+                if (it == dst.end()) {
+                    dst.push_back(incoming);
+                } else {
+                    const bool existingReal = it->link != 0 && it->link != it->address;
+                    if (!(existingReal && incomingSelf))
+                        *it = incoming;
+                }
+            }
+        };
         const auto batchStarted = std::chrono::steady_clock::now();
         for (size_t processed = 0;
              processed < kValidationBatchMax && state.validationCursor < state.validationLinks.size();
-             ++processed) {
+             ) {
             if (processed > 0 &&
                 std::chrono::steady_clock::now() - batchStarted >= std::chrono::microseconds(650))
                 break;
+            const bool isNoLinkCandidate = state.validationCursor >= state.validationLinkedCount;
             const auto parent=state.validationLinks[state.validationCursor++];
             if (state.worldObjects.contains(parent))
                 continue;
+            if (isNoLinkCandidate) {
+                // Skip actor bodies already proven by a real LinkParent in this sweep so
+                // probing a NoLinkActor body never emits a competing self-linked proof (A, A)
+                // that would thrash RecordEntityBodyDiscovery and cause evidence_link_mismatch.
+                if (state.validatedLinkedActorBodies.contains(parent))
+                    continue;
+                bool ownedByLiveRealLink = false;
+                {
+                    std::lock_guard<std::mutex> lock(OW::raw_scan_mutex);
+                    const auto it = OW::entity_discoveries.actors.find(parent);
+                    if (it != OW::entity_discoveries.actors.end() &&
+                        it->second.link != 0 && it->second.link != parent &&
+                        !OW::EntityRosterPolicy::Expired(it->second.tick, now) &&
+                        std::binary_search(state.topology.members.begin(), state.topology.members.end(), it->second.link)) {
+                        ownedByLiveRealLink = true;
+                    }
+                }
+                if (ownedByLiveRealLink)
+                    continue;
+            }
+            ++processed;
             bool resolved=false;
             bool scatterPoisoned=false;
             OW::PriorityProbeUnresolvedKind unresolvedKind = OW::PriorityProbeUnresolvedKind::UnknownOrFailure;
             std::vector<OW::EntityRosterPolicy::Discovery> proofs;
             const auto waveHandle = state.EnsureWaveScatter();
-            const auto verified=OW::ProbePriorityActor(parent,state.topology,false,nullptr,&resolved,&proofs,
+            auto verified=OW::ProbePriorityActor(parent,state.topology,false,nullptr,&resolved,&proofs,
                 headersPtr,nullptr,false,false,waveHandle,&unresolvedKind,&scatterPoisoned);
             if (scatterPoisoned)
                 state.CloseWaveScatter();
+            if (!proofs.empty()) {
+                for (const auto& proof : proofs) {
+                    if (proof.link != 0 && proof.link != proof.address)
+                        state.validatedLinkedActorBodies.insert(proof.address);
+                }
+                proofs.erase(
+                    std::remove_if(proofs.begin(), proofs.end(),
+                        [&](const auto& proof) {
+                            return proof.link == proof.address &&
+                                state.validatedLinkedActorBodies.contains(proof.address);
+                        }),
+                    proofs.end());
+                verified.erase(
+                    std::remove_if(verified.begin(), verified.end(),
+                        [&](const auto& pair) {
+                            return pair.first == pair.second &&
+                                state.validatedLinkedActorBodies.contains(pair.first);
+                        }),
+                    verified.end());
+            }
             if(!verified.empty() && resolved) {
-                state.validatedProofs.insert(state.validatedProofs.end(),proofs.begin(),proofs.end());
-                state.proofs.insert(state.proofs.end(),proofs.begin(),proofs.end());
+                mergeProofs(state.validatedProofs, proofs);
+                mergeProofs(state.proofs, proofs);
                 if (state.unifiedSweepActive) {
                     for (const auto& pair : verified) {
                         if (std::find(state.unifiedPairs.begin(), state.unifiedPairs.end(), pair) == state.unifiedPairs.end())
@@ -1163,7 +1385,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
                 // without full roster completeness. Publish its proof without granting retirement.
                 state.bindingsComplete=false;
                 state.hadPartialProofBinding=true;
-                state.proofs.insert(state.proofs.end(),proofs.begin(),proofs.end());
+                mergeProofs(state.proofs, proofs);
                 if (state.unifiedSweepActive) {
                     for (const auto& pair : verified) {
                         if (std::find(state.unifiedPairs.begin(), state.unifiedPairs.end(), pair) == state.unifiedPairs.end())
@@ -1176,7 +1398,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
                     }
                 }
                 PublishDiscovery(state,verified,proofs,false,false,{},true,true);
-            } else {
+            } else if (!isNoLinkCandidate || !state.validatedLinkedActorBodies.contains(parent)) {
                 state.unresolvedValidationCandidates.emplace_back(parent, unresolvedKind);
             }
         }
@@ -1244,7 +1466,21 @@ static void AdvanceDiscovery(DiscoveryState& state) {
     const size_t currentProofCount = state.validatedProofs.size();
     const size_t currentMemberCount = state.topology.members.size();
     const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-state.started).count();
+    const double elapsedMs = elapsed * 1000.0;
     Diagnostics::RecordEntityScanCycle(finalPairs.size(),elapsed>0?1.0/elapsed:0);
+    if (state.unifiedSweepActive) {
+        if (elapsedMs > state.maxUnifiedSweepMs)
+            state.maxUnifiedSweepMs = elapsedMs;
+        Diagnostics::EntityPipelineScanStats scanStats{};
+        scanStats.completedCount = state.completed + 1;
+        scanStats.generation = state.completed + 1;
+        scanStats.completedHz = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
+        scanStats.getOwEntitiesMs = elapsedMs;
+        scanStats.maxGetOwEntitiesMs = state.maxUnifiedSweepMs;
+        scanStats.maxGetOwEntitiesRecords = currentMemberCount;
+        scanStats.maxGetOwEntitiesPairs = finalPairs.size();
+        Diagnostics::SetEntityPipelineScanStats(scanStats);
+    }
     const auto& diffStats = state.slotDiff.Stats();
     Diagnostics::Info("[UNDMA-V3-DISCOVERY] completed=%llu pairs=%zu members=%zu read_complete=%d roster_complete=%d proofs=%zu elapsed_ms=%.1f unified=%d marker_neg1_last=%llu marker_neg1_actors=%llu marker_neg1_objects=%llu dirty_hdrs=%llu rolling_hdrs=%llu incomplete_reason=%s unresolved=%zu",
         ++state.completed,finalPairs.size(),currentMemberCount,readComplete,complete,currentProofCount,elapsed*1000,
@@ -1421,6 +1657,23 @@ void StepAcquisitionDiscoveryWithBudget(uint64_t deadlineUs) {
             OW::EntityDiscovery::AcquisitionFallbackSwitch::LegacyFallbackActive() ? 1 : 0,
             static_cast<unsigned long long>(OW::EntityDiscovery::AcquisitionFallbackSwitch::RollbackCount()));
         maximum=0;reportedAt=started;
+    }
+}
+
+void RequestDiscoveryLinkProbe(uint64_t linkParent) {
+    if (!linkParent)
+        return;
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
+        if (g_urgentLinkProbes.size() < 64 &&
+            std::find(g_urgentLinkProbes.begin(), g_urgentLinkProbes.end(), linkParent) == g_urgentLinkProbes.end()) {
+            g_urgentLinkProbes.push_back(linkParent);
+            added = true;
+        }
+    }
+    if (added) {
+        OW::NotifyColdWorkerWake();
     }
 }
 

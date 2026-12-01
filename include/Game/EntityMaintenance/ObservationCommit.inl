@@ -41,7 +41,11 @@
                                 entity.address,entity.LinkParent,entity.HeroID,entity.match_id,initialFailure);
                         }
                     }
-                    if(!liveBindingConfirmed){rejectAdmission(0,initialFailure,liveFailure,liveHero);continue;}
+                    if(!liveBindingConfirmed){
+                        if(std::string_view(initialFailure)=="discovery_hero_mismatch")
+                            RequestDiscoveryLinkProbe(LinkParent);
+                        rejectAdmission(0,initialFailure,liveFailure,liveHero);continue;
+                    }
                 }
                 const auto* discovery=cycleDiscoveries.Find(ComponentParent,LinkParent,entityAdmissionNow());
                 if(!discovery){rejectAdmission(0,"discovery_expired");continue;}
@@ -124,7 +128,74 @@
                             std::move(promotedEntry));
                     }
                 }
+                // An actor carrying a stat component whose participant label is still
+                // unresolved must fail closed (e.g. a despawned killcam clone mid-teardown
+                // cannot bypass same-participant and MapOwner checks with an empty name).
+                if (OW::offset::UsesProtectedEntityLayout() && !liveBindingConfirmed &&
+                    admissionRecord.stat != 0 && !admissionRecord.participantIdentityValid) {
+                    rejectAdmission(1, "participant_identity_pending");
+                    continue;
+                }
                 auto existingRosterIt = entityRoster.find(entity.roster_key);
+                // Reject foreign-world or despawned killcam/replay clones fail-closed even
+                // if the real player's seat was not yet populated or membership is incomplete.
+                if (OW::offset::UsesProtectedEntityLayout() && !liveBindingConfirmed &&
+                    entity.LinkBase && !entity.AngleBase) {
+                    uint64_t expectedWorldOwner = 0;
+                    uint64_t expectedWorldContext = 0;
+                    if (existingRosterIt != entityRoster.end() &&
+                        existingRosterIt->second->entity.address != entity.address) {
+                        expectedWorldOwner = entryMapOwner(*existingRosterIt->second);
+                        expectedWorldContext = existingRosterIt->second->participantBindingContext.context;
+                    }
+                    if (expectedWorldOwner == 0 && localCycleSnapshot.address) {
+                        const auto localIt = componentBaseCache.find(localCycleSnapshot.address);
+                        if (localIt != componentBaseCache.end() && localIt->second) {
+                            const auto& localEntry = *localIt->second;
+                            if (localEntry.participantBindingContext.owner != 0 &&
+                                localEntry.participantBindingContext.epoch == connectionEpoch &&
+                                localEntry.participantBindingContext.scene == processSceneGeneration &&
+                                localEntry.participantBindingContext.registry == processRegistry.generation) {
+                                expectedWorldOwner = localEntry.participantBindingContext.owner;
+                            } else if (localEntry.fallbackMapOwner != 0) {
+                                expectedWorldOwner = localEntry.fallbackMapOwner;
+                            }
+                        }
+                    }
+                    if (expectedWorldOwner == 0) {
+                        for (const auto& [seatKey, seatPtr] : entityRoster) {
+                            if (!seatPtr || seatPtr->entity.address == 0 || seatPtr->entity.address == entity.address)
+                                continue;
+                            const auto& seat = *seatPtr;
+                            if (seat.participantBindingContext.owner != 0 &&
+                                seat.participantBindingContext.epoch == connectionEpoch &&
+                                seat.participantBindingContext.scene == processSceneGeneration &&
+                                seat.participantBindingContext.registry == processRegistry.generation) {
+                                expectedWorldOwner = seat.participantBindingContext.owner;
+                                break;
+                            }
+                            if (seat.fallbackMapOwner != 0 &&
+                                seat.entity.roster_state == OW::EntityRosterState::Fresh &&
+                                seat.entity.Alive) {
+                                expectedWorldOwner = seat.fallbackMapOwner;
+                                break;
+                            }
+                        }
+                    }
+                    if (expectedWorldOwner != 0) {
+                        OW::CnLinkTargetMapIdentity incomingMap{};
+                        const bool livePairMatches = getIncomingMap(incomingMap);
+                        const bool sameWorldOwner =
+                            incomingMap.owner != 0 && incomingMap.owner == expectedWorldOwner;
+                        const bool sameSavedContext =
+                            expectedWorldContext != 0 && incomingMap.context == expectedWorldContext;
+                        if (!livePairMatches || (!sameWorldOwner && !sameSavedContext)) {
+                            rejectAdmission(1, "participant_ambiguous",
+                                !livePairMatches ? "live_map_unconfirmed" : "foreign_world_owner");
+                            continue;
+                        }
+                    }
+                }
                 const auto* incomingDiscovery = cycleDiscoveries.Find(
                     entity.address, entity.LinkParent, entityAdmissionNow());
                 const bool currentMapProof = incomingDiscovery && incomingDiscovery->current_map;

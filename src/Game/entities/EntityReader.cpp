@@ -814,7 +814,7 @@ void entity_thread() {
     const DWORD skillRefreshBudgetPerCycle =
         readDwordEnv("UN_DMA_SKILL_REFRESH_BUDGET", 2, 1, 64);
     const DWORD skeletonRefreshBudgetPerCycle =
-        readDwordEnv("UN_DMA_SKELETON_REFRESH_BUDGET", 4, 1, 64);
+        readDwordEnv("UN_DMA_SKELETON_REFRESH_BUDGET", 8, 1, 64);
     DWORD lastPrefetchLogTick = 0;
 
     auto prefetchKnownEntityHotPages =
@@ -1102,6 +1102,12 @@ void entity_thread() {
     OW::EntityMaintenance::ColdMaintenanceContext coldMaint{};
     const auto hotFieldScatter = hotBatch.HotScatter();
     const auto hotGuardScatter = hotBatch.GuardScatter();
+    struct DynamicScatterOwner {
+        VMMDLL_SCATTER_HANDLE value = mem.CreateScatterHandle();
+        ~DynamicScatterOwner() { if (value) mem.CloseScatterHandle(value); }
+    } dynamicScatterOwner;
+    const auto dynamicScatter = dynamicScatterOwner.value;
+    DWORD lastDynamicScatterTick = 0;
     auto& hotFieldBatchStorage = hotBatch.storage;
     auto& hotFieldBatchIndex = hotBatch.index;
     auto& successfulSamples = hotBatch.successfulSamples;
@@ -1283,6 +1289,75 @@ void entity_thread() {
                 scheduledRawComponents.insert(rawPair.first);
             }
         }
+        auto refreshDynamicScatter = [&]() {
+            const DWORD dynNow = GetTickCount();
+            if (!dynamicScatter || dynamicEntityCache.empty() ||
+                (lastDynamicScatterTick && DWORD(dynNow - lastDynamicScatterTick) < 50))
+                return;
+            struct DynamicScatterItem {
+                uint64_t address = 0;
+                uint64_t poolPtr = 0;
+                XMFLOAT3 pos{};
+                DWORD poolPtrBytes = 0;
+                DWORD posBytes = 0;
+            };
+            std::vector<DynamicScatterItem> dynItems;
+            dynItems.reserve(dynamicEntityCache.size());
+            for (const auto& [address, dynamic] : dynamicEntityCache) {
+                if (!dynamic.valid || !dynamic.meshBase ||
+                    (completeActorMembershipKnown && !scheduledRawComponents.contains(address)))
+                    continue;
+                dynItems.push_back(DynamicScatterItem{ address });
+            }
+            if (dynItems.empty())
+                return;
+            lastDynamicScatterTick = dynNow;
+            size_t preparedCount = 0;
+            for (auto& item : dynItems) {
+                const auto& dynamic = dynamicEntityCache.at(item.address);
+                if (mem.AddScatterReadRequest(dynamicScatter, item.address + offset::Entity_PoolPtr,
+                        &item.poolPtr, sizeof(item.poolPtr), &item.poolPtrBytes) &&
+                    mem.AddScatterReadRequest(dynamicScatter, dynamic.meshBase + dynamic.positionOffset,
+                        &item.pos, sizeof(item.pos), &item.posBytes)) {
+                    ++preparedCount;
+                }
+            }
+            if (preparedCount > 0) {
+                V2::Memory::DmaAdmissionController::ScopedContext dynScope(V2::Memory::DmaReadClass::Cold);
+                if (mem.ExecuteReadScatter(dynamicScatter)) {
+                    const DWORD completedTick = GetTickCount();
+                    for (const auto& item : dynItems) {
+                        auto it = dynamicEntityCache.find(item.address);
+                        if (it == dynamicEntityCache.end())
+                            continue;
+                        auto& dynamic = it->second;
+                        if (item.poolPtrBytes == sizeof(item.poolPtr) && (item.poolPtr & ~0x3Full) == 0) {
+                            dynamic.valid = false;
+                            dynamic.updateTick = 0;
+                            continue;
+                        }
+                        if (item.poolPtrBytes == sizeof(item.poolPtr) &&
+                            item.posBytes == sizeof(item.pos) &&
+                            V2::WorldObjects::ValidPosition(item.pos)) {
+                            dynamic.pos = item.pos;
+                            dynamic.updateTick = completedTick;
+                            dynamic.lastAttemptTick = completedTick;
+                        }
+                    }
+                }
+            }
+        };
+        auto buildDynamicSnapshot = [&]() {
+            std::vector<OW::hpanddy> snapshot;
+            const DWORD nowTick = GetTickCount();
+            for (const auto& [address, dynamic] : dynamicEntityCache) {
+                if (!dynamic.valid || nowTick - dynamic.updateTick > 200 ||
+                    (completeActorMembershipKnown && !scheduledRawComponents.contains(address)))
+                    continue;
+                snapshot.push_back(worldObjectSnapshot(address, dynamic));
+            }
+            return snapshot;
+        };
         scanMissHotReadComponents.clear();
         scanMissHotReadSucceededComponents.clear();
         resetRosterCycleFlags();
@@ -1296,8 +1371,9 @@ void entity_thread() {
                 return old!=previous_entities.end() && old->body_valid && !value.body_valid;
             });
         if(maintenanceChanged) {
+            refreshDynamicScatter();
             size_t count=0;
-            OW::TargetingDetail::TryPublishEntitySnapshots(std::move(maintainedEntities),{},connectionEpoch,count,&processRegistry,processSceneGeneration);
+            OW::TargetingDetail::TryPublishEntitySnapshots(std::move(maintainedEntities),buildDynamicSnapshot(),connectionEpoch,count,&processRegistry,processSceneGeneration);
             Diagnostics::SetEntityPipelineProcessStats(pipelineStats);
         }
         std::erase_if(raw_entities,[&](const auto& pair) {
@@ -1409,12 +1485,13 @@ void entity_thread() {
                 OW::offset::ActiveProfile() != runtimeProfile) {
                 continue;
             }
+            refreshDynamicScatter();
             size_t published_count = 0;
             {
                 ScopedPipelinePhaseTimer phaseTimer(pipelineStats.phase.publishMs);
                 if (!OW::TargetingDetail::TryPublishEntitySnapshots(
                         std::move(published_entities),
-                        std::vector<OW::hpanddy>{},
+                        buildDynamicSnapshot(),
                         connectionEpoch,
                         published_count,&processRegistry,processSceneGeneration)) {
                     continue;
@@ -2012,6 +2089,10 @@ void entity_thread() {
                 item.reads.healthRequested && item.reads.HealthRead(),item.bodyObservation,
                 connectionEpoch,processSceneGeneration,GetTickCount(),
                 item.reads.HeroRead(),item.reads.hero.heroid,item.reads.heroRequested)) {
+                if (item.reads.HeroRead() && item.reads.hero.heroid != 0 &&
+                    item.reads.hero.heroid != next.HeroID) {
+                    RequestDiscoveryLinkProbe(next.LinkParent);
+                }
                 const float identityChange[] = {float(item.reads.hero.heroid & 0xFFFFFF),
                     float(next.HeroID & 0xFFFFFF), float(next.Alive), float(entry.entity.Alive)};
                 RuntimeTrace::Emit(RuntimeTrace::EntityReject,item.componentParent,item.readStartedTick,
@@ -2271,15 +2352,12 @@ void entity_thread() {
             std::vector<OW::c_entity> hotSnapshot;
             ++entityPublishSequence;publishRosterSnapshot(GetTickCount(),0,hotSnapshot,&lifecycleStats);
             // No source read is permitted while copying the dynamic snapshot.
-            std::vector<OW::hpanddy> dynamicSnapshot;
-            for(const auto& [address,dynamic]:dynamicEntityCache) {
-                if(!dynamic.valid || GetTickCount()-dynamic.updateTick>200 || !scheduledRawComponents.contains(address))continue;
-                dynamicSnapshot.push_back(worldObjectSnapshot(address,dynamic));
-            }
+            std::vector<OW::hpanddy> dynamicSnapshot = buildDynamicSnapshot();
             size_t hotPublishedCount=0;
             hotFramePublished=OW::TargetingDetail::TryPublishEntitySnapshots(std::move(hotSnapshot),std::move(dynamicSnapshot),connectionEpoch,hotPublishedCount,&processRegistry,processSceneGeneration);
         }
         };
+        refreshDynamicScatter();
         const bool hasActiveHotBatch = !hotFieldBatchItems.empty();
         OW::AcquisitionTelemetry::CycleSample cycleTelemetry{};
         cycleTelemetry.hotPrepareMs = pipelineStats.phase.hotScatterPrepareMs;
@@ -2646,7 +2724,11 @@ void entity_thread() {
             const auto cache=componentBaseCache.find(address);
             needsReconciliation[n]=cache==componentBaseCache.end() || cache->second->linkParent!=link ||
                 !cache->second->baseUpdateTick || !cache->second->entity.body_valid ||
-                cache->second->entity.HeroID!=proof->hero;
+                cache->second->entity.HeroID!=proof->hero ||
+                (cache->second->stat && !cache->second->participantIdentityValid) ||
+                (cache->second->alive && cache->second->velocity && !cache->second->skeletonCache.valid &&
+                 (cache->second->skeletonCache.status==OW::Skeleton::ReadStatus::Empty ||
+                  cache->second->skeletonCache.status==OW::Skeleton::ReadStatus::LayoutChanged));
         }
         const auto maintenanceOrder=OW::EntityMaintenance::MaintenanceOrder(
             needsReconciliation,recoveryMaintenanceCursor,maintenanceCursor,preferRecoveryMaintenance);
@@ -2721,13 +2803,19 @@ void entity_thread() {
             if (dynamicCacheIt != dynamicEntityCache.end() && dynamicCacheIt->second.valid) {
                 ++lifecycleStats.dynamicCacheReusedCount;
                 DynamicEntityCache& cachedDynamic = dynamicCacheIt->second;
-                const DWORD prevUpdateTick = cachedDynamic.updateTick;
-                refreshWorldObject(ComponentParent,cachedDynamic,nullptr);
-                if (cachedDynamic.updateTick == prevUpdateTick &&
-                    cachedDynamic.lastAttemptTick &&
-                    DWORD(GetTickCount() - cachedDynamic.updateTick) > 200) {
-                    // Position refresh failed; force immediate ReadId recheck next visit.
-                    cachedDynamic.idVerifiedTick = 0;
+                const bool freshFromScatter =
+                    cachedDynamic.meshBase != 0 &&
+                    cachedDynamic.updateTick != 0 &&
+                    DWORD(processLoopTick - cachedDynamic.updateTick) < 150;
+                if (!freshFromScatter) {
+                    const DWORD prevUpdateTick = cachedDynamic.updateTick;
+                    refreshWorldObject(ComponentParent,cachedDynamic,nullptr);
+                    if (cachedDynamic.updateTick == prevUpdateTick &&
+                        cachedDynamic.lastAttemptTick &&
+                        DWORD(GetTickCount() - cachedDynamic.updateTick) > 200) {
+                        // Position refresh failed; force immediate ReadId recheck next visit.
+                        cachedDynamic.idVerifiedTick = 0;
+                    }
                 }
                 OW::hpanddy hpdyentity=worldObjectSnapshot(ComponentParent,cachedDynamic);
                 if(!hpdyentity.position_tick_ms||DWORD(GetTickCount()-hpdyentity.position_tick_ms)>200)continue;
@@ -2940,18 +3028,20 @@ void entity_thread() {
             // before optional names, skills and skeleton mapping, so swapped-hero bodies
             // resolve their participant_key on Cycle 1 and replace the old seat immediately.
             const bool initializingBody=needsReconciliation[i]!=0;
+            const bool essentialIdentity=initializingBody && coldRecord.stat && !coldRecord.participantIdentityValid &&
+                (!coldRecord.participantIdentityUpdateTick || coldNow-coldRecord.participantIdentityUpdateTick>=250);
             const bool essentialTeam=initializingBody && coldRecord.team && !coldRecord.confirmedTeam.known;
+            const bool essentialSkeleton=initializingBody && OW::offset::UsesNativeModelGeometry() &&
+                coldRecord.velocity && !coldRecord.skeletonCache.valid &&
+                (coldRecord.skeletonCache.status==OW::Skeleton::ReadStatus::Empty ||
+                 coldRecord.skeletonCache.status==OW::Skeleton::ReadStatus::LayoutChanged);
             const auto selectedCold=initializingBody
-                ? (essentialTeam?ColdStage::TeamName:ColdStage::None)
+                ? (essentialTeam?ColdStage::TeamName:(essentialSkeleton?ColdStage::Skeleton:ColdStage::None))
                 : coldRecord.coldSchedule.Select(coldDue);
             bool coldStarted=false;
             const auto startCold=[&](ColdStage stage) {
-                if(initializingBody && stage==ColdStage::Identity &&
-                   coldRecord.stat && !coldRecord.participantIdentityValid &&
-                   (!coldRecord.participantIdentityUpdateTick ||
-                    processLoopTick - coldRecord.participantIdentityUpdateTick >= 1000)) {
-                    return true;
-                }
+                if(essentialIdentity && stage==ColdStage::Identity) return true;
+                if(essentialSkeleton && stage==ColdStage::Skeleton) return true;
                 if(essentialTeam && stage==ColdStage::TeamName && !coldStarted) {coldStarted=true;return true;}
                 if(coldStarted || !coldRecord.coldSchedule.Start(selectedCold,stage,maintenanceBudget,RuntimeTrace::NowUs()))return false;
                 coldStarted=true;return true;
@@ -3023,7 +3113,8 @@ void entity_thread() {
             identityCache.participantControllerUidCached = true;
             if (!identityCache.participantIdentityValid && identityCache.stat &&
                 (identityCache.participantIdentityUpdateTick == 0 ||
-                 processLoopTick - identityCache.participantIdentityUpdateTick >= 1000) && startCold(ColdStage::Identity)) {
+                 processLoopTick - identityCache.participantIdentityUpdateTick >= (essentialIdentity ? 250u : 1000u)) &&
+                (essentialIdentity || startCold(ColdStage::Identity))) {
                 identityCache.participantIdentityUpdateTick = processLoopTick;
                 std::string participantId;
                 if(OW::ReadParticipantLabel(identityCache.stat,
@@ -3279,6 +3370,10 @@ void entity_thread() {
                             if (heroChanged) {
                                 ++lifecycleStats.componentCacheInvalidateHeroChangeCount;
                                 requestTopologyRescan(processLoopTick);
+                                RequestDiscoveryLinkProbe(LinkParent);
+                                componentCache.heroValid = false;
+                                componentCache.heroId = 0;
+                                componentCache.heroUpdateTick = 0;
                                 componentCache.visibilitySample = {};
                                 componentCache.nameTeamValid = false;
                                 componentCache.nameTeamUpdateTick = 0;
@@ -4611,12 +4706,7 @@ void entity_thread() {
         const size_t valid_count = std::count_if(entityRoster.begin(),entityRoster.end(),[&](const auto& item) {
             return item.second->seenThisCycle && item.second->entity.roster_state==OW::EntityRosterState::Fresh;
         });
-        hpdy_entities.clear();
-        for(const auto& [address,dynamic]:dynamicEntityCache) {
-            if(!dynamic.valid || GetTickCount()-dynamic.updateTick>200 ||
-                !scheduledRawComponents.contains(address))continue;
-            hpdy_entities.push_back(worldObjectSnapshot(address,dynamic));
-        }
+        hpdy_entities = buildDynamicSnapshot();
         const size_t dynamic_count = hpdy_entities.size();
         processStats.validated = valid_count;
         processStats.dynamic = dynamic_count;

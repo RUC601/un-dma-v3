@@ -80,6 +80,12 @@ struct DiscoveryBook {
     }
     void Observe(const Discovery& value) {
         auto found = actors.find(value.address);
+        if (found != actors.end()) {
+            const bool oldIsRealLink = found->second.link != 0 && found->second.link != found->second.address;
+            const bool newIsSelfLink = value.link == value.address;
+            if (oldIsRealLink && newIsSelfLink && !Expired(found->second.tick, value.tick))
+                return;
+        }
         if (found == actors.end() || int32_t(value.tick - found->second.tick) > 0)
             actors[value.address] = value;
     }

@@ -1,7 +1,17 @@
 // Entity-owner generation transition; no memory I/O.
         if(OW::DynamicEntityRegistryEnabled() && processRegistryGeneration!=processRegistry.generation) {
             processRegistryGeneration=processRegistry.generation;
-            componentBaseCache.clear();dynamicEntityCache.clear();discoveryAttemptTicks.clear();
+            // Schedule header/layout verification against the new registry while
+            // keeping hot reads and validated skeleton/hitbox/dynamic caches alive
+            // across routine EntityRegistry reallocations.
+            for (auto& [address, entry] : componentBaseCache) {
+                entry->layoutCheckTick = 0;
+                entry->componentRefresh = {};
+            }
+            for (auto& [address, dynamic] : dynamicEntityCache) {
+                dynamic.lastAttemptTick = 0;
+            }
+            discoveryAttemptTicks.clear();
 
             latestCompleteActorMembers.clear();completeActorMembershipKnown=false;
             cycleMemberPairs.clear();cycleDiscoveries={};

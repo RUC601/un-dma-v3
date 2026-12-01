@@ -5,6 +5,7 @@
 // - entity_thread(): 300 Hz hard-real-time hot thread (Hot scatter + fused camera + lock-free RCU merge + publish).
 // - OW::entity_cold_thread(): dedicated cold discovery & cold metadata maintenance thread (DmaReadClass::Cold).
 // When dual-thread split is disabled, entity_thread() falls back seamlessly to inline single-thread mode.
+void RequestDiscoveryLinkProbe(uint64_t linkParent);
 void StepAcquisitionDiscovery();
 void StepAcquisitionDiscoveryWithBudget(uint64_t deadlineUs);
 bool LastAcquisitionDiscoveryDidWork() noexcept;
