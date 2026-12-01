@@ -250,9 +250,6 @@ inline bool Editor(OW::Config::HeroPreset& preset) {
                         SettingRow("Aim Bone"); PushControlWidth();
                         if(UISelect("##bone",&bone,bones,4)) {g.point.boneMask=bone==0?4:bone==1?1:bone==2?2:7;changed=true;} ImGui::PopItemWidth();
                         g.point.predictionMode = static_cast<int>(OW::PredictionOverrideMode::Auto);
-                        SettingRow("Prediction");
-                        ImGui::TextDisabled("Automatic");
-                        ImGui::SetItemTooltip("Prediction stays enabled. Edit shared weapon and skill data under Prediction Data.");
                     }
                     ImGui::EndTabItem();
                 }

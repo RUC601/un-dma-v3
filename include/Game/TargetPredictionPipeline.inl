@@ -73,8 +73,13 @@
                     predictionProfile.algorithm);
             if (Config::hanzoautospeed &&
                 local.HeroID == eHero::HERO_HANJO) {
-                Config::predit_level = readult(local.SkillBase + 0x40, 0xB, 0x2A5) * 85.f + 25.f;
-                if (local.skill2act) Config::predit_level = 110.f;
+                const float chargePct = OW::ReadHanzoChargePercent(local, 0);
+                const float charge = (chargePct >= 0.0f) ? std::clamp(chargePct * 0.01f, 0.0f, 1.0f) : 1.0f;
+                const float minSpd = predictionProfile.projectile.chargeMinSpeed > 0.0f
+                    ? predictionProfile.projectile.chargeMinSpeed : 25.0f;
+                const float maxSpd = predictionProfile.projectile.chargeMaxSpeed > minSpd
+                    ? predictionProfile.projectile.chargeMaxSpeed : 110.0f;
+                Config::predit_level = minSpd + charge * (maxSpd - minSpd);
             }
 
             const float fallbackSpeed = Config::predit_level;

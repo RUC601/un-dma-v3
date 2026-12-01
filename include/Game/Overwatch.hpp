@@ -46,7 +46,6 @@
 #include "Game/Target.hpp"
 #include "features/aim/BehaviorController.hpp"
 #include "config/HeroProfileWorker.hpp"
-#include "Game/snapshots/PresentationWorker.hpp"
 #include "Game/WeaponCadence.hpp"
 #include "output/MockDiagnostics.hpp"
 #include "Renderer/IconManager.hpp"
@@ -206,12 +205,6 @@ namespace OW {
     inline std::vector<c_entity> entities{};
     inline std::vector<hpanddy> hp_dy_entities{};
     inline c_entity local_entity{};
-    inline std::vector<c_entity> present_entities{};
-    inline std::vector<hpanddy> present_hp_dy_entities{};
-    inline std::mutex g_presentEntityMutex;
-    inline std::vector<c_entity> present_render_entities{};
-    inline std::vector<hpanddy> present_render_hp_dy_entities{};
-    inline std::mutex g_presentRenderEntityMutex;
 
     // ---- Raw entity scan exchange buffer ----
     inline std::vector<std::pair<uint64_t, uint64_t>> ow_entities{};
@@ -1173,17 +1166,15 @@ inline std::mutex g_mutex;
 inline bool ClearEntityScene(uint64_t expectedScene,uint64_t expectedConnection) {
     std::lock_guard<std::mutex> producerLock(OW::RuntimeOutputProducerTransitionMutex());
     {
-        std::scoped_lock lock(g_mutex,OW::raw_scan_mutex,OW::g_presentEntityMutex,
-            OW::g_presentRenderEntityMutex,OW::entityBodyValidityMutex,OW::entityRegistryMonitor.mutex);
+        std::scoped_lock lock(g_mutex,OW::raw_scan_mutex,
+            OW::entityBodyValidityMutex,OW::entityRegistryMonitor.mutex);
         if(OW::EntitySceneGeneration()!=expectedScene || OW::ProcessConnection::ConnectionEpoch()!=expectedConnection ||
             !OW::empty_scene_watch.ready || (OW::DynamicEntityRegistryEnabled() &&
                 (!OW::entityRegistryMonitor.state.available ||
                  OW::empty_scene_watch.registry!=OW::entityRegistryMonitor.state.snapshot.generation))) return false;
         const auto nextScene=OW::entitySceneGeneration.fetch_add(1,std::memory_order_acq_rel)+1;
         OW::entities.clear();OW::hp_dy_entities.clear();OW::local_entity={};
-        OW::PublishFrame(std::make_shared<OW::ConsumptionFrame>());
-        OW::present_entities.clear();OW::present_hp_dy_entities.clear();
-        OW::present_render_entities.clear();OW::present_render_hp_dy_entities.clear();
+        OW::StorePublishedFrame(std::make_shared<OW::ConsumptionFrame>());
         OW::ClearEntityBodyAuthoritiesLocked();OW::entityBodyDiscoveries.clear();OW::blockedEntityBodies.clear();
         OW::entityBodyAbsenceRevisions.clear();
         OW::ow_entities.clear();OW::ow_entities_scan.clear();
@@ -1195,6 +1186,7 @@ inline bool ClearEntityScene(uint64_t expectedScene,uint64_t expectedConnection)
         OW::entity_fast_scan_until_tick=0;
         OW::TargetingDetail::SetPublishedEntityCount(0);Diagnostics::SetEntityCount(0);
     }
+    OW::NotifyFramePublished();
     OW::TargetingDetail::ResetTargetLockRuntime();
     OW::InvalidateRuntimeOutputContinuity();
     {

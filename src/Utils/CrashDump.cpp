@@ -167,12 +167,6 @@ void WriteDumpForException(EXCEPTION_POINTERS* exceptionInfo)
     }
 }
 
-LONG CALLBACK VectoredExceptionHandler(EXCEPTION_POINTERS* exceptionInfo)
-{
-    WriteDumpForException(exceptionInfo);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
 LONG WINAPI UnhandledExceptionHandler(EXCEPTION_POINTERS* exceptionInfo)
 {
     WriteDumpForException(exceptionInfo);
@@ -187,7 +181,9 @@ void InstallUnhandledExceptionFilter(const wchar_t* dumpDirectory)
         wcscpy_s(g_dumpDirectory, dumpDirectory);
 
     CreateDirectoryW(g_dumpDirectory, nullptr);
-    AddVectoredExceptionHandler(1, VectoredExceptionHandler);
+    // Do NOT register a first-chance VEH (AddVectoredExceptionHandler): third-party
+    // engines such as Unicorn intentionally raise and handle first-chance AVs via SEH,
+    // which would trigger synchronous MiniDumpWriteDump freezes and burn g_dumpWritten.
     SetUnhandledExceptionFilter(UnhandledExceptionHandler);
 }
 

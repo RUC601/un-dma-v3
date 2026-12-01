@@ -54,7 +54,13 @@ inline uint64_t EntityBodyAbsenceRevision(uint64_t address) {
 inline void RecordEntityBodyDiscovery(const EntityRosterPolicy::Discovery& value) {
     std::lock_guard<std::mutex> lock(entityBodyValidityMutex);
     const auto old=entityBodyDiscoveries.find(value.address);
-    if(old!=entityBodyDiscoveries.end() && int32_t(value.tick-old->second.tick)<=0)return;
+    if(old!=entityBodyDiscoveries.end()) {
+        const bool oldIsRealLink = old->second.link != 0 && old->second.link != old->second.address;
+        const bool newIsSelfLink = value.link == value.address;
+        if(oldIsRealLink && newIsSelfLink && !EntityRosterPolicy::Expired(old->second.tick, value.tick))
+            return;
+        if(int32_t(value.tick-old->second.tick)<=0)return;
+    }
     if(old!=entityBodyDiscoveries.end() && (old->second.link!=value.link || old->second.hero!=value.hero || old->second.match!=value.match)) {
         activeEntityBodies.erase(value.address);
         if(auto authority=entityBodyAuthorities.find(value.address);authority!=entityBodyAuthorities.end()) {

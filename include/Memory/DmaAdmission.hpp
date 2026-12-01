@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace V2::Memory {
 
@@ -64,10 +65,27 @@ struct DmaAdmissionStats {
     uint64_t totalAdmitted = 0;
     uint64_t totalWaitUs = 0;
     uint64_t maxWaitUs = 0;
+    uint64_t rejectedSelfDrain = 0;
     uint64_t currentEpoch = 0;
     size_t activeReads = 0;
     bool open = false;
     bool serializedPriority = false;
+};
+
+struct DmaPhase3LatencyStats {
+    bool serializedPriorityEnabled = false;
+    uint64_t hotWaitSamples = 0;
+    double hotWaitUsMean = 0.0;
+    uint64_t hotWaitUsP95 = 0;
+    uint64_t hotWaitUsP99 = 0;
+    uint64_t hotWaitUsMax = 0;
+    uint64_t coldQuantumSamples = 0;
+    double coldQuantumUsMean = 0.0;
+    uint64_t coldQuantumUsP95 = 0;
+    uint64_t coldQuantumUsP99 = 0;
+    uint64_t coldQuantumUsMax = 0;
+    double coldMaxWaitMs = 0.0;
+    double rayMaxWaitMs = 0.0;
 };
 
 // Pre-locked Phase B boundary: unified DMA admission, priority arbitration,
@@ -82,9 +100,16 @@ public:
         DmaReadClass class_ = DmaReadClass::Cold;
         DmaAdmissionRejectReason rejectReason_ = DmaAdmissionRejectReason::None;
         uint64_t waitUs_ = 0;
+        uint64_t acquiredUs_ = 0;
+        bool outerTicket_ = false;
 
-        Ticket(DmaAdmissionController* owner, DmaReadClass readClass, uint64_t waitUs)
-            : owner_(owner), class_(readClass), waitUs_(waitUs) {}
+        Ticket(DmaAdmissionController* owner, DmaReadClass readClass, uint64_t waitUs,
+               uint64_t acquiredUs = 0, bool outerTicket = false)
+            : owner_(owner),
+              class_(readClass),
+              waitUs_(waitUs),
+              acquiredUs_(acquiredUs),
+              outerTicket_(outerTicket) {}
         explicit Ticket(DmaAdmissionRejectReason reason)
             : rejectReason_(reason) {}
 
@@ -96,7 +121,9 @@ public:
             : owner_(std::exchange(other.owner_, nullptr)),
               class_(other.class_),
               rejectReason_(other.rejectReason_),
-              waitUs_(other.waitUs_) {}
+              waitUs_(other.waitUs_),
+              acquiredUs_(std::exchange(other.acquiredUs_, 0)),
+              outerTicket_(std::exchange(other.outerTicket_, false)) {}
         Ticket& operator=(Ticket&& other) noexcept {
             if (this != &other) {
                 Release();
@@ -104,6 +131,8 @@ public:
                 class_ = other.class_;
                 rejectReason_ = other.rejectReason_;
                 waitUs_ = other.waitUs_;
+                acquiredUs_ = std::exchange(other.acquiredUs_, 0);
+                outerTicket_ = std::exchange(other.outerTicket_, false);
             }
             return *this;
         }
@@ -111,8 +140,10 @@ public:
 
         void Release() {
             if (owner_) {
-                owner_->ReleaseTicket(class_);
-                owner_ = nullptr;
+                auto* owner = std::exchange(owner_, nullptr);
+                const uint64_t acquiredUs = std::exchange(acquiredUs_, 0);
+                const bool outerTicket = std::exchange(outerTicket_, false);
+                owner->ReleaseTicket(class_, acquiredUs, outerTicket);
             }
         }
 
@@ -141,35 +172,53 @@ public:
         return context;
     }
 
+    uint64_t InstanceId() const noexcept {
+        return instanceId_;
+    }
+
+    size_t CurrentThreadNestDepth() const noexcept {
+        return ThreadNestDepthFor(instanceId_);
+    }
+
     void Open(bool bumpEpoch = true) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (bumpEpoch)
             ++epoch_;
         open_ = true;
-        cv_.notify_all();
+        NotifyAllClassesLocked();
     }
 
     void NotifyWaiters() {
         std::lock_guard<std::mutex> lock(mutex_);
-        cv_.notify_all();
+        NotifyAllClassesLocked();
     }
 
     void CloseAdmission() {
         std::lock_guard<std::mutex> lock(mutex_);
         open_ = false;
-        cv_.notify_all();
+        NotifyAllClassesLocked();
     }
 
     uint64_t WaitDrained() {
+        if (ThreadNestDepthFor(instanceId_) > 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++rejectedSelfDrain_;
+            return 0;
+        }
         std::unique_lock<std::mutex> lock(mutex_);
         drainedCv_.wait(lock, [this] { return activeTotal_ == 0; });
         return epoch_;
     }
 
     uint64_t CloseAndDrain() {
+        if (ThreadNestDepthFor(instanceId_) > 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++rejectedSelfDrain_;
+            return 0;
+        }
         std::unique_lock<std::mutex> lock(mutex_);
         open_ = false;
-        cv_.notify_all();
+        NotifyAllClassesLocked();
         drainedCv_.wait(lock, [this] { return activeTotal_ == 0; });
         return epoch_;
     }
@@ -182,7 +231,7 @@ public:
     void SetSerializedPriorityMode(bool enabled) {
         std::lock_guard<std::mutex> lock(mutex_);
         serializedPriority_ = enabled;
-        cv_.notify_all();
+        NotifyAllClassesLocked();
     }
 
     bool SerializedPriorityMode() const {
@@ -196,13 +245,19 @@ public:
     }
 
     // Executes an exclusive lifecycle action with strict Drain -> Action -> (optional Reopen).
+    // Returns false without closing or deadlocking if the calling thread currently holds a ticket.
     template <class Action>
-    void ExecuteDrained(bool reopenAfter, Action&& action) {
+    bool ExecuteDrained(bool reopenAfter, Action&& action) {
+        if (ThreadNestDepthFor(instanceId_) > 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++rejectedSelfDrain_;
+            return false;
+        }
         std::lock_guard<std::mutex> drainLock(drainActionMutex_);
         {
             std::unique_lock<std::mutex> lock(mutex_);
             open_ = false;
-            cv_.notify_all();
+            NotifyAllClassesLocked();
             drainedCv_.wait(lock, [this] { return activeTotal_ == 0; });
             ++epoch_;
         }
@@ -212,15 +267,16 @@ public:
             if (reopenAfter) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 open_ = true;
-                cv_.notify_all();
+                NotifyAllClassesLocked();
             }
             throw;
         }
         if (reopenAfter) {
             std::lock_guard<std::mutex> lock(mutex_);
             open_ = true;
-            cv_.notify_all();
+            NotifyAllClassesLocked();
         }
+        return true;
     }
 
     Ticket Acquire(const DmaReadContext& context, const std::atomic<bool>& cancelFlag) {
@@ -241,7 +297,7 @@ public:
         // Allow nested admission on the same thread for THIS controller instance
         // (e.g. helper calling Memory::Read inside a scatter/probe) without self-deadlocking
         // in serialized priority mode, while isolating distinct controller instances.
-        if (ThreadNestDepthFor(this) > 0) {
+        if (ThreadNestDepthFor(instanceId_) > 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (cancelFlag.load(std::memory_order_acquire)) {
                 ++telemetry_[idx].rejectedCancelled;
@@ -255,8 +311,8 @@ public:
                 ++telemetry_[idx].rejectedEpoch;
                 return Ticket(DmaAdmissionRejectReason::EpochMismatch);
             }
+            IncrementThreadNestDepth(instanceId_);
             ++activeTotal_;
-            IncrementThreadNestDepth(this);
             ++telemetry_[idx].admitted;
             ++totalAdmitted_;
             return Ticket(this, context.readClass, 0);
@@ -286,36 +342,39 @@ public:
             while (true) {
                 if (cancelFlag.load(std::memory_order_acquire)) {
                     decrementWaiter();
-                    cv_.notify_all();
+                    NotifyNextWaiterLocked();
                     return reject(DmaAdmissionRejectReason::Cancelled);
                 }
                 if (!open_) {
                     decrementWaiter();
-                    cv_.notify_all();
+                    NotifyAllClassesLocked();
                     return reject(DmaAdmissionRejectReason::Closed);
                 }
                 if (context.epoch != 0 && context.epoch != epoch_) {
                     decrementWaiter();
-                    cv_.notify_all();
+                    NotifyNextWaiterLocked();
                     return reject(DmaAdmissionRejectReason::EpochMismatch);
                 }
                 const uint64_t nowUs = AdmissionNowUs();
                 if (context.deadlineUs != 0 && nowUs >= context.deadlineUs) {
                     decrementWaiter();
-                    cv_.notify_all();
+                    NotifyNextWaiterLocked();
                     return reject(DmaAdmissionRejectReason::DeadlineExpired);
                 }
 
-                if (CanAdmitSerializedLocked(context.readClass)) {
+                if (!serializedPriority_ || CanAdmitSerializedLocked(context.readClass)) {
                     decrementWaiter();
                     break;
                 }
 
+                if (activeTotal_ == 0)
+                    NotifyNextWaiterLocked();
+
                 if (context.deadlineUs != 0) {
                     const uint64_t remainUs = context.deadlineUs > nowUs ? (context.deadlineUs - nowUs) : 0;
-                    cv_.wait_for(lock, std::chrono::microseconds(remainUs));
+                    classCvs_[idx].wait_for(lock, std::chrono::microseconds(remainUs));
                 } else {
-                    cv_.wait(lock);
+                    classCvs_[idx].wait(lock);
                 }
             }
         }
@@ -323,13 +382,19 @@ public:
         const uint64_t grantedUs = AdmissionNowUs();
         const uint64_t waitUs = grantedUs >= enterUs ? (grantedUs - enterUs) : 0;
 
+        IncrementThreadNestDepth(instanceId_);
         ++activeTotal_;
-        IncrementThreadNestDepth(this);
         if (serializedPriority_) {
-            if (context.readClass == DmaReadClass::Hot)
+            if (context.readClass == DmaReadClass::Hot) {
                 ++consecutiveHotGrants_;
-            else
+            } else if (context.readClass == DmaReadClass::Control) {
                 consecutiveHotGrants_ = 0;
+                ++consecutiveControlGrants_;
+            } else {
+                consecutiveHotGrants_ = 0;
+                consecutiveControlGrants_ = 0;
+                lastLowClass_ = context.readClass;
+            }
         }
         ++telemetry_[idx].admitted;
         telemetry_[idx].totalWaitUs += waitUs;
@@ -337,7 +402,14 @@ public:
         ++totalAdmitted_;
         totalWaitUs_ += waitUs;
         maxWaitUs_ = (std::max)(maxWaitUs_, waitUs);
-        return Ticket(this, context.readClass, waitUs);
+        if (context.readClass == DmaReadClass::Hot) {
+            hotWaitUsRing_[hotWaitCursor_ & (kLatencyRingCapacity - 1)] = waitUs;
+            ++hotWaitCursor_;
+            ++hotWaitSamples_;
+            hotWaitTotalUs_ += waitUs;
+            hotWaitMaxUs_ = (std::max)(hotWaitMaxUs_, waitUs);
+        }
+        return Ticket(this, context.readClass, waitUs, grantedUs, true);
     }
 
     DmaAdmissionStats SnapshotStats() const {
@@ -347,10 +419,61 @@ public:
         stats.totalAdmitted = totalAdmitted_;
         stats.totalWaitUs = totalWaitUs_;
         stats.maxWaitUs = maxWaitUs_;
+        stats.rejectedSelfDrain = rejectedSelfDrain_;
         stats.currentEpoch = epoch_;
         stats.activeReads = activeTotal_;
         stats.open = open_;
         stats.serializedPriority = serializedPriority_;
+        return stats;
+    }
+
+    DmaPhase3LatencyStats GetPhase3LatencyStats() const {
+        DmaPhase3LatencyStats stats{};
+        std::vector<uint64_t> hotWindow;
+        std::vector<uint64_t> coldWindow;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats.serializedPriorityEnabled = serializedPriority_;
+            stats.hotWaitSamples = hotWaitSamples_;
+            stats.hotWaitUsMean = hotWaitSamples_ > 0
+                ? static_cast<double>(hotWaitTotalUs_) / static_cast<double>(hotWaitSamples_)
+                : 0.0;
+            stats.hotWaitUsMax = hotWaitMaxUs_;
+
+            stats.coldQuantumSamples = coldQuantumSamples_;
+            stats.coldQuantumUsMean = coldQuantumSamples_ > 0
+                ? static_cast<double>(coldQuantumTotalUs_) / static_cast<double>(coldQuantumSamples_)
+                : 0.0;
+            stats.coldQuantumUsMax = coldQuantumMaxUs_;
+
+            stats.coldMaxWaitMs = static_cast<double>(
+                telemetry_[ClassIndex(DmaReadClass::Cold)].maxWaitUs) / 1000.0;
+            stats.rayMaxWaitMs = static_cast<double>(
+                telemetry_[ClassIndex(DmaReadClass::Ray)].maxWaitUs) / 1000.0;
+
+            const size_t hotCount = static_cast<size_t>((std::min)(
+                hotWaitSamples_, static_cast<uint64_t>(kLatencyRingCapacity)));
+            if (hotCount > 0) {
+                hotWindow.resize(hotCount);
+                std::copy_n(hotWaitUsRing_.begin(), hotCount, hotWindow.begin());
+            }
+            const size_t coldCount = static_cast<size_t>((std::min)(
+                coldQuantumSamples_, static_cast<uint64_t>(kLatencyRingCapacity)));
+            if (coldCount > 0) {
+                coldWindow.resize(coldCount);
+                std::copy_n(coldQuantumUsRing_.begin(), coldCount, coldWindow.begin());
+            }
+        }
+        if (!hotWindow.empty()) {
+            std::sort(hotWindow.begin(), hotWindow.end());
+            stats.hotWaitUsP95 = PercentileFromSorted(hotWindow, 0.95);
+            stats.hotWaitUsP99 = PercentileFromSorted(hotWindow, 0.99);
+        }
+        if (!coldWindow.empty()) {
+            std::sort(coldWindow.begin(), coldWindow.end());
+            stats.coldQuantumUsP95 = PercentileFromSorted(coldWindow, 0.95);
+            stats.coldQuantumUsP99 = PercentileFromSorted(coldWindow, 0.99);
+        }
         return stats;
     }
 
@@ -360,6 +483,17 @@ public:
         totalAdmitted_ = 0;
         totalWaitUs_ = 0;
         maxWaitUs_ = 0;
+        rejectedSelfDrain_ = 0;
+        hotWaitUsRing_ = {};
+        hotWaitCursor_ = 0;
+        hotWaitSamples_ = 0;
+        hotWaitTotalUs_ = 0;
+        hotWaitMaxUs_ = 0;
+        coldQuantumUsRing_ = {};
+        coldQuantumCursor_ = 0;
+        coldQuantumSamples_ = 0;
+        coldQuantumTotalUs_ = 0;
+        coldQuantumMaxUs_ = 0;
     }
 
 private:
@@ -370,49 +504,86 @@ private:
             : static_cast<size_t>(DmaReadClass::Cold);
     }
 
+    static uint64_t NextInstanceId() noexcept {
+        static std::atomic<uint64_t> nextId{ 1 };
+        return nextId.fetch_add(1, std::memory_order_relaxed);
+    }
+
     struct ThreadNestEntry {
-        const DmaAdmissionController* owner = nullptr;
+        uint64_t instanceId = 0;
         size_t depth = 0;
     };
 
-    static std::array<ThreadNestEntry, 8>& ThreadNestTable() noexcept {
-        thread_local std::array<ThreadNestEntry, 8> table{};
-        return table;
+    struct ThreadNestStore {
+        std::array<ThreadNestEntry, 8> inlineEntries{};
+        std::vector<ThreadNestEntry> overflowEntries;
+    };
+
+    static ThreadNestStore& ThreadNestState() noexcept {
+        thread_local ThreadNestStore store{};
+        return store;
     }
 
-    static size_t ThreadNestDepthFor(const DmaAdmissionController* owner) noexcept {
-        const auto& table = ThreadNestTable();
-        for (const auto& entry : table) {
-            if (entry.owner == owner)
+    static size_t ThreadNestDepthFor(uint64_t instanceId) noexcept {
+        if (instanceId == 0)
+            return 0;
+        const auto& store = ThreadNestState();
+        for (const auto& entry : store.inlineEntries) {
+            if (entry.instanceId == instanceId)
+                return entry.depth;
+        }
+        for (const auto& entry : store.overflowEntries) {
+            if (entry.instanceId == instanceId)
                 return entry.depth;
         }
         return 0;
     }
 
-    static void IncrementThreadNestDepth(const DmaAdmissionController* owner) noexcept {
-        auto& table = ThreadNestTable();
-        for (auto& entry : table) {
-            if (entry.owner == owner) {
+    static void IncrementThreadNestDepth(uint64_t instanceId) {
+        if (instanceId == 0)
+            return;
+        auto& store = ThreadNestState();
+        for (auto& entry : store.inlineEntries) {
+            if (entry.instanceId == instanceId) {
                 ++entry.depth;
                 return;
             }
         }
-        for (auto& entry : table) {
+        for (auto& entry : store.overflowEntries) {
+            if (entry.instanceId == instanceId) {
+                ++entry.depth;
+                return;
+            }
+        }
+        for (auto& entry : store.inlineEntries) {
             if (entry.depth == 0) {
-                entry.owner = owner;
+                entry.instanceId = instanceId;
                 entry.depth = 1;
                 return;
             }
         }
+        store.overflowEntries.push_back(ThreadNestEntry{ instanceId, 1 });
     }
 
-    static void DecrementThreadNestDepth(const DmaAdmissionController* owner) noexcept {
-        auto& table = ThreadNestTable();
-        for (auto& entry : table) {
-            if (entry.owner == owner && entry.depth > 0) {
+    static void DecrementThreadNestDepth(uint64_t instanceId) noexcept {
+        if (instanceId == 0)
+            return;
+        auto& store = ThreadNestState();
+        for (auto& entry : store.inlineEntries) {
+            if (entry.instanceId == instanceId && entry.depth > 0) {
                 --entry.depth;
                 if (entry.depth == 0)
-                    entry.owner = nullptr;
+                    entry.instanceId = 0;
+                return;
+            }
+        }
+        for (size_t i = 0; i < store.overflowEntries.size(); ++i) {
+            if (store.overflowEntries[i].instanceId == instanceId && store.overflowEntries[i].depth > 0) {
+                --store.overflowEntries[i].depth;
+                if (store.overflowEntries[i].depth == 0) {
+                    store.overflowEntries[i] = store.overflowEntries.back();
+                    store.overflowEntries.pop_back();
+                }
                 return;
             }
         }
@@ -421,54 +592,130 @@ private:
     bool CanAdmitSerializedLocked(DmaReadClass readClass) const noexcept {
         if (activeTotal_ > 0)
             return false;
-        if (readClass == DmaReadClass::Hot) {
-            // Anti-starvation: after 4 consecutive Hot grants while non-Hot waits,
-            // yield one slot so Control/Cold/Ray cannot starve indefinitely.
-            const bool lowerWaiting =
-                waitingPerClass_[ClassIndex(DmaReadClass::Control)] > 0 ||
-                waitingPerClass_[ClassIndex(DmaReadClass::Cold)] > 0 ||
-                waitingPerClass_[ClassIndex(DmaReadClass::Ray)] > 0;
-            if (lowerWaiting && consecutiveHotGrants_ >= kMaxConsecutiveHotBeforeYield)
-                return false;
-            return true;
-        }
-        // Lower-priority classes yield if Hot is waiting (unless Hot hit its anti-starvation cap).
-        if (waitingPerClass_[ClassIndex(DmaReadClass::Hot)] > 0 &&
-            consecutiveHotGrants_ < kMaxConsecutiveHotBeforeYield)
+        const bool hotWaiting = waitingPerClass_[ClassIndex(DmaReadClass::Hot)] > 0;
+        const bool controlWaiting = waitingPerClass_[ClassIndex(DmaReadClass::Control)] > 0;
+        const bool coldWaiting = waitingPerClass_[ClassIndex(DmaReadClass::Cold)] > 0;
+        const bool rayWaiting = waitingPerClass_[ClassIndex(DmaReadClass::Ray)] > 0;
+        const bool lowWaiting = coldWaiting || rayWaiting;
+        const bool nonHotWaiting = controlWaiting || lowWaiting;
+
+        // Anti-starvation caps:
+        // - Hot yields after kMaxConsecutiveHotBeforeYield grants when any lower class waits.
+        // - Control yields after kMaxConsecutiveControlBeforeYield grants when Cold/Ray waits,
+        //   preventing Hot<->Control bursts from starving Cold/Ray indefinitely.
+        const bool hotMustYield =
+            nonHotWaiting && consecutiveHotGrants_ >= kMaxConsecutiveHotBeforeYield;
+        const bool controlMustYield =
+            lowWaiting && consecutiveControlGrants_ >= kMaxConsecutiveControlBeforeYield;
+
+        if (readClass == DmaReadClass::Hot)
+            return !hotMustYield;
+
+        if (hotWaiting && !hotMustYield)
             return false;
-        if (readClass == DmaReadClass::Cold || readClass == DmaReadClass::Ray) {
-            if (waitingPerClass_[ClassIndex(DmaReadClass::Control)] > 0)
-                return false;
-        }
+
+        if (readClass == DmaReadClass::Control)
+            return !controlMustYield;
+
+        // Cold / Ray
+        if (controlWaiting && !controlMustYield)
+            return false;
+        if (coldWaiting && rayWaiting && lastLowClass_ == readClass)
+            return false;
         return true;
     }
 
-    void ReleaseTicket(DmaReadClass /*readClass*/) {
-        DecrementThreadNestDepth(this);
+    void NotifyAllClassesLocked() noexcept {
+        for (auto& cv : classCvs_)
+            cv.notify_all();
+    }
+
+    void NotifyNextWaiterLocked() noexcept {
+        if (!open_ || !serializedPriority_) {
+            NotifyAllClassesLocked();
+            return;
+        }
+        if (activeTotal_ > 0)
+            return;
+        constexpr std::array<DmaReadClass, 4> kOrder = {
+            DmaReadClass::Hot,
+            DmaReadClass::Control,
+            DmaReadClass::Cold,
+            DmaReadClass::Ray,
+        };
+        for (DmaReadClass cls : kOrder) {
+            const size_t idx = ClassIndex(cls);
+            if (waitingPerClass_[idx] > 0 && CanAdmitSerializedLocked(cls)) {
+                classCvs_[idx].notify_one();
+                return;
+            }
+        }
+    }
+
+    static uint64_t PercentileFromSorted(const std::vector<uint64_t>& sorted, double fraction) noexcept {
+        if (sorted.empty())
+            return 0;
+        const double pos = fraction * static_cast<double>(sorted.size() - 1);
+        const size_t idx = (std::min)(sorted.size() - 1, static_cast<size_t>(pos + 0.5));
+        return sorted[idx];
+    }
+
+    void ReleaseTicket(DmaReadClass readClass, uint64_t acquiredUs, bool outerTicket) {
+        const bool recordColdQuantum = outerTicket && readClass == DmaReadClass::Cold && acquiredUs != 0;
+        uint64_t holdUs = 0;
+        if (recordColdQuantum) {
+            const uint64_t releasedUs = AdmissionNowUs();
+            holdUs = releasedUs >= acquiredUs ? (releasedUs - acquiredUs) : 0;
+        }
+        DecrementThreadNestDepth(instanceId_);
         std::lock_guard<std::mutex> lock(mutex_);
+        if (recordColdQuantum) {
+            coldQuantumUsRing_[coldQuantumCursor_ & (kLatencyRingCapacity - 1)] = holdUs;
+            ++coldQuantumCursor_;
+            ++coldQuantumSamples_;
+            coldQuantumTotalUs_ += holdUs;
+            coldQuantumMaxUs_ = (std::max)(coldQuantumMaxUs_, holdUs);
+        }
         if (activeTotal_ > 0)
             --activeTotal_;
-        if (activeTotal_ == 0)
+        if (activeTotal_ == 0) {
             drainedCv_.notify_all();
-        cv_.notify_all();
+            NotifyNextWaiterLocked();
+        }
     }
 
     static constexpr uint32_t kMaxConsecutiveHotBeforeYield = 4;
+    static constexpr uint32_t kMaxConsecutiveControlBeforeYield = 2;
+    static constexpr size_t kLatencyRingCapacity = 1024;
 
+    const uint64_t instanceId_ = NextInstanceId();
     mutable std::mutex drainActionMutex_;
     mutable std::mutex mutex_;
-    std::condition_variable cv_;
+    std::array<std::condition_variable, static_cast<size_t>(DmaReadClass::Count)> classCvs_;
     std::condition_variable drainedCv_;
     bool open_ = false;
     bool serializedPriority_ = false;
     uint64_t epoch_ = 0;
     size_t activeTotal_ = 0;
     uint32_t consecutiveHotGrants_ = 0;
+    uint32_t consecutiveControlGrants_ = 0;
+    DmaReadClass lastLowClass_ = DmaReadClass::Ray;
     std::array<size_t, static_cast<size_t>(DmaReadClass::Count)> waitingPerClass_{};
     std::array<DmaClassTelemetry, static_cast<size_t>(DmaReadClass::Count)> telemetry_{};
     uint64_t totalAdmitted_ = 0;
     uint64_t totalWaitUs_ = 0;
     uint64_t maxWaitUs_ = 0;
+    uint64_t rejectedSelfDrain_ = 0;
+    std::array<uint64_t, kLatencyRingCapacity> hotWaitUsRing_{};
+    size_t hotWaitCursor_ = 0;
+    uint64_t hotWaitSamples_ = 0;
+    uint64_t hotWaitTotalUs_ = 0;
+    uint64_t hotWaitMaxUs_ = 0;
+    std::array<uint64_t, kLatencyRingCapacity> coldQuantumUsRing_{};
+    size_t coldQuantumCursor_ = 0;
+    uint64_t coldQuantumSamples_ = 0;
+    uint64_t coldQuantumTotalUs_ = 0;
+    uint64_t coldQuantumMaxUs_ = 0;
 };
 
 } // namespace V2::Memory

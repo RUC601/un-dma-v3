@@ -434,6 +434,7 @@ inline constexpr UiLabelPair kUiLabels[] = {
     { "Hero / BattleTag", "英雄 / 昵称" },
     { "Ultimate Charge", "大招充能" },
     { "Prediction point", "预测点" },
+    { "Direction indicator", "方向外环" },
     { "Out of FOV arrows", "屏外箭头" },
     { "On-screen arrows", "屏中箭头" },
     { "Ring Radius", "箭头环半径" },

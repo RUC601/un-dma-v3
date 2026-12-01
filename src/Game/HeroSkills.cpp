@@ -66,8 +66,6 @@ namespace {
     constexpr auto kViewpointReturnTimeout = std::chrono::milliseconds(450);
     constexpr auto kViewpointYawRestoreBudget = std::chrono::milliseconds(140);
     constexpr auto kViewpointDebugInterval = std::chrono::milliseconds(100);
-    constexpr uint16_t kStateScriptAmmo = 0x35;
-    constexpr uint16_t kReloadStateSkill = 0x4BF;
     constexpr int kZaryaAmmoClipSize = 100;
     constexpr double kZaryaPrimaryAmmoPerSecond = 20.0;
     constexpr double kZaryaSecondaryAmmoCost = 25.0;
@@ -3209,17 +3207,10 @@ namespace {
 
     bool ReadLocalReloadingFast(const c_entity& local, bool& reloading)
     {
-        reloading = Config::reloading;
-        if (!SDK || !local.SkillBase)
-            return false;
-
-        __try {
-            reloading = OW::IsSkillActivate1(local.SkillBase + 0x40, 0, kReloadStateSkill);
+        if (OW::TryReadCachedLocalReloading(local, reloading))
             return true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            reloading = Config::reloading;
-            return false;
-        }
+        reloading = Config::reloading;
+        return false;
     }
 
     void ResetZaryaAmmoProbeBudgetLog(ZaryaAmmoProbeRuntime& runtime)
@@ -3264,8 +3255,9 @@ namespace {
                                Clock::time_point now, bool leftDown, bool rightDown,
                                bool reloading, const V2::Vision::ZaryaAmmoSnapshot& hud)
     {
-        const int source = settings.zaryaAmmoSource == Config::kZaryaAmmoHudRecognition
-            ? Config::kZaryaAmmoHudRecognition : Config::kZaryaAmmoLeftHoldEstimate;
+        const int source = (settings.zaryaAmmoSource >= Config::kZaryaAmmoLeftHoldEstimate &&
+                            settings.zaryaAmmoSource <= Config::kZaryaAmmoDmaMemory)
+            ? settings.zaryaAmmoSource : Config::kZaryaAmmoLeftHoldEstimate;
         const double nowMs = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count();
         if (runtime.source != source) {
             // Switching sources cancels the old observation, but must not issue
@@ -3286,7 +3278,7 @@ namespace {
             runtime.lastHudAmmo = lastHudAmmo;
             runtime.hudNotBeforeMs = nowMs;
         }
-        const bool useHud = source == Config::kZaryaAmmoHudRecognition;
+        const bool useHud = source == Config::kZaryaAmmoHudRecognition || source == Config::kZaryaAmmoDmaMemory;
         const auto previousObserved = runtime.lastObserved;
         const bool previousLeft = runtime.leftWasDown;
         const bool previousRight = runtime.rightWasDown;
@@ -3381,8 +3373,9 @@ namespace {
     {
         auto& runtime = g_zaryaAmmoProbes[runtimeKey];
         const auto now = Clock::now();
-        const int source = settings.zaryaAmmoSource == Config::kZaryaAmmoHudRecognition
-            ? Config::kZaryaAmmoHudRecognition : Config::kZaryaAmmoLeftHoldEstimate;
+        const int source = (settings.zaryaAmmoSource >= Config::kZaryaAmmoLeftHoldEstimate &&
+                            settings.zaryaAmmoSource <= Config::kZaryaAmmoDmaMemory)
+            ? settings.zaryaAmmoSource : Config::kZaryaAmmoLeftHoldEstimate;
         if (runtime.source != source)
             TimedOutputScheduler().Cancel(runtimeKey + ":auto_right");
         const bool leftDown = AimbotDetail::IsInputVkDown(
@@ -3391,9 +3384,33 @@ namespace {
             V2::HeroSettings::Key(local.HeroID, V2::HeroSettings::Action::Secondary));
         bool reloading = false;
         (void)ReadLocalReloadingFast(local, reloading);
-        const auto hud = source == Config::kZaryaAmmoHudRecognition
-            ? V2::Vision::ReadZaryaAmmo(local.HeroID == eHero::HERO_ZARYA)
-            : V2::Vision::ZaryaAmmoSnapshot{};
+        V2::Vision::ZaryaAmmoSnapshot hud{};
+        if (source == Config::kZaryaAmmoHudRecognition) {
+            hud = V2::Vision::ReadZaryaAmmo(local.HeroID == eHero::HERO_ZARYA);
+        } else if (source == Config::kZaryaAmmoDmaMemory && local.HeroID == eHero::HERO_ZARYA && local.SkillBase != 0) {
+            int dmaAmmo = -1;
+            if (OW::TryReadCachedLocalAmmo(local, dmaAmmo) &&
+                dmaAmmo >= 0 && dmaAmmo <= kZaryaAmmoClipSize) {
+                const uint32_t sampleTick = local.hero_skill_signals.localAmmoTick;
+                const uint32_t nowTick = GetTickCount();
+                const uint32_t ageMs = nowTick >= sampleTick ? (nowTick - sampleTick) : 0u;
+                static uint64_t s_dmaAmmoSeq = 0;
+                static uint32_t s_lastDmaAmmoTick = 0;
+                static int s_lastDmaAmmoValue = -1;
+                if (sampleTick != s_lastDmaAmmoTick || dmaAmmo != s_lastDmaAmmoValue || s_dmaAmmoSeq == 0) {
+                    s_lastDmaAmmoTick = sampleTick;
+                    s_lastDmaAmmoValue = dmaAmmo;
+                    ++s_dmaAmmoSeq;
+                }
+                hud.known = true;
+                hud.remaining = dmaAmmo;
+                hud.confidence = 1.0;
+                hud.epoch = ProcessConnection::ConnectionEpoch() + 1;
+                hud.sequence = s_dmaAmmoSeq;
+                hud.ageMs = static_cast<double>(ageMs);
+                hud.arrivalMs = std::chrono::duration<double, std::milli>(now.time_since_epoch()).count() - hud.ageMs;
+            }
+        }
         const bool ready = AdvanceZaryaAmmoProbe(runtime, settings, now,
             leftDown, rightDown, reloading, hud);
         if (source == Config::kZaryaAmmoHudRecognition && !runtime.captureRequested) {
@@ -3405,13 +3422,15 @@ namespace {
         const auto timing = PickZaryaAutoRightTiming();
         if (StartZaryaAutoRightPulse(runtimeKey + ":auto_right", true, timing)) {
             // A refused scheduler submission does not consume this magazine's
-            // one automatic attempt. HUD ammo is never decremented by output.
+            // one automatic attempt. HUD/DMA ammo is never decremented by output.
             runtime.autoRightSent = true;
             if (source == Config::kZaryaAmmoLeftHoldEstimate)
                 runtime.ammo = (std::max)(0.0, runtime.ammo - kZaryaSecondaryAmmoCost);
             MarkActionExecuted(runtimeKey);
+            const char* sourceLabel = source == Config::kZaryaAmmoDmaMemory ? "dma"
+                : (source == Config::kZaryaAmmoHudRecognition ? "hud" : "left_hold");
             Diagnostics::Aim("zarya.ammo_probe auto_right skill=%s source=%s threshold=%d base=%d jitter=%d xMs=%lld yMs=%lld ammo=%.1f frame=%llu epoch=%llu ageMs=%.2f",
-                runtimeKey.c_str(), source == Config::kZaryaAmmoHudRecognition ? "hud" : "left_hold",
+                runtimeKey.c_str(), sourceLabel,
                 runtime.autoRightThreshold, settings.zaryaAmmoThreshold, settings.zaryaAmmoJitter,
                 static_cast<long long>(timing.rightHold.count()),
                 static_cast<long long>(timing.leftReleaseDelay.count()), runtime.ammo,
@@ -3468,8 +3487,11 @@ namespace {
         };
 
         switch (definition.inputAction) {
-        case HeroSkillInputAction::PrimaryFire:
-            return Config::reloading;
+        case HeroSkillInputAction::PrimaryFire: {
+            bool reloading = false;
+            (void)ReadLocalReloadingFast(local, reloading);
+            return reloading;
+        }
         case HeroSkillInputAction::Ability1:
             if (SkillControls(definition, HeroSkillControls::HealthAction) &&
                 SkillConditions::FreshActive(local.skill1act, local.skill_active_tick_ms[0], GetTickCount())) return true;
@@ -3700,93 +3722,6 @@ namespace {
         return false;
     }
 
-    int RoundedAmmoValue(float value)
-    {
-        if (!std::isfinite(value) || value < 0.0f || value > 300.0f)
-            return -1;
-        if (value > 0.0f && value < 0.01f)
-            return -1;
-        return static_cast<int>(std::lround(value));
-    }
-
-    bool IsClipAmmoCandidate(int value)
-    {
-        return value >= 0 && value <= AsheAmmoClipSize();
-    }
-
-    bool TryReadRawSkillListHeader(uint64_t skillBase, uint64_t& rawList, uint32_t& rawSize)
-    {
-        __try {
-            const uint64_t skillContainer = SDK->RPM<uint64_t>(skillBase + 0x1848);
-            if (!skillContainer)
-                return false;
-
-            rawList = SDK->RPM<uint64_t>(skillContainer + 0x10);
-            rawSize = SDK->RPM<uint32_t>(skillContainer + 0x18);
-            return rawList != 0 && rawSize > 0 && rawSize <= 512;
-        } __except (1) {
-            return false;
-        }
-    }
-
-    bool TryReadRawSkillListBytes(uint64_t rawList, uint8_t* dst, size_t byteCount)
-    {
-        __try {
-            return SDK->read_range(rawList, dst, byteCount);
-        } __except (1) {
-            return false;
-        }
-    }
-
-    int ReadRawSkillListAmmoValue(uint64_t skillBase, uint16_t wantedId)
-    {
-        if (!SDK || !skillBase)
-            return -1;
-
-        uint64_t rawList = 0;
-        uint32_t rawSize = 0;
-        if (!TryReadRawSkillListHeader(skillBase, rawList, rawSize))
-            return -1;
-
-        constexpr int kOffsets[] = { 0x30, 0x34, 0x38, 0x3C, 0x40, 0x48, 0x50, 0x60 };
-        constexpr size_t kEntryStride = 0x80;
-        const size_t byteCount = static_cast<size_t>(rawSize) * kEntryStride;
-        thread_local std::vector<uint8_t> tableBytes;
-        tableBytes.resize(byteCount);
-        if (!TryReadRawSkillListBytes(rawList, tableBytes.data(), byteCount))
-            return -1;
-
-        int zeroCandidate = -1;
-        for (uint32_t index = 0; index < rawSize; ++index) {
-            const uint8_t* entryBytes = tableBytes.data() + static_cast<size_t>(index) * kEntryStride;
-            uint16_t entryId = 0;
-            std::memcpy(&entryId, entryBytes, sizeof(entryId));
-            if (entryId != wantedId)
-                continue;
-
-            for (const int offset : kOffsets) {
-                float rawFloat = 0.0f;
-                std::memcpy(&rawFloat, entryBytes + offset, sizeof(rawFloat));
-                const int floatValue = RoundedAmmoValue(rawFloat);
-                if (IsClipAmmoCandidate(floatValue)) {
-                    if (floatValue > 0)
-                        return floatValue;
-                    zeroCandidate = 0;
-                }
-
-                int rawInt = 0;
-                std::memcpy(&rawInt, entryBytes + offset, sizeof(rawInt));
-                const int intValue = rawInt;
-                if (IsClipAmmoCandidate(intValue)) {
-                    if (intValue > 0)
-                        return intValue;
-                    zeroCandidate = 0;
-                }
-            }
-        }
-        return zeroCandidate;
-    }
-
     AmmoGuardSample TryReadLocalAmmoRemaining(const c_entity& local)
     {
         AmmoGuardSample sample{};
@@ -3795,39 +3730,12 @@ namespace {
         if (!local.SkillBase)
             return sample;
 
-        const uint64_t base = local.SkillBase + 0x40;
-        sample.stateAmmo = OW::readammo(base, 0, kStateScriptAmmo);
-        sample.reserveAmmoPath = OW::readammo(base, 0x0B, kStateScriptAmmo);
-        sample.reserveState = OW::readammo(base, 0, 0x0B);
-        sample.rawStateAmmo = ReadRawSkillListAmmoValue(local.SkillBase, kStateScriptAmmo);
-        sample.rawReserveState = ReadRawSkillListAmmoValue(local.SkillBase, 0x0B);
-
-        const int candidates[] = {
-            sample.stateAmmo,
-            sample.reserveAmmoPath,
-            sample.reserveState,
-            sample.rawStateAmmo,
-            sample.rawReserveState,
-        };
-
-        for (size_t index = 0; index < std::size(candidates); ++index) {
-            const int candidate = candidates[index];
-            if (candidate >= 0 && candidate <= 12) {
-                sample.ammo = candidate;
-                sample.source = static_cast<int>(index) + 1;
-                return sample;
-            }
+        int cachedAmmo = -1;
+        if (OW::TryReadCachedLocalAmmo(local, cachedAmmo) && cachedAmmo >= 0) {
+            sample.stateAmmo = cachedAmmo;
+            sample.ammo = cachedAmmo;
+            sample.source = 6;
         }
-
-        for (size_t index = 0; index < std::size(candidates); ++index) {
-            const int candidate = candidates[index];
-            if (candidate >= 0) {
-                sample.ammo = candidate;
-                sample.source = static_cast<int>(index) + 1;
-                return sample;
-            }
-        }
-
         return sample;
     }
 
@@ -5450,10 +5358,12 @@ void ProcessHeroSkills()
             CancelSkill(skillKey, false);
             if (aimedProjectile && IsActivationKeyHeld(settings.key)) g_skillAimSessions[skillKey].Block();
             if (ShouldLogSkillGuard(skillKey)) {
+                bool logReloading = false;
+                (void)ReadLocalReloadingFast(localSnapshot, logReloading);
                 Diagnostics::Aim("skill.cooldown_guard block skill=%s input=%d reloading=%d skillcd1=%.3f skillcd2=%.3f ultimate=%.1f",
                     skillKey.c_str(),
                     static_cast<int>(definition.inputAction),
-                    Config::reloading ? 1 : 0,
+                    logReloading ? 1 : 0,
                     localSnapshot.skillcd1,
                     localSnapshot.skillcd2,
                     localSnapshot.ultimate);

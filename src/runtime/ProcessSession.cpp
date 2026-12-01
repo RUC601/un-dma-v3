@@ -7,8 +7,10 @@
 #include "output/FerrumLab.hpp"
 #include "Memory/Memory.h"
 #include "Memory/KeyState.hpp"
+#include "Memory/RemoteMenuCursor.hpp"
 #include "Memory/DeviceRecovery.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/entities/EntityWorkers.hpp"
 #include "Game/RayRuntime.hpp"
 #include "Game/map/MapReader.hpp"
 #include "Game/ProductImageIdentity.hpp"
@@ -111,8 +113,13 @@ bool StartBackgroundThreads()
         const bool committed = OW::TryCommitRuntimeOperation([] {
             if(g_Workers.Running())return;
             OW::SetRuntimeWorkersRunning(true);
+            // Enable Phase 3 dual-thread hot/cold acquisition split and serialized
+            // priority DMA admission only for the active process session.
+            OW::SetDualThreadColdSplitEnabled(true);
+            mem.SetAdmissionSerializedPriority(true);
             std::vector<V2::Runtime::Worker> entries{
                 {"acquisition",entity_thread},
+                {"acquisition_cold",OW::entity_cold_thread},
             };
             if (!V2::Output::FerrumLabMotionEnabled()) {
                 entries.push_back({"UN behaviors",aimbot_thread});
@@ -120,20 +127,33 @@ bool StartBackgroundThreads()
                 entries.push_back({"hero skills",HeroSkillRuntimeThread});
                 entries.push_back({"alerts",V2::Alerts::SkillWorker});
             }
-            if(OW::PresentInterpolationEnabled())entries.push_back({"presentation",present_interp_thread});
             g_Workers.Start(entries, [] {
                 OW::SetRuntimeOutputSessionEnabled(false);
                 OW::SetRuntimeWorkersRunning(false);
+                OW::NotifyFrameWaiters();
+                OW::NotifyColdWorkerWake();
             });
             KeyState::Start();
         });
-        return committed && g_Workers.Running() && !g_Workers.Failed();
+        if (!committed || !g_Workers.Running() || g_Workers.Failed()) {
+            if (!g_Workers.Running()) {
+                OW::SetDualThreadColdSplitEnabled(false);
+                mem.SetAdmissionSerializedPriority(false);
+                OW::NotifyColdWorkerWake();
+            }
+            return false;
+        }
+        return true;
     } catch(const std::exception& error) {
         Diagnostics::Error("Runtime worker startup failed: %s",error.what());
         OW::SetRuntimeOutputSessionEnabled(false);
         // TryCommit lock has unwound: stopping here cannot deadlock its gate.
         OW::SetRuntimeWorkersRunning(false);
+        OW::NotifyFrameWaiters();
+        OW::NotifyColdWorkerWake();
         g_Workers.Join();
+        OW::SetDualThreadColdSplitEnabled(false);
+        mem.SetAdmissionSerializedPriority(false);
         KeyState::Stop();
         return false;
     }
@@ -142,7 +162,13 @@ bool StartBackgroundThreads()
 static void StopBackgroundThreads()
 {
     OW::SetRuntimeWorkersRunning(false);
+    OW::NotifyFrameWaiters();
+    OW::NotifyColdWorkerWake();
     g_Workers.Join();
+    // Restore admission & split flags only after both hot and cold workers have joined,
+    // preventing residual serialized-priority state across disconnect/reconnect.
+    OW::SetDualThreadColdSplitEnabled(false);
+    mem.SetAdmissionSerializedPriority(false);
 }
 
 static void ClearProcessRuntimeSnapshots()
@@ -198,9 +224,12 @@ void DrainProcessRuntimeWorkers(const char* reason)
         OW::SetRuntimeWorkersRunning(false);
         mem.CancelPendingOperations();
     }
+    OW::NotifyFrameWaiters();
+    OW::NotifyColdWorkerWake();
     OW::RuntimeOutputScheduler().CancelAllAndJoin(
         OW::OutputActionCancelReason::RuntimeChanged);
     ReleaseOutputMouseStateForShutdown(reason);
+    RemoteMenuCursor::CancelCalibration();
     KeyState::Stop();
     StopBackgroundThreads();
     OW::RayRuntime::DetachProbeForDisconnect();
@@ -251,6 +280,7 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         void DrainWorkers() { DrainProcessRuntimeWorkers("dma_device_rebuild"); }
         void ClearSnapshots() {
             ClearProcessRuntimeSnapshots();
+            RemoteMenuCursor::OnDmaReset();
             KeyState::ResetForDmaRecovery();
         }
         void CloseDevice() { mem.CloseDma(); }
@@ -271,6 +301,8 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         OW::ProcessConnection::SetStatus(false, false, 0, 0, ready
             ? "DMA rebuilt; waiting for Overwatch.exe"
             : "DMA rebuild failed; check device/configuration; retrying");
+        if (ready && !OW::RuntimeShutdownRequested())
+            KeyState::Start();
     }
     return result;
 }
@@ -292,11 +324,20 @@ static void MarkProcessDisconnected(const char* statusText)
 
     if (wasConnected || g_Workers.Running())
         DrainProcessRuntimeWorkers("target_disconnect");
+    else {
+        OW::SetDualThreadColdSplitEnabled(false);
+        mem.SetAdmissionSerializedPriority(false);
+        OW::NotifyColdWorkerWake();
+    }
 
     ClearProcessRuntimeSnapshots();
     mem.DetachProcess();
     ResumeConnectionOperations();
     Diagnostics::SetProcessAttached(false);
+    // Keep host DMA KeyState online while waiting for the game so host menu/reconnect hotkeys work before attach.
+    if (mem.IsDmaInitialized() && !OW::RuntimeShutdownRequested() &&
+        g_ProcessConnectionThreadRunning.load(std::memory_order_acquire))
+        KeyState::Start();
 }
 
 static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
@@ -341,6 +382,9 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         Diagnostics::SetProcessAttached(false);
         OW::ProcessConnection::SetStatus(false, false, 0, 0,
             "Connect failed; waiting for Overwatch.exe");
+        if (mem.IsDmaInitialized() && !OW::RuntimeShutdownRequested() &&
+            g_ProcessConnectionThreadRunning.load(std::memory_order_acquire))
+            KeyState::Start();
         return false;
     }
 
@@ -452,6 +496,8 @@ void StartProcessConnectionThread()
                     OW::ProcessConnection::SetStatus(false, false, 0, 0, ready
                         ? "DMA ready; waiting for Overwatch.exe"
                         : "DMA unavailable; check device settings or retry connection");
+                    if (ready && !OW::RuntimeShutdownRequested())
+                        KeyState::Start();
                     lastAttemptTick = GetTickCount();
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));

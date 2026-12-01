@@ -1,6 +1,10 @@
 #pragma once
 #include "Game/Entity.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include "Game/RuntimeState.hpp"
 #include "Utils/ProcessConnection.hpp"
 extern std::mutex g_mutex;
@@ -14,12 +18,6 @@ namespace OW {
     extern std::vector<c_entity> entities;
     extern c_entity local_entity;
     extern std::vector<hpanddy> hp_dy_entities;
-    extern std::vector<c_entity> present_entities;
-    extern std::vector<hpanddy> present_hp_dy_entities;
-    extern std::mutex g_presentEntityMutex;
-    extern std::vector<c_entity> present_render_entities;
-    extern std::vector<hpanddy> present_render_hp_dy_entities;
-    extern std::mutex g_presentRenderEntityMutex;
 
     struct ConsumptionFrame {
         uint64_t sequence=0;
@@ -30,39 +28,113 @@ namespace OW {
         std::vector<hpanddy> dynamic;
         std::chrono::steady_clock::time_point sampledAt{};
     };
-    inline std::mutex consumptionFrameMutex;
-    inline std::shared_ptr<const ConsumptionFrame> consumptionFrame=std::make_shared<ConsumptionFrame>();
+    inline std::mutex consumptionFrameWaitMutex;
+    inline std::condition_variable consumptionFrameWaitCondition;
+    inline std::atomic<uint64_t> consumptionFramePublishSeq{0};
+    inline std::atomic<std::shared_ptr<const ConsumptionFrame>> consumptionFrame{
+        std::make_shared<ConsumptionFrame>()};
     inline thread_local std::shared_ptr<const ConsumptionFrame> consumerFrame;
 
-    inline HANDLE AimFramePublishedEvent() noexcept {
-        struct EventOwner {
-            HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            ~EventOwner() {
-                if (handle)
-                    CloseHandle(handle);
-            }
-        };
-        static EventOwner eventOwner{};
-        return eventOwner.handle;
+    inline uint64_t CurrentPublishedFrameSequence() noexcept {
+        return consumptionFramePublishSeq.load(std::memory_order_acquire);
     }
 
+    inline void NotifyFrameWaiters() noexcept {
+        consumptionFrameWaitCondition.notify_all();
+    }
+
+    // Lock-free reader snapshot of the latest immutable ConsumptionFrame.
     inline std::shared_ptr<const ConsumptionFrame> SnapshotFrame() {
-        std::lock_guard<std::mutex> lock(consumptionFrameMutex);
-        return consumptionFrame;
+        auto frame = consumptionFrame.load(std::memory_order_acquire);
+        return frame ? frame : std::make_shared<ConsumptionFrame>();
     }
-    inline void PublishFrame(std::shared_ptr<const ConsumptionFrame> frame) {
+
+    // Loads publishSeq BEFORE loading consumptionFrame (both acquire) so that if the
+    // producer stores consumptionFrame (release) before incrementing publishSeq (release),
+    // the returned frame is guaranteed to be at least as new as outPublishSeq and
+    // WaitForPublishedFrame(outPublishSeq, ...) can never sleep past a newer frame.
+    inline std::shared_ptr<const ConsumptionFrame> SnapshotFrameWithSeq(uint64_t& outPublishSeq) {
+        outPublishSeq = consumptionFramePublishSeq.load(std::memory_order_acquire);
+        auto frame = consumptionFrame.load(std::memory_order_acquire);
+        return frame ? frame : std::make_shared<ConsumptionFrame>();
+    }
+
+    // Stage-2 commit: atomically swaps the immutable frame pointer without touching any
+    // condition-variable mutex or waking waiters under caller authority locks.
+    inline void StorePublishedFrame(std::shared_ptr<const ConsumptionFrame> frame) {
+        if (!frame)
+            frame = std::make_shared<ConsumptionFrame>();
+        consumptionFrame.store(std::move(frame), std::memory_order_release);
+    }
+
+    // Stage-3 post-unlock broadcast: advances consumptionFramePublishSeq and wakes all
+    // waiters. Must be called AFTER releasing all producer authority locks.
+    inline void NotifyFramePublished() {
         {
-            std::lock_guard<std::mutex> lock(consumptionFrameMutex);
-            consumptionFrame=std::move(frame);
+            std::lock_guard<std::mutex> lock(consumptionFrameWaitMutex);
+            consumptionFramePublishSeq.fetch_add(1, std::memory_order_release);
         }
-        if (HANDLE aimEvent = AimFramePublishedEvent())
-            SetEvent(aimEvent);
+        consumptionFrameWaitCondition.notify_all();
     }
+
+    inline void PublishFrame(std::shared_ptr<const ConsumptionFrame> frame) {
+        StorePublishedFrame(std::move(frame));
+        NotifyFramePublished();
+    }
+
+    // Multi-waiter safe frame publication wait.
+    // Wakes all waiting consumers whenever NotifyFramePublished advances consumptionFramePublishSeq,
+    // avoiding the auto-reset Win32 event wakeup loss with multiple waiters.
+    inline bool WaitForPublishedFrame(uint64_t& lastObservedSeq, uint32_t timeoutMs) {
+        if (!RuntimeWorkersRunning())
+            return false;
+        const uint64_t current = consumptionFramePublishSeq.load(std::memory_order_acquire);
+        if (current != lastObservedSeq) {
+            lastObservedSeq = current;
+            return true;
+        }
+        if (timeoutMs == 0)
+            return RuntimeWorkersRunning();
+
+        constexpr auto kStopPollSlice = std::chrono::milliseconds(5);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        std::unique_lock<std::mutex> lock(consumptionFrameWaitMutex);
+        while (RuntimeWorkersRunning()) {
+            const uint64_t seq = consumptionFramePublishSeq.load(std::memory_order_acquire);
+            if (seq != lastObservedSeq) {
+                lastObservedSeq = seq;
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                break;
+            const auto remaining = deadline - now;
+            const auto slice = remaining < kStopPollSlice ? remaining : kStopPollSlice;
+            consumptionFrameWaitCondition.wait_for(lock, slice, [&] {
+                return !RuntimeWorkersRunning() ||
+                    consumptionFramePublishSeq.load(std::memory_order_acquire) != lastObservedSeq;
+            });
+        }
+        lastObservedSeq = consumptionFramePublishSeq.load(std::memory_order_acquire);
+        return RuntimeWorkersRunning();
+    }
+
+    inline bool TryReadCachedLocalReloading(const c_entity& local, bool& outReloading) noexcept {
+        const auto& sig = local.hero_skill_signals;
+        if (!sig.reloadingKnown || sig.reloadingTick == 0)
+            return false;
+        if (static_cast<uint32_t>(GetTickCount() - sig.reloadingTick) > 500u)
+            return false;
+        outReloading = sig.reloading;
+        return true;
+    }
+
     struct ScopedConsumptionFrame {
         std::shared_ptr<const ConsumptionFrame> previous=consumerFrame;
-        ScopedConsumptionFrame() { consumerFrame=SnapshotFrame(); }
+        uint64_t publishSequence=0;
+        ScopedConsumptionFrame() { consumerFrame=SnapshotFrameWithSeq(publishSequence); }
         ~ScopedConsumptionFrame() { consumerFrame=std::move(previous); }
-        void Refresh() { consumerFrame=SnapshotFrame(); }
+        void Refresh() { consumerFrame=SnapshotFrameWithSeq(publishSequence); }
         const ConsumptionFrame& Get() const { return *consumerFrame; }
     };
 

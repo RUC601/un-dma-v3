@@ -49,7 +49,7 @@ PredictionProfile EffectivePredictionProfile(PredictionProfile profile, const We
 {
     profile.heroId = weapon.heroId;
     profile.actionId = weapon.action;
-    if (UsesInstantHitRadiusDefault(weapon.aimClass)) {
+    if (UsesInstantHitRadiusDefault(weapon.aimClass) && !profile.projectile.enabledByDefault) {
         const float storedRadius = profile.projectile.projectileRadius;
         // Older configs materialized the common radius. Preserve other positive values.
         const bool inherits = profile.inheritInstantHitRadius.value_or(
@@ -411,6 +411,29 @@ bool UpdatePredictionProfile(const PredictionProfile& profile)
     Config::predictionProfiles[normalized.profileId] = std::move(normalized);
     Config::predictionProfilesVersion.fetch_add(1, std::memory_order_release);
     return true;
+}
+
+bool ResetPredictionProfile(std::string_view profileId)
+{
+    if (profileId.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(Config::predictionProfilesMutex);
+    const auto erased = Config::predictionProfiles.erase(std::string(profileId));
+    if (erased > 0)
+        Config::predictionProfilesVersion.fetch_add(1, std::memory_order_release);
+    return erased > 0;
+}
+
+bool ActionUsesBallisticPrediction(uint64_t heroId, int action)
+{
+    if (heroId == 0)
+        return true;
+    const WeaponSpec* weapon = ResolveWeaponSpec(heroId, action);
+    if (!weapon)
+        return false;
+    const PredictionProfile profile = ResolvePredictionProfile(weapon);
+    return profile.projectile.enabledByDefault &&
+        (profile.projectile.projectileSpeed > 0.0f || profile.projectile.chargeMaxSpeed > 0.0f);
 }
 
 const WeaponSpec* WeaponSpecsBegin()

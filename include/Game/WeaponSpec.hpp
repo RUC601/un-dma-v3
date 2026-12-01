@@ -20,6 +20,8 @@ bool UsesInstantHitRadiusDefault(AimClass aimClass);
 bool SetInstantHitDefaultRadius(float radius);
 std::vector<PredictionProfile> SnapshotPredictionProfiles(float* instantHitRadius = nullptr);
 bool UpdatePredictionProfile(const PredictionProfile& profile);
+bool ResetPredictionProfile(std::string_view profileId);
+bool ActionUsesBallisticPrediction(uint64_t heroId, int action);
 const WeaponSpec* WeaponSpecsBegin();
 const WeaponSpec* WeaponSpecsEnd();
 std::size_t WeaponSpecCount();

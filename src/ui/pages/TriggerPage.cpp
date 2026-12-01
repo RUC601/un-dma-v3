@@ -23,6 +23,7 @@ using namespace UI::ValueFormat;
 #include "Game/Overwatch.hpp"
 #include "Game/Target.hpp"
 #include "Game/Structs.hpp"
+#include "Game/WeaponCharge.hpp"
 #include "Game/WeaponSpec.hpp"
 #include "Renderer/Overlay.hpp"
 #include "Renderer/Renderer.hpp"
@@ -142,6 +143,52 @@ void UI::TriggerPage() {
         ImGui::PopItemWidth();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", L("Choose All or combine groups, for example Head + Feet."));
+
+        if (selectedHero->heroId == 0 ||
+            OW::HeroSupportsWeaponCharge(selectedHero->heroId, activePreset.trigger.action)) {
+            const bool zh = OW::Config::uiLanguage == 1;
+            const float chargeCap = OW::WeaponChargeSliderMax(selectedHero->heroId);
+            SettingRow(zh ? "蓄力限制" : "Charge Aware");
+            presetChanged |= UICheckbox("##triggerSlotChargeAware", &activePreset.trigger.chargeAware);
+            if (activePreset.trigger.chargeAware) {
+                activePreset.trigger.minCharge = std::clamp(activePreset.trigger.minCharge, 0.0f, chargeCap);
+                activePreset.trigger.maxCharge = std::clamp(activePreset.trigger.maxCharge, activePreset.trigger.minCharge, chargeCap);
+
+                SettingRow(zh ? "最低蓄力" : "Min Charge");
+                PushControlWidth();
+                if (UISlider("##triggerSlotMinCharge", &activePreset.trigger.minCharge, 0.0f, chargeCap,
+                             AtOrBelow(zh ? "不限" : "Off", 0, Number(0, " %")))) {
+                    if (activePreset.trigger.maxCharge < activePreset.trigger.minCharge)
+                        activePreset.trigger.maxCharge = activePreset.trigger.minCharge;
+                    presetChanged = true;
+                }
+                ImGui::PopItemWidth();
+
+                SettingRow(zh ? "最高蓄力" : "Max Charge");
+                PushControlWidth();
+                if (UISlider("##triggerSlotMaxCharge", &activePreset.trigger.maxCharge, 0.0f, chargeCap,
+                             AtOrAbove(zh ? "不限" : "Max", chargeCap, Number(0, " %")))) {
+                    if (activePreset.trigger.maxCharge < activePreset.trigger.minCharge)
+                        activePreset.trigger.minCharge = activePreset.trigger.maxCharge;
+                    presetChanged = true;
+                }
+                ImGui::PopItemWidth();
+
+                if (selectedHero->heroId != 0) {
+                    const OW::c_entity localSnap = OW::TargetingDetail::SnapshotLocalEntity();
+                    if (localSnap.HeroID == selectedHero->heroId) {
+                        const float liveCharge = OW::ReadWeaponChargePercent(localSnap, activePreset.trigger.action);
+                        SettingRow(zh ? "当前蓄力" : "Live Charge");
+                        ImGui::AlignTextToFramePadding();
+                        if (liveCharge >= 0.0f) {
+                            ImGui::TextColored(ImVec4(0.32f, 0.92f, 0.56f, 1.0f), "%.0f %%", liveCharge);
+                        } else {
+                            ImGui::TextDisabled("%s", zh ? "待读取" : "N/A");
+                        }
+                    }
+                }
+            }
+        }
     });
 
     UIGroupPair("Target Filter", [&]() {
@@ -184,10 +231,10 @@ void UI::TriggerPage() {
             const int visMode = UI::Preferences::ActiveVisibilityMode();
             const char* modeDesc =
                 visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
-                    ? (zh ? "射线 (Ray) · 严格 Fresh Clear" : "Ray · strict Fresh Clear")
+                    ? (zh ? "射线" : "Ray")
                 : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)
-                    ? (zh ? "轮廓 (Vision) · 全局作用于 Trigger" : "Vision (Contour) · global for Trigger")
-                    : (zh ? "实体 (Lite) · 仅实体级可见性" : "Lite · entity Vis only");
+                    ? (zh ? "轮廓" : "Vision")
+                    : (zh ? "实体" : "Lite");
             SettingRow(zh ? "可见性来源" : "Visibility source");
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("%s", modeDesc);
@@ -212,7 +259,7 @@ void UI::TriggerPage() {
                     ImGui::PopStyleColor();
                 }
             }
-            if (visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)) {
+            if (visMode != static_cast<int>(UI::Preferences::VisibilityMode::Vision)) {
                 SettingRow(L("Barrier policy"));
                 const char* barrierPolicies[] = { L("Ignore barrier"), L("Wait barrier drop") };
                 activePreset.barrierPolicy = static_cast<int>(OW::ClampBarrierPolicy(activePreset.barrierPolicy));
@@ -221,18 +268,7 @@ void UI::TriggerPage() {
                                           barrierPolicies, IM_ARRAYSIZE(barrierPolicies));
                 ImGui::PopItemWidth();
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("%s", L("Wait barrier drop holds Trigger on dynamic shields (Slot 3) and fires once the barrier drops."));
-                const uint64_t barrierMask = OW::RayRuntime::BarrierRayMask();
-                const int activeRayBackend = UI::Preferences::ActiveRayBackend();
-                if (OW::RayPolicyNeedsBarrierNotice(activeRayBackend,
-                                                    OW::ClampBarrierPolicy(activePreset.barrierPolicy),
-                                                    barrierMask)) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
-                    ImGui::TextWrapped("%s",
-                        zh ? "当前构建尚无实机验证的动态屏障掩码（rayBarrierMask=0），Trigger 仅执行世界层射线校验。"
-                           : "Active build has no live-verified barrier mask yet (rayBarrierMask=0); Trigger uses world-only ray checks.");
-                    ImGui::PopStyleColor();
-                }
+                    ImGui::SetTooltip("%s", L("Wait barrier drop holds Trigger on targets behind enemy barriers (sphere + oriented shield geometry, plus engine barrier ray when available)."));
             }
         }
 
@@ -253,27 +289,30 @@ void UI::TriggerPage() {
     ImGui::SetNextWindowSizeConstraints(ImVec2(300,180),ImVec2(viewport->WorkSize.x-24,viewport->WorkSize.y-24));
     ImGui::SetNextWindowSize(ImVec2((std::min)(650.f,viewport->WorkSize.x-24),380),ImGuiCond_Appearing);
     if (ImGui::BeginPopup("##TriggerAdvanced",ImGuiWindowFlags_NoSavedSettings)) {
-        UIGroupPair("Timing & Prediction", [&]() {
-            presetChanged |= UIPredictionAlgorithmSelect("##triggerPredictionAlgorithm",
-                &activePreset.predictionAlgorithm);
-            SettingRow("Charge Aware");
-            presetChanged |= UICheckbox("##triggerSlotChargeAware", &activePreset.trigger.chargeAware);
-
-            if (activePreset.trigger.chargeAware) {
-                SettingRow("Min Charge");
+        const bool supportsBallistic = selectedHero->heroId == 0 ||
+            OW::ActionUsesBallisticPrediction(selectedHero->heroId, activePreset.trigger.action);
+        if (supportsBallistic) {
+            UIGroupPair("Timing & Prediction", [&]() {
+                presetChanged |= UIPredictionAlgorithmSelect("##triggerPredictionAlgorithm",
+                    &activePreset.predictionAlgorithm);
+            }, "Range & Target", [&]() {
+                SettingRow("Detection Scale");
                 PushControlWidth();
-                presetChanged |= UISlider("##triggerSlotMinCharge", &activePreset.trigger.minCharge,
-                                          0.0f, 100.0f, Number(2, " %"));
+                presetChanged |= UISlider("##triggerSlotHitbox", &activePreset.hitbox,
+                                          OW::Config::kMinHitboxScalePercent,
+                                          OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
                 ImGui::PopItemWidth();
-            }
-        }, "Range & Target", [&]() {
+            });
+        } else {
+            UIGroupBox("Range & Target");
             SettingRow("Detection Scale");
             PushControlWidth();
             presetChanged |= UISlider("##triggerSlotHitbox", &activePreset.hitbox,
                                       OW::Config::kMinHitboxScalePercent,
                                       OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
             ImGui::PopItemWidth();
-        });
+            CloseGroupBox();
+        }
         ImGui::EndPopup();
     }
 

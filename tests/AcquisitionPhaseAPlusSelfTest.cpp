@@ -10,6 +10,11 @@
 } // Fixture helpers intentionally live in an anonymous namespace.
 
 #include "Game/entities/EntityDiscovery.cpp"
+#include "Game/EntityMaintenance/SkillCadencePolicy.hpp"
+#include "Game/EntityMaintenance/RosterStore.hpp"
+#include "Game/EntityMaintenance/HotBatchContext.hpp"
+#include "Game/EntityMaintenance/ColdMaintenanceContext.hpp"
+#include "Game/EntityMaintenance/ColdWorkerBridge.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -1203,7 +1208,7 @@ void TestLocalAndKnownBindingAfter500msInUnifiedMode() {
     Actor(kActorA, kLinkA);
     Actor(kActorB, kLinkB);
 
-    // Add 32 static unchanged slots (> kRollingRecheckBudget=16) so that even after
+    // Add 64 static unchanged slots (> kSteadyRollingRecheckBudget=48) so that even after
     // a subsequent rolling recheck batch, unchanged static slots remain >500ms old,
     // matching live 5v5 tables (3,000-5,900 slots).
     std::vector<ED::RawEntitySlot> slots{
@@ -1212,7 +1217,7 @@ void TestLocalAndKnownBindingAfter500msInUnifiedMode() {
         { kActorB, 1, 0 },
         { kLinkB, 1, 0 },
     };
-    for (uint64_t i = 0; i < 32; ++i) {
+    for (uint64_t i = 0; i < 64; ++i) {
         const uint64_t staticParent = 0x800000ULL + i * 0x1000ULL;
         R01Fake::Set(staticParent, std::array<unsigned char, 0x400>{});
         FixtureHeader hdr{};
@@ -2255,6 +2260,13 @@ void TestFallbackSeatCollisionAndDuplicateMatchIdGuard() {
             for (size_t i = 0; i < 1; ++i) {
                 const auto ComponentParent = entity.address, LinkParent = entity.LinkParent;
                 auto cacheIt = componentBaseCache.find(ComponentParent);
+                if (cacheIt == componentBaseCache.end() || !cacheIt->second) {
+                    auto rebuilt = std::make_shared<RosterEntry>();
+                    rebuilt->participantController = LinkParent;
+                    rebuilt->participantControllerUid = uint32_t(LinkParent);
+                    rebuilt->entity = entity;
+                    cacheIt = componentBaseCache.insert_or_assign(ComponentParent, std::move(rebuilt)).first;
+                }
                 auto& componentCache = *cacheIt->second;
                 componentCache.healthValid = true;
                 componentCache.healthUpdateTick = processLoopTick;
@@ -3068,6 +3080,1230 @@ void TestUnifiedRosterCompleteWithNonPlayerCandidatesAndMidSweepRenewals() {
     }
 }
 
+void TestSkillStructCheckBlockReadAndCache() {
+    Reset("skill_struct_check_block_read_and_cache");
+    OW::SkillLookupCacheDetail::Clear();
+
+    constexpr uint64_t kSkillBase = 0x210000;
+    constexpr uint64_t kBase = kSkillBase + 0x40;
+    constexpr uint64_t kV5 = kBase + 0xD0; // kV5 + 0x2A0 == kBase + 0x370
+    constexpr uint64_t kIndexTable = 0x220000;
+    constexpr uint64_t kListStruct = 0x230000;
+    constexpr uint64_t kSkillListFn = 0x240000;
+    constexpr uint64_t kSkillListAct = 0x250000;
+    constexpr uint16_t kSkillIdx = 0x0D;
+    constexpr uint16_t kAmmoId = 0x35;
+    constexpr uint16_t kActiveId = 0x28E3;
+    constexpr uint64_t kBucketFn = kSkillListFn + 0x20 * ((kAmmoId & 0xF) + 1);
+    constexpr uint64_t kBucketEntriesFn = 0x260000;
+    constexpr uint64_t kNodeFn1 = 0x270000;
+    constexpr uint64_t kNodeFn2 = 0x271000;
+    constexpr uint64_t kBucketAct = kSkillListAct + 0x20 * ((kActiveId & 0xF) + 1);
+    constexpr uint64_t kBucketEntriesAct = 0x280000;
+    constexpr uint64_t kNodeAct = 0x290000;
+
+    OW::SkillRead::Header indexHeader{ kIndexTable, 16, 0 };
+    R01Fake::Set(kV5 + 0x2A0, indexHeader);
+    std::array<uint8_t, 16 * 16> rawIndexTable{};
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint64_t ptr = (i == 13) ? kListStruct : (0x231000 + i * 0x100);
+        const uint16_t idx = (i == 13) ? kSkillIdx : static_cast<uint16_t>(0x100 + i);
+        std::memcpy(rawIndexTable.data() + i * 16, &ptr, sizeof(ptr));
+        std::memcpy(rawIndexTable.data() + i * 16 + 8, &idx, sizeof(idx));
+    }
+    R01Fake::Set(kIndexTable, rawIndexTable);
+
+    std::array<uint8_t, 0x100> listStructBytes{};
+    std::memcpy(listStructBytes.data() + 0xA8, &kSkillListAct, sizeof(kSkillListAct));
+    std::memcpy(listStructBytes.data() + 0xC8, &kSkillListFn, sizeof(kSkillListFn));
+    R01Fake::Set(kListStruct, listStructBytes);
+
+    OW::SkillRead::Header bucketFnHeader{ kBucketEntriesFn, 4, 0 };
+    R01Fake::Set(kBucketFn, bucketFnHeader);
+    std::array<OW::SkillRead::Entry, 4> fnEntries{{
+        { 0x11, 0, 0x272000 },
+        { 0x22, 0, 0x273000 },
+        { kAmmoId, 0, kNodeFn1 },
+        { 0x44, 0, 0x274000 },
+    }};
+    R01Fake::Set(kBucketEntriesFn, fnEntries);
+
+    auto makeTypedScalarNode = [](int32_t intVal, uint32_t typeTag) {
+        std::array<uint8_t, 0x80> node{};
+        const uint32_t selector = 1;
+        std::memcpy(node.data() + 0x48, &selector, sizeof(selector));
+        std::memcpy(node.data() + 0x60, &intVal, sizeof(intVal));
+        std::memcpy(node.data() + 0x6C, &typeTag, sizeof(typeTag));
+        return node;
+    };
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(24, 2));
+    R01Fake::Set(kNodeFn2, makeTypedScalarNode(7, 2));
+
+    OW::SkillRead::Header bucketActHeader{ kBucketEntriesAct, 2, 0 };
+    R01Fake::Set(kBucketAct, bucketActHeader);
+    std::array<OW::SkillRead::Entry, 2> actEntries{{
+        { 0x1001, 0, 0x291000 },
+        { kActiveId, 0, kNodeAct },
+    }};
+    R01Fake::Set(kBucketEntriesAct, actEntries);
+    std::array<uint8_t, 0x80> actNode{};
+    actNode[0x48] = 1;
+    R01Fake::Set(kNodeAct, actNode);
+    R01Fake::IndexValues();
+
+    // 1. SkillStructCheck block read uses exactly 2 DMA reads (1 header + 1 block) instead of O(N).
+    R01Fake::ResetEvents();
+    const uintptr_t foundStruct = OW::SkillStructCheck(kV5, kSkillIdx);
+    Check(foundStruct == kListStruct && R01Fake::events.size() == 2,
+          "SkillStructCheck resolves 14th entry via 2-RPM bounded block read");
+
+    R01Fake::ResetEvents();
+    const uintptr_t missingStruct = OW::SkillStructCheck(kV5, 0x77);
+    Check(missingStruct == 0 && R01Fake::events.size() == 2,
+          "SkillStructCheck missing index in 16-entry table uses 2-RPM block read");
+
+    // 2. TryReadSkillTypedValue caches resolved node; warm read uses 1 DMA read and observes new scalar.
+    float val = -1.0f;
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 24.0f,
+          "TryReadSkillTypedValue resolves indexed typed scalar on cold read");
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(19, 2));
+    R01Fake::IndexValues();
+    R01Fake::ResetEvents();
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 19.0f &&
+          R01Fake::events.size() == 1,
+          "TryReadSkillTypedValue warm hit reads updated scalar in 1 DMA read");
+
+    // 3. Self-healing: invalid cached node payload triggers invalidation and bucket re-walk to new node.
+    R01Fake::Set(kNodeFn1, makeTypedScalarNode(19, 99));
+    fnEntries[2].address = kNodeFn2;
+    R01Fake::Set(kBucketEntriesFn, fnEntries);
+    R01Fake::IndexValues();
+    Check(OW::TryReadSkillTypedValue(kBase, kSkillIdx, kAmmoId, val) && val == 7.0f,
+          "TryReadSkillTypedValue self-heals on stale node and picks up replaced bucket entry");
+
+    // 4. IsSkillActive (index != 0) uses block read + node cache (warm read = 1 DMA read).
+    bool readable = false;
+    Check(OW::IsSkillActive(kBase, kSkillIdx, kActiveId, &readable) && readable,
+          "IsSkillActive(index!=0) resolves active state via block read");
+    actNode[0x48] = 0;
+    R01Fake::Set(kNodeAct, actNode);
+    R01Fake::IndexValues();
+    R01Fake::ResetEvents();
+    readable = false;
+    Check(!OW::IsSkillActive(kBase, kSkillIdx, kActiveId, &readable) && readable &&
+          R01Fake::events.size() == 1,
+          "IsSkillActive(index!=0) warm hit reads cleared state in 1 DMA read");
+
+    OW::SkillLookupCacheDetail::Clear();
+}
+
+void TestPersistentHealthLayoutFailBackoff() {
+    Reset("persistent_health_layout_fail_backoff");
+#include "Game/EntityMaintenance/CacheState.inl"
+
+    constexpr uint64_t kParent = 0x10000;
+    constexpr uint32_t kMatch = 42;
+    constexpr uint64_t kEpoch = 7;
+    constexpr uint64_t kScene = 11;
+
+    auto entry = std::make_shared<RosterEntry>();
+    entry->healthValid = true;
+    entry->alive = true;
+    entry->playerHealth = 200.0f;
+    entry->entity.address = kParent;
+    entry->entity.Alive = true;
+    entry->entity.PlayerHealth = 200.0f;
+    entry->entity.body_valid = true;
+    componentBaseCache[kParent] = entry;
+
+    // 1st layout_fail: streak == 1, not backed off yet so transient 16ms recovery remains allowed.
+    const uint32_t s1 = recordHealthLayoutFailure(*entry, kParent, kMatch, kEpoch, kScene, 1000);
+    Check(s1 == 1 && !isHealthLayoutBackedOff(*entry, kParent, kMatch, kEpoch, kScene, 1016),
+          "1st health layout_fail does not engage backoff prematurely");
+
+    // Erase and recreate componentBaseCache entry (simulating cache rebuild after failed recovery).
+    componentBaseCache.erase(kParent);
+    auto rebuilt = std::make_shared<RosterEntry>();
+    rebuilt->healthValid = true;
+    rebuilt->alive = true;
+    rebuilt->playerHealth = 200.0f;
+    rebuilt->entity.address = kParent;
+    rebuilt->entity.Alive = true;
+    rebuilt->entity.PlayerHealth = 200.0f;
+    rebuilt->entity.body_valid = true;
+    componentBaseCache[kParent] = rebuilt;
+
+    // 2nd layout_fail on recreated entry persists streak -> 2 and engages 250ms backoff.
+    const uint32_t s2 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1016);
+    Check(s2 == 2 &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1016) &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1265) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1266),
+          "health layout_fail streak persists across componentBaseCache erase and backs off 250ms");
+
+    // Backoff invalidation clears stale Alive/HP/body_valid so broken actors are never published alive.
+    invalidateBackedOffActorHealth(*rebuilt);
+    Check(!rebuilt->healthValid && !rebuilt->alive && rebuilt->playerHealth == 0.0f &&
+          !rebuilt->entity.body_valid && !rebuilt->entity.Alive &&
+          rebuilt->entity.PlayerHealth == 0.0f && rebuilt->entity.health_sample_tick_ms == 0,
+          "backed-off actor health/body is explicitly invalidated");
+
+    // Exponential escalation: 3rd -> 500ms, 4th -> 1000ms + quarantine, 5th -> 2000ms cap.
+    const uint32_t s3 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1266);
+    Check(s3 == 3 && isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 1766),
+          "3rd layout_fail backs off 500ms");
+    const uint32_t s4 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 1766);
+    Check(s4 == 4 && rebuilt->healthLayoutQuarantined &&
+          isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 2765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 2766),
+          "4th layout_fail backs off 1000ms and quarantines actor");
+    const uint32_t s5 = recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 2766);
+    Check(s5 == 5 && isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 4765) &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 4766),
+          "5th layout_fail caps exponential backoff at 2000ms");
+
+    // Context isolation: different matchId / epoch / scene is never blocked by old quarantine.
+    ComponentBaseCache freshPeer{};
+    Check(!isHealthLayoutBackedOff(freshPeer, kParent, kMatch + 1, kEpoch, kScene, 3000) &&
+          !isHealthLayoutBackedOff(freshPeer, kParent, kMatch, kEpoch + 1, kScene, 3000) &&
+          !isHealthLayoutBackedOff(freshPeer, kParent, kMatch, kEpoch, kScene + 1, 3000),
+          "health layout_fail backoff is isolated by (ComponentParent, matchId, epoch, scene)");
+
+    // Health recovery clears persisted backoff state cleanly.
+    clearHealthLayoutBackoff(*rebuilt, kParent, kMatch, kEpoch, kScene);
+    Check(!rebuilt->healthLayoutQuarantined && rebuilt->healthLayoutFailStreak == 0 &&
+          !isHealthLayoutBackedOff(*rebuilt, kParent, kMatch, kEpoch, kScene, 3000) &&
+          recordHealthLayoutFailure(*rebuilt, kParent, kMatch, kEpoch, kScene, 3000) == 1,
+          "clearHealthLayoutBackoff resets persisted streak/backoff/quarantine");
+}
+
+void TestEnemyHeroSwapNoDuplicateSeat() {
+    auto runSwapHarness = [&](const char* name, auto&& bodyFn) {
+        Reset(name);
+        R01Fake::afterRead = {};
+        R01Fake::readCostUs = 5;
+        R01Fake::SetTimeUs(1000000);
+        OW::componentKeyTestTick = 1000;
+        const uint64_t connectionEpoch = 7, lastConnectionEpoch = 7, processSceneGeneration = 11;
+        OW::EntityRegistry::Snapshot processRegistry{ 7, OW::SDK->dwGameBase, root0, 0, 1000, 1, 128 };
+        OW::entityRegistryMonitor.state = {};
+        OW::entityRegistryMonitor.state.Observe(OW::EntityRegistry::Error::None, processRegistry, 1000);
+        processRegistry = OW::entityRegistryMonitor.state.snapshot;
+        const auto processRegistryGeneration = processRegistry.generation;
+        const bool criticalBatchFusionActive = false;
+        const auto entityAdmissionNow = [] { return DWORD(R01Fake::now.load()); };
+        DWORD processLoopTick = 1000;
+        ERP::DiscoveryBook cycleDiscoveries;
+        std::vector<std::pair<uint64_t, uint64_t>> cycleMemberPairs;
+#include "Game/EntityMaintenance/CacheState.inl"
+#include "Game/EntityMaintenance/RosterState.inl"
+#include "Game/EntityMaintenance/RecordAccess.inl"
+#include "Game/EntityMaintenance/RosterMaintenance.inl"
+#include "Game/EntityMaintenance/LiveBinding.inl"
+        Diagnostics::EntityPipelineProcessStats pipelineStats{};
+        Diagnostics::EntityLifecycleStats lifecycleStats{};
+        Diagnostics::EntityProcessStats processStats{};
+        Diagnostics::LocalEntityStats localStats{};
+        OW::c_entity localCycleSnapshot{};
+        struct ScopedPipelinePhaseTimer { explicit ScopedPipelinePhaseTimer(double&) {} };
+        std::unordered_map<uint64_t, const OW::c_entity*> previousEntityByAddress, previousEntityByRosterKey;
+#include "Game/EntityMaintenance/PreviousSample.inl"
+#include "Game/EntityMaintenance/ObservedDeath.inl"
+        const auto recordNameUnknownSample = [](const auto&, uint64_t, uint64_t, const auto&) {};
+        std::unordered_set<uint64_t> rawScanSeenComponents, scanMissHotReadSucceededComponents;
+        const uint8_t consumedScanSource = 2;
+        const bool detailedProcessLog = false;
+
+        DiscoveryState discoveryState;
+        discoveryState.epoch = connectionEpoch;
+        discoveryState.scene = processSceneGeneration;
+        discoveryState.registry = processRegistry;
+
+        auto makeBody = [&](uint64_t address, uint64_t link, uint32_t bodyMatchId, uint32_t controllerUid,
+                            uint64_t heroId, uint64_t participantKey, const std::string& label,
+                            uint64_t mapCtx, uint64_t mapOwner, uint64_t mapBuckets, uint64_t mapEntries,
+                            bool wireMap = true) {
+            R01Fake::Set(address, std::array<unsigned char, 0x400>{});
+            R01Fake::Set(link, std::array<unsigned char, 0x400>{});
+            Actor(address, link);
+            auto& bodyHdr = R01Fake::values.at(address + 0x30).payload;
+            std::memcpy(bodyHdr.data() + (OW::offset::Entity_MatchId - 0x30), &bodyMatchId, 4);
+            std::memcpy(R01Fake::values.at(address).payload.data() + 0x30, bodyHdr.data(), bodyHdr.size());
+            const uint64_t linkBase = FixtureAddress(address, link, OW::offset::Active().typeLink);
+            R01Fake::Set(linkBase + OW::offset::Link_TargetId, std::array<uint32_t, 2>{ bodyMatchId, bodyMatchId });
+            R01Fake::Set(linkBase + OW::offset::Link_UniqueId, bodyMatchId);
+
+            OW::c_entity value{};
+            value.address = address;
+            value.LinkParent = link;
+            value.match_id = bodyMatchId;
+            value.HeroID = heroId;
+            value.participant_key = participantKey;
+            value.roster_key = participantKey != 0
+                ? participantKey
+                : makeRosterKey(bodyMatchId, link, address);
+            value.HealthBase = FixtureAddress(address, address, OW::offset::Active().typeHealth);
+            value.LinkBase = linkBase;
+            value.HeroBase = FixtureAddress(address, link, OW::offset::Active().typeHeroId);
+            value.Alive = true;
+            value.body_valid = true;
+            value.PlayerHealth = 250.0f;
+            value.MaxHealth = 250.0f;
+            value.death_known = true;
+            value.is_dead = false;
+            value.death_sample_tick_ms = processLoopTick;
+            value.anchor_sample_tick_ms = processLoopTick;
+            value.pos = { 12.f, 2.f, -4.f };
+            value.head_pos = value.pos;
+
+            auto record = std::make_shared<RosterEntry>();
+            record->participantKey = participantKey;
+            record->participantLabel = label;
+            record->participantIdentityValid = participantKey != 0;
+            record->participantController = link;
+            record->participantControllerUid = controllerUid;
+            record->healthValid = true;
+            record->healthUpdateTick = processLoopTick;
+            if (wireMap && mapOwner != 0) {
+                ContextMapFixture::SetChain(linkBase, mapCtx, mapOwner, mapBuckets);
+                struct MapEntry { uint32_t id, pad; uint64_t addr; };
+                R01Fake::Set(mapBuckets + 16ull * (bodyMatchId & 0xFFF), mapEntries);
+                R01Fake::Set(mapBuckets + 16ull * (bodyMatchId & 0xFFF) + 8, uint32_t{ 1 });
+                R01Fake::Set(mapEntries, MapEntry{ bodyMatchId, 0, address });
+                if (participantKey != 0) {
+                    record->participantBindingContext.owner = mapOwner;
+                    record->participantBindingContext.context = mapCtx;
+                    record->participantBindingContext.linkBase = linkBase;
+                }
+            }
+            componentBaseCache[address] = record;
+            R01Fake::IndexValues();
+            return value;
+        };
+
+        auto discover = [&](const std::vector<OW::c_entity>& actors, bool complete, bool currentMap = false) {
+            std::vector<std::pair<uint64_t, uint64_t>> pairs;
+            std::vector<ERP::Discovery> proofs;
+            for (const auto& a : actors) {
+                pairs.emplace_back(a.address, a.LinkParent);
+                ERP::Discovery d{ a.address, a.LinkParent, a.HeroID, a.match_id, processLoopTick };
+                d.current_map = currentMap;
+                proofs.push_back(d);
+                rawScanSeenComponents.insert(a.address);
+            }
+            PublishDiscovery(discoveryState, pairs, proofs, complete);
+            cycleDiscoveries = OW::entity_discoveries;
+            cycleMemberPairs = OW::latest_raw_scan_snapshot.membership_entities;
+            completeActorMembershipKnown = OW::latest_raw_scan_snapshot.membership_known;
+            latestCompleteActorMembers.clear();
+            for (const auto& p : cycleMemberPairs)
+                latestCompleteActorMembers.insert(p.first);
+        };
+
+        auto observe = [&](OW::c_entity entity) {
+            std::vector<OW::c_entity> tmp_entities;
+            for (size_t i = 0; i < 1; ++i) {
+                const auto ComponentParent = entity.address, LinkParent = entity.LinkParent;
+                auto cacheIt = componentBaseCache.find(ComponentParent);
+                if (cacheIt == componentBaseCache.end() || !cacheIt->second) {
+                    auto rebuilt = std::make_shared<RosterEntry>();
+                    rebuilt->participantController = LinkParent;
+                    rebuilt->participantControllerUid = uint32_t(LinkParent);
+                    rebuilt->entity = entity;
+                    cacheIt = componentBaseCache.insert_or_assign(ComponentParent, std::move(rebuilt)).first;
+                }
+                auto& componentCache = *cacheIt->second;
+                componentCache.healthValid = true;
+                componentCache.healthUpdateTick = processLoopTick;
+                const bool refreshHealth = true, hasRenderablePosition = true, scanSeenThisCycle = true, scanMissHotRead = false;
+                const bool hotAlreadyApplied = false;
+                EntityHotFieldReads hotReads{};
+                const std::string name = "EnemyHero";
+                const auto observation = OW::CaptureEntityBodyObservation(entity.address);
+                entity.body_observation_fence = observation.fence;
+                entity.body_absence_revision = observation.absence;
+#include "Game/EntityMaintenance/ObservationCommit.inl"
+            }
+            return tmp_entities;
+        };
+
+        bodyFn(processLoopTick, entityRoster, retiredActors, makeBody, discover, observe);
+    };
+
+    constexpr uint64_t kCtrlLink = 0x20000;
+    constexpr uint32_t kCtrlUid = 0x55AA1001u;
+    constexpr uint64_t kRealOwner = 0x91001000, kForeignOwner = 0x92001000;
+    const std::string enemyLabel = "EnemySwap#7777";
+    const uint64_t enemyPk = ERP::ParticipantRosterKey(enemyLabel);
+
+    // 1. Primary live bug: enemy swaps hero on same controller (LinkParent, controllerUid) with
+    //    new ComponentParent + new match_id while Cycle 1 still has participant_key == 0.
+    //    Old hero seat (whether keyed by participant_key or fallback match_id) MUST be evicted
+    //    and retired immediately so entityRoster NEVER shows 2 players!
+    runSwapHarness("hero_swap_same_controller_fallback_no_dup",
+        [&](DWORD& tick, auto& entityRoster, auto& retiredActors,
+            auto& makeBody, auto& discover, auto& observe) {
+            auto oldHero = makeBody(0x10000, kCtrlLink, 0x80000101u, kCtrlUid,
+                OW::eHero::HERO_SOLDIER76, enemyPk, enemyLabel,
+                kCtrlLink, kRealOwner, 0x91002000, 0x91020000, true);
+            discover({ oldHero }, true, true);
+            Check(observe(oldHero).size() == 1 && entityRoster.size() == 1,
+                  "initial enemy hero seated under participant_key");
+
+            tick += 32; Tick(tick);
+            // New hero spawns on same controller with NEW body & NEW match_id, participant_key == 0 on Cycle 1.
+            auto swappedHero = makeBody(0x30000, kCtrlLink, 0x80000202u, kCtrlUid,
+                OW::eHero::HERO_GENJI, 0, "",
+                kCtrlLink, kRealOwner, 0x91002000, 0x91020040, true);
+            swappedHero.death_sample_tick_ms = tick;
+            swappedHero.anchor_sample_tick_ms = tick;
+            discover({ oldHero, swappedHero }, true, true);
+            const auto swapRes = observe(swappedHero);
+            Check(swapRes.size() == 1 && entityRoster.size() == 1 &&
+                  entityRoster.begin()->second->entity.address == swappedHero.address &&
+                  entityRoster.begin()->second->entity.HeroID == OW::eHero::HERO_GENJI &&
+                  retiredActors.contains(oldHero.address),
+                  "same-controller hero swap with participant_key==0 evicts old hero and keeps exactly 1 seat");
+
+            // Immediate re-submission of the unfreed old hero while still in cycleMemberPairs
+            // MUST be fast-rejected without thrashing or stealing the swapped hero's seat.
+            tick += 16; Tick(tick);
+            oldHero.death_sample_tick_ms = tick;
+            oldHero.anchor_sample_tick_ms = tick;
+            const auto staleRetryRes = observe(oldHero);
+            Check(staleRetryRes.empty() && entityRoster.size() == 1 &&
+                  entityRoster.begin()->second->entity.address == swappedHero.address,
+                  "evicted old hero lingering in cycleMemberPairs cannot re-submit or thrash");
+        });
+
+    // 2. Same-controller hero swap when BOTH old and new bodies have participant_key == 0 (e.g. stat delayed),
+    //    including transient controllerUid == 0 arbitration on matching LinkParent.
+    runSwapHarness("hero_swap_same_controller_both_fallback_no_dup",
+        [&](DWORD& tick, auto& entityRoster, auto& retiredActors,
+            auto& makeBody, auto& discover, auto& observe) {
+            auto oldHero = makeBody(0x10000, kCtrlLink, 0x80000301u, kCtrlUid,
+                OW::eHero::HERO_ASHE, 0, "",
+                kCtrlLink, kRealOwner, 0x91002000, 0x91020000, true);
+            discover({ oldHero }, true, true);
+            Check(observe(oldHero).size() == 1 && entityRoster.size() == 1,
+                  "initial fallback enemy hero seated");
+
+            tick += 32; Tick(tick);
+            auto swappedHero = makeBody(0x30000, kCtrlLink, 0x80000402u, 0, // transient controllerUid == 0
+                OW::eHero::HERO_TRACER, 0, "",
+                kCtrlLink, kRealOwner, 0x91002000, 0x91020040, true);
+            swappedHero.death_sample_tick_ms = tick;
+            swappedHero.anchor_sample_tick_ms = tick;
+            discover({ oldHero, swappedHero }, true, true);
+            const auto swapRes = observe(swappedHero);
+            Check(swapRes.size() == 1 && entityRoster.size() == 1 &&
+                  entityRoster.begin()->second->entity.address == swappedHero.address &&
+                  entityRoster.begin()->second->entity.HeroID == OW::eHero::HERO_TRACER &&
+                  retiredActors.contains(oldHero.address),
+                  "both-fallback same-controller hero swap replaces old seat cleanly (no phantom duplicate)");
+        });
+
+    // 3. Same-controller unconfirmed duplicate (no map proof, old body still Fresh & in membership)
+    //    MUST be rejected without opening a second seat!
+    runSwapHarness("hero_swap_same_controller_unconfirmed_rejected",
+        [&](DWORD& tick, auto& entityRoster, auto& retiredActors,
+            auto& makeBody, auto& discover, auto& observe) {
+            auto oldHero = makeBody(0x10000, kCtrlLink, 0x80000501u, kCtrlUid,
+                OW::eHero::HERO_SOLDIER76, enemyPk, enemyLabel,
+                kCtrlLink, kRealOwner, 0x91002000, 0x91020000, true);
+            discover({ oldHero }, true, true);
+            Check(observe(oldHero).size() == 1 && entityRoster.size() == 1,
+                  "initial confirmed enemy hero seated");
+
+            tick += 32; Tick(tick);
+            auto unconfirmedDup = makeBody(0x30000, kCtrlLink, 0x80000602u, kCtrlUid,
+                OW::eHero::HERO_REAPER, 0, "",
+                0, 0, 0, 0, false);
+            unconfirmedDup.death_sample_tick_ms = tick;
+            unconfirmedDup.anchor_sample_tick_ms = tick;
+            discover({ oldHero, unconfirmedDup }, true, false);
+            const auto dupRes = observe(unconfirmedDup);
+            Check(dupRes.empty() && entityRoster.size() == 1 &&
+                  entityRoster.at(enemyPk)->entity.address == oldHero.address &&
+                  !retiredActors.contains(oldHero.address),
+                  "unconfirmed same-controller duplicate is rejected without creating a phantom seat");
+        });
+
+    // 4. Verified same-world hero swap where BOTH body AND controller recreated while old hero
+    //    was unlinked from map -> replaces old seat (1 seat); foreign-world clone is still rejected!
+    runSwapHarness("hero_swap_new_controller_same_world_vs_foreign",
+        [&](DWORD& tick, auto& entityRoster, auto& retiredActors,
+            auto& makeBody, auto& discover, auto& observe) {
+            auto oldHero = makeBody(0x10000, 0x20000, 0x80000701u, 0x7001u,
+                OW::eHero::HERO_WIDOWMAKER, enemyPk, enemyLabel,
+                0x20000, kRealOwner, 0x91002000, 0x91020000, true);
+            discover({ oldHero }, true, true);
+            Check(observe(oldHero).size() == 1 && entityRoster.size() == 1,
+                  "initial enemy Widowmaker seated");
+
+            // Foreign-world clone with different hero & foreign owner MUST still be rejected!
+            tick += 16; Tick(tick);
+            auto foreignClone = makeBody(0x50000, 0x60000, 0x80000799u, 0x7099u,
+                OW::eHero::HERO_HANZO, enemyPk, enemyLabel,
+                0x60000, kForeignOwner, 0x92002000, 0x92020000, true);
+            foreignClone.death_sample_tick_ms = tick;
+            foreignClone.anchor_sample_tick_ms = tick;
+            discover({ oldHero, foreignClone }, true, false);
+            Check(observe(foreignClone).empty() && entityRoster.size() == 1 &&
+                  entityRoster.at(enemyPk)->entity.address == oldHero.address,
+                  "foreign-world different-hero clone is still rejected");
+
+            // Now old hero is unlinked from real-world map bucket and replaced by new same-world hero body.
+            tick += 32; Tick(tick);
+            auto swappedHero = makeBody(0x30000, 0x40000, 0x80000702u, 0x7002u,
+                OW::eHero::HERO_CASSIDY, enemyPk, enemyLabel,
+                0x40000, kRealOwner, 0x91002000, 0x91020080, true);
+            // Overwrite old hero's map bucket so oldHero is no longer mapped in the live world.
+            R01Fake::Set(0x91002000 + 16ull * (oldHero.match_id & 0xFFF) + 8, uint32_t{ 0 });
+            R01Fake::IndexValues();
+            swappedHero.death_sample_tick_ms = tick;
+            swappedHero.anchor_sample_tick_ms = tick;
+            discover({ oldHero, swappedHero }, true, true);
+            const auto swapRes = observe(swappedHero);
+            Check(swapRes.size() == 1 && entityRoster.size() == 1 &&
+                  entityRoster.at(enemyPk)->entity.address == swappedHero.address &&
+                  entityRoster.at(enemyPk)->entity.HeroID == OW::eHero::HERO_CASSIDY &&
+                  retiredActors.contains(oldHero.address),
+                  "verified same-world recreated-controller hero swap replaces unlinked old seat with zero duplicates");
+        });
+}
+
+void TestSkillCadencePolicyClassification() {
+    using Policy = EM::SkillCadencePolicy;
+
+    // 1. ALL combat-critical enemy heroes MUST stay on fast 50ms cadence for active skill slots 0 & 1.
+    const std::array<uint64_t, 18> combatCriticalHeroes{{
+        OW::eHero::HERO_GENJI,
+        OW::eHero::HERO_SOMBRA,
+        OW::eHero::HERO_REAPER,
+        OW::eHero::HERO_MEI,
+        OW::eHero::HERO_MOIRA,
+        OW::eHero::HERO_TRACER,
+        OW::eHero::HERO_ZARYA,
+        OW::eHero::HERO_KIRIKO,
+        OW::eHero::HERO_BAPTISTE,
+        OW::eHero::HERO_SIGMA,
+        OW::eHero::HERO_DVA,
+        OW::eHero::HERO_DOOMFIST,
+        OW::eHero::HERO_HAZARD,
+        OW::eHero::HERO_RAMATTRA,
+        OW::eHero::HERO_VENTURE,
+        OW::eHero::HERO_ORISA,
+        OW::eHero::HERO_ZENYATTA,
+        OW::eHero::HERO_ANRAN,
+    }};
+    for (uint64_t hero : combatCriticalHeroes) {
+        Check(Policy::IsCombatCriticalEnemyHero(hero), "combat-critical hero recognized");
+        Check(Policy::IntervalForSlotMs(0, hero, true, false, false, false, false, true) == 50u &&
+              Policy::IntervalForSlotMs(1, hero, true, false, false, false, false, true) == 50u,
+              "combat-critical enemy hero keeps 50ms cadence on slots 0 and 1");
+        const DWORD ultInterval = Policy::IntervalForSlotMs(2, hero, true, false, false, false, false, true);
+        Check(ultInterval == (hero == OW::eHero::HERO_ZENYATTA ? 50u : 250u),
+              "enemy Zenyatta keeps 50ms ult cadence while other combat-critical heroes use 250ms ult display cadence");
+    }
+
+    // 2. Non-monitored heroes (e.g. Soldier 76, Widowmaker, Mercy) use 250ms (ult on) / 300ms (ult off)
+    //    and NEVER skip any slot (every slot returns a positive finite interval).
+    const std::array<uint64_t, 4> standardHeroes{{
+        OW::eHero::HERO_SOLDIER76,
+        OW::eHero::HERO_WIDOWMAKER,
+        OW::eHero::HERO_MERCY,
+        OW::eHero::HERO_CASSIDY,
+    }};
+    for (uint64_t hero : standardHeroes) {
+        Check(!Policy::IsCombatCriticalEnemyHero(hero), "non-monitored hero not misclassified as combat-critical");
+        for (size_t slot = 0; slot < 3; ++slot) {
+            Check(Policy::IntervalForSlotMs(slot, hero, true, false, false, false, false, true) == 250u,
+                  "non-monitored enemy hero uses 250ms cadence when ult HUD is enabled (never skipped)");
+            Check(Policy::IntervalForSlotMs(slot, hero, true, false, false, false, false, false) == 300u,
+                  "non-monitored enemy hero uses 300ms cadence when ult HUD is disabled (never skipped)");
+        }
+        // Alert or fast observation overrides promote to 50ms immediately.
+        Check(Policy::IntervalForSlotMs(0, hero, true, false, true, false, false, true) == 50u &&
+              Policy::IntervalForSlotMs(1, hero, true, false, false, true, false, true) == 50u &&
+              Policy::IntervalForSlotMs(2, hero, true, false, false, false, true, true) == 50u,
+              "fastSkillObservationNeed / alertSkillHero / alertUltimateHero promote non-monitored heroes to 50ms");
+    }
+
+    // 3. Local player stays on 50ms active skills; non-local ally of a protective hero uses relaxed 250ms.
+    Check(Policy::IntervalForSlotMs(0, OW::eHero::HERO_SOLDIER76, false, true, false, false, false, true) == 50u &&
+          Policy::IntervalForSlotMs(1, OW::eHero::HERO_SOLDIER76, false, true, false, false, false, true) == 50u &&
+          Policy::IntervalForSlotMs(0, OW::eHero::HERO_GENJI, false, false, false, false, false, true) == 250u &&
+          Policy::IntervalForSlotMs(2, OW::eHero::HERO_ZENYATTA, false, false, false, false, false, true) == 250u,
+          "local player stays fast on slots 0/1 while non-alerted allies relax to 250ms");
+}
+
+void TestRcuSingleWriterHandoffAndMetadata() {
+    ED::SingleWriterHandoff handoff;
+    constexpr uint64_t kEpoch = 5, kScene = 9, kReg = 12;
+    const auto kProfile = OW::offset::RuntimeProfile::Cn;
+    handoff.ResetForContext(kEpoch, kScene, kReg, kProfile);
+
+    // 1. PublishDelta rejects invalid scanToken and mismatched pairKinds.size() != pairs.size().
+    auto makeDelta = [&](uint64_t publishSeq, uint64_t tokenId, size_t pairCount, size_t kindCount) {
+        auto d = std::make_shared<ED::DiscoveryDelta>();
+        d->publishSeq = publishSeq;
+        d->scanToken = { tokenId, 0, kEpoch, kScene, kReg, kProfile };
+        for (size_t i = 0; i < pairCount; ++i)
+            d->pairs.emplace_back(kActorA + i * 0x100, kLinkA + i * 0x100);
+        for (size_t i = 0; i < kindCount; ++i)
+            d->pairKinds.push_back(ED::DiscoveredObjectKind::LinkedActor);
+        return d;
+    };
+    Check(!handoff.PublishDelta(makeDelta(1, 0, 1, 1)),
+          "PublishDelta rejects invalid scanToken (tokenId == 0)");
+    Check(!handoff.PublishDelta(makeDelta(1, 1, 2, 1)),
+          "PublishDelta rejects mismatched pairKinds.size() != pairs.size()");
+    Check(handoff.PublishDelta(makeDelta(1, 1, 2, 2)) &&
+          handoff.LatestDelta() != nullptr &&
+          handoff.LatestDelta()->publishSeq == 1 &&
+          handoff.LatestDelta()->pairKinds.size() == 2,
+          "PublishDelta accepts valid scanToken and matching pairKinds");
+    Check(!handoff.PublishDelta(makeDelta(1, 2, 2, 2)),
+          "PublishDelta rejects non-monotonic publishSeq");
+
+    // 2. ColdActorMetadataDelta publication, context+generation isolation, and tombstone retraction.
+    const uint64_t seq1 = handoff.NextActorCommitSeq(kActorA);
+    auto meta1 = std::make_shared<ED::ColdActorMetadataDelta>();
+    meta1->actorAddress = kActorA;
+    meta1->linkParent = kLinkA;
+    meta1->actor_generation = 42;
+    meta1->body_authority_revision = 7;
+    meta1->connection_epoch = kEpoch;
+    meta1->scene_generation = kScene;
+    meta1->registry_generation = kReg;
+    meta1->profile = kProfile;
+    meta1->commitSeq = seq1;
+    meta1->sampleTicks = { 100, 110, 120, 130 };
+    Check(handoff.PublishMetadata(meta1) && handoff.MetadataCount() == 1,
+          "PublishMetadata stores ColdActorMetadataDelta in RCU snapshot");
+    Check(handoff.FindMetadata(kActorA, kEpoch, kScene, kReg, kProfile, 42, 7) != nullptr &&
+          handoff.FindMetadata(kActorA, kEpoch, kScene, kReg, kProfile, 43, 7) == nullptr &&
+          handoff.FindMetadata(kActorA, kEpoch, kScene, kReg, kProfile, 42, 8) == nullptr &&
+          handoff.FindMetadata(kActorA, kEpoch + 1, kScene, kReg, kProfile, 42, 7) == nullptr,
+          "FindMetadata enforces actor_generation, body_authority_revision, and context isolation");
+
+    auto plan1 = std::make_shared<ED::ComponentPlan>();
+    plan1->actorAddress = kActorA;
+    plan1->linkParent = kLinkA;
+    plan1->commitSeq = handoff.NextActorCommitSeq(kActorA);
+    plan1->connectionEpoch = kEpoch;
+    plan1->sceneGeneration = kScene;
+    plan1->registryGeneration = kReg;
+    plan1->profile = kProfile;
+    plan1->objectKind = ED::DiscoveredObjectKind::LinkedActor;
+    Check(handoff.PublishPlan(plan1) && handoff.PlanCount() == 1,
+          "PublishPlan succeeds alongside ColdActorMetadataDelta");
+
+    // RetractActor records monotonic tombstone sequence, erases plan & metadata, and blocks stale commits.
+    const uint64_t staleSeq = plan1->commitSeq;
+    const uint64_t tombstone = handoff.RetractActor(kActorA);
+    Check(tombstone > staleSeq &&
+          handoff.TombstoneSeq(kActorA) == tombstone &&
+          handoff.FindPlan(kActorA, kEpoch, kScene, kReg, kProfile) == nullptr &&
+          handoff.FindMetadata(kActorA, kEpoch, kScene, kReg, kProfile) == nullptr,
+          "RetractActor erases plan/metadata and records monotonic tombstone sequence");
+    auto stalePlan = std::make_shared<ED::ComponentPlan>(*plan1);
+    stalePlan->commitSeq = tombstone;
+    auto staleMeta = std::make_shared<ED::ColdActorMetadataDelta>(*meta1);
+    staleMeta->commitSeq = tombstone;
+    Check(!handoff.PublishPlan(stalePlan) && !handoff.PublishMetadata(staleMeta),
+          "late plan/metadata commits with commitSeq <= tombstoneSeq are rejected");
+
+    // 2b. Structural sharing: PublishDelta MUST NOT deep-copy plans, metadata, or tombstoneSeqs maps.
+    {
+        const auto snapBefore = handoff.Snapshot();
+        Check(handoff.PublishDelta(makeDelta(2, 3, 1, 1)), "second valid delta publishes");
+        const auto snapAfter = handoff.Snapshot();
+        Check(snapBefore && snapAfter &&
+              snapAfter->plans.get() == snapBefore->plans.get() &&
+              snapAfter->metadata.get() == snapBefore->metadata.get() &&
+              snapAfter->tombstoneSeqs.get() == snapBefore->tombstoneSeqs.get(),
+              "PublishDelta structurally shares plans/metadata/tombstoneSeqs maps with zero deep copies");
+    }
+
+    // 2c. Tombstone map is capped at kMaxTombstones (256), pruning oldest by commitSeq.
+    for (uint64_t i = 0; i < 300; ++i) {
+        handoff.RetractActor(0x800000 + i * 0x10, 1000 + i);
+    }
+    Check(handoff.TombstoneCount() == ED::SingleWriterHandoff::kMaxTombstones &&
+          handoff.TombstoneSeq(0x800000) == 0 &&
+          handoff.TombstoneSeq(0x800000 + 299 * 0x10) == 1299,
+          "RetractActor caps tombstoneSeqs at 256 and prunes oldest entries by commitSeq");
+
+    // 3. ResetForContext clears actorCommitSeqGenerator_ so sequences restart cleanly from 1.
+    handoff.ResetForContext(kEpoch, kScene + 1, kReg, kProfile);
+    Check(handoff.PlanCount() == 0 && handoff.MetadataCount() == 0 &&
+          handoff.TombstoneCount() == 0 &&
+          handoff.TombstoneSeq(kActorA) == 0 &&
+          handoff.LatestDelta() == nullptr &&
+          handoff.NextActorCommitSeq(kActorA) == 1,
+          "ResetForContext clears actorCommitSeqGenerator_, tombstones, plans, metadata, and delta");
+
+    // 4. Concurrent lock-free RCU reader/writer stress test with startup barrier so readers
+    //    always run concurrently before and during writer publications (zero timing flake).
+    std::atomic<int> readersReady{ 0 };
+    std::atomic<bool> stopReaders{ false };
+    std::atomic<uint64_t> readerSnapshots{ 0 };
+    std::atomic<bool> readerSawBrokenInvariant{ false };
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 2; ++r) {
+        readers.emplace_back([&]() {
+            uint64_t lastSeq = 0;
+            readersReady.fetch_add(1, std::memory_order_release);
+            while (!stopReaders.load(std::memory_order_acquire)) {
+                auto snap = handoff.Snapshot();
+                if (!snap) {
+                    readerSawBrokenInvariant.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (snap->latestDelta) {
+                    if (snap->latestDelta->publishSeq < lastSeq ||
+                        snap->latestDelta->pairs.size() != snap->latestDelta->pairKinds.size()) {
+                        readerSawBrokenInvariant.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    lastSeq = snap->latestDelta->publishSeq;
+                }
+                readerSnapshots.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+        });
+    }
+    while (readersReady.load(std::memory_order_acquire) < 2)
+        std::this_thread::yield();
+    for (uint64_t seq = 1; seq <= 128; ++seq) {
+        auto d = std::make_shared<ED::DiscoveryDelta>();
+        d->publishSeq = seq;
+        d->scanToken = { seq, 0, kEpoch, kScene + 1, kReg, kProfile };
+        d->pairs.emplace_back(kActorA, kLinkA);
+        d->pairKinds.push_back(ED::DiscoveredObjectKind::LinkedActor);
+        handoff.PublishDelta(std::move(d));
+        if ((seq & 7u) == 0)
+            std::this_thread::yield();
+    }
+    for (int waitIter = 0; waitIter < 10000 && readerSnapshots.load(std::memory_order_acquire) < 4; ++waitIter)
+        std::this_thread::yield();
+    stopReaders.store(true, std::memory_order_release);
+    for (auto& t : readers)
+        t.join();
+    Check(!readerSawBrokenInvariant.load() && readerSnapshots.load() >= 4 &&
+          handoff.LatestDelta() != nullptr && handoff.LatestDelta()->publishSeq == 128,
+          "RCU SingleWriterHandoff serves consistent monotonic lock-free snapshots under concurrent load");
+
+    // 5. Modular EntityMaintenance typed context smoke verification.
+    EM::ColdMaintenanceContext coldCtx{};
+    coldCtx.rawScanSeenComponents.insert(kActorA);
+    coldCtx.consecutiveSkippedMaintenance = 3;
+    coldCtx.ResetForContext();
+    Check(coldCtx.rawScanSeenComponents.empty() && coldCtx.consecutiveSkippedMaintenance == 0,
+          "ColdMaintenanceContext resets cleanly");
+    EM::RosterStore<int> rosterStore{};
+    rosterStore.seats[EM::RosterKeyPolicy::MakeKey(101, kLinkA, kActorA)] = std::make_shared<int>(7);
+    rosterStore.ResetForContext();
+    Check(rosterStore.seats.empty() &&
+          EM::RosterKeyPolicy::Classify(EM::RosterKeyPolicy::MakeKey(101, kLinkA, kActorA)) == EM::RosterKeyKind::Match,
+          "RosterStore and RosterKeyPolicy behave consistently");
+}
+
+void TestPhase3DualThreadColdSplitAndHandoff() {
+    // 0. LEG-002 policy convergence: EnvLegacyRequested retired to false, unified incremental path default on.
+    ED::AcquisitionFallbackSwitch::ResetForTest();
+    Check(!ED::AcquisitionFallbackSwitch::EnvLegacyRequested() &&
+          ED::AcquisitionFallbackSwitch::UseUnifiedIncrementalPath() &&
+          !ED::AcquisitionFallbackSwitch::LegacyFallbackActive(),
+          "LEG-002: unified incremental discovery is default and legacy env override is retired");
+
+    EM::ColdWorkerBridge bridge;
+    ED::SingleWriterHandoff handoff;
+    constexpr uint64_t kEpoch1 = 10, kScene1 = 20, kReg1 = 30;
+    constexpr uint64_t kEpoch2 = 11, kScene2 = 21, kReg2 = 31;
+    const auto kProfile = OW::offset::RuntimeProfile::Cn;
+
+    bridge.SetDualThreadSplitEnabled(true);
+    Check(bridge.IsDualThreadSplitEnabled() && !bridge.IsDualThreadSplitActive(),
+          "dualThreadSplitActive stays false until cold worker is running");
+
+    // 1. Concurrent Hot/Cold dual-thread RCU DiscoveryDelta + ColdActorMetadataDelta handoff,
+    //    contextEpoch transition (0 stale cross-epoch merges), hero-swap tombstone retraction,
+    //    and graceful shutdown without deadlock.
+    handoff.ResetForContext(kEpoch1, kScene1, kReg1, kProfile);
+
+    auto initialRoster = std::make_shared<EM::ColdActorWorkRoster>();
+    initialRoster->contextEpoch = kEpoch1;
+    initialRoster->sceneGeneration = kScene1;
+    initialRoster->registryGeneration = kReg1;
+    initialRoster->profile = kProfile;
+    initialRoster->ultHudEnabled = true;
+    EM::ColdActorDescriptor actorOld{};
+    actorOld.actorAddress = kActorA;
+    actorOld.linkParent = kLinkA;
+    actorOld.actorGeneration = 1;
+    actorOld.bodyAuthorityRevision = 100;
+    actorOld.matchId = 0x80000101u;
+    actorOld.heroId = OW::eHero::HERO_GENJI;
+    actorOld.skillBase = 0x500000;
+    actorOld.alive = true;
+    actorOld.isEnemy = true;
+    actorOld.confirmedTeamKnown = true;
+    initialRoster->actors.push_back(actorOld);
+    bridge.PublishWorkRoster(initialRoster);
+
+    std::atomic<bool> coldStop{ false };
+    std::atomic<bool> coldStarted{ false };
+    std::atomic<uint64_t> activeEpoch{ kEpoch1 };
+    std::atomic<uint64_t> activeScene{ kScene1 };
+    std::atomic<uint64_t> activeReg{ kReg1 };
+    std::atomic<bool> swapRequested{ false };
+    std::atomic<bool> swapDone{ false };
+    std::atomic<bool> epoch2Published{ false };
+    std::atomic<bool> hotSawStaleMerge{ false };
+    std::atomic<uint64_t> hotMergedCount{ 0 };
+
+    // Dedicated Cold producer thread.
+    std::thread coldThread([&]() {
+        bridge.SetColdWorkerRunning(true);
+        coldStarted.store(true, std::memory_order_release);
+        uint64_t pubSeq = 0;
+        uint64_t skillSeq = 0;
+        uint64_t currentEpoch = kEpoch1, currentScene = kScene1, currentReg = kReg1;
+        std::vector<EM::ColdWorkRequest> reqs;
+
+        while (!coldStop.load(std::memory_order_acquire)) {
+            bridge.PopUrgentRequests(reqs);
+            for (const auto& r : reqs) {
+                if (r.kind == EM::ColdWorkKind::ContextReset) {
+                    currentEpoch = r.contextEpoch;
+                    currentScene = r.sceneGeneration;
+                    currentReg = r.registryGeneration;
+                    handoff.ResetForContext(currentEpoch, currentScene, currentReg, kProfile);
+                }
+            }
+
+            // Simulate hero swap on kEpoch1: retract kActorA and publish kActorB metadata.
+            if (currentEpoch == kEpoch1 && swapRequested.load(std::memory_order_acquire) &&
+                !swapDone.load(std::memory_order_relaxed)) {
+                const uint64_t tomb = handoff.RetractActor(kActorA);
+                // Late stale commit for old hero kActorA MUST be rejected by tombstone.
+                auto staleOld = std::make_shared<ED::ColdActorMetadataDelta>();
+                staleOld->actorAddress = kActorA;
+                staleOld->linkParent = kLinkA;
+                staleOld->actor_generation = 1;
+                staleOld->body_authority_revision = 100;
+                staleOld->connection_epoch = currentEpoch;
+                staleOld->scene_generation = currentScene;
+                staleOld->registry_generation = currentReg;
+                staleOld->profile = kProfile;
+                staleOld->commitSeq = tomb;
+                if (handoff.PublishMetadata(staleOld))
+                    hotSawStaleMerge.store(true, std::memory_order_relaxed);
+
+                auto newMeta = std::make_shared<ED::ColdActorMetadataDelta>();
+                newMeta->actorAddress = kActorB;
+                newMeta->linkParent = kLinkA;
+                newMeta->actor_generation = 2;
+                newMeta->body_authority_revision = 200;
+                newMeta->connection_epoch = currentEpoch;
+                newMeta->scene_generation = currentScene;
+                newMeta->registry_generation = currentReg;
+                newMeta->profile = kProfile;
+                newMeta->heroId = OW::eHero::HERO_SOMBRA;
+                newMeta->matchId = 0x80000202u;
+                newMeta->skillSlotSeq[0] = ++skillSeq;
+                newMeta->skill1Readable = true;
+                newMeta->skill1act = true;
+                newMeta->skill1TickMs = 2000;
+                newMeta->commitSeq = handoff.NextActorCommitSeq(kActorB);
+                if (handoff.PublishMetadata(std::move(newMeta)))
+                    bridge.RecordColdMetadataPublish();
+                swapDone.store(true, std::memory_order_release);
+            } else {
+                const uint64_t targetAddr = swapDone.load(std::memory_order_acquire) ? kActorB : kActorA;
+                const uint64_t targetGen = swapDone.load(std::memory_order_acquire) ? 2 : 1;
+                const uint64_t targetRev = swapDone.load(std::memory_order_acquire) ? 200 : 100;
+                const uint64_t targetHero = swapDone.load(std::memory_order_acquire)
+                    ? OW::eHero::HERO_SOMBRA : OW::eHero::HERO_GENJI;
+
+                auto delta = std::make_shared<ED::DiscoveryDelta>();
+                delta->publishSeq = ++pubSeq;
+                delta->scanToken = { pubSeq, 0, currentEpoch, currentScene, currentReg, kProfile };
+                delta->pairs.emplace_back(targetAddr, kLinkA);
+                delta->pairKinds.push_back(ED::DiscoveredObjectKind::LinkedActor);
+                handoff.PublishDelta(std::move(delta));
+                bridge.RecordColdDiscoveryStep();
+
+                auto meta = std::make_shared<ED::ColdActorMetadataDelta>();
+                meta->actorAddress = targetAddr;
+                meta->linkParent = kLinkA;
+                meta->actor_generation = targetGen;
+                meta->body_authority_revision = targetRev;
+                meta->connection_epoch = currentEpoch;
+                meta->scene_generation = currentScene;
+                meta->registry_generation = currentReg;
+                meta->profile = kProfile;
+                meta->heroId = targetHero;
+                meta->skillSlotSeq[0] = ++skillSeq;
+                meta->skill1Readable = true;
+                meta->skill1act = (skillSeq & 1u) != 0;
+                meta->skill1TickMs = 1500;
+                meta->ultimateSeq = skillSeq;
+                meta->ultimateValid = true;
+                meta->ultimate = 42.0f;
+                meta->ultimateTickMs = 1500;
+                meta->commitSeq = handoff.NextActorCommitSeq(targetAddr);
+                if (handoff.PublishMetadata(std::move(meta))) {
+                    bridge.RecordColdMetadataPublish();
+                    if (currentEpoch == kEpoch2)
+                        epoch2Published.store(true, std::memory_order_release);
+                }
+            }
+            bridge.RecordColdCycle();
+            bridge.WaitForWork(std::chrono::milliseconds(1), [&]() {
+                return coldStop.load(std::memory_order_acquire);
+            });
+        }
+        bridge.SetColdWorkerRunning(false);
+    });
+
+    while (!coldStarted.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    Check(bridge.IsDualThreadSplitActive(), "dualThreadSplitActive becomes true once cold worker starts");
+
+    // Hot consumer validates lock-free RCU reads in epoch 1.
+    for (int iter = 0; iter < 200 && hotMergedCount.load() < 8; ++iter) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto snap = handoff.LoadSnapshot();
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint32_t us = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        bridge.RecordHandoffReadUs(us);
+        if (snap && snap->contextEpoch == kEpoch1 && snap->metadata) {
+            const auto it = snap->metadata->find(kActorA);
+            if (it != snap->metadata->end() && it->second &&
+                it->second->MatchesContext(kEpoch1, kScene1, kReg1, kProfile, 1, 100)) {
+                bridge.RecordColdMetadataMerge();
+                hotMergedCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        bridge.RecordHotCycle(false);
+        std::this_thread::yield();
+    }
+    Check(hotMergedCount.load() >= 8,
+          "Hot thread concurrently merges RCU ColdActorMetadataDelta from Cold thread in epoch 1");
+
+    // Trigger concurrent hero swap (kActorA -> kActorB) and verify 0 duplicate metadata entries.
+    swapRequested.store(true, std::memory_order_release);
+    bridge.EnqueueUrgentRequest(EM::ColdWorkRequest{
+        EM::ColdWorkKind::ActorBootstrap, kEpoch1, kScene1, kReg1, kProfile, kActorB, kLinkA
+    });
+    for (int wait = 0; wait < 2000 && !swapDone.load(std::memory_order_acquire); ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Check(swapDone.load() &&
+          handoff.FindMetadata(kActorA, kEpoch1, kScene1, kReg1, kProfile) == nullptr &&
+          handoff.FindMetadata(kActorB, kEpoch1, kScene1, kReg1, kProfile, 2, 200) != nullptr &&
+          handoff.MetadataCount() == 1,
+          "concurrent enemy hero swap retracts old actor via tombstone and leaves exactly 1 active metadata entry");
+
+    // Simulate contextEpoch transition (epoch 1 -> epoch 2): Hot must drop stale epoch-1 snapshot!
+    const auto stalePreResetSnap = handoff.LoadSnapshot();
+    activeEpoch.store(kEpoch2, std::memory_order_release);
+    activeScene.store(kScene2, std::memory_order_release);
+    activeReg.store(kReg2, std::memory_order_release);
+    if (stalePreResetSnap && stalePreResetSnap->contextEpoch != kEpoch2) {
+        bridge.RecordStaleEpochDrop();
+    }
+    bridge.NotifyContextReset(kEpoch2, kScene2, kReg2, kProfile);
+    for (int wait = 0; wait < 2000 && !epoch2Published.load(std::memory_order_acquire); ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    const auto postResetSnap = handoff.LoadSnapshot();
+    Check(epoch2Published.load() && postResetSnap &&
+          postResetSnap->contextEpoch == kEpoch2 &&
+          postResetSnap->contextScene == kScene2 &&
+          postResetSnap->contextRegistry == kReg2 &&
+          handoff.FindMetadata(kActorB, kEpoch1, kScene1, kReg1, kProfile) == nullptr &&
+          handoff.FindMetadata(kActorB, kEpoch2, kScene2, kReg2, kProfile, 2, 200) != nullptr,
+          "contextEpoch transition cleanly resets RCU handoff with zero stale cross-epoch merges");
+
+    // 2. Verify all 18 combat-critical enemy heroes across ColdActorWorkRoster + SkillCadencePolicy
+    //    never skip any slot (0, 1, 2) and keep 50ms cadence on active skills (plus Zenyatta ult).
+    const std::array<uint64_t, 18> critical18{{
+        OW::eHero::HERO_GENJI, OW::eHero::HERO_SOMBRA, OW::eHero::HERO_REAPER,
+        OW::eHero::HERO_MEI, OW::eHero::HERO_MOIRA, OW::eHero::HERO_TRACER,
+        OW::eHero::HERO_ZARYA, OW::eHero::HERO_KIRIKO, OW::eHero::HERO_BAPTISTE,
+        OW::eHero::HERO_SIGMA, OW::eHero::HERO_DVA, OW::eHero::HERO_DOOMFIST,
+        OW::eHero::HERO_HAZARD, OW::eHero::HERO_RAMATTRA, OW::eHero::HERO_VENTURE,
+        OW::eHero::HERO_ORISA, OW::eHero::HERO_ZENYATTA, OW::eHero::HERO_ANRAN,
+    }};
+    for (uint64_t h : critical18) {
+        const DWORD s0 = EM::SkillCadencePolicy::IntervalForSlotMs(0, h, true, false, false, false, false, true);
+        const DWORD s1 = EM::SkillCadencePolicy::IntervalForSlotMs(1, h, true, false, false, false, false, true);
+        const DWORD s2 = EM::SkillCadencePolicy::IntervalForSlotMs(2, h, true, false, false, false, false, true);
+        Check(s0 == 50u && s1 == 50u && s2 > 0u &&
+              (h != OW::eHero::HERO_ZENYATTA || s2 == 50u),
+              "Phase 3 dual-thread SkillCadencePolicy keeps 50ms active skills and 0 skipped slots for all 18 combat-critical enemy heroes");
+    }
+
+    // 3. Graceful shutdown without deadlock.
+    const auto shutdownStart = std::chrono::steady_clock::now();
+    coldStop.store(true, std::memory_order_release);
+    bridge.SetDualThreadSplitEnabled(false);
+    bridge.NotifyWake();
+    coldThread.join();
+    const auto shutdownMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - shutdownStart).count();
+
+    const auto tel = bridge.TelemetrySnapshot();
+    Check(!hotSawStaleMerge.load() &&
+          !bridge.IsDualThreadSplitActive() &&
+          !bridge.IsColdWorkerRunning() &&
+          shutdownMs < 500 &&
+          tel.coldCycles > 0 &&
+          tel.coldDiscoverySteps > 0 &&
+          tel.coldMetadataPublishes > 0 &&
+          tel.coldMetadataMerges > 0 &&
+          tel.handoffReadSamples > 0 &&
+          tel.staleEpochDrops >= 1 &&
+          tel.coldQueueDepth == 0,
+          "Phase 3 dual-thread ColdWorkerBridge shuts down cleanly without deadlock and reports accurate telemetry");
+}
+
+void TestPhase3SingleDiscoveryOwnerAndFastMatchConvergence() {
+    // 1. P0 BUG A regression: single DiscoveryState owner runtime guard blocks non-owner threads
+    //    AND cleanly supports release -> fallback -> re-claim handoff without leaking ownership.
+    {
+        Reset("single_discovery_owner_guard");
+        RegistryWithRawSlots(root0, 16, {});
+        R01Fake::IndexValues();
+        const uint32_t mainTid = static_cast<uint32_t>(GetCurrentThreadId());
+        const uint32_t fakeColdTid = mainTid + 1u;
+        const uint64_t dropsBefore = DiscoveryForeignOwnerDropCount();
+        SetAcquisitionDiscoveryOwnerThread(fakeColdTid);
+        Check(AcquisitionDiscoveryOwnerThread() == fakeColdTid,
+              "SetAcquisitionDiscoveryOwnerThread records owning cold thread id");
+
+        StepAcquisitionDiscovery();
+        StepAcquisitionDiscoveryWithBudget(0);
+        Check(DiscoveryForeignOwnerDropCount() == dropsBefore + 2 &&
+              !LastAcquisitionDiscoveryDidWork(),
+              "non-owner thread calling StepAcquisitionDiscovery* is blocked cleanly without spawning a second DiscoveryState");
+
+        // Release ownership (simulating runtime SetDualThreadColdSplitEnabled(false)) -> main thread fallback works!
+        SetAcquisitionDiscoveryOwnerThread(0);
+        Check(AcquisitionDiscoveryOwnerThread() == 0,
+              "releasing discovery owner clears owner thread id for single-thread fallback");
+        const uint64_t dropsAfterRelease = DiscoveryForeignOwnerDropCount();
+        StepAcquisitionDiscovery();
+        Check(DiscoveryForeignOwnerDropCount() == dropsAfterRelease,
+              "after owner release, fallback StepAcquisitionDiscovery executes without foreign-owner drops");
+
+        // Re-claim ownership by cold thread -> non-owner calls are blocked again, then release cleanly.
+        SetAcquisitionDiscoveryOwnerThread(fakeColdTid);
+        StepAcquisitionDiscovery();
+        Check(DiscoveryForeignOwnerDropCount() == dropsAfterRelease + 1,
+              "after re-claiming ownership, non-owner calls are blocked again");
+        ResetAcquisitionDiscoveryThreadState();
+        SetAcquisitionDiscoveryOwnerThread(0);
+    }
+
+    // 1b. Convergence Wave-1 failure requeue: aborted batch MUST requeue popped convergence headers.
+    {
+        ED::IncrementalSlotDiff diff;
+        diff.ResetForContext(1, 1, 1, OW::offset::RuntimeProfile::Cn);
+        diff.BeginTableSweep(16);
+        std::array<uint8_t, 64> block{};
+        for (uint64_t i = 0; i < 4; ++i) {
+            const uint64_t p = 0x500000ULL + i * 0x1000ULL;
+            const uint32_t gen = 1;
+            const int32_t marker = -1;
+            std::memcpy(block.data() + i * 16, &p, 8);
+            std::memcpy(block.data() + i * 16 + 8, &gen, 4);
+            std::memcpy(block.data() + i * 16 + 12, &marker, 4);
+        }
+        diff.ObserveTableBlock(0, block.data(), block.size(), [](uint64_t) { return true; });
+        diff.CommitCompletedTableSweep();
+        (void)diff.NextHeaderBatch(16, 0); // drain initial urgent headers
+        diff.ScheduleFullHeaderRecheck(true);
+        Check(diff.PendingConvergenceHeaders() == 4, "ScheduleFullHeaderRecheck queues all 4 members");
+        const auto batch = diff.NextHeaderBatch(2, 0);
+        Check(batch.size() == 2 && batch[0].isConvergenceRecheck && batch[1].isConvergenceRecheck &&
+              diff.PendingConvergenceHeaders() == 2,
+              "NextHeaderBatch pops 2 convergence headers tagged isConvergenceRecheck");
+        diff.RequeueConvergenceHeaders(batch);
+        Check(diff.PendingConvergenceHeaders() == 4,
+              "RequeueConvergenceHeaders restores popped convergence entries after Wave-1 DMA failure");
+    }
+
+    // 2. P0 BUG B regression: 8-player FFA8 match entry where 600 pre-existing warmup slots
+    //    are already clean (Unknown) and Players #7 & #8 attach Link/HeroID IN PLACE without
+    //    changing their 16-byte table slots {parent, generation, marker}.
+    //    All 8 players MUST converge within <= 3 sweeps after match entry (not 35+ slow rolling sweeps!).
+    {
+        Reset("ffa8_match_entry_inplace_header_fast_convergence");
+        ED::AcquisitionFallbackSwitch::ResetForTest();
+        R01Fake::readCostUs = 2;
+        R01Fake::SetTimeUs(1000000);
+        OW::componentKeyTestTick = 1000;
+
+        constexpr size_t kWarmupProps = 600;
+        constexpr size_t kPlayers = 8;
+        std::array<uint64_t, kPlayers> bodies{};
+        std::array<uint64_t, kPlayers> links{};
+        for (size_t p = 0; p < kPlayers; ++p) {
+            bodies[p] = 0x10000000ULL + static_cast<uint64_t>(p) * 0x1000000ULL;
+            links[p] = 0x20000000ULL + static_cast<uint64_t>(p) * 0x1000000ULL;
+        }
+
+        std::vector<ED::RawEntitySlot> slots;
+        slots.reserve(kWarmupProps + kPlayers * 2);
+        const std::array<unsigned char, OW::kEntityHeaderSnapshotSize> emptyHdr{};
+        for (size_t i = 0; i < kWarmupProps; ++i) {
+            const uint64_t prop = 0x40000000ULL + static_cast<uint64_t>(i) * 0x1000ULL;
+            R01Fake::Set(prop + OW::kEntityHeaderSnapshotOffset, emptyHdr);
+            slots.push_back({ prop, 1u, -1 });
+        }
+        // Players #7 and #8 already occupy slots at indices 600..603 during warmup with empty headers!
+        for (size_t p = 6; p < 8; ++p) {
+            R01Fake::Set(bodies[p], std::array<unsigned char, 0x400>{});
+            R01Fake::Set(links[p], std::array<unsigned char, 0x400>{});
+            R01Fake::Set(bodies[p] + OW::kEntityHeaderSnapshotOffset, emptyHdr);
+            R01Fake::Set(links[p] + OW::kEntityHeaderSnapshotOffset, emptyHdr);
+            slots.push_back({ bodies[p], 1u, -1 });
+            slots.push_back({ links[p], 1u, -1 });
+        }
+
+        RegistryWithRawSlots(root0, 1024, slots);
+        R01Fake::IndexValues();
+        const auto reg = OW::RefreshEntityRegistry(true);
+        Check(reg.available, "registry available for 8-player warmup + match-entry convergence test");
+
+        DiscoveryState state;
+        state.ResetForContext(OW::ProcessConnection::ConnectionEpoch(), OW::EntitySceneGeneration(),
+            reg.snapshot, OW::offset::ActiveProfile());
+
+        // Sweep 1 (Warmup): scans all 604 slots, marks them clean/Unknown, proofs == 0.
+        for (unsigned step = 0; step < 300 && state.completed < 1; ++step) {
+            R01Fake::AdvanceUs(2000);
+            OW::componentKeyTestTick = R01Fake::now;
+            AdvanceDiscovery(state);
+        }
+        Check(state.completed == 1 && state.lastCompletedProofCount == 0 &&
+              state.slotDiff.Members().size() == kWarmupProps + 4 &&
+              !state.slotDiff.HasUnverifiedHeaders(),
+              "warmup sweep scans all 604 pre-existing slots and leaves 0 proofs / 0 unverified headers");
+
+        // Match entry! Players 0..5 spawn into new slots, AND Players 6..7 mutate their
+        // pre-existing warmup slots IN PLACE (unchanged {parent, generation=1, marker=-1}!).
+        for (size_t p = 0; p < 6; ++p) {
+            R01Fake::Set(bodies[p], std::array<unsigned char, 0x400>{});
+            R01Fake::Set(links[p], std::array<unsigned char, 0x400>{});
+            Actor(bodies[p], links[p]);
+            slots.push_back({ bodies[p], 1u, -1 });
+            slots.push_back({ links[p], 1u, -1 });
+        }
+        for (size_t p = 6; p < 8; ++p) {
+            Actor(bodies[p], links[p]);
+        }
+        RegistryWithRawSlots(root0, 1024, slots);
+        R01Fake::IndexValues();
+
+        // Advance sweeps past match entry: convergence pass MUST find all 8 players within <= 3 sweeps!
+        DWORD simNow = DWORD(R01Fake::now.load());
+        size_t discoveredAtSweep = 0;
+        for (uint64_t targetSweep = 2; targetSweep <= 5; ++targetSweep) {
+            simNow += 260;
+            Tick(simNow);
+            OW::componentKeyTestTick = R01Fake::now;
+            state.lastKnownProbe = simNow;
+            state.lastLocalProbe = simNow;
+            for (unsigned step = 0; step < 400 && state.completed < targetSweep; ++step) {
+                R01Fake::AdvanceUs(2000);
+                OW::componentKeyTestTick = R01Fake::now;
+                state.lastKnownProbe = DWORD(R01Fake::now.load());
+                state.lastLocalProbe = DWORD(R01Fake::now.load());
+                AdvanceDiscovery(state);
+            }
+            simNow = DWORD(R01Fake::now.load());
+            if (state.lastCompletedProofCount == kPlayers && discoveredAtSweep == 0) {
+                discoveredAtSweep = static_cast<size_t>(state.completed);
+                break;
+            }
+        }
+        Check(discoveredAtSweep >= 2 && discoveredAtSweep <= 4 &&
+              state.lastCompletedProofCount == kPlayers,
+              "match-entry convergence discovers all 8 players (including in-place mutated warmup slots #7/#8) within <= 3 post-entry sweeps instead of 35+ slow rolling sweeps");
+
+        // 3. Steady-state non-retrigger regression: drain the single bounded follow-up pass,
+        //    then verify transient proof dips (8 -> 7 -> 8), +50 combat member surges, and
+        //    entity_topology_rescan_request_count bumps NEVER re-arm ScheduleFullHeaderRecheck.
+        auto runOneSweep = [&](DWORD advanceMs) {
+            simNow += advanceMs;
+            Tick(simNow);
+            const uint64_t nextTarget = state.completed + 1;
+            for (unsigned step = 0; step < 500 && state.completed < nextTarget; ++step) {
+                R01Fake::AdvanceUs(2000);
+                OW::componentKeyTestTick = R01Fake::now;
+                state.lastKnownProbe = DWORD(R01Fake::now.load());
+                state.lastLocalProbe = DWORD(R01Fake::now.load());
+                AdvanceDiscovery(state);
+            }
+            simNow = DWORD(R01Fake::now.load());
+        };
+
+        // Drain any leftover immediate convergence headers + the single delayed follow-up pass at t+2.5s.
+        for (int pass = 0; pass < 4 && state.slotDiff.PendingConvergenceHeaders() > 0; ++pass)
+            runOneSweep(260);
+        runOneSweep(2600); // triggers the 1 delayed follow-up pass
+        for (int pass = 0; pass < 4 && state.slotDiff.PendingConvergenceHeaders() > 0; ++pass)
+            runOneSweep(260);
+        Check(state.slotDiff.PendingConvergenceHeaders() == 0 &&
+              state.convergenceFollowupPassesRemaining == 0 &&
+              state.peakCompletedProofCount == kPlayers,
+              "after bounded match-entry + single follow-up pass, convergence stops cleanly");
+
+        // 3a. Transient proof dip (8 -> 7 -> 8) MUST NOT reset peak or re-arm convergence.
+        std::vector<ED::RawEntitySlot> dippedSlots;
+        dippedSlots.reserve(slots.size());
+        for (const auto& s : slots) {
+            if (s.parent == bodies[7] || s.parent == links[7])
+                continue;
+            dippedSlots.push_back(s);
+        }
+        RegistryWithRawSlots(root0, 1024, dippedSlots);
+        R01Fake::IndexValues();
+        runOneSweep(950);
+        Check(state.lastCompletedProofCount == kPlayers - 1 &&
+              state.peakCompletedProofCount == kPlayers &&
+              state.slotDiff.PendingConvergenceHeaders() == 0,
+              "transient 8->7 proof dip preserves peakCompletedProofCount and does not arm convergence");
+
+        // Restore player 7 (7 -> 8) + add +50 combat projectile members + bump rescan request counter.
+        std::vector<ED::RawEntitySlot> surgeSlots = slots;
+        for (size_t extra = 0; extra < 50; ++extra) {
+            const uint64_t proj = 0x50000000ULL + static_cast<uint64_t>(extra) * 0x1000ULL;
+            R01Fake::Set(proj + OW::kEntityHeaderSnapshotOffset, emptyHdr);
+            surgeSlots.push_back({ proj, 1u, -1 });
+        }
+        RegistryWithRawSlots(root0, 1024, surgeSlots);
+        R01Fake::IndexValues();
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            ++OW::entity_topology_rescan_request_count;
+        }
+        runOneSweep(3500);
+        Check(state.lastCompletedProofCount == kPlayers &&
+              state.slotDiff.PendingConvergenceHeaders() == 0 &&
+              state.convergenceFollowupPassesRemaining == 0,
+              "steady-state 7->8 recovery, +50 member surge, and rescan request do NOT trigger full-table convergence");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3096,6 +4332,13 @@ int main(int argc, char** argv) {
     TestUnifiedDmaAdmissionAndDrainedLifecycle();
     TestRollbackSwitchAndProfileDvaIsolation();
     TestTransportBenchmarkOfflineSanity();
+    TestSkillStructCheckBlockReadAndCache();
+    TestPersistentHealthLayoutFailBackoff();
+    TestEnemyHeroSwapNoDuplicateSeat();
+    TestSkillCadencePolicyClassification();
+    TestRcuSingleWriterHandoffAndMetadata();
+    TestPhase3DualThreadColdSplitAndHandoff();
+    TestPhase3SingleDiscoveryOwnerAndFastMatchConvergence();
 
     Check(!GetModuleHandleA("vmm.dll") && !GetModuleHandleA("leechcore.dll"), "no real DMA backend loaded");
     Check(!R01Fake::unexpected && !R01Fake::liveScatters, "no unscripted reads or leaked scatter handles");

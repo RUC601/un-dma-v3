@@ -8,23 +8,13 @@
 
 namespace OW::EntityDiscovery {
 
-// Runtime fallback / rollback switch for the experimental Phase A+ unified
-// incremental discovery & acquisition path. Any invariant breach can trigger
-// an immediate deterministic fallback to the legacy path without restart.
+// LEG-002 converged discovery policy:
+// Unified incremental discovery (`IncrementalSlotDiff`) is the sole production path;
+// the obsolete `UN_DMA_ACQUISITION_LEGACY_FALLBACK` environment override is retired.
+// Runtime rollback counters/hooks remain strictly for invariant protection & unit tests.
 struct AcquisitionFallbackSwitch {
-    static bool EnvLegacyRequested() noexcept {
-        static const bool requested = [] {
-            char buffer[16]{};
-            const DWORD len = GetEnvironmentVariableA(
-                "UN_DMA_ACQUISITION_LEGACY_FALLBACK",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (len == 0 || len >= sizeof(buffer))
-                return false;
-            return buffer[0] != '0' && buffer[0] != 'n' && buffer[0] != 'N' &&
-                buffer[0] != 'f' && buffer[0] != 'F';
-        }();
-        return requested;
+    static constexpr bool EnvLegacyRequested() noexcept {
+        return false;
     }
 
     static bool UseUnifiedIncrementalPath() noexcept {
@@ -32,7 +22,7 @@ struct AcquisitionFallbackSwitch {
     }
 
     static bool LegacyFallbackActive() noexcept {
-        return EnvLegacyRequested() || forcedLegacy().load(std::memory_order_acquire);
+        return forcedLegacy().load(std::memory_order_acquire);
     }
 
     static void TriggerRollback(const char* reason) {

@@ -93,6 +93,7 @@ set(GAME_HEADERS
     include/Memory/KeyState.hpp
     include/Memory/Memory.h
     include/Memory/MemoryRanges.h
+    include/Renderer/HitboxFillRenderer.hpp
     include/Renderer/IconManager.hpp
     include/Renderer/Overlay.hpp
     include/Renderer/Renderer.hpp
@@ -123,6 +124,7 @@ set(UNLEASHED_SOURCES
     src/main.cpp
     src/unleashed.rc
     src/Memory/Memory.cpp
+    src/Renderer/HitboxFillRenderer.cpp
     src/Renderer/IconManager.cpp
     src/Renderer/Overlay.cpp
     src/Renderer/OverlayWindow.cpp
@@ -163,7 +165,6 @@ set(UNLEASHED_SOURCES
     src/features/visuals/SceneRenderer.cpp
     src/Game/camera/CameraWorker.cpp
     src/Game/map/MapReader.cpp
-    src/Game/snapshots/PresentationWorker.cpp
     src/Game/entities/EntityDiscovery.cpp
     src/Game/entities/EntityReader.cpp
     src/Game/HeroGeometrySpec.cpp
@@ -242,6 +243,7 @@ target_link_libraries(UnleashedV3 PRIVATE
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
     d3d11
+    d3dcompiler
     dxgi
     windowscodecs
     ole32
@@ -406,6 +408,19 @@ target_link_libraries(V3AcquisitionPhaseAPlusSelfTest PRIVATE
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
     psapi)
 add_test(NAME V3AcquisitionPhaseAPlusSelfTest COMMAND V3AcquisitionPhaseAPlusSelfTest)
+
+# V3 3D depth-stencil hitbox fill regression: zero overlap alpha darkening,
+# head occlusion by nearer body capsules, and 1080p multi-hero benchmark.
+add_executable(V3HitboxFillSelfTest
+    tools/v3_hitbox_fill_selftest.cpp
+    src/Renderer/HitboxFillRenderer.cpp)
+target_include_directories(V3HitboxFillSelfTest PRIVATE include src vendor/imgui)
+target_compile_definitions(V3HitboxFillSelfTest PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(V3HitboxFillSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305)
+endif()
+target_link_libraries(V3HitboxFillSelfTest PRIVATE d3d11 d3dcompiler dxgi)
+add_test(NAME V3HitboxFillSelfTest COMMAND V3HitboxFillSelfTest)
 
 # ============================================================================
 # Optional: UniCore trace bench (experimental, not part of the product binary)

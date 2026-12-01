@@ -35,8 +35,10 @@
 #include "Game/GameData.hpp"
 #include "Game/HeroPerks.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/entities/EntityWorkers.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
 #include "Game/Target.hpp"
+#include "Memory/DmaAdmission.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -290,8 +292,9 @@ void AppendHexOrNull(std::ostringstream& out, uint64_t value)
     AppendHexString(out, value);
 }
 
-void AppendEnemyAngleProbeJson(std::ostringstream& out, uint64_t enemyAngleBase)
+void AppendEnemyAngleProbeJson(std::ostringstream& out, const OW::c_entity& entity, bool allowLiveProbe)
 {
+    const uint64_t enemyAngleBase = entity.EnemyAngleBase;
     out << "{\"base\":";
     AppendHexOrNull(out, enemyAngleBase);
     out << ",\"view_direction_address\":";
@@ -299,10 +302,15 @@ void AppendEnemyAngleProbeJson(std::ostringstream& out, uint64_t enemyAngleBase)
         out,
         enemyAngleBase ? enemyAngleBase + OW::kPlayerControllerViewDirectionOffset : 0);
 
-    OW::Vector3 viewDirection{};
-    if (enemyAngleBase && OW::SDK)
+    OW::Vector3 viewDirection = entity.view_direction;
+    if (allowLiveProbe && enemyAngleBase &&
+        OW::RuntimeWorkersRunning() &&
+        OW::ProcessConnection::IsConnected() &&
+        OW::SDK && OW::SDK->IsInitialized()) {
+        V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
         viewDirection = OW::SDK->RPM<OW::Vector3>(
             enemyAngleBase + OW::kPlayerControllerViewDirectionOffset);
+    }
 
     const float length = std::sqrt(
         viewDirection.X * viewDirection.X +
@@ -942,10 +950,15 @@ template <typename T>
 bool TryReadValue(uint64_t address, T& value)
 {
     value = {};
-    return OW::SDK &&
-        OW::SDK->IsInitialized() &&
-        address != 0 &&
-        OW::SDK->read_range(address, &value, sizeof(T));
+    if (!OW::RuntimeWorkersRunning() ||
+        !OW::ProcessConnection::IsConnected() ||
+        !OW::SDK ||
+        !OW::SDK->IsInitialized() ||
+        address == 0) {
+        return false;
+    }
+    V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
+    return OW::SDK->read_range(address, &value, sizeof(T));
 }
 
 struct ProjectionRawSample {
@@ -1266,50 +1279,6 @@ void AppendProjectionFovJson(std::ostringstream& out,
     out << ",\"runtime_draw_fov_deg\":";
     AppendNumberOrNull(out, OW::Config::RuntimeDrawFovOrDefault(OW::Config::View_Fov()));
     out << '}';
-}
-
-struct TargetFloatHit {
-    uint64_t offset = 0;
-    uint64_t address = 0;
-    float value = 0.0f;
-};
-
-std::vector<TargetFloatHit> CollectFloatTargetHits(
-    uint64_t address,
-    size_t scanBytes,
-    float target,
-    float tolerance,
-    size_t maxHits)
-{
-    constexpr size_t kChunkSize = 0x1000;
-    std::vector<TargetFloatHit> hits;
-    if (!address || !OW::SDK || maxHits == 0)
-        return hits;
-
-    std::vector<uint8_t> buffer(kChunkSize);
-    for (size_t chunkOffset = 0; chunkOffset < scanBytes; chunkOffset += kChunkSize) {
-        const size_t remaining = scanBytes - chunkOffset;
-        const size_t chunkSize = remaining < kChunkSize ? remaining : kChunkSize;
-        if (!OW::SDK->read_range(address + chunkOffset, buffer.data(), chunkSize))
-            continue;
-
-        for (size_t offset = 0; offset + sizeof(float) <= chunkSize; offset += sizeof(float)) {
-            float value = 0.0f;
-            std::memcpy(&value, buffer.data() + offset, sizeof(value));
-            if (!std::isfinite(value) || std::fabs(value - target) > tolerance)
-                continue;
-
-            TargetFloatHit hit{};
-            hit.offset = static_cast<uint64_t>(chunkOffset + offset);
-            hit.address = address + hit.offset;
-            hit.value = value;
-            hits.push_back(hit);
-            if (hits.size() >= maxHits)
-                return hits;
-        }
-    }
-
-    return hits;
 }
 
 constexpr uint64_t kWorldInputOptionsVtableRva = 0x2ED8D60;
@@ -2179,6 +2148,10 @@ std::string BuildDiagnosticsJson()
     const Diagnostics::StatusSnapshot snapshot = Diagnostics::Snapshot();
     const OW::CriticalMatrixReadPlan criticalMatrixPlan =
         OW::SnapshotCriticalMatrixReadPlan();
+    const V2::Memory::DmaPhase3LatencyStats phase3Admission =
+        mem.SnapshotPhase3LatencyStats();
+    const OW::ColdWorkerTelemetrySnapshot coldWorker =
+        OW::GetColdWorkerTelemetrySnapshot();
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out);
@@ -2205,17 +2178,22 @@ std::string BuildDiagnosticsJson()
         << (V2::Acquisition::kLatestWins ? "true" : "false")
         << ",\"cold_topology_scan_enabled\":"
         << (V2::Acquisition::kColdTopology ? "true" : "false")
-        << ",\"viewmatrix_poll_sleep_ms\":" << ViewMatrixPollSleepMs()
+        << ",\"viewmatrix_poll_sleep_ms\":0"
         << ",\"viewmatrix_effective_poll_sleep_ms\":";
     AppendNumberOrNull(out, 1000.0f / V2::Acquisition::kTargetHz);
+    // Telemetry reflects V3's live fused hot-scatter camera read plan (CameraWorker),
+    // distinct from OW::CriticalBatchFusionActive() which retains historical LegacyLong/short-chain profile semantics.
+    const bool fusedCameraScatterActive =
+        criticalMatrixPlan.valid &&
+        OW::ProcessConnection::IsConnected() &&
+        criticalMatrixPlan.connectionEpoch == OW::ProcessConnection::ConnectionEpoch();
     out << ",\"viewmatrix_effective_poll_period_us\":" << 1000000 / V2::Acquisition::kTargetHz
         << ",\"acquisition_target_hz\":" << V2::Acquisition::kTargetHz
         << ",\"steady_entity_scheduler_enabled\":"
         << "true"
-        << ",\"critical_batch_fusion_enabled\":"
-        << (OW::CriticalBatchFusionEnabled() ? "true" : "false")
+        << ",\"critical_batch_fusion_enabled\":true"
         << ",\"critical_batch_fusion_active\":"
-        << (OW::CriticalBatchFusionActive() ? "true" : "false")
+        << (fusedCameraScatterActive ? "true" : "false")
         << ",\"critical_matrix_plan_valid\":"
         << (criticalMatrixPlan.valid ? "true" : "false")
         << ",\"critical_matrix_plan_generation\":"
@@ -2224,8 +2202,8 @@ std::string BuildDiagnosticsJson()
         << OW::ProcessConnection::ConnectionEpoch()
         << ",\"critical_matrix_plan_connection_epoch\":"
         << criticalMatrixPlan.connectionEpoch
-        << ",\"viewmatrix_scan_backoff_ms\":" << ViewMatrixScanBackoffMs()
-        << ",\"viewmatrix_scan_due_guard_ms\":" << ViewMatrixScanDueGuardMs()
+        << ",\"viewmatrix_scan_backoff_ms\":0"
+        << ",\"viewmatrix_scan_due_guard_ms\":0"
         << ",\"viewmatrix_scan_backoff_count\":" << OW::ViewMatrixScanBackoffCount()
         << ",\"viewmatrix_scan_due_guard_count\":" << OW::ViewMatrixScanDueGuardCount()
         << ",\"viewmatrix_publish_age_ms\":" << snapshot.viewMatrixPublish.ageMs
@@ -2292,7 +2270,7 @@ std::string BuildDiagnosticsJson()
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.avgMs));
     out << ",\"entity_present_prediction_ms_max\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.maxMs));
-    out << ",\"entity_present_delay_ms\":" << OW::PresentEntityDelayMs()
+    out << ",\"entity_present_delay_ms\":0"
         << ",\"entity_render_present_hz\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresent.hz));
     out << ",\"entity_render_present_source_counts\":{\"raw\":" << snapshot.entityRenderPresentSources.raw
@@ -2303,11 +2281,11 @@ std::string BuildDiagnosticsJson()
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.avgMs));
     out << ",\"entity_render_present_prediction_ms_max\":";
     AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.maxMs));
-    out << ",\"entity_render_present_delay_ms\":" << OW::PresentRenderEntityDelayMs()
-        << ",\"render_present_micro_extrap_ms\":" << OW::PresentRenderMicroExtrapolationMs()
-        << ",\"present_interp_enabled\":" << (OW::PresentInterpolationEnabled() ? "true" : "false")
+    out << ",\"entity_render_present_delay_ms\":0"
+        << ",\"render_present_micro_extrap_ms\":0"
+        << ",\"present_interp_enabled\":false"
         << ",\"present_for_aim_enabled\":false"
-        << ",\"present_for_render_enabled\":" << (OW::PresentUseForRenderEnabled() ? "true" : "false")
+        << ",\"present_for_render_enabled\":false"
         << ",\"entity_publish_age_ms\":" << snapshot.entityPublish.ageMs
         << ",\"entity_publish_cycles\":" << snapshot.entityPublish.cycles
         << ",\"entity_publish_count\":" << snapshot.entityPublish.lastCount
@@ -2927,6 +2905,59 @@ std::string BuildDiagnosticsJson()
         << "},\"local_entity\":{\"selected\":" << snapshot.localEntity.selected
         << ",\"selected_health\":" << snapshot.localEntity.selectedHealth
         << ",\"best_distance_cm\":" << snapshot.localEntity.bestDistanceCm
+        << "},\"serialized_priority_mode\":" << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
+        << ",\"dual_thread_split_active\":" << (coldWorker.dualThreadSplitActive ? "true" : "false")
+        << ",\"hot_wait_us_p99\":" << phase3Admission.hotWaitUsP99
+        << ",\"cold_quantum_us_p95\":" << phase3Admission.coldQuantumUsP95
+        << ",\"cold_quantum_us_p99\":" << phase3Admission.coldQuantumUsP99
+        << ",\"cold_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
+    out << ",\"ray_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
+    out << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
+        << ",\"handoff_read_us_p99\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
+    out << ",\"hot_deadline_miss_pct\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
+    out << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
+        << ",\"phase3\":{\"serialized_priority_mode\":"
+        << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
+        << ",\"dual_thread_split_enabled\":"
+        << (coldWorker.dualThreadSplitEnabled ? "true" : "false")
+        << ",\"dual_thread_split_active\":"
+        << (coldWorker.dualThreadSplitActive ? "true" : "false")
+        << ",\"hot_wait_us\":{\"samples\":" << phase3Admission.hotWaitSamples
+        << ",\"mean\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.hotWaitUsMean));
+    out << ",\"p95\":" << phase3Admission.hotWaitUsP95
+        << ",\"p99\":" << phase3Admission.hotWaitUsP99
+        << ",\"max\":" << phase3Admission.hotWaitUsMax
+        << "},\"cold_quantum_us\":{\"samples\":" << phase3Admission.coldQuantumSamples
+        << ",\"mean\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldQuantumUsMean));
+    out << ",\"p95\":" << phase3Admission.coldQuantumUsP95
+        << ",\"p99\":" << phase3Admission.coldQuantumUsP99
+        << ",\"max\":" << phase3Admission.coldQuantumUsMax
+        << "},\"cold_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
+    out << ",\"ray_max_wait_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
+    out << ",\"cold_cycles\":" << coldWorker.coldCycles
+        << ",\"cold_discovery_steps\":" << coldWorker.coldDiscoverySteps
+        << ",\"cold_metadata_publishes\":" << coldWorker.coldMetadataPublishes
+        << ",\"cold_metadata_merges\":" << coldWorker.coldMetadataMerges
+        << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
+        << ",\"cold_queue_peak\":" << coldWorker.coldQueuePeak
+        << ",\"handoff_read_us_p99\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
+    out << ",\"handoff_read_us_max\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsMax));
+    out << ",\"handoff_read_samples\":" << coldWorker.handoffReadSamples
+        << ",\"hot_deadline_miss_pct\":";
+    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
+    out << ",\"hot_cycles_total\":" << coldWorker.hotCyclesTotal
+        << ",\"hot_deadline_miss_count\":" << coldWorker.hotDeadlineMissCount
+        << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
         << "}}}";
     return out.str();
 }
@@ -3067,6 +3098,7 @@ void AppendHeroPerkJson(std::ostringstream& out, const OW::HeroPerks::State& per
 
 std::string BuildLocalJson()
 {
+    OW::ScopedConsumptionFrame frame;
     std::vector<std::string> warnings;
     const OW::c_entity local = OW::TargetingDetail::SnapshotLocalEntity();
     const OW::TargetingDetail::FovRuntimeContext fov = OW::TargetingDetail::SnapshotFovRuntimeContext();
@@ -3147,6 +3179,7 @@ std::string BuildLocalJson()
 
 std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>& rawQuery)
 {
+    OW::ScopedConsumptionFrame frame;
     EntityQuery query = ParseEntityQuery(rawQuery);
     const OW::c_entity local = OW::TargetingDetail::SnapshotLocalEntity();
     std::vector<OW::c_entity> entities = OW::TargetingDetail::SnapshotEntities();
@@ -3303,7 +3336,7 @@ std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>
         out << ",\"enemy_angle_base\":";
         AppendHexOrNull(out, entity.EnemyAngleBase);
         out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity.EnemyAngleBase);
+        AppendEnemyAngleProbeJson(out, entity, false);
         out << ",\"hero_id\":";
         AppendHexString(out, entity.HeroID);
         out << ",\"hero_source\":";
@@ -3379,6 +3412,7 @@ std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>
 
 std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::string>& rawQuery)
 {
+    OW::ScopedConsumptionFrame frame;
     EntityQuery query = ParseEntityQuery(rawQuery);
     query.includeDead = true;
 
@@ -3617,7 +3651,7 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
         out << ",\"enemy_angle_base\":";
         AppendHexOrNull(out, entity.EnemyAngleBase);
         out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity.EnemyAngleBase);
+        AppendEnemyAngleProbeJson(out, entity, true);
         out << ",\"skeleton\":";
         AppendSkeletonDiagnosticJson(out, entity, true);
         out << ",\"positions\":{\"root\":";
@@ -3899,6 +3933,7 @@ void AppendTargetObjectJson(std::ostringstream& out, std::vector<std::string>* w
 
 std::string BuildTargetJson()
 {
+    OW::ScopedConsumptionFrame frame;
     std::vector<std::string> warnings;
     std::ostringstream targetOut;
     targetOut.imbue(std::locale::classic());
@@ -4630,7 +4665,12 @@ int RunLifecycleSelfTest()
             const auto json = BuildDiagnosticsJson();
             for (const char* expected : {"\"entity_pipeline_v2_enabled\":true", "\"scan_latest_wins_enabled\":true",
                     "\"cold_topology_scan_enabled\":true", "\"steady_entity_scheduler_enabled\":true",
-                    "\"viewmatrix_effective_poll_period_us\":3333", "\"acquisition_target_hz\":300"}) {
+                    "\"viewmatrix_effective_poll_period_us\":3333", "\"acquisition_target_hz\":300",
+                    "\"serialized_priority_mode\":", "\"dual_thread_split_active\":",
+                    "\"phase3\":{", "\"hot_wait_us\":{", "\"cold_quantum_us\":{",
+                    "\"cold_max_wait_ms\":", "\"ray_max_wait_ms\":",
+                    "\"cold_queue_depth\":", "\"handoff_read_us_p99\":",
+                    "\"hot_deadline_miss_pct\":", "\"stale_epoch_drops\":"}) {
                 if (json.find(expected) == std::string::npos) {
                     std::fprintf(stderr, "Missing effective diagnostic: %s\n", expected);
                     return 1;

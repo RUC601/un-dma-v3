@@ -265,8 +265,20 @@ namespace OW {
             return OW::offset::TeamComparisonKeyFromFlags(GetTeamFlags());
         }
 
+        static constexpr uint32_t kDeathmatchTeamMask = 1u << 0x1B;
+
+        static constexpr bool IsDeathmatchTeamKey(uint32_t key) noexcept {
+            return (key & kDeathmatchTeamMask) != 0;
+        }
+
         bool SameTeamAs(const c_entity& other) const {
-            return team_known && other.team_known && team_key == other.team_key;
+            if (!team_known || !other.team_known)
+                return false;
+            // FFA / Deathmatch assigns all players the shared TEAM_DEATHMATCH bit (0x08000000);
+            // participants in deathmatch are never teammates.
+            if (IsDeathmatchTeamKey(team_key) || IsDeathmatchTeamKey(other.team_key))
+                return false;
+            return team_key != 0 && team_key == other.team_key;
         }
 
         eTeam GetTeam() const {
@@ -285,26 +297,6 @@ namespace OW {
         // Bone helpers
         // =====================================================================
         static constexpr uint16_t kMaxBoneIdCount = 1024;
-
-        struct BoneDebugProbe {
-            int requestedBoneId = 0;
-            bool preconditions = false;
-            bool resolved = false;
-            bool idFound = false;
-            bool localFinite = false;
-            bool localNonZero = false;
-            bool worldNonZero = false;
-            bool exception = false;
-            uint64_t boneData = 0;
-            uint64_t bonesBase = 0;
-            uint64_t bonePtr = 0;
-            uint64_t boneIdTable = 0;
-            uint64_t localAddress = 0;
-            uint16_t boneCount = 0;
-            int mappedIndex = -1;
-            XMFLOAT3 local{};
-            Vector3 world{};
-        };
 
         struct BoneResolveInfo {
             uint64_t boneData = 0;
@@ -525,63 +517,7 @@ namespace OW {
             return info.boneData;
         }
 
-        BoneDebugProbe ProbeBone(int boneId) {
-            BoneDebugProbe probe{};
-            probe.requestedBoneId = boneId;
-            __try {
-                probe.preconditions = this->pos != Vector3(0, 0, 0) && this->PlayerHealth > 0;
-                if (!probe.preconditions)
-                    return probe;
-
-                probe.boneData = ResolveBoneData(probe.bonesBase);
-                if (!probe.boneData || !probe.bonesBase)
-                    return probe;
-
-                probe.bonePtr = SDK->RPM<uint64_t>(probe.boneData);
-                if (!probe.bonePtr)
-                    return probe;
-
-                probe.boneIdTable = SDK->RPM<uint64_t>(probe.bonePtr + 0x38);
-                if (!probe.boneIdTable)
-                    return probe;
-
-                probe.boneCount = SDK->RPM<uint16_t>(probe.bonePtr + Skeleton::BoneCountOffset());
-                if (probe.boneCount == 0 || probe.boneCount > kMaxBoneIdCount)
-                    return probe;
-
-                probe.resolved = true;
-                std::array<uint32_t, kMaxBoneIdCount> boneIds{};
-                if (!SDK->read_range(probe.boneIdTable, boneIds.data(), sizeof(uint32_t) * probe.boneCount))
-                    return probe;
-
-                for (uint16_t i = 0; i < probe.boneCount; ++i) {
-                    if (static_cast<uint16_t>(boneIds[i]) == boneId) {
-                        probe.idFound = true;
-                        probe.mappedIndex = static_cast<int>(i);
-                        break;
-                    }
-                }
-
-                if (!probe.idFound)
-                    return probe;
-
-                probe.localAddress = probe.bonesBase + (0x30 * static_cast<uint64_t>(probe.mappedIndex)) + 0x20;
-                probe.local = SDK->RPM<XMFLOAT3>(probe.localAddress);
-                probe.localFinite = IsFiniteBoneValue(probe.local);
-                probe.localNonZero = probe.localFinite && IsNonZeroBoneValue(probe.local);
-                if (!probe.localFinite)
-                    return probe;
-
-                if (!TransformBoneWorld(probe.local, probe.world)) return probe;
-                probe.worldNonZero = IsFiniteVectorValue(probe.world) && probe.world != Vector3(0, 0, 0);
-                return probe;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                probe.exception = true;
-                return probe;
-            }
-        }
-
-        // Consumers read the published snapshot. Raw address diagnostics use ProbeBone.
+        // Consumers read the published snapshot.
         Vector3 GetBonePos(int boneId) const {
             if (offset::UsesNativeModelGeometry() && !HasCurrentModelWorldTransform()) return {};
             if (boneId == 83 && cached_bot_chest_bone_valid)
@@ -971,79 +907,6 @@ namespace OW {
             std::array<bool, 18> requested{};
             requested.fill(true);
             CommitSkeletonPoses(mapping, std::span(&range, 1), poses, requested, mapping.hasBotChest, supplied);
-        }
-
-        // =====================================================================
-        // 3D box corners
-        // =====================================================================
-        void Get3DBoxPos(Vector3& veca, Vector3& vecb, Vector3& vecc, Vector3& vecd,
-                         Vector3& vece, Vector3& vecf, Vector3& vecg, Vector3& vech) {
-            __try {
-                if (this->pos != Vector3(0, 0, 0) && this->PlayerHealth > 0) {
-                    uint64_t bonesBase = 0;
-                    uint64_t pBoneData = ResolveBoneData(bonesBase);
-                    if (pBoneData) {
-                        if (bonesBase) {
-                            const int boneIdx17 = get_bone_id(pBoneData, 17);
-                            if (boneIdx17 < 0)
-                                return;
-                            XMFLOAT3 currentBone = SDK->RPM<XMFLOAT3>(
-                                bonesBase + (0x30 * boneIdx17) + 0x20
-                            );
-                            currentBone.y += 0.3f;
-                            XMFLOAT3 a = {currentBone.x - 0.5f, currentBone.y, currentBone.z - 0.5f};
-                            XMFLOAT3 b = {currentBone.x - 0.5f, currentBone.y, currentBone.z + 0.5f};
-                            XMFLOAT3 c = {currentBone.x + 0.5f, currentBone.y, currentBone.z - 0.5f};
-                            XMFLOAT3 d = {currentBone.x + 0.5f, currentBone.y, currentBone.z + 0.5f};
-                            currentBone.y -= 1.5f;
-                            XMFLOAT3 e = {currentBone.x - 0.5f, currentBone.y, currentBone.z - 0.5f};
-                            XMFLOAT3 f = {currentBone.x - 0.5f, currentBone.y, currentBone.z + 0.5f};
-                            XMFLOAT3 g = {currentBone.x + 0.5f, currentBone.y, currentBone.z - 0.5f};
-                            XMFLOAT3 h = {currentBone.x + 0.5f, currentBone.y, currentBone.z + 0.5f};
-
-                            TransformBoneWorld(a, veca); TransformBoneWorld(b, vecb);
-                            TransformBoneWorld(c, vecc); TransformBoneWorld(d, vecd);
-                            TransformBoneWorld(e, vece); TransformBoneWorld(f, vecf);
-                            TransformBoneWorld(g, vecg); TransformBoneWorld(h, vech);
-                        }
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        }
-
-        // =====================================================================
-        // Eye ray (head-sight direction)
-        // =====================================================================
-        void GetEyeRayPoint(Vector3& veceye, Vector3& arrow1, Vector3& arrow2,
-                            Vector3& arrow3, Vector3& arrow4) {
-            __try {
-                if (this->pos != Vector3(0, 0, 0) && this->PlayerHealth > 0) {
-                    uint64_t bonesBase = 0;
-                    uint64_t pBoneData = ResolveBoneData(bonesBase);
-                    if (pBoneData) {
-                        if (bonesBase) {
-                            const int boneIdx17 = get_bone_id(pBoneData, 17);
-                            if (boneIdx17 < 0)
-                                return;
-                            XMFLOAT3 b = SDK->RPM<XMFLOAT3>(
-                                bonesBase + (0x30 * boneIdx17) + 0x20
-                            );
-                            b = XMFLOAT3(b.x, b.y, b.z + 0.8f);
-                            XMFLOAT3 b1 = {b.x + 0.2f, b.y,     b.z - 0.3f};
-                            XMFLOAT3 b2 = {b.x - 0.2f, b.y,     b.z - 0.3f};
-                            XMFLOAT3 b3 = {b.x,       b.y + 0.2f, b.z - 0.3f};
-                            XMFLOAT3 b4 = {b.x,       b.y - 0.2f, b.z - 0.3f};
-
-                            // Legacy eye rays never used the skeleton Ball bias.
-                            TransformBoneWorld(b, veceye, false);
-                            TransformBoneWorld(b1, arrow1, false);
-                            TransformBoneWorld(b2, arrow2, false);
-                            TransformBoneWorld(b3, arrow3, false);
-                            TransformBoneWorld(b4, arrow4, false);
-                        }
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
 
         // =====================================================================

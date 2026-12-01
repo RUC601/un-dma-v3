@@ -1,6 +1,7 @@
 #include "Game/AimArchitecture.hpp"
 #include "Game/AimFirePhase.hpp"
 #include "Game/AimPlan.hpp"
+#include "Game/BarrierGeometry.hpp"
 #include "Game/IntentEngine.hpp"
 #include "Game/LeadPrediction.hpp"
 #include "Game/Motion.hpp"
@@ -10,15 +11,21 @@
 #include "Game/TargetPipeline.hpp"
 #include "Game/TargetSolutionTypes.hpp"
 #include "Game/TrajectoryRayPlanner.hpp"
+#include "Game/snapshots/SnapshotAccess.hpp"
 #include "config/AimModeJson.hpp"
 #include "config/AimTargetMigration.hpp"
 
 #include <rapidjson/document.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Offline test harness stubs so the pure geometry/pipeline test never loads DMA DLLs.
 Memory::~Memory() {}
@@ -1853,6 +1860,355 @@ bool TestProjectileStabilityAndHitboxStopToggle()
     return true;
 }
 
+bool TestMultiWaiterPublishedFrameWakeup()
+{
+    struct RunningGuard {
+        bool previous = OW::RuntimeWorkersRunning();
+        RunningGuard() { OW::SetRuntimeWorkersRunning(true); }
+        ~RunningGuard() { OW::SetRuntimeWorkersRunning(previous); }
+    } guard;
+
+    // 1. Multiple concurrent waiters must ALL wake from a single PublishFrame().
+    {
+        constexpr int kWaiters = 3;
+        const uint64_t baseSeq = OW::CurrentPublishedFrameSequence();
+        std::atomic<int> entered{0};
+        std::atomic<int> wokeOk{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kWaiters);
+
+        const auto startedAt = std::chrono::steady_clock::now();
+        for (int i = 0; i < kWaiters; ++i) {
+            threads.emplace_back([&, baseSeq]() {
+                uint64_t observed = baseSeq;
+                entered.fetch_add(1, std::memory_order_release);
+                const bool running = OW::WaitForPublishedFrame(observed, 1500);
+                if (running && observed == baseSeq + 1)
+                    wokeOk.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        const auto spinDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (entered.load(std::memory_order_acquire) < kWaiters &&
+               std::chrono::steady_clock::now() < spinDeadline) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        auto nextFrame = std::make_shared<OW::ConsumptionFrame>();
+        nextFrame->sequence = baseSeq + 1;
+        OW::PublishFrame(nextFrame);
+
+        for (auto& t : threads)
+            t.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        if (wokeOk.load(std::memory_order_relaxed) != kWaiters || elapsedMs >= 800)
+            return false;
+
+        // 2. Fast path: waiter passing a stale seq returns immediately without sleeping.
+        uint64_t staleSeq = baseSeq;
+        const auto fastStart = std::chrono::steady_clock::now();
+        const bool fastRunning = OW::WaitForPublishedFrame(staleSeq, 1500);
+        const auto fastMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - fastStart).count();
+        if (!fastRunning || staleSeq != baseSeq + 1 || fastMs >= 200)
+            return false;
+    }
+
+    // 3. Stop-signal wakeup: multiple waiters exit promptly and return false when stopped.
+    {
+        constexpr int kStopWaiters = 2;
+        const uint64_t currentSeq = OW::CurrentPublishedFrameSequence();
+        std::atomic<int> entered{0};
+        std::atomic<int> stoppedOk{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kStopWaiters);
+
+        const auto startedAt = std::chrono::steady_clock::now();
+        for (int i = 0; i < kStopWaiters; ++i) {
+            threads.emplace_back([&, currentSeq]() {
+                uint64_t observed = currentSeq;
+                entered.fetch_add(1, std::memory_order_release);
+                const bool running = OW::WaitForPublishedFrame(observed, 2000);
+                if (!running)
+                    stoppedOk.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        const auto spinDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (entered.load(std::memory_order_acquire) < kStopWaiters &&
+               std::chrono::steady_clock::now() < spinDeadline) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        OW::SetRuntimeWorkersRunning(false);
+
+        for (auto& t : threads)
+            t.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startedAt).count();
+        if (stoppedOk.load(std::memory_order_relaxed) != kStopWaiters || elapsedMs >= 500)
+            return false;
+    }
+
+    // 4. Cached local reloading helper freshness & expiry boundary.
+    {
+        OW::c_entity local{};
+        bool outReload = false;
+        if (OW::TryReadCachedLocalReloading(local, outReload))
+            return false;
+        const uint32_t now = GetTickCount();
+        local.hero_skill_signals.reloadingKnown = true;
+        local.hero_skill_signals.reloading = true;
+        local.hero_skill_signals.reloadingTick = now;
+        if (!OW::TryReadCachedLocalReloading(local, outReload) || !outReload)
+            return false;
+        local.hero_skill_signals.reloadingTick = now - 600u;
+        if (OW::TryReadCachedLocalReloading(local, outReload))
+            return false;
+    }
+
+    return true;
+}
+
+bool TestPublishBusDietAndConsistency()
+{
+    struct RunningGuard {
+        bool previous = OW::RuntimeWorkersRunning();
+        RunningGuard() { OW::SetRuntimeWorkersRunning(true); }
+        ~RunningGuard() { OW::SetRuntimeWorkersRunning(previous); }
+    } guard;
+
+    // 1. Split StorePublishedFrame (Stage 2) + NotifyFramePublished (Stage 3) contract.
+    {
+        auto initFrame = std::make_shared<OW::ConsumptionFrame>();
+        initFrame->sequence = 100;
+        OW::PublishFrame(initFrame);
+        const uint64_t seqBefore = OW::CurrentPublishedFrameSequence();
+
+        auto staged = std::make_shared<OW::ConsumptionFrame>();
+        staged->sequence = 101;
+        OW::StorePublishedFrame(staged);
+        if (OW::SnapshotFrame()->sequence != 101 ||
+            OW::CurrentPublishedFrameSequence() != seqBefore) {
+            return false;
+        }
+        OW::NotifyFramePublished();
+        if (OW::CurrentPublishedFrameSequence() != seqBefore + 1)
+            return false;
+    }
+
+    // 2. ScopedConsumptionFrame pins its immutable snapshot across concurrent publishes.
+    {
+        auto frameA = std::make_shared<OW::ConsumptionFrame>();
+        frameA->sequence = 200;
+        OW::PublishFrame(frameA);
+
+        OW::ScopedConsumptionFrame scope;
+        if (scope.Get().sequence != 200)
+            return false;
+
+        auto frameB = std::make_shared<OW::ConsumptionFrame>();
+        frameB->sequence = 201;
+        OW::PublishFrame(frameB);
+
+        if (scope.Get().sequence != 200 || OW::SnapshotFrame()->sequence != 201)
+            return false;
+
+        scope.Refresh();
+        if (scope.Get().sequence != 201 ||
+            scope.publishSequence != OW::CurrentPublishedFrameSequence()) {
+            return false;
+        }
+    }
+
+    // 3. Concurrent lock-free SnapshotFrameWithSeq ordering & commit latency check.
+    {
+        constexpr uint64_t kBaseFrameSeq = 1000;
+        constexpr uint64_t kPublishes = 200;
+        constexpr int kConsumers = 3;
+
+        auto seed = std::make_shared<OW::ConsumptionFrame>();
+        seed->sequence = kBaseFrameSeq;
+        OW::PublishFrame(seed);
+        const uint64_t basePublishSeq = OW::CurrentPublishedFrameSequence();
+
+        std::atomic<int> ready{0};
+        std::atomic<int> finished{0};
+        std::atomic<bool> orderingFailed{false};
+        std::vector<std::thread> consumers;
+        consumers.reserve(kConsumers);
+
+        for (int c = 0; c < kConsumers; ++c) {
+            consumers.emplace_back([&, basePublishSeq]() {
+                uint64_t lastFrameSeq = 0;
+                uint64_t lastPublishSeq = 0;
+                ready.fetch_add(1, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    uint64_t obsSeq = 0;
+                    const auto snap = OW::SnapshotFrameWithSeq(obsSeq);
+                    if (!snap) {
+                        orderingFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    if (snap->sequence < lastFrameSeq || obsSeq < lastPublishSeq) {
+                        orderingFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    // Release/acquire ordering guarantees frame->sequence is NEVER older than obsSeq.
+                    const uint64_t minExpectedFrameSeq = kBaseFrameSeq + (obsSeq - basePublishSeq);
+                    if (snap->sequence < minExpectedFrameSeq) {
+                        orderingFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    lastFrameSeq = snap->sequence;
+                    lastPublishSeq = obsSeq;
+                    if (lastFrameSeq >= kBaseFrameSeq + kPublishes) {
+                        finished.fetch_add(1, std::memory_order_release);
+                        return;
+                    }
+                    (void)OW::WaitForPublishedFrame(obsSeq, 20);
+                }
+            });
+        }
+
+        const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (ready.load(std::memory_order_acquire) < kConsumers &&
+               std::chrono::steady_clock::now() < readyDeadline) {
+            std::this_thread::yield();
+        }
+
+        std::vector<int64_t> commitUs;
+        commitUs.reserve(kPublishes);
+        for (uint64_t i = 1; i <= kPublishes; ++i) {
+            auto next = std::make_shared<OW::ConsumptionFrame>();
+            next->sequence = kBaseFrameSeq + i;
+            next->entities.resize(8);
+            const auto t0 = std::chrono::steady_clock::now();
+            OW::StorePublishedFrame(std::move(next));
+            OW::NotifyFramePublished();
+            const auto t1 = std::chrono::steady_clock::now();
+            commitUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            if ((i % 20) == 0)
+                std::this_thread::yield();
+        }
+
+        for (auto& t : consumers)
+            t.join();
+
+        if (orderingFailed.load(std::memory_order_acquire) ||
+            finished.load(std::memory_order_acquire) != kConsumers) {
+            return false;
+        }
+        std::sort(commitUs.begin(), commitUs.end());
+        const int64_t medianUs = commitUs[commitUs.size() / 2];
+        if (medianUs > 200)
+            return false;
+    }
+
+    return true;
+}
+
+bool TestFfa8DeathmatchGenjiDeflectGate()
+{
+    constexpr uint32_t kFfaDeathmatchTeamKey = (1u << 0x1B); // 0x08000000 (TEAM_DEATHMATCH)
+    constexpr uint32_t kTeamRedKey = 0x00800000u;
+    constexpr uint32_t kTeamBlueKey = 0x01000000u;
+
+    auto computeEnemyFlag = [](const OW::c_entity& candidate, const OW::c_entity& local) {
+        return candidate.team_known && local.team_known &&
+            candidate.address != local.address &&
+            (OW::c_entity::IsDeathmatchTeamKey(candidate.team_key) ||
+             OW::c_entity::IsDeathmatchTeamKey(local.team_key) ||
+             candidate.team_key != local.team_key);
+    };
+    // Exact enemy Genji E (Deflect) gate predicate shared by Target.hpp:4266 and BehaviorController.cpp:2034.
+    auto genjiDeflectBlocked = [](const OW::c_entity& candidate, const OW::c_entity& local) {
+        return candidate.skill2act &&
+            candidate.HeroID == OW::eHero::HERO_GENJI &&
+            !candidate.SameTeamAs(local);
+    };
+
+    // 1. FFA8 Deathmatch: both local and enemy Genji share team_key == 0x08000000.
+    {
+        OW::c_entity local{};
+        local.address = 0x10000;
+        local.HeroID = OW::eHero::HERO_ASHE;
+        local.team_known = true;
+        local.team_key = kFfaDeathmatchTeamKey;
+
+        OW::c_entity ffaGenji{};
+        ffaGenji.address = 0x20000;
+        ffaGenji.HeroID = OW::eHero::HERO_GENJI;
+        ffaGenji.team_known = true;
+        ffaGenji.team_key = kFfaDeathmatchTeamKey;
+        ffaGenji.skill2act = true;
+        ffaGenji.Team = computeEnemyFlag(ffaGenji, local);
+
+        if (!OW::c_entity::IsDeathmatchTeamKey(kFfaDeathmatchTeamKey) ||
+            OW::c_entity::IsDeathmatchTeamKey(kTeamRedKey))
+            return false;
+        if (ffaGenji.SameTeamAs(local) || local.SameTeamAs(ffaGenji))
+            return false;
+        if (!ffaGenji.Team)
+            return false;
+        if (!genjiDeflectBlocked(ffaGenji, local))
+            return false;
+
+        // Non-deflecting FFA8 Genji remains an actionable enemy target.
+        ffaGenji.skill2act = false;
+        if (genjiDeflectBlocked(ffaGenji, local))
+            return false;
+
+        // Combined bitmask carrying TEAM_DEATHMATCH bit must also never be treated as SameTeamAs.
+        ffaGenji.team_key = kFfaDeathmatchTeamKey | kTeamRedKey;
+        local.team_key = kFfaDeathmatchTeamKey | kTeamRedKey;
+        ffaGenji.skill2act = true;
+        if (ffaGenji.SameTeamAs(local) || !computeEnemyFlag(ffaGenji, local) || !genjiDeflectBlocked(ffaGenji, local))
+            return false;
+    }
+
+    // 2. Standard team match: allied Genji (same non-deathmatch team_key) stays teammate.
+    {
+        OW::c_entity local{};
+        local.address = 0x30000;
+        local.HeroID = OW::eHero::HERO_ANA;
+        local.team_known = true;
+        local.team_key = kTeamRedKey;
+
+        OW::c_entity allyGenji{};
+        allyGenji.address = 0x40000;
+        allyGenji.HeroID = OW::eHero::HERO_GENJI;
+        allyGenji.team_known = true;
+        allyGenji.team_key = kTeamRedKey;
+        allyGenji.skill2act = true;
+        allyGenji.Team = computeEnemyFlag(allyGenji, local);
+
+        if (!allyGenji.SameTeamAs(local) || allyGenji.Team)
+            return false;
+        if (genjiDeflectBlocked(allyGenji, local))
+            return false;
+
+        // Opposing team Genji is blocked while deflecting.
+        OW::c_entity enemyGenji = allyGenji;
+        enemyGenji.address = 0x50000;
+        enemyGenji.team_key = kTeamBlueKey;
+        enemyGenji.Team = computeEnemyFlag(enemyGenji, local);
+        if (enemyGenji.SameTeamAs(local) || !enemyGenji.Team || !genjiDeflectBlocked(enemyGenji, local))
+            return false;
+
+        // Unknown team fails closed on deflecting Genji.
+        OW::c_entity unknownGenji = enemyGenji;
+        unknownGenji.team_known = false;
+        if (unknownGenji.SameTeamAs(local) || !genjiDeflectBlocked(unknownGenji, local))
+            return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1871,7 +2227,13 @@ int main()
         return Fail("Phase 3 VisibilityPolicy / BarrierPolicy / hitNormal EdgeFan / IRoleUtilityPlugin Smart Ana");
     if (!TestProjectileStabilityAndHitboxStopToggle())
         return Fail("Phase C Motion 200Hz quantization screen / stopAssistInsideHitbox JSON / BodyCenter Ray fallback");
+    if (!TestMultiWaiterPublishedFrameWakeup())
+        return Fail("LEG-011 multi-waiter WaitForPublishedFrame broadcast + stop wakeup + cached reloading");
+    if (!TestPublishBusDietAndConsistency())
+        return Fail("LEG-007 split StorePublishedFrame/NotifyFramePublished + lock-free SnapshotFrameWithSeq ordering");
+    if (!TestFfa8DeathmatchGenjiDeflectGate())
+        return Fail("FFA8 deathmatch Genji deflect SameTeamAs gate + regular team parity");
 
-    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC\n";
+    std::cout << "PASS V3TargetPipelineSelfTest: IntentEngine + Utility/FirePhase + AimPriority/HitAcceptance + TargetHitWindow + LegacyMigration + Phase2 + Phase3 + PhaseC + MultiWaiterFrameWakeup + PublishBusDiet + Ffa8GenjiDeflect\n";
     return EXIT_SUCCESS;
 }

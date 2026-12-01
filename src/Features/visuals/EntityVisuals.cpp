@@ -4,6 +4,7 @@
 #include "Game/TrainingBotDisplay.hpp"
 #include "Game/ModelWireMesh.hpp"
 #include "ShapeWire.hpp"
+#include "Renderer/HitboxFillRenderer.hpp"
 #include "Features/visuals/HitboxContour.hpp"
 #include "Game/snapshots/Interpolation.hpp"
 #include <cfloat>
@@ -75,75 +76,6 @@ namespace OverlayRenderDetail {
             predictionInfo->usedWorldDeltaFallback = motion.usedWorldDeltaFallback;
             predictionInfo->leadMs = static_cast<int>(std::lround(leadSeconds * 1000.0f));
             predictionInfo->offsetCm = static_cast<int>(std::lround(offsetSize * 100.0f));
-        }
-        return true;
-    }
-
-    inline bool ApplyPresentRenderMicroExtrapolation(
-        OW::c_entity& entity,
-        uint64_t nowUs,
-        RenderPredictionInfo* predictionInfo = nullptr) {
-        const DWORD maxLeadMs = OW::PresentRenderMicroExtrapolationMs();
-        if (maxLeadMs == 0 ||
-            entity.present_tick_us == 0 ||
-            nowUs <= entity.present_tick_us ||
-            entity.present_source == OW::PresentSnapshotSource::Hold ||
-            entity.present_confidence < 0.75f) {
-            return false;
-        }
-
-        const uint64_t ageUs = nowUs - entity.present_tick_us;
-        const uint64_t maxLeadUs = static_cast<uint64_t>(maxLeadMs) * 1000ULL;
-        if (ageUs == 0 || ageUs > maxLeadUs)
-            return false;
-        if (predictionInfo)
-            predictionInfo->shortExtrapolationCandidate = true;
-
-        const OW::Motion::EntityMotionEstimate motion = OW::Motion::EstimateEntityMotion(entity);
-        if (!motion.valid)
-            return false;
-
-        float speed = 0.0f;
-        if (!IsReasonableRenderVelocity(motion.effectiveVelocity, &speed))
-            return false;
-
-        float leadSeconds = static_cast<float>(ageUs) / 1000000.0f;
-        OW::Vector3 offset = motion.effectiveVelocity * leadSeconds;
-        float offsetSize = offset.Size();
-        if (!std::isfinite(offsetSize) || offsetSize < 0.002f)
-            return false;
-
-        constexpr float kMaxPresentRenderOffsetMeters = 0.20f;
-        if (offsetSize > kMaxPresentRenderOffsetMeters) {
-            const float scale = kMaxPresentRenderOffsetMeters / offsetSize;
-            offset = offset * scale;
-            offsetSize = kMaxPresentRenderOffsetMeters;
-            leadSeconds = (std::min)(leadSeconds, offsetSize / speed);
-        }
-
-        OffsetRenderPoint(entity.pos, offset);
-        OffsetRenderPoint(entity.head_pos, offset);
-        OffsetRenderPoint(entity.neck_pos, offset);
-        OffsetRenderPoint(entity.chest_pos, offset);
-        if (entity.cached_bot_chest_bone_valid)
-            OffsetRenderPoint(entity.cached_bot_chest_bone, offset);
-
-        for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
-            if (entity.skeleton_bone_valid[i])
-                OffsetRenderPoint(entity.skeleton_bones[i], offset);
-        }
-
-        if (predictionInfo) {
-            predictionInfo->velocityReasonable = true;
-            predictionInfo->applied = true;
-            predictionInfo->usedWorldDeltaFallback =
-                predictionInfo->usedWorldDeltaFallback || motion.usedWorldDeltaFallback;
-            const int totalLeadMs = static_cast<int>(std::lround(
-                entity.present_prediction_ms + leadSeconds * 1000.0f));
-            predictionInfo->leadMs = (std::max)(predictionInfo->leadMs, totalLeadMs);
-            predictionInfo->offsetCm = (std::max)(
-                predictionInfo->offsetCm,
-                static_cast<int>(std::lround(offsetSize * 100.0f)));
         }
         return true;
     }
@@ -1072,7 +1004,7 @@ namespace OverlayRenderDetail {
 
     inline bool DrawHitboxes(const OW::c_entity& entity, const OW::Matrix& view,
                              const V2::VisualSettings::Settings& display, float opacity,
-                             const ImVec4& contourColor, const ImVec4& fillColor) {
+                             const ImVec4& wireColor, const ImVec4& contourColor, const ImVec4& fillColor) {
         using OW::ModelShapes::CriticalState;
         const auto& wire = display.elements[int(V2::VisualSettings::Element::Hitbox)];
         const auto& fill = display.hitboxFillStyle;
@@ -1082,8 +1014,11 @@ namespace OverlayRenderDetail {
         const float thickness = wire.thickness * uiScale;
         const Vector2 fillOffset{fill.offsetX * uiScale, fill.offsetY * uiScale};
         const Vector2 contourOffset{contour.offsetX * uiScale, contour.offsetY * uiScale};
-        const bool classifiedFill = display.hitboxFill && display.hitboxFillByClass;
-        const bool uniformFill = display.hitboxFill && !display.hitboxFillByClass;
+        const bool isEnemy = entity.Team;
+        const bool isVisible = entity.Vis;
+        const bool allowFill = display.hitboxFill;
+        const bool classifiedFill = allowFill && display.hitboxFillByClass;
+        const bool uniformFill = allowFill && !display.hitboxFillByClass && fillColor.w > 0.001f;
         const bool drawWire = OW::Config::draw_hitbox;
         const auto project = [&](Vector3 p, Vector2& screen) {
             return view.WorldToScreen(p, &screen, OW::ScreenSizeSnapshot());
@@ -1095,13 +1030,34 @@ namespace OverlayRenderDetail {
                 drew |= drawUnion(false, fillColor, fill.thickness * uiScale, fillOffset);
             auto drawClassLayer = [&](bool isFill) {
                 const auto& palette = isFill ? display.hitboxFillColors : display.hitboxWireColors;
+                const auto srcSize = OW::ScreenSizeSnapshot();
+                const Vector2 fillSourceSize(
+                    srcSize.X > 0.0f ? srcSize.X : Render::CanvasSize().x,
+                    srcSize.Y > 0.0f ? srcSize.Y : Render::CanvasSize().y);
+                const bool use3DFill = isFill && Render::HitboxFill3D().IsReady();
+                const auto uniformWireColor = ToRenderColor(wireColor);
                 for (size_t i = 0; i < shapes.size(); ++i) {
                     if (!valid(i)) continue;
-                    const auto color = V3::Visuals::ClassColor(palette, classify(i), opacity);
+                    const auto state = classify(i);
+                    const auto color = (isFill || display.hitboxFillByClass)
+                        ? V3::Visuals::ClassColor(palette, state, isEnemy, isVisible, opacity)
+                        : uniformWireColor;
                     const auto world = [&](Vector3 p) { return worldPoint(i, p); };
-                    const bool submitted = isFill
-                        ? V3::Visuals::DrawShapeFill(shapes[i], world, project, color, fillOffset)
-                        : V3::Visuals::DrawShapeWire(shapes[i], world, project, color, thickness, offset);
+                    bool submitted = false;
+                    if (isFill) {
+                        if (use3DFill) {
+                            Render::Hitbox3DFillRenderer::Instance inst{};
+                            if (Render::BuildHitbox3DInstance(shapes[i], world, color, inst)) {
+                                submitted = Render::HitboxFill3D().Submit(
+                                    view, fillSourceSize, fillOffset, inst,
+                                    state == CriticalState::Critical);
+                            }
+                        } else {
+                            submitted = V3::Visuals::DrawShapeFill(shapes[i], world, project, color, fillOffset);
+                        }
+                    } else {
+                        submitted = V3::Visuals::DrawShapeWire(shapes[i], world, project, color, thickness, offset);
+                    }
                     drew |= submitted;
                     record(i, isFill, submitted, color);
                 }
@@ -1125,6 +1081,7 @@ namespace OverlayRenderDetail {
                                                color, width, shift, outline, !outline);
             };
             static std::unordered_map<uint64_t, DWORD> lastLog;
+            if (lastLog.size() > 256) lastLog.clear();
             const DWORD now = GetTickCount();
             auto& previous = lastLog[entity.address];
             const bool log = (drawWire || classifiedFill) && now - previous >= 1000;
@@ -1133,7 +1090,7 @@ namespace OverlayRenderDetail {
                 if (!log) return;
                 const auto& shape = native.shapes[i];
                 const int mapped = i < native.shapeMapped.size() ? native.shapeMapped[i] : -1;
-                Diagnostics::Info(
+                Diagnostics::Trace(
                     "[RAY-DRAW] entity=0x%llX model=0x%llX hitbox=0x%llX index=%zu "
                     "shapeMapped=%d bone=%d criticalRaw=0x%llX critical=%s "
                     "submitted=%d color=(%d,%d,%d,%d) pose_tick_ms=%u draw_tick_ms=%u "
@@ -1177,7 +1134,9 @@ namespace OverlayRenderDetail {
         bool drewAny = false;
         const std::array<int, 18> renderBoneIds = entity.GetRenderSkel();
         if (!drawWire) return false;
-        const auto hitboxColor = V3::Visuals::ClassColor(display.hitboxWireColors, CriticalState::Unknown, opacity);
+        const auto hitboxColor = display.hitboxFillByClass
+            ? V3::Visuals::ClassColor(display.hitboxWireColors, CriticalState::Unknown, isEnemy, isVisible, opacity)
+            : ToRenderColor(wireColor);
         if (!hitboxColor.A) return false;
         BoneHitboxEllipse ellipses[18]{};
         bool ellipseReady[18]{};
@@ -1301,7 +1260,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
     static int trainingBotPredictionLastDropToMs = 0;
     static int trainingBotPredictionLastDropOffsetCm = 0;
     const DWORD renderTick = GetTickCount();
-    const uint64_t renderTickUs = PresentSteadyNowUs();
     const OW::TargetingDetail::TargetLockRuntime targetLock =
         OW::TargetingDetail::SnapshotTargetLockRuntime();
     const uint64_t selectedTargetKey = targetLock.active ? targetLock.entityKey : 0;
@@ -1517,39 +1475,53 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             (std::max)(renderStats.renderPredictionMaxOffsetCm, info.offsetCm);
     };
 
-    const bool usingPresentEntitySnapshot =
-        OW::PresentUseForRenderEnabled() &&
-        !entity_snapshot.empty() &&
-        entity_snapshot.front().present_tick_ms != 0;
     const auto offscreenForward = renderViewMatrixXor.get_rotation();
-    const float offscreenYaw = std::atan2(offscreenForward.x, offscreenForward.z);
-    const float offscreenCosYaw = std::cos(offscreenYaw);
-    const float offscreenSinYaw = std::sin(offscreenYaw);
+    float offscreenRightX = renderViewMatrixXor.m11;
+    float offscreenRightZ = renderViewMatrixXor.m31;
+    float offscreenFwdX = offscreenForward.x;
+    float offscreenFwdZ = offscreenForward.z;
+    const float offscreenRightLenSq = offscreenRightX * offscreenRightX + offscreenRightZ * offscreenRightZ;
+    const float offscreenFwdLenSq = offscreenFwdX * offscreenFwdX + offscreenFwdZ * offscreenFwdZ;
+    bool offscreenBasisValid = false;
+    if (offscreenRightLenSq > 1e-6f && offscreenFwdLenSq > 1e-6f) {
+        const float invR = 1.0f / std::sqrt(offscreenRightLenSq);
+        const float invF = 1.0f / std::sqrt(offscreenFwdLenSq);
+        offscreenRightX *= invR;
+        offscreenRightZ *= invR;
+        offscreenFwdX *= invF;
+        offscreenFwdZ *= invF;
+        // Align column-0 horizontal right with the forward vector's right-hand screen convention.
+        if (offscreenRightX * offscreenFwdZ - offscreenRightZ * offscreenFwdX < 0.0f) {
+            offscreenRightX = -offscreenRightX;
+            offscreenRightZ = -offscreenRightZ;
+        }
+        offscreenBasisValid = true;
+    } else if (offscreenRightLenSq > 1e-6f) {
+        // Looking nearly straight up/down: horizontal right stays well-defined; derive perpendicular forward.
+        const float invR = 1.0f / std::sqrt(offscreenRightLenSq);
+        offscreenRightX *= invR;
+        offscreenRightZ *= invR;
+        offscreenFwdX = -offscreenRightZ;
+        offscreenFwdZ = offscreenRightX;
+        offscreenBasisValid = true;
+    } else if (offscreenFwdLenSq > 1e-6f) {
+        const float invF = 1.0f / std::sqrt(offscreenFwdLenSq);
+        offscreenFwdX *= invF;
+        offscreenFwdZ *= invF;
+        offscreenRightX = offscreenFwdZ;
+        offscreenRightZ = -offscreenFwdX;
+        offscreenBasisValid = true;
+    }
 
     for (size_t index = 0; index < entity_snapshot.size(); ++index) {
         OverlayRenderDetail::RenderPredictionInfo predictionInfo{};
-        OW::c_entity presentedEntityStorage{};
-        const OW::c_entity* entityPtr = &entity_snapshot[index];
-        auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entityPtr->address,entityPtr->actor_generation);
-        if(!inserted && generationIt->second!=entityPtr->actor_generation) {
-            projectionJumpTracks.erase(entityPtr->address);
-            trainingBotPredictionTracks.erase(entityPtr->address);generationIt->second=entityPtr->actor_generation;
+        const OW::c_entity& entity = entity_snapshot[index];
+        auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entity.address,entity.actor_generation);
+        if(!inserted && generationIt->second!=entity.actor_generation) {
+            projectionJumpTracks.erase(entity.address);
+            trainingBotPredictionTracks.erase(entity.address);generationIt->second=entity.actor_generation;
         }
         if(renderedActorGenerations.size()>1024)renderedActorGenerations.clear();
-        if (usingPresentEntitySnapshot) {
-            presentedEntityStorage = entity_snapshot[index];
-            if (presentedEntityStorage.present_source == OW::PresentSnapshotSource::Extrap) {
-                predictionInfo.shortExtrapolationCandidate = true;
-                predictionInfo.applied = true;
-                predictionInfo.leadMs = static_cast<int>(std::lround(presentedEntityStorage.present_prediction_ms));
-            }
-            OverlayRenderDetail::ApplyPresentRenderMicroExtrapolation(
-                presentedEntityStorage,
-                renderTickUs,
-                &predictionInfo);
-            entityPtr = &presentedEntityStorage;
-        }
-        const OW::c_entity& entity = *entityPtr;
         trackRenderPrediction(entity.address, predictionInfo);
         trackTrainingBotPrediction(entity.address, predictionInfo);
         if (!entity.team_known || !entity.HasUsableBody(renderTick,OW::EntitySceneGeneration()) ||
@@ -1601,35 +1573,146 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         const ImVec2 canvasSize = Render::CanvasSize();
         const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : OW::ScreenWidth();
         const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : OW::ScreenHeight();
-        auto arrow=[&] {
-            if(!display.offscreen || !local_snapshot.HasUsableBody(renderTick,OW::EntitySceneGeneration()) || !OverlayRenderDetail::IsFiniteVector(local_snapshot.pos))return;
-            const float dx=entity.pos.X-local_snapshot.pos.X,dz=entity.pos.Z-local_snapshot.pos.Z;
-            float x=dx*offscreenCosYaw-dz*offscreenSinYaw,y=-(dx*offscreenSinYaw+dz*offscreenCosYaw);
-            const float length=std::sqrt(x*x+y*y);if(length<.001f)return;x/=length;y/=length;
-            const auto& style=elementStyle(VisualElement::Offscreen);
-            const float cx=canvasW*.5f,cy=canvasH*.5f;
-            const float margin = 30.0f * canvasScale;
-            const float reach=(std::min)((std::max)(0.0f, cx - margin)/(std::max)(.001f,std::abs(x)),(std::max)(0.0f, cy - margin)/(std::max)(.001f,std::abs(y)));
-            const ImVec2 tip(cx+x*reach+style.offsetX*canvasScale,cy+y*reach+style.offsetY*canvasScale);
-            const float size=style.size*canvasScale;
-            ImGui::GetForegroundDrawList()->AddTriangleFilled(tip,ImVec2(tip.x-x*size-y*size*.5f,tip.y-y*size+x*size*.5f),ImVec2(tip.x-x*size+y*size*.5f,tip.y-y*size-x*size*.5f),elementColor(VisualElement::Offscreen));
-        };
-        auto centerArrow=[&](float screenX,float screenY)->bool {
-            if(!display.centerArrow || !std::isfinite(screenX) || !std::isfinite(screenY))return false;
-            const auto& style=elementStyle(VisualElement::CenterArrow);
-            const ImVec2 targetCanvas = Render::ToCanvas(ImVec2(screenX, screenY));
-            const float centerX=canvasW*.5f+style.offsetX*canvasScale,centerY=canvasH*.5f+style.offsetY*canvasScale;
-            float x=targetCanvas.x-centerX,y=targetCanvas.y-centerY;const float length=std::sqrt(x*x+y*y);if(length<1.f)return false;x/=length;y/=length;
-            const float size=style.size*canvasScale;
-            const float maxRadius=(std::min)(canvasW,canvasH)*.5f-(std::max)(8.f*canvasScale,size);
-            const float radius=(std::max)(0.f,(std::min)(style.radius*canvasScale,maxRadius));
-            const ImVec2 tip(centerX+x*radius,centerY+y*radius);const ImVec2 back(tip.x-x*size,tip.y-y*size);const ImVec2 side(-y*size*.5f,x*size*.5f);
-            ImGui::GetForegroundDrawList()->AddTriangleFilled(tip,ImVec2(back.x+side.x,back.y+side.y),ImVec2(back.x-side.x,back.y-side.y),elementColor(VisualElement::CenterArrow));
+        auto drawDirectionIndicator = [&](bool isOnScreen, float screenX, float screenY) -> bool {
+            const bool indicatorEnabled = display.offscreen || display.centerArrow;
+            if (!indicatorEnabled) return false;
+            const auto& ind = display.indicator;
+            const auto scope = static_cast<V2::VisualSettings::IndicatorScope>(
+                std::clamp(ind.scope, 0, int(V2::VisualSettings::IndicatorScope::Count) - 1));
+            const auto orbit = static_cast<V2::VisualSettings::IndicatorOrbit>(
+                std::clamp(ind.orbit, 0, int(V2::VisualSettings::IndicatorOrbit::Count) - 1));
+
+            if (isOnScreen && scope != V2::VisualSettings::IndicatorScope::AllTargets)
+                return false;
+
+            const auto& style = elementStyle(VisualElement::Offscreen);
+            const float ringCenterX = canvasW * 0.5f + style.offsetX * canvasScale;
+            const float ringCenterY = canvasH * 0.5f + style.offsetY * canvasScale;
+
+            float dirX = 0.0f, dirY = 1.0f;
+            if (isOnScreen && std::isfinite(screenX) && std::isfinite(screenY)) {
+                const ImVec2 targetCanvas = Render::ToCanvas(ImVec2(screenX, screenY));
+                const float vx = targetCanvas.x - ringCenterX;
+                const float vy = targetCanvas.y - ringCenterY;
+                const float len = std::sqrt(vx * vx + vy * vy);
+                if (len < 1.0f) return false;
+                dirX = vx / len;
+                dirY = vy / len;
+            } else {
+                if (!offscreenBasisValid) return false;
+                const bool hasLocal = local_snapshot.HasUsableBody(renderTick, OW::EntitySceneGeneration()) &&
+                    OverlayRenderDetail::IsFiniteVector(local_snapshot.pos);
+                const Vector3 origin = hasLocal ? local_snapshot.pos
+                    : (cameraDistanceOriginValid ? cameraDistanceOrigin : Vector3{});
+                if (!hasLocal && !cameraDistanceOriginValid) return false;
+                const float dx = entity.pos.X - origin.X;
+                const float dz = entity.pos.Z - origin.Z;
+                const float side = dx * offscreenRightX + dz * offscreenRightZ;
+                const float front = dx * offscreenFwdX + dz * offscreenFwdZ;
+                if (scope == V2::VisualSettings::IndicatorScope::BehindOnly && front > 0.0f)
+                    return false;
+                const float lenSq = side * side + front * front;
+                if (lenSq < 1e-4f) {
+                    dirX = 0.0f;
+                    dirY = 1.0f;
+                } else {
+                    const float invLen = 1.0f / std::sqrt(lenSq);
+                    dirX = side * invLen;
+                    dirY = -front * invLen;
+                }
+            }
+
+            const float refMaxDist = OW::Config::visualMaxDist > 1.0f ? OW::Config::visualMaxDist : 50.0f;
+            const float distScale = ind.scaleByDistance
+                ? (0.7f + 0.6f * std::clamp(1.0f - dist / refMaxDist, 0.0f, 1.0f))
+                : 1.0f;
+            const float arrowSize = (std::max)(4.0f, style.size * canvasScale * distScale);
+            const float halfWidth = arrowSize * 0.56f;
+            const float avatarDim = ind.showAvatar ? (ind.avatarSize * canvasScale * distScale) : 0.0f;
+            ID3D11ShaderResourceView* avatarTex = ind.showAvatar ? OverlayRenderDetail::FindEntityHeroIcon(entity) : nullptr;
+            const float extraAttachment = (avatarTex ? (avatarDim + 6.0f * canvasScale) : 0.0f)
+                + (ind.showDistance ? (14.0f * canvasScale) : 0.0f);
+
+            ImVec2 tip{};
+            ImVec2 anchor{};
+            if (orbit == V2::VisualSettings::IndicatorOrbit::Ring) {
+                float radius = style.radius * canvasScale;
+                if (ind.clampToCanvas) {
+                    const float pad = arrowSize + extraAttachment + 6.0f * canvasScale;
+                    const float availX = (std::min)(ringCenterX, canvasW - ringCenterX) - pad;
+                    const float availY = (std::min)(ringCenterY, canvasH - ringCenterY) - pad;
+                    const float maxR = (std::max)(0.0f, (std::min)(availX, availY));
+                    radius = (std::min)(radius, maxR);
+                }
+                radius = (std::max)(0.0f, radius);
+                anchor = ImVec2(ringCenterX + dirX * radius, ringCenterY + dirY * radius);
+                tip = ImVec2(anchor.x + dirX * (arrowSize * 0.6f), anchor.y + dirY * (arrowSize * 0.6f));
+            } else {
+                const float cx = canvasW * 0.5f;
+                const float cy = canvasH * 0.5f;
+                const float margin = (std::max)(30.0f * canvasScale, arrowSize + extraAttachment + 8.0f * canvasScale);
+                const float reach = (std::min)(
+                    (std::max)(0.0f, cx - margin) / (std::max)(0.001f, std::abs(dirX)),
+                    (std::max)(0.0f, cy - margin) / (std::max)(0.001f, std::abs(dirY)));
+                tip = ImVec2(cx + dirX * reach + style.offsetX * canvasScale,
+                             cy + dirY * reach + style.offsetY * canvasScale);
+                anchor = ImVec2(tip.x - dirX * (arrowSize * 0.6f), tip.y - dirY * (arrowSize * 0.6f));
+            }
+
+            const ImVec2 perp(-dirY, dirX);
+            const ImVec2 tailLeft(tip.x - dirX * arrowSize + perp.x * halfWidth,
+                                  tip.y - dirY * arrowSize + perp.y * halfWidth);
+            const ImVec2 tailRight(tip.x - dirX * arrowSize - perp.x * halfWidth,
+                                   tip.y - dirY * arrowSize - perp.y * halfWidth);
+            const ImVec2 notch(tip.x - dirX * (arrowSize * 0.76f),
+                               tip.y - dirY * (arrowSize * 0.76f));
+
+            auto* draw = ImGui::GetForegroundDrawList();
+            const ImU32 fillCol = elementColor(VisualElement::Offscreen);
+            const ImU32 outlineCol = IM_COL32(0, 0, 0, static_cast<int>(185.0f * distanceOpacity));
+            // Crisp dart arrow: two filled halves forming a notched chevron + dark hairline outline.
+            draw->AddTriangleFilled(tip, tailLeft, notch, fillCol);
+            draw->AddTriangleFilled(tip, notch, tailRight, fillCol);
+            const ImVec2 poly[4] = { tip, tailLeft, notch, tailRight };
+            draw->AddPolyline(poly, 4, outlineCol, ImDrawFlags_Closed, (std::max)(1.0f, 1.2f * canvasScale));
+
+            ImVec2 labelAnchor(anchor.x - dirX * (arrowSize * 0.85f), anchor.y - dirY * (arrowSize * 0.85f));
+            if (avatarTex && avatarDim >= 4.0f) {
+                const float avatarOffset = (orbit == V2::VisualSettings::IndicatorOrbit::Ring)
+                    ? (arrowSize * 0.6f + avatarDim * 0.5f + 5.0f * canvasScale)
+                    : -(arrowSize + avatarDim * 0.5f + 4.0f * canvasScale);
+                const ImVec2 avCenter(anchor.x + dirX * avatarOffset, anchor.y + dirY * avatarOffset);
+                const ImVec2 avMin(avCenter.x - avatarDim * 0.5f, avCenter.y - avatarDim * 0.5f);
+                const ImVec2 avMax(avCenter.x + avatarDim * 0.5f, avCenter.y + avatarDim * 0.5f);
+                const float rounding = avatarDim * 0.25f;
+                draw->AddRectFilled(ImVec2(avMin.x - 1.0f, avMin.y - 1.0f),
+                                    ImVec2(avMax.x + 1.0f, avMax.y + 1.0f),
+                                    outlineCol, rounding + 1.0f);
+                draw->AddImageRounded(reinterpret_cast<ImTextureID>(avatarTex), avMin, avMax,
+                                      ImVec2(0, 0), ImVec2(1, 1),
+                                      IM_COL32(255, 255, 255, static_cast<int>(255.0f * distanceOpacity)),
+                                      rounding);
+                draw->AddRect(avMin, avMax, fillCol, rounding, 0, (std::max)(1.0f, 1.1f * canvasScale));
+                labelAnchor = ImVec2(avCenter.x, avMax.y + 2.0f * canvasScale);
+            } else if (orbit == V2::VisualSettings::IndicatorOrbit::Ring) {
+                labelAnchor = ImVec2(tip.x + dirX * (6.0f * canvasScale), tip.y + dirY * (6.0f * canvasScale));
+            }
+
+            if (ind.showDistance) {
+                char distBuf[16]{};
+                std::snprintf(distBuf, sizeof(distBuf), "%.0fm", dist);
+                const float fontSize = (std::max)(10.0f, 11.5f * canvasScale * (0.85f + 0.15f * distScale));
+                const ImVec2 tsz = ImGui::GetFont()->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, distBuf);
+                const ImVec2 tpos(labelAnchor.x - tsz.x * 0.5f,
+                                  avatarTex ? labelAnchor.y : (labelAnchor.y - tsz.y * 0.5f));
+                draw->AddText(ImGui::GetFont(), fontSize, ImVec2(tpos.x + 1.0f, tpos.y + 1.0f), outlineCol, distBuf);
+                draw->AddText(ImGui::GetFont(), fontSize, tpos, fillCol, distBuf);
+            }
             return true;
         };
         OverlayRenderDetail::ProjectedEntityBounds bounds{};
         if (!OverlayRenderDetail::TryBuildProjectedBounds(entity, bounds, &renderViewMatrix)) {
-            arrow();
+            drawDirectionIndicator(false, 0.0f, 0.0f);
             RuntimeTrace::Emit(RuntimeTrace::RenderSkip,9,entity.address,renderCameraSequence);
             renderStats.skippedWorldToScreen++;
             continue;
@@ -1646,13 +1729,13 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         }
         renderStats.projected++;
 
-        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){arrow();continue;}
+        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){drawDirectionIndicator(false,0.0f,0.0f);continue;}
         float top = bounds.top;
         float bottom = bounds.bottom;
         float centerX = bounds.centerX;
         const float centerY = (top + bottom) * 0.5f;
         float left = bounds.left;
-        const bool centerArrowDrawn=centerArrow(centerX,centerY);
+        const bool centerArrowDrawn=drawDirectionIndicator(true,centerX,centerY);
         trackProjectionJump(entity, centerX, centerY);
         captureProjectedSample(entity, left, top, width, height, centerX, bottom, dist);
 
@@ -1798,6 +1881,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
 
         if ((OW::Config::draw_hitbox || display.hitboxContour || display.hitboxFill) && !specialEntity)
             drewAny |= OverlayRenderDetail::DrawHitboxes(entity, renderViewMatrix, display, visualOpacity,
+                ImGui::ColorConvertU32ToFloat4(elementColor(VisualElement::Hitbox)),
                 ImGui::ColorConvertU32ToFloat4(customElementColor(display.hitboxContourStyle)),
                 ImGui::ColorConvertU32ToFloat4(customElementColor(display.hitboxFillStyle)));
 

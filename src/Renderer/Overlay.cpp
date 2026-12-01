@@ -1,6 +1,7 @@
 #include "runtime/LauncherBridge.hpp"
 #include "ui/FontFile.hpp"
 #include "Renderer/Overlay.hpp"
+#include "Renderer/HitboxFillRenderer.hpp"
 #include "Renderer/FrameSchedule.hpp"
 #include "Features/UI.hpp"
 #include "ui/vision/ContourPanel.hpp"
@@ -13,6 +14,7 @@
 #include "Game/SDK.hpp"
 #include "Game/Overwatch.hpp"
 #include "Memory/KeyState.hpp"
+#include "Memory/RemoteMenuCursor.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "resource.h"
@@ -336,6 +338,189 @@ bool IsMenuTogglePressed() {
     return !bindingChanged && down && !wasDown;
 }
 
+struct RemoteCursorOverlayState {
+    bool toggleLatched = false;
+    bool prevKeyDown = false;
+    int prevKey = 0;
+    bool active = false;
+    bool hasPos = false;
+    float menuX = 0.0f;
+    float menuY = 0.0f;
+    bool buttonDown[5] = { false, false, false, false, false };
+    bool draggingWindow = false;
+    int dragStartScreenX = 0;
+    int dragStartScreenY = 0;
+    RECT dragStartRect{};
+
+    void ReleaseButtons(ImGuiContext* menuContext) {
+        draggingWindow = false;
+        if (!menuContext) {
+            for (bool& b : buttonDown) b = false;
+            return;
+        }
+        ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(menuContext);
+        ImGuiIO& io = ImGui::GetIO();
+        for (int i = 0; i < 5; ++i) {
+            if (buttonDown[i]) {
+                io.AddMouseButtonEvent(i, false);
+                buttonDown[i] = false;
+            }
+        }
+        ImGui::SetCurrentContext(prev);
+    }
+};
+
+RemoteCursorOverlayState g_remoteCursorState{};
+
+void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
+    int64_t newlyLockedDelta = 0;
+    int newlyLockedW = 0, newlyLockedH = 0;
+    if (RemoteMenuCursor::ConsumeNewlyLocked(newlyLockedDelta, newlyLockedW, newlyLockedH)) {
+        OW::Config::remoteCursorDelta = newlyLockedDelta;
+        OW::Config::remoteCursorHostWidth = newlyLockedW;
+        OW::Config::remoteCursorHostHeight = newlyLockedH;
+        OW::Config::SaveAllConfig(OW::Config::ConfigPath());
+    }
+
+    const int mode = std::clamp(OW::Config::remoteCursorMode, 0, 2);
+    if (mode == 0 || !menuVisible) {
+        if (g_remoteCursorState.active) {
+            g_remoteCursorState.ReleaseButtons(menuContext);
+            g_remoteCursorState.active = false;
+            g_remoteCursorState.hasPos = false;
+        }
+        if (mode == 0)
+            g_remoteCursorState.toggleLatched = false;
+        g_remoteCursorState.prevKeyDown = false;
+        RemoteMenuCursor::SetSamplingActive(false);
+        return;
+    }
+
+    // Queue saved calibration restore for HostInputLane (0 DMA on render thread).
+    if (OW::Config::remoteCursorDelta != 0) {
+        const int detectedW = OW::detectedScreenWidth.load();
+        const int detectedH = OW::detectedScreenHeight.load();
+        const int hostW = OW::Config::remoteCursorHostWidth > 0
+            ? OW::Config::remoteCursorHostWidth
+            : (detectedW > 0 ? detectedW : OW::Config::manualScreenWidth);
+        const int hostH = OW::Config::remoteCursorHostHeight > 0
+            ? OW::Config::remoteCursorHostHeight
+            : (detectedH > 0 ? detectedH : OW::Config::manualScreenHeight);
+        RemoteMenuCursor::RequestRestoreSaved(OW::Config::remoteCursorDelta, hostW, hostH);
+    }
+
+    const int key = OW::Config::remoteCursorKey;
+    if (key != g_remoteCursorState.prevKey) {
+        g_remoteCursorState.prevKey = key;
+        g_remoteCursorState.prevKeyDown = false;
+    }
+    bool keyDown = false;
+    if (key > 0 && key < 256) {
+        const auto remoteSample = KeyState::SampleVk(key);
+        const bool localDown = (GetAsyncKeyState(key) & 0x8000) != 0;
+        keyDown = localDown || (remoteSample.available && remoteSample.down);
+    }
+    if (mode == 1) {
+        if (keyDown && !g_remoteCursorState.prevKeyDown)
+            g_remoteCursorState.toggleLatched = !g_remoteCursorState.toggleLatched;
+        g_remoteCursorState.active = g_remoteCursorState.toggleLatched;
+    } else {
+        g_remoteCursorState.active = keyDown;
+    }
+    g_remoteCursorState.prevKeyDown = keyDown;
+    RemoteMenuCursor::SetSamplingActive(g_remoteCursorState.active);
+
+    if (!g_remoteCursorState.active) {
+        g_remoteCursorState.ReleaseButtons(menuContext);
+        g_remoteCursorState.hasPos = false;
+    }
+}
+
+void InjectRemoteCursorIntoMenu(HWND menuHWnd, int canvasX, int canvasY, UINT canvasW, UINT canvasH) {
+    if (!g_remoteCursorState.active || !menuHWnd)
+        return;
+    RemoteMenuCursor::CachedCursorSample cursorSample{};
+    if (!RemoteMenuCursor::ReadCachedCursor(cursorSample)) {
+        g_remoteCursorState.hasPos = false;
+        return;
+    }
+
+    const int hx = cursorSample.x;
+    const int hy = cursorSample.y;
+    const float hostW = static_cast<float>(cursorSample.hostWidth > 0 ? cursorSample.hostWidth : 1920);
+    const float hostH = static_cast<float>(cursorSample.hostHeight > 0 ? cursorSample.hostHeight : 1080);
+    const float dstW = static_cast<float>(canvasW > 0 ? canvasW : GetSystemMetrics(SM_CXSCREEN));
+    const float dstH = static_cast<float>(canvasH > 0 ? canvasH : GetSystemMetrics(SM_CYSCREEN));
+    const float screenX = static_cast<float>(canvasX) + (static_cast<float>(hx) / hostW) * dstW;
+    const float screenY = static_cast<float>(canvasY) + (static_cast<float>(hy) / hostH) * dstH;
+
+    RECT winRect{};
+    if (!GetWindowRect(menuHWnd, &winRect))
+        return;
+    const float localX = screenX - static_cast<float>(winRect.left);
+    const float localY = screenY - static_cast<float>(winRect.top);
+    g_remoteCursorState.menuX = localX;
+    g_remoteCursorState.menuY = localY;
+    g_remoteCursorState.hasPos = true;
+
+    constexpr int kMouseVks[5] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+    bool nextDown[5]{};
+    for (int i = 0; i < 5; ++i) {
+        const auto s = KeyState::SampleVk(kMouseVks[i]);
+        nextDown[i] = s.available && s.down;
+    }
+
+    // Allow dragging the menu window by its top drag zone using the host mouse.
+    const bool leftPressedEdge = nextDown[0] && !g_remoteCursorState.buttonDown[0];
+    if (leftPressedEdge) {
+        POINT pt{ static_cast<LONG>(localX), static_cast<LONG>(localY) };
+        if (IsInMenuDragZone(menuHWnd, pt)) {
+            g_remoteCursorState.draggingWindow = true;
+            g_remoteCursorState.dragStartScreenX = static_cast<int>(screenX);
+            g_remoteCursorState.dragStartScreenY = static_cast<int>(screenY);
+            g_remoteCursorState.dragStartRect = winRect;
+        }
+    }
+    if (g_remoteCursorState.draggingWindow) {
+        if (nextDown[0]) {
+            const int nx = g_remoteCursorState.dragStartRect.left + (static_cast<int>(screenX) - g_remoteCursorState.dragStartScreenX);
+            const int ny = g_remoteCursorState.dragStartRect.top + (static_cast<int>(screenY) - g_remoteCursorState.dragStartScreenY);
+            SetWindowPos(menuHWnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            g_remoteCursorState.draggingWindow = false;
+        }
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(localX, localY);
+    for (int i = 0; i < 5; ++i) {
+        if (nextDown[i] != g_remoteCursorState.buttonDown[i]) {
+            io.AddMouseButtonEvent(i, nextDown[i]);
+            g_remoteCursorState.buttonDown[i] = nextDown[i];
+        }
+    }
+}
+
+void DrawRemoteCursorGlyph() {
+    if (!g_remoteCursorState.active || !g_remoteCursorState.hasPos)
+        return;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    if (!draw) return;
+    const ImVec2 p(g_remoteCursorState.menuX, g_remoteCursorState.menuY);
+    const ImVec2 pts[4] = {
+        p,
+        ImVec2(p.x, p.y + 15.0f),
+        ImVec2(p.x + 4.2f, p.y + 11.2f),
+        ImVec2(p.x + 10.5f, p.y + 10.5f),
+    };
+    const ImU32 fill = UI::Theme::kColAccent;
+    const ImU32 outline = IM_COL32(10, 10, 14, 240);
+    draw->AddTriangleFilled(pts[0], pts[1], pts[2], fill);
+    draw->AddTriangleFilled(pts[0], pts[2], pts[3], fill);
+    draw->AddPolyline(pts, 4, outline, ImDrawFlags_Closed, 1.5f);
+}
+
 bool IsWindowVisibleAndRestored(HWND hWnd) {
     return hWnd && IsWindow(hWnd) && IsWindowVisible(hWnd) && !IsIconic(hWnd);
 }
@@ -617,6 +802,16 @@ void Overlay::Run(std::function<void()> renderCallback) {
                 remoteKey.down, OW::ProcessConnection::IsRecoveryBusy()))
             OW::ProcessConnection::RequestCacheRefresh();
 
+        static OW::ProcessConnection::CacheRefreshHotkey reconnectHotkey;
+        const int reconnectKey = OW::Config::ReconnectKey;
+        const auto remoteReconnectKey = KeyState::SampleVk(reconnectKey);
+        const bool localReconnectDown = !KeyState::IsDmaKeyStateReady() &&
+            reconnectKey > 0 && reconnectKey < 256 &&
+            (GetAsyncKeyState(reconnectKey) & 0x8000) != 0;
+        if (reconnectHotkey.Update(reconnectKey, localReconnectDown, remoteReconnectKey.available,
+                remoteReconnectKey.down, OW::ProcessConnection::IsRecoveryBusy()))
+            OW::ProcessConnection::RequestReconnect();
+
         UI::AutoSave();
         if (!m_canvasModeChangePending &&
             OW::Config::overlayTransparentBackground != m_canvasTransparentBackground) {
@@ -626,6 +821,7 @@ void Overlay::Run(std::function<void()> renderCallback) {
         if (m_canvasModeChangePending)
             ApplyPendingCanvasModeChange();
         UpdateWindowVisibility();
+        UpdateRemoteCursorActivation(m_menuContext, !m_minimizedToTaskbar && OW::Config::Menu);
         // The canvas cannot activate, so also yield when Home has hidden the menu.
         OnMenuDeactivated(GetForegroundWindow());
         if (m_minimizedToTaskbar) {
@@ -695,6 +891,7 @@ void Overlay::Shutdown() {
         m_uiResourcesInitialized = false;
     }
     Render::ShutdownIcons();
+    Render::HitboxFill3D().Shutdown();
 
     g_menuContext = nullptr;
     ShutdownImGuiContext(m_menuContext);
@@ -739,7 +936,9 @@ bool Overlay::RegisterWindowClasses(HINSTANCE instance) {
 HWND Overlay::CreateCanvasWindow(bool transparentBackground, HINSTANCE instance) const {
     DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     if (transparentBackground)
-        exStyle |= WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        // WS_EX_LAYERED paired with WS_EX_TRANSPARENT is required by Win32k for true cross-process click-through;
+        // WS_EX_NOREDIRECTIONBITMAP keeps DirectComposition in charge of per-pixel alpha compositing.
+        exStyle |= WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
 
     return CreateWindowExW(
         exStyle,
@@ -1592,6 +1791,7 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
     const ImGuiIO& io = ImGui::GetIO();
     Diagnostics::RecordOverlayCanvasFrame(m_canvasWidth, m_canvasHeight, io.DisplaySize.x, io.DisplaySize.y, false);
 
+    Render::HitboxFill3D().BeginFrame();
     {
         Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::RenderCanvas);
         if (renderCallback)
@@ -1602,14 +1802,16 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
 
     const auto t1 = std::chrono::steady_clock::now();
 
+    const ImVec4 solidBg = OW::Config::overlaySolidBackgroundColor;
     const float clearColor[4] = {
-        m_canvasTransparentBackground ? 0.0f : 1.0f / 255,
-        m_canvasTransparentBackground ? 0.0f : 1.0f / 255,
-        m_canvasTransparentBackground ? 0.0f : 1.0f / 255,
+        m_canvasTransparentBackground ? 0.0f : std::clamp(solidBg.x, 0.0f, 1.0f),
+        m_canvasTransparentBackground ? 0.0f : std::clamp(solidBg.y, 0.0f, 1.0f),
+        m_canvasTransparentBackground ? 0.0f : std::clamp(solidBg.z, 0.0f, 1.0f),
         m_canvasTransparentBackground ? 0.0f : 1.0f,
     };
     m_pContext->OMSetRenderTargets(1, &m_canvasRenderTargetView, nullptr);
     m_pContext->ClearRenderTargetView(m_canvasRenderTargetView, clearColor);
+    Render::HitboxFill3D().Flush(m_canvasRenderTargetView);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     const UINT presentFlags = m_canvasAllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
     const HRESULT presentHr = m_canvasSwapChain->Present(0, presentFlags);
@@ -1642,9 +1844,11 @@ void Overlay::RenderMenu() {
     ImGui::GetStyle().FontScaleDpi=GetDpiForWindow(m_menuHWnd)/96.f;
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    InjectRemoteCursorIntoMenu(m_menuHWnd, m_canvasX, m_canvasY, m_canvasWidth, m_canvasHeight);
     ImGui::NewFrame();
 
     UI::Render();
+    DrawRemoteCursorGlyph();
     SyncMenuWindowBorderColor(m_menuHWnd, UI::Theme::kColStroke);
 
     ImGui::Render();

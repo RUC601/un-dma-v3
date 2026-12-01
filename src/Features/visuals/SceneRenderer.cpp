@@ -1034,9 +1034,7 @@ void V2::Visuals::DrawFrame()
     const auto& frame=frameScope.Get();
     const bool entityListEmpty=frame.entities.empty();
     bool playerInfoCalled=false, skillInfoCalled=false;
-    std::vector<OW::c_entity> presented;
-    if(OW::PresentUseForRenderEnabled())presented=OW::TargetingDetail::SnapshotPresentRenderEntities();
-    auto frameEntitySnapshot = [&]() -> const std::vector<OW::c_entity>& { return presented.empty()?frame.entities:presented; };
+    auto frameEntitySnapshot = [&]() -> const std::vector<OW::c_entity>& { return frame.entities; };
     auto frameDynamicEntitySnapshot = [&]() -> const std::vector<OW::hpanddy>& { return frame.dynamic; };
     auto frameLocalSnapshot = [&]() -> const OW::c_entity& { return frame.local; };
 

@@ -120,8 +120,6 @@ namespace OW {
 
     public:
         std::atomic<uint64_t> dwGameBase{ 0 };
-        std::atomic<uint64_t> GlobalKey1{ 0 };
-        std::atomic<uint64_t> GlobalKey2{ 0 };
         std::atomic<uint64_t> g_player_controller{ 0 };
 
     public:
@@ -155,8 +153,6 @@ namespace OW {
         {
             m_initialized.store(false, std::memory_order_release);
             dwGameBase = 0;
-            GlobalKey1 = 0;
-            GlobalKey2 = 0;
             g_player_controller = 0;
             std::lock_guard<std::mutex> lock(m_frameCacheMutex);
             ++m_frameGeneration;

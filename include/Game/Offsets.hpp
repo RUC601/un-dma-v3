@@ -161,11 +161,6 @@ namespace OW {
         // STATIC-VERIFIED (2026-05-27): IDA xrefs + forum p330/p331
         // =========================================================================
 
-        // Key system
-        static constexpr auto KeyGlobalStore_RVA = 0x40405F8; // diagnostic only
-        static constexpr auto KeyGlobal_XOR    = 0xF5;        // diagnostic only
-        static constexpr auto GetGlobalKey_RVA = 0x581D20;    // diagnostic legacy helper
-
         // World 151722 component transform owner is statically mapped, but its
         // historical builder-style diagnostic RVA has not been re-established.
         // OLD (0521): static constexpr auto DecryptComponent_RVA = 0x563700;

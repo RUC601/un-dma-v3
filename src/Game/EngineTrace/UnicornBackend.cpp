@@ -3,7 +3,9 @@
 #include <windows.h>
 
 #include <unicorn/unicorn.h>
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
 #include <vmmdll.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -61,10 +63,11 @@ void HookResultWrite(uc_engine*, uc_mem_type, uint64_t address, int size, int64_
 
 }  // namespace
 
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
 namespace {
 
-// One FPGA handle for the whole process. The device is exclusive: a second
-// VMMDLL_Initialize fails, so every engine shares this target.
+// Offline/CLI-only standalone FPGA handle. Product builds NEVER compile or enter
+// this path; production Ray always routes through the injected reader_ (DmaReadClass::Ray).
 struct SharedTarget {
     std::mutex mutex;
     int refs = 0;
@@ -80,6 +83,8 @@ SharedTarget& Target() {
 }
 
 }  // namespace
+#endif
+
 UnicornBackend::UnicornBackend(UnicornConfig config) : config_(std::move(config)) {
     if (!config_.setupTemplatePath.empty()) {
         std::ifstream file(config_.setupTemplatePath, std::ios::binary);
@@ -98,6 +103,7 @@ UnicornBackend::~UnicornBackend() {
 }
 
 bool UnicornBackend::OpenProcess() {
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
     if (vmm_) return true;
     SharedTarget& target = Target();
     std::lock_guard<std::mutex> lock(target.mutex);
@@ -146,9 +152,15 @@ bool UnicornBackend::OpenProcess() {
     base_ = target.base;
     imageSize_ = target.imageSize;
     return true;
+#else
+    std::fprintf(stderr,
+        "TRACE: standalone VMM OpenProcess is disabled in product builds; inject reader_ via SetReader()/SetTarget()\n");
+    return false;
+#endif
 }
 
 void UnicornBackend::CloseProcess() {
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
     if (!vmm_) return;
     SharedTarget& target = Target();
     std::lock_guard<std::mutex> lock(target.mutex);
@@ -166,14 +178,30 @@ void UnicornBackend::CloseProcess() {
     pid_ = 0;
     base_ = 0;
     imageSize_ = 0;
+#else
+    vmm_ = nullptr;
+    pid_ = 0;
+    if (!externalTarget_) {
+        base_ = 0;
+        imageSize_ = 0;
+    }
+#endif
 }
+
 bool UnicornBackend::ReadTarget(uint64_t address, void* out, size_t size) {
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
     if (!vmm_) return false;
     DWORD actual = 0;
     const bool ok = VMMDLL_MemReadEx(static_cast<VMM_HANDLE>(vmm_), static_cast<DWORD>(pid_), address,
         static_cast<PBYTE>(out), static_cast<DWORD>(size), &actual, VMMDLL_FLAG_NOCACHE) != FALSE &&
         actual == size;
     return ok;
+#else
+    (void)address;
+    (void)out;
+    (void)size;
+    return false;
+#endif
 }
 
 bool UnicornBackend::ReadPage(uint64_t page, uint8_t* out) {
@@ -223,6 +251,7 @@ bool UnicornBackend::ContextAlive(uint64_t context) const {
 
 void UnicornBackend::LoadThreads() {
     teb_ = 0;
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
     if (!vmm_) return;
     PVMMDLL_MAP_THREAD map = nullptr;
     if (!VMMDLL_Map_GetThread(static_cast<VMM_HANDLE>(vmm_), static_cast<DWORD>(pid_), &map) || !map) return;
@@ -240,6 +269,7 @@ void UnicornBackend::LoadThreads() {
         }
     }
     VMMDLL_MemFree(map);
+#endif
 }
 
 bool UnicornBackend::MapSynthetic(uint64_t page) {
@@ -467,8 +497,16 @@ bool UnicornBackend::BindScene(uint64_t sceneEpoch) {
             std::fprintf(stderr, "TRACE: reader mode needs SetTarget(base, imageSize)\n");
             return false;
         }
-    } else if (!OpenProcess()) {
+    } else {
+#if defined(UNLEASHED_ALLOW_STANDALONE_UNICORN_VMM)
+        if (!OpenProcess()) {
+            return false;
+        }
+#else
+        std::fprintf(stderr,
+            "TRACE: BindScene requires an injected reader_ (standalone VMM is isolated to offline/CLI builds)\n");
         return false;
+#endif
     }
     if (!setupTemplate_.empty()) {
         // Template stays loaded; the context is re-read from it when the caller supplied none.

@@ -1,4 +1,5 @@
 #include "Renderer/Renderer.hpp"
+#include "Renderer/HitboxFillRenderer.hpp"
 #include "Renderer/IconManager.hpp"
 #include "Game/Overwatch.hpp"
 #include "Utils/Diagnostics.hpp"
@@ -28,6 +29,9 @@ namespace Render {
             return false;
         g_Device  = device;
         g_Context = context;
+        if (!HitboxFill3D().Initialize(device, context)) {
+            Diagnostics::Warn("Hitbox3DFillRenderer initialization failed; falling back to 2D hull fill.");
+        }
         return true;
     }
 

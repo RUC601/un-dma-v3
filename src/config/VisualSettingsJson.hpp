@@ -23,11 +23,18 @@ template<class Allocator> inline rapidjson::Value Encode(const Settings& setting
         out.AddMember("offsetX",value.offsetX,allocator);out.AddMember("offsetY",value.offsetY,allocator);return out;};
     out.AddMember("hitboxContour",settings.hitboxContour,allocator);
     out.AddMember("hitboxFill",settings.hitboxFill,allocator);
+    boolean("hitboxFillAllies", settings.hitboxFillAllies);
     auto palette = [&](const HitboxPalette& colors) {
         rapidjson::Value value(rapidjson::kObjectType);
         value.AddMember("critical", color(colors.critical), allocator);
         value.AddMember("ordinary", color(colors.ordinary), allocator);
         value.AddMember("unknown", color(colors.unknown), allocator);
+        value.AddMember("criticalHidden", color(colors.criticalHidden), allocator);
+        value.AddMember("ordinaryHidden", color(colors.ordinaryHidden), allocator);
+        value.AddMember("unknownHidden", color(colors.unknownHidden), allocator);
+        value.AddMember("criticalAlly", color(colors.criticalAlly), allocator);
+        value.AddMember("ordinaryAlly", color(colors.ordinaryAlly), allocator);
+        value.AddMember("unknownAlly", color(colors.unknownAlly), allocator);
         return value;
     };
     boolean("hitboxFillByClass", settings.hitboxFillByClass);
@@ -40,8 +47,18 @@ template<class Allocator> inline rapidjson::Value Encode(const Settings& setting
     crosshair.AddMember("outlineColor",color(settings.crosshair.outlineColor),allocator);crosshair.AddMember("outline",settings.crosshair.outline,allocator);
     crosshair.AddMember("size",settings.crosshair.size,allocator);crosshair.AddMember("thickness",settings.crosshair.thickness,allocator);
     crosshair.AddMember("gap",settings.crosshair.gap,allocator);crosshair.AddMember("dotSize",settings.crosshair.dotSize,allocator);
-    crosshair.AddMember("outlineThickness",settings.crosshair.outlineThickness,allocator);crosshair.AddMember("offsetX",settings.crosshair.offsetX,allocator);crosshair.AddMember("offsetY",settings.crosshair.offsetY,allocator);
+    crosshair.AddMember("outlineThickness",settings.crosshair.outlineThickness,allocator);crosshair.AddMember("rotation",settings.crosshair.rotation,allocator);
+    crosshair.AddMember("offsetX",settings.crosshair.offsetX,allocator);crosshair.AddMember("offsetY",settings.crosshair.offsetY,allocator);
     out.AddMember("crosshair",crosshair,allocator);
+    rapidjson::Value indicator(rapidjson::kObjectType);
+    indicator.AddMember("orbit",settings.indicator.orbit,allocator);
+    indicator.AddMember("scope",settings.indicator.scope,allocator);
+    indicator.AddMember("scaleByDistance",settings.indicator.scaleByDistance,allocator);
+    indicator.AddMember("clampToCanvas",settings.indicator.clampToCanvas,allocator);
+    indicator.AddMember("showDistance",settings.indicator.showDistance,allocator);
+    indicator.AddMember("showAvatar",settings.indicator.showAvatar,allocator);
+    indicator.AddMember("avatarSize",settings.indicator.avatarSize,allocator);
+    out.AddMember("indicator",indicator,allocator);
     rapidjson::Value styles(rapidjson::kArrayType);
     for(const auto& style:settings.elements){rapidjson::Value v(rapidjson::kObjectType);
         v.AddMember("visible",color(style.visible),allocator);v.AddMember("hidden",color(style.hidden),allocator);v.AddMember("ally",color(style.ally),allocator);v.AddMember("target",color(style.target),allocator);
@@ -82,12 +99,19 @@ inline Settings Decode(const rapidjson::Value& root,Settings settings={}) {
     const bool hasHitboxFill=root.HasMember("hitboxFill")&&root["hitboxFill"].IsBool();
     boolean(root,"hitboxContour",settings.hitboxContour);
     boolean(root,"hitboxFill",settings.hitboxFill);
+    boolean(root,"hitboxFillAllies",settings.hitboxFillAllies);
     auto palette = [&](const char* key, HitboxPalette& colors) {
         if (!root.HasMember(key) || !root[key].IsObject()) return;
         const auto& value = root[key];
         color(value, "critical", colors.critical);
         color(value, "ordinary", colors.ordinary);
         color(value, "unknown", colors.unknown);
+        color(value, "criticalHidden", colors.criticalHidden);
+        color(value, "ordinaryHidden", colors.ordinaryHidden);
+        color(value, "unknownHidden", colors.unknownHidden);
+        color(value, "criticalAlly", colors.criticalAlly);
+        color(value, "ordinaryAlly", colors.ordinaryAlly);
+        color(value, "unknownAlly", colors.unknownAlly);
     };
     boolean(root, "hitboxFillByClass", settings.hitboxFillByClass);
     palette("hitboxWireColors", settings.hitboxWireColors);
@@ -104,7 +128,18 @@ inline Settings Decode(const rapidjson::Value& root,Settings settings={}) {
         color(v,"color",settings.crosshair.color);color(v,"outlineColor",settings.crosshair.outlineColor);boolean(v,"outline",settings.crosshair.outline);
         number(v,"size",settings.crosshair.size,2,80);number(v,"thickness",settings.crosshair.thickness,.5f,8);number(v,"gap",settings.crosshair.gap,0,40);
         number(v,"dotSize",settings.crosshair.dotSize,1,24);number(v,"outlineThickness",settings.crosshair.outlineThickness,0,6);
+        number(v,"rotation",settings.crosshair.rotation,0,360);
         number(v,"offsetX",settings.crosshair.offsetX,-300,300);number(v,"offsetY",settings.crosshair.offsetY,-300,300);
+    }
+    const bool hasIndicator=root.HasMember("indicator")&&root["indicator"].IsObject();
+    if(hasIndicator){const auto& v=root["indicator"];
+        if(v.HasMember("orbit")&&v["orbit"].IsInt())settings.indicator.orbit=std::clamp(v["orbit"].GetInt(),0,int(IndicatorOrbit::Count)-1);
+        if(v.HasMember("scope")&&v["scope"].IsInt())settings.indicator.scope=std::clamp(v["scope"].GetInt(),0,int(IndicatorScope::Count)-1);
+        boolean(v,"scaleByDistance",settings.indicator.scaleByDistance);
+        boolean(v,"clampToCanvas",settings.indicator.clampToCanvas);
+        boolean(v,"showDistance",settings.indicator.showDistance);
+        boolean(v,"showAvatar",settings.indicator.showAvatar);
+        number(v,"avatarSize",settings.indicator.avatarSize,10,48);
     }
     if(root.HasMember("boxType")&&root["boxType"].IsInt())settings.boxType=std::clamp(root["boxType"].GetInt(),0,2);
     if(root.HasMember("nameType")&&root["nameType"].IsInt())settings.nameType=std::clamp(root["nameType"].GetInt(),0,2);
@@ -116,6 +151,23 @@ inline Settings Decode(const rapidjson::Value& root,Settings settings={}) {
     if(!hasCrosshair&&root.HasMember("elements")&&root["elements"].IsArray()&&root["elements"].Size()>unsigned(Element::Crosshair)){
         const auto& legacy=root["elements"][unsigned(Element::Crosshair)];
         if(legacy.IsObject()){color(legacy,"visible",settings.crosshair.color);number(legacy,"size",settings.crosshair.size,2,80);number(legacy,"thickness",settings.crosshair.thickness,.5f,8);number(legacy,"offsetX",settings.crosshair.offsetX,-300,300);number(legacy,"offsetY",settings.crosshair.offsetY,-300,300);}
+    }
+    if(!hasIndicator) {
+        // Migrate legacy offscreen + centerArrow pair into the unified direction indicator.
+        if(settings.centerArrow && !settings.offscreen) {
+            settings.offscreen = true;
+            settings.indicator.orbit = int(IndicatorOrbit::Ring);
+            settings.indicator.scope = int(IndicatorScope::AllTargets);
+            settings.elements[int(Element::Offscreen)] = settings.elements[int(Element::CenterArrow)];
+        } else if(settings.centerArrow && settings.offscreen) {
+            settings.indicator.orbit = int(IndicatorOrbit::Ring);
+            settings.indicator.scope = int(IndicatorScope::AllTargets);
+            settings.elements[int(Element::Offscreen)].radius = settings.elements[int(Element::CenterArrow)].radius;
+        } else if(settings.offscreen) {
+            settings.indicator.orbit = int(IndicatorOrbit::ScreenEdge);
+            settings.indicator.scope = int(IndicatorScope::OffscreenOnly);
+        }
+        settings.centerArrow = false;
     }
     if(root.HasMember("radar")&&root["radar"].IsObject()){const auto& v=root["radar"];auto& r=settings.radar;
         number(v,"radius",r.radius,40,600);number(v,"rangeM",r.rangeM,5,500);number(v,"markerSize",r.markerSize,3,48);number(v,"backgroundAlpha",r.backgroundAlpha,0,1);

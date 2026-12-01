@@ -719,6 +719,7 @@ bool Memory::IsCurrentThreadInDrainedLifecycle() const noexcept
 void Memory::CloseDmaDrainedLocked()
 {
 	DMA_INITIALIZED.store(false, std::memory_order_release);
+	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
 	std::lock_guard<std::mutex> lock(g_fixCr3Mutex);
 	DetachProcess();
 	{
@@ -757,12 +758,12 @@ void Memory::CloseDma()
 	CloseDmaDrainedLocked();
 }
 
-bool Memory::ExecuteDrainedLifecycle(const char* reason,
+bool Memory::ExecuteDrainedLifecycleImpl(const char* reason,
 	const std::function<void()>& onClear,
 	const std::function<bool()>& onAction,
-	bool reopenAfter)
+	bool reopenAfter) const
 {
-	if (IsCurrentThreadInDrainedLifecycle())
+	if (IsCurrentThreadInDrainedLifecycle() || m_admission.CurrentThreadNestDepth() > 0)
 		return false;
 	std::lock_guard<std::mutex> lifecycleLock(m_sessionLifecycleMutex);
 	// Phase 1: Close both admission gates first, then drain all active tickets and leases.
@@ -773,7 +774,7 @@ bool Memory::ExecuteDrainedLifecycle(const char* reason,
 	m_admission.BumpEpochLockedOrDrained();
 
 	struct ReopenGuard {
-		Memory* self;
+		const Memory* self;
 		bool reopen;
 		~ReopenGuard() {
 			if (reopen && self->DMA_INITIALIZED.load(std::memory_order_acquire) && self->vHandle != nullptr) {
@@ -813,6 +814,14 @@ bool Memory::ExecuteDrainedLifecycle(const char* reason,
 		static_cast<unsigned long long>(m_admission.Epoch()),
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 	return ok;
+}
+
+bool Memory::ExecuteDrainedLifecycle(const char* reason,
+	const std::function<void()>& onClear,
+	const std::function<bool()>& onAction,
+	bool reopenAfter)
+{
+	return ExecuteDrainedLifecycleImpl(reason, onClear, onAction, reopenAfter);
 }
 
 bool Memory::ReadProcessLifetime(uint64_t address, ProcessLifetime::Sample& sample) const
@@ -866,24 +875,51 @@ bool Memory::RefreshProcessMetadata(const char* reason) const
 {
 	if (IsCurrentThreadInDrainedLifecycle())
 		return RefreshProcessMetadataDrainedLocked(reason);
-	auto session = AcquireSession();
-	if (!session)
+	if (!DMA_INITIALIZED.load(std::memory_order_acquire) || !vHandle ||
+		m_cancelPending.load(std::memory_order_acquire))
 		return false;
-	return RefreshProcessMetadataDrainedLocked(reason);
+	return ExecuteDrainedLifecycleImpl(
+		reason ? reason : "refresh_process_metadata",
+		{},
+		[&]() {
+			if (!DMA_INITIALIZED.load(std::memory_order_acquire))
+				return false;
+			return RefreshProcessMetadataDrainedLocked(reason);
+		},
+		true);
 }
 
 bool Memory::CheckSessionHealth() const
 {
+	if (m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	std::lock_guard<std::mutex> healthLock(m_healthMaintenanceMutex);
+	if (IsCurrentThreadInDrainedLifecycle()) {
+		if (!vHandle || !m_systemEprocess || m_cancelPending.load(std::memory_order_acquire))
+			return false;
+		if (!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1) ||
+			!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1))
+			return false;
+		ProcessLifetime::Sample sample;
+		const auto start = std::chrono::steady_clock::now();
+		const bool ok = ReadProcessLifetime(m_systemEprocess, sample) && sample.Alive(4, m_systemCreated);
+		Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+		return ok;
+	}
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || !vHandle || !m_systemEprocess ||
+		m_cancelPending.load(std::memory_order_acquire))
 		return false;
 	if (!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1) ||
 		!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1))
 		return false;
 	ProcessLifetime::Sample sample;
-	return ReadProcessLifetime(m_systemEprocess, sample) && sample.Alive(4, m_systemCreated);
+	const auto start = std::chrono::steady_clock::now();
+	const bool ok = ReadProcessLifetime(m_systemEprocess, sample) && sample.Alive(4, m_systemCreated);
+	Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+	return ok;
 }
 
 bool Memory::CheckAttachedProcessAlive() const
@@ -1749,8 +1785,8 @@ bool Memory::DumpMemory(uintptr_t address, std::string path)
 uint64_t Memory::FindSignature(const char* signature, uint64_t range_start,
 	uint64_t range_end, int PID)
 {
-	auto session = AcquireSession();
-	if (!session || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!DMA_INITIALIZED.load(std::memory_order_acquire) || !vHandle ||
+		m_cancelPending.load(std::memory_order_acquire))
 		return 0;
 	if (!signature || signature[0] == '\0' || range_start >= range_end)
 		return 0;
@@ -1758,13 +1794,41 @@ uint64_t Memory::FindSignature(const char* signature, uint64_t range_start,
 	if (PID == 0)
 		PID = m_currentPid.load(std::memory_order_acquire);
 
+	const uint64_t startEpoch = m_admission.Epoch();
+	constexpr size_t kMaxSignatureChunkBytes = 32 * 1024;
+
 	return DmaSignature::Scan(signature, range_start, range_end,
         [&](uint64_t address, uint8_t* data, size_t size) -> size_t {
-            DWORD actual = 0;
-            if (!VMMDLL_MemReadEx(vHandle, PID, address, data, static_cast<DWORD>(size),
-                    &actual, VMMDLL_FLAG_NOCACHE) || actual != size) return 0;
-            return actual;
-        }, [&] { return m_cancelPending.load(std::memory_order_acquire); });
+            size_t totalRead = 0;
+            while (totalRead < size) {
+                if (m_cancelPending.load(std::memory_order_acquire))
+                    return 0;
+                auto session = AcquireSession();
+                auto admission = AcquireAdmission(V2::Memory::DmaReadContext{
+                    V2::Memory::DmaReadClass::Cold, 0, startEpoch });
+                if (!session || !admission || !vHandle ||
+                    m_cancelPending.load(std::memory_order_acquire))
+                    return 0;
+
+                const size_t chunk = (std::min)(kMaxSignatureChunkBytes, size - totalRead);
+                DWORD actual = 0;
+                const auto readStart = std::chrono::steady_clock::now();
+                const bool ok = VMMDLL_MemReadEx(
+                    vHandle,
+                    PID,
+                    address + totalRead,
+                    data + totalRead,
+                    static_cast<DWORD>(chunk),
+                    &actual,
+                    VMMDLL_FLAG_NOCACHE) != FALSE && actual == chunk;
+                admission.Release();
+                Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - readStart);
+                if (!ok)
+                    return 0;
+                totalRead += actual;
+            }
+            return totalRead;
+        }, [&] { return m_cancelPending.load(std::memory_order_acquire) || m_admission.Epoch() != startEpoch; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1776,14 +1840,75 @@ static constexpr DWORD VMM_READ_FLAGS =
 	VMMDLL_FLAG_NOPAGING |
 	VMMDLL_FLAG_NOPAGING_IO;
 
+static constexpr size_t kMaxSerializedColdChunkBytes = 32 * 1024;
+static constexpr size_t kMaxSerializedColdPrefetchPages = 8; // 8 x 4 KB = 32 KB
+
 bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 {
+	if (!buffer || !size || size > MAXDWORD || m_cancelPending.load(std::memory_order_acquire))
+	{
+		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+		return false;
+	}
+
+	const bool chunkSerializedCold =
+		size > kMaxSerializedColdChunkBytes &&
+		m_admission.SerializedPriorityMode() &&
+		V2::Memory::DmaAdmissionController::CurrentThreadContext().readClass == V2::Memory::DmaReadClass::Cold &&
+		m_admission.CurrentThreadNestDepth() == 0;
+
+	if (chunkSerializedCold)
+	{
+		const int pid = m_currentPid.load(std::memory_order_acquire);
+		auto* dst = static_cast<uint8_t*>(buffer);
+		size_t offset = 0;
+		while (offset < size)
+		{
+			if (m_cancelPending.load(std::memory_order_acquire))
+			{
+				Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+				return false;
+			}
+			const size_t chunk = (std::min)(kMaxSerializedColdChunkBytes, size - offset);
+			auto session = AcquireSession();
+			auto admission = AcquireAdmission();
+			const auto start = std::chrono::steady_clock::now();
+			if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+			{
+				admission.Release();
+				Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+				return false;
+			}
+			DWORD read_size = 0;
+			RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::DirectRead, address + offset);
+			const bool readOk = VMMDLL_MemReadEx(this->vHandle, pid, address + offset,
+				dst + offset, static_cast<DWORD>(chunk), &read_size, VMM_READ_FLAGS) != FALSE;
+			admission.Release();
+			const bool success = readOk && read_size == chunk;
+			activity.Result(success);
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+			if (elapsedUs >= 2000)
+				RuntimeTrace::Emit(RuntimeTrace::SlowRead, elapsedUs, address + offset, chunk,
+					static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()), nullptr, 0);
+			Diagnostics::RecordDmaRead(success, elapsed);
+			if (!success)
+			{
+				if (!readOk)
+					LOG("[!] Failed to read Memory at 0x%p\n", (void*)(address + offset));
+				return false;
+			}
+			offset += chunk;
+		}
+		return true;
+	}
+
 	auto session = AcquireSession();
 	auto admission = AcquireAdmission();
 	const auto start = std::chrono::steady_clock::now();
-	if (!session || !admission || !vHandle || !buffer || !size || size > MAXDWORD ||
-		m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
 	{
+		admission.Release();
 		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
 		return false;
 	}
@@ -1793,12 +1918,14 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 	const bool readOk = VMMDLL_MemReadEx(this->vHandle, m_currentPid.load(std::memory_order_acquire), address,
 		static_cast<PBYTE>(buffer), static_cast<DWORD>(size),
 		&read_size, VMM_READ_FLAGS) != FALSE;
+	admission.Release();
 	const bool success = readOk && read_size == size;
 	activity.Result(success);
-	const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
 	if(elapsedUs>=2000)RuntimeTrace::Emit(RuntimeTrace::SlowRead,elapsedUs,address,size,
 		static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()),nullptr,0);
-	Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+	Diagnostics::RecordDmaRead(success, elapsed);
 
 	if (!readOk)
 	{
@@ -1810,17 +1937,56 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 
 bool Memory::ReadFreshExact(uintptr_t address, void* buffer, size_t size) const
 {
+	if (!buffer || !size || size > MAXDWORD || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+
+	const bool chunkSerializedCold =
+		size > kMaxSerializedColdChunkBytes &&
+		m_admission.SerializedPriorityMode() &&
+		V2::Memory::DmaAdmissionController::CurrentThreadContext().readClass == V2::Memory::DmaReadClass::Cold &&
+		m_admission.CurrentThreadNestDepth() == 0;
+
+	if (chunkSerializedCold)
+	{
+		const int pid = m_currentPid.load(std::memory_order_acquire);
+		auto* dst = static_cast<uint8_t*>(buffer);
+		size_t offset = 0;
+		while (offset < size)
+		{
+			if (m_cancelPending.load(std::memory_order_acquire))
+				return false;
+			const size_t chunk = (std::min)(kMaxSerializedColdChunkBytes, size - offset);
+			auto session = AcquireSession();
+			auto admission = AcquireAdmission();
+			const auto start = std::chrono::steady_clock::now();
+			if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+				return false;
+			DWORD actual = 0;
+			RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::FreshRead, address + offset);
+			const bool success = VMMDLL_MemReadEx(vHandle, pid, address + offset,
+				dst + offset, static_cast<DWORD>(chunk), &actual,
+				VMMDLL_FLAG_NOCACHE | VMMDLL_FLAG_NOPAGING | VMMDLL_FLAG_NOPAGING_IO) != FALSE && actual == chunk;
+			admission.Release();
+			activity.Result(success);
+			Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+			if (!success)
+				return false;
+			offset += chunk;
+		}
+		return true;
+	}
+
 	auto session = AcquireSession();
 	auto admission = AcquireAdmission();
 	const auto start = std::chrono::steady_clock::now();
-	if (!session || !admission || !vHandle || !buffer || !size || size > MAXDWORD ||
-		m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
 		return false;
 	DWORD actual = 0;
 	RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::FreshRead,address);
 	const bool success = VMMDLL_MemReadEx(vHandle, m_currentPid.load(std::memory_order_acquire), address,
 		static_cast<PBYTE>(buffer), static_cast<DWORD>(size), &actual,
 		VMMDLL_FLAG_NOCACHE | VMMDLL_FLAG_NOPAGING | VMMDLL_FLAG_NOPAGING_IO) != FALSE && actual == size;
+	admission.Release();
 	activity.Result(success);
 	Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
 	return success;
@@ -1828,12 +1994,67 @@ bool Memory::ReadFreshExact(uintptr_t address, void* buffer, size_t size) const
 
 bool Memory::Read(uintptr_t address, void* buffer, size_t size, int pid) const
 {
+	if (!buffer || !size || size > MAXDWORD || m_cancelPending.load(std::memory_order_acquire))
+	{
+		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+		return false;
+	}
+
+	const bool chunkSerializedCold =
+		size > kMaxSerializedColdChunkBytes &&
+		m_admission.SerializedPriorityMode() &&
+		V2::Memory::DmaAdmissionController::CurrentThreadContext().readClass == V2::Memory::DmaReadClass::Cold &&
+		m_admission.CurrentThreadNestDepth() == 0;
+
+	if (chunkSerializedCold)
+	{
+		auto* dst = static_cast<uint8_t*>(buffer);
+		size_t offset = 0;
+		while (offset < size)
+		{
+			if (m_cancelPending.load(std::memory_order_acquire))
+			{
+				Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+				return false;
+			}
+			const size_t chunk = (std::min)(kMaxSerializedColdChunkBytes, size - offset);
+			auto session = AcquireSession();
+			auto admission = AcquireAdmission();
+			const auto start = std::chrono::steady_clock::now();
+			if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+			{
+				admission.Release();
+				Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+				return false;
+			}
+			DWORD read_size = 0;
+			const bool readOk = VMMDLL_MemReadEx(this->vHandle, pid, address + offset,
+				dst + offset, static_cast<DWORD>(chunk), &read_size, VMM_READ_FLAGS) != FALSE;
+			admission.Release();
+			const bool success = readOk && read_size == chunk;
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+			if (elapsedUs >= 2000)
+				RuntimeTrace::Emit(RuntimeTrace::SlowRead, elapsedUs, address + offset, chunk,
+					static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()), nullptr, 0);
+			Diagnostics::RecordDmaRead(success, elapsed);
+			if (!success)
+			{
+				if (!readOk)
+					LOG("[!] Failed to read Memory at 0x%p (PID %d)\n", (void*)(address + offset), pid);
+				return false;
+			}
+			offset += chunk;
+		}
+		return true;
+	}
+
 	auto session = AcquireSession();
 	auto admission = AcquireAdmission();
 	const auto start = std::chrono::steady_clock::now();
-	if (!session || !admission || !vHandle || !buffer || !size || size > MAXDWORD ||
-		m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
 	{
+		admission.Release();
 		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
 		return false;
 	}
@@ -1842,11 +2063,13 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size, int pid) const
 	const bool readOk = VMMDLL_MemReadEx(this->vHandle, pid, address,
 		static_cast<PBYTE>(buffer), static_cast<DWORD>(size),
 		&read_size, VMM_READ_FLAGS) != FALSE;
+	admission.Release();
 	const bool success = readOk && read_size == size;
-	const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
 	if(elapsedUs>=2000)RuntimeTrace::Emit(RuntimeTrace::SlowRead,elapsedUs,address,size,
 		static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()),nullptr,0);
-	Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+	Diagnostics::RecordDmaRead(success, elapsed);
 
 	if (!readOk)
 	{
@@ -1865,10 +2088,14 @@ bool Memory::Write(uintptr_t address, const void* buffer, size_t size) const
 #ifdef UNLEASHED_OBSERVATION_ONLY
     return false;
 #endif
-	auto session = AcquireSession();
-	if (!session || IsStaticSource() || m_cancelPending.load(std::memory_order_acquire))
+	if (IsStaticSource() || !buffer || size == 0 || size > MAXDWORD ||
+		m_cancelPending.load(std::memory_order_acquire))
 		return false;
-	_is_invalid(vHandle);
+	auto session = AcquireSession();
+	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
+	auto admission = AcquireAdmission();
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+		return false;
 
 	if (!VMMDLL_MemWrite(this->vHandle, m_currentPid.load(std::memory_order_acquire), address,
 		reinterpret_cast<PBYTE>(const_cast<void*>(buffer)),
@@ -1885,10 +2112,14 @@ bool Memory::Write(uintptr_t address, const void* buffer, size_t size, int pid) 
 #ifdef UNLEASHED_OBSERVATION_ONLY
     return false;
 #endif
-	auto session = AcquireSession();
-	if (!session || IsStaticSource() || m_cancelPending.load(std::memory_order_acquire))
+	if (IsStaticSource() || !buffer || size == 0 || size > MAXDWORD ||
+		m_cancelPending.load(std::memory_order_acquire))
 		return false;
-	_is_invalid(vHandle);
+	auto session = AcquireSession();
+	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
+	auto admission = AcquireAdmission();
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+		return false;
 
 	if (!VMMDLL_MemWrite(this->vHandle, pid, address,
 		reinterpret_cast<PBYTE>(const_cast<void*>(buffer)),
@@ -1906,19 +2137,10 @@ bool Memory::Write(uintptr_t address, const void* buffer, size_t size, int pid) 
 
 bool Memory::PrefetchPages(const std::vector<uint64_t>& pageAddresses, int pid) const
 {
-	auto session = AcquireSession();
-	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (m_cancelPending.load(std::memory_order_acquire))
 		return false;
 	if (pageAddresses.empty())
 		return true;
-
-	const auto start = std::chrono::steady_clock::now();
-	if (!vHandle)
-	{
-		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
-		return false;
-	}
 
 	if (pid == 0)
 		pid = m_currentPid.load(std::memory_order_acquire);
@@ -1928,6 +2150,49 @@ bool Memory::PrefetchPages(const std::vector<uint64_t>& pageAddresses, int pid) 
 		return false;
 	}
 
+	const bool chunkSerializedCold =
+		pageAddresses.size() > kMaxSerializedColdPrefetchPages &&
+		m_admission.SerializedPriorityMode() &&
+		V2::Memory::DmaAdmissionController::CurrentThreadContext().readClass == V2::Memory::DmaReadClass::Cold &&
+		m_admission.CurrentThreadNestDepth() == 0;
+
+	if (chunkSerializedCold)
+	{
+		size_t offset = 0;
+		bool allOk = true;
+		while (offset < pageAddresses.size())
+		{
+			if (m_cancelPending.load(std::memory_order_acquire))
+				return false;
+			const size_t batchCount = (std::min)(kMaxSerializedColdPrefetchPages, pageAddresses.size() - offset);
+			auto session = AcquireSession();
+			auto admission = AcquireAdmission();
+			if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+			{
+				admission.Release();
+				Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+				return false;
+			}
+			const auto start = std::chrono::steady_clock::now();
+			const bool ok = VMMDLL_MemPrefetchPages(
+				this->vHandle,
+				pid,
+				const_cast<PULONG64>(pageAddresses.data() + offset),
+				static_cast<DWORD>(batchCount)) != FALSE;
+			admission.Release();
+			Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+			allOk &= ok;
+			offset += batchCount;
+		}
+		return allOk;
+	}
+
+	auto session = AcquireSession();
+	auto admission = AcquireAdmission();
+	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+
+	const auto start = std::chrono::steady_clock::now();
 	const DWORD count = static_cast<DWORD>((std::min)(
 		pageAddresses.size(),
 		static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
@@ -1936,6 +2201,7 @@ bool Memory::PrefetchPages(const std::vector<uint64_t>& pageAddresses, int pid) 
 		pid,
 		const_cast<PULONG64>(pageAddresses.data()),
 		count) != FALSE;
+	admission.Release();
 	Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
 	return ok;
 }
@@ -2026,14 +2292,17 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle,int pid)
         RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::ScatterExecute,reinterpret_cast<uint64_t>(handle));
         const bool ok=VMMDLL_Scatter_ExecuteRead(native)!=FALSE;activity.Result(ok);return ok;
     }();
-    const auto elapsedUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
-    if(elapsedUs>=2000)RuntimeTrace::Emit(RuntimeTrace::SlowRead,elapsedUs,0,0,static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()),nullptr,0);
-    // Even a cancelled in-flight execute must clear its original buffers safely.
+    // Even a cancelled in-flight execute must clear its original buffers safely
+    // while both session and admission tickets remain held (INV-000 drain barrier).
     const bool clearOk=[&] {
         RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::ScatterClear,reinterpret_cast<uint64_t>(handle));
         const bool ok=VMMDLL_Scatter_Clear(native,pid,VMMDLL_FLAG_NOCACHE)!=FALSE;activity.Result(ok);return ok;
     }();
-    Diagnostics::RecordDmaRead(executeOk && clearOk,std::chrono::steady_clock::now()-start);
+    admission.Release();
+    const auto elapsed=std::chrono::steady_clock::now()-start;
+    const auto elapsedUs=std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    if(elapsedUs>=2000)RuntimeTrace::Emit(RuntimeTrace::SlowRead,elapsedUs,0,0,static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()),nullptr,0);
+    Diagnostics::RecordDmaRead(executeOk && clearOk,elapsed);
     return executeOk && clearOk;
 }
 

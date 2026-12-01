@@ -44,7 +44,8 @@ private:
 	std::atomic<int> m_currentPid{ 0 };
 	mutable DmaSessionAccess m_sessionAccess;
 	mutable V2::Memory::DmaAdmissionController m_admission;
-	std::mutex m_sessionLifecycleMutex;
+	mutable std::mutex m_sessionLifecycleMutex;
+	mutable std::mutex m_healthMaintenanceMutex;
 	mutable std::recursive_mutex m_processInfoMutex;
 	mutable std::mutex m_scatterMutex;
 	struct ScatterState {
@@ -82,6 +83,10 @@ private:
 	std::string BuildDeviceString(DmaDeviceType deviceType) const;
 	const char* GetDeviceTypeName(DmaDeviceType deviceType) const;
 	bool IsCurrentThreadInDrainedLifecycle() const noexcept;
+	bool ExecuteDrainedLifecycleImpl(const char* reason,
+		const std::function<void()>& onClear,
+		const std::function<bool()>& onAction,
+		bool reopenAfter) const;
 	void CloseDmaDrainedLocked();
 	bool RefreshProcessMetadataDrainedLocked(const char* reason) const;
 	bool FixCr3DrainedLocked();
@@ -118,9 +123,11 @@ public:
 		return m_admission.Acquire(context, m_cancelPending);
 	}
 	V2::Memory::DmaAdmissionStats SnapshotAdmissionStats() const { return m_admission.SnapshotStats(); }
+	V2::Memory::DmaPhase3LatencyStats SnapshotPhase3LatencyStats() const { return m_admission.GetPhase3LatencyStats(); }
 	void ResetAdmissionStats() { m_admission.ResetStats(); }
 	uint64_t AdmissionEpoch() const { return m_admission.Epoch(); }
 	void SetAdmissionSerializedPriority(bool enabled) { m_admission.SetSerializedPriorityMode(enabled); }
+	bool AdmissionSerializedPriority() const { return m_admission.SerializedPriorityMode(); }
 	// Enforces strict Drain -> Clear -> Action (Refresh/Fix/Close) lifecycle barrier.
 	bool ExecuteDrainedLifecycle(const char* reason,
 		const std::function<void()>& onClear,

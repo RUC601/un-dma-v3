@@ -6,12 +6,29 @@
 
 namespace V3::Visuals {
 inline Render::Color ClassColor(const V2::VisualSettings::HitboxPalette& palette,
-                                OW::ModelShapes::CriticalState state, float opacity) {
-    const ImVec4* rgba = &palette.unknown;
-    if (state == OW::ModelShapes::CriticalState::Critical) rgba = &palette.critical;
-    else if (state == OW::ModelShapes::CriticalState::Ordinary) rgba = &palette.ordinary;
+                                OW::ModelShapes::CriticalState state,
+                                bool enemy, bool visible, float opacity) {
+    const ImVec4* rgba = nullptr;
+    if (!enemy) {
+        rgba = (state == OW::ModelShapes::CriticalState::Critical) ? &palette.criticalAlly
+             : (state == OW::ModelShapes::CriticalState::Ordinary) ? &palette.ordinaryAlly
+             : &palette.unknownAlly;
+    } else if (visible) {
+        rgba = (state == OW::ModelShapes::CriticalState::Critical) ? &palette.critical
+             : (state == OW::ModelShapes::CriticalState::Ordinary) ? &palette.ordinary
+             : &palette.unknown;
+    } else {
+        rgba = (state == OW::ModelShapes::CriticalState::Critical) ? &palette.criticalHidden
+             : (state == OW::ModelShapes::CriticalState::Ordinary) ? &palette.ordinaryHidden
+             : &palette.unknownHidden;
+    }
     const auto byte = [](float x) { return int(std::clamp(x, 0.f, 1.f) * 255.f + .5f); };
     return {byte(rgba->x), byte(rgba->y), byte(rgba->z), byte(rgba->w * opacity)};
+}
+
+inline Render::Color ClassColor(const V2::VisualSettings::HitboxPalette& palette,
+                                OW::ModelShapes::CriticalState state, float opacity) {
+    return ClassColor(palette, state, true, true, opacity);
 }
 
 template<class World, class Project>

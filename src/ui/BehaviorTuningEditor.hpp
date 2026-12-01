@@ -81,7 +81,10 @@ inline bool BehaviorTuningEditor(OW::Config::AimBehaviorTuning& t,int behavior,
                     SettingTooltip(L("Hold to charge anywhere. Release to aim and fire once. With no target, or when the aim limit expires, fire at the current crosshair."));
                 }
             }
-            changed|=Float("Minimum fire charge","##chargeMin",t.minCharge,0,100," %");
+            changed|=Float("Minimum fire charge","##chargeMin",t.minCharge,0,150," %");
+            if (t.maxCharge < t.minCharge) t.maxCharge = t.minCharge;
+            changed|=Float("Maximum fire charge","##chargeMax",t.maxCharge,0,150," %");
+            if (t.maxCharge < t.minCharge) t.maxCharge = t.minCharge;
             changed|=Float("Charge fallback wait","##chargeFallback",t.chargeFallbackMs,0,10000," ms");
 
         }

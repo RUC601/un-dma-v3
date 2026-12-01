@@ -8,11 +8,3 @@ bool CommitAcquisitionCameraSample(const OW::Matrix& camera, const OW::Matrix& p
                                    uint64_t startedMs, uint64_t completedMs, bool readOk);
 bool SampleAcquisitionCamera();
 uint64_t LastAcquisitionCameraSampleUs();
-
-// 诊断读取同一份不可变启动配置，不重复解析环境变量。
-DWORD ViewMatrixPollSleepMs();
-DWORD ViewMatrixScanBackoffMs();
-DWORD ViewMatrixScanDueGuardMs();
-uint64_t CriticalMatrixPollPeriodUs();
-uint64_t CriticalMatrixSpinTailUs();
-bool CriticalMatrixAboveNormalRequested();
