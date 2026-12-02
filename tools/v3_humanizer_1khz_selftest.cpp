@@ -106,6 +106,7 @@ void TestLockFreeMacroToMicroHandoff()
     constexpr std::uint64_t kProducerUpdates = 600u;
     constexpr std::uint64_t kConsumerTicks = 2000u;
     std::atomic<bool> start{ false };
+    std::atomic<bool> firstPublished{ false };
     std::atomic<bool> boundsOk{ true };
     std::atomic<std::uint64_t> emittedCount{ 0u };
 
@@ -125,13 +126,17 @@ void TestLockFreeMacroToMicroHandoff()
             cmd.reversalEaseScale = 1.0f;
             cmd.taskMode = HumanizerTaskMode::Continuous;
             backend.UpdateMacroCommand(cmd);
+            if (seq == 1u)
+                firstPublished.store(true, std::memory_order_release);
             if ((seq % 20u) == 0u)
                 std::this_thread::yield();
         }
     });
 
     std::thread consumer([&]() {
-        while (!start.load(std::memory_order_acquire)) {}
+        while (!firstPublished.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
         for (std::uint64_t t = 0u; t < kConsumerTicks; ++t) {
             int dx = 0, dy = 0;
             bool emit = false;
@@ -609,7 +614,28 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
     CHECK(totalDx >= 6 && totalDx <= 16);
     CHECK(totalDy <= -4 && totalDy >= -12);
 
-    // 3. HumanizerTacticalIni persistence round-trip + rollingLockToHeadMs telemetry field
+    // 2b. NaN / Inf command inputs must NOT poison GRU velocity or Delta-Sigma accumulators.
+    HumanizerMacroCommand nanCmd{};
+    nanCmd.commandSeq = 2u;
+    nanCmd.hasTarget = true;
+    nanCmd.insideHitboxStop = false;
+    nanCmd.targetDeltaCountsX = std::numeric_limits<float>::quiet_NaN();
+    nanCmd.targetDeltaCountsY = std::numeric_limits<float>::infinity();
+    nanCmd.intentGain = 1.0f;
+    nanCmd.reversalEaseScale = 1.0f;
+    backend.UpdateMacroCommand(nanCmd);
+    for (int i = 0; i < 5; ++i) {
+        int dx = 0, dy = 0;
+        bool emit = false;
+        CHECK(backend.StepMicroTick(dx, dy, emit));
+        CHECK(std::abs(dx) <= 127 && std::abs(dy) <= 127);
+    }
+    const auto afterNan = backend.GetMockDiagnostics();
+    CHECK(std::isfinite(afterNan.hiddenVelX) && std::isfinite(afterNan.hiddenVelY));
+    CHECK(std::isfinite(afterNan.residualAccX) && std::isfinite(afterNan.residualAccY));
+
+    // 3. HumanizerTacticalIni persistence round-trip (including all 5 linked static* knobs)
+    //    + rollingLockToHeadMs telemetry field
     std::map<std::string, std::string> iniStore;
     auto keyOf = [](const char* sec, const char* key) {
         return std::string(sec) + "." + std::string(key);
@@ -625,7 +651,18 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
     customTac.tacticalDynamicParkMarginM = 0.65f;
     customTac.tacticalPostKillDecayTauMs = 115.0f;
     customTac.tacticalReactionStdMeanMs = 225.0f;
+    customTac.staticMinSpeedDegPerSec = 34.5f;
+    customTac.staticAlignmentThreshold = 0.82f;
+    customTac.staticTakeoverFovDeg = 19.0f;
+    customTac.staticMicroAdjustHandsOff = false;
+    customTac.staticMicroAdjustThresholdDeg = 1.45f;
     OW::Config::ApplyTacticalPolicyConfig(customTac);
+
+    CHECK(std::fabs(OW::Config::humanizerStaticMinSpeedDegPerSec - 34.5f) < 1e-4f);
+    CHECK(std::fabs(OW::Config::humanizerStaticAlignmentThreshold - 0.82f) < 1e-4f);
+    CHECK(std::fabs(OW::Config::humanizerStaticTakeoverFovDeg - 19.0f) < 1e-4f);
+    CHECK(!OW::Config::humanizerStaticMicroAdjustHandsOff);
+    CHECK(std::fabs(OW::Config::humanizerStaticMicroAdjustThresholdDeg - 1.45f) < 1e-4f);
 
     OW::Config::HumanizerTacticalIni::SaveUnlocked(
         [&](const char* s, const char* k, int v) { iniStore[keyOf(s, k)] = std::to_string(v); },
@@ -641,6 +678,8 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
     OW::Config::humanizerProfilesDir = "profiles";
     OW::Config::humanizerRngSeed = 7ULL;
     OW::Config::ApplyTacticalPolicyConfig(OW::Config::TacticalPolicyConfig{});
+    CHECK(std::fabs(OW::Config::humanizerStaticMinSpeedDegPerSec - 18.0f) < 1e-4f);
+    CHECK(OW::Config::humanizerStaticMicroAdjustHandsOff);
 
     OW::Config::HumanizerTacticalIni::LoadUnlocked(
         [&](const char* s, const char* k, int def) {
@@ -670,6 +709,11 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
     CHECK(std::fabs(reloadedTac.tacticalDynamicParkMarginM - 0.65f) < 1e-4f);
     CHECK(std::fabs(reloadedTac.tacticalPostKillDecayTauMs - 115.0f) < 1e-4f);
     CHECK(std::fabs(reloadedTac.tacticalReactionStdMeanMs - 225.0f) < 1e-4f);
+    CHECK(std::fabs(reloadedTac.staticMinSpeedDegPerSec - 34.5f) < 1e-4f);
+    CHECK(std::fabs(reloadedTac.staticAlignmentThreshold - 0.82f) < 1e-4f);
+    CHECK(std::fabs(reloadedTac.staticTakeoverFovDeg - 19.0f) < 1e-4f);
+    CHECK(!reloadedTac.staticMicroAdjustHandsOff);
+    CHECK(std::fabs(reloadedTac.staticMicroAdjustThresholdDeg - 1.45f) < 1e-4f);
 
     OW::Config::TacticalTelemetryReadout lockMsPub{};
     lockMsPub.sampleCount = 5u;

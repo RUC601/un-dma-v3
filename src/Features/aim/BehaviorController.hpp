@@ -5,6 +5,7 @@
 #include "Game/AimHoldWindow.hpp"
 #include "Game/AimReleaseFire.hpp"
 #include "Game/HitboxMotionAssist.hpp"
+#include "Features/aim/ReaperReloadCancel.hpp"
 
 // UN Behavior 控制器：worker 独占 RuntimeState；技能只使用下列计算/输出接口。
 // 输入为已发布实体/矩阵和当前配置视图；输出仍经代次、身份和释放门控。
@@ -67,11 +68,7 @@ namespace AimbotDetail {
         OW::AimStartLimiterState trackingStartLimiter{};
         OW::MouseMoveQuantizationState magneticMoveQuantization{};
         OW::HitboxMotionAssist::State hitboxMotionAssist{};
-        bool reaperReloadCancelPending = false;
-        bool reaperReloadCancelFiredForReload = false;
-        uint64_t reaperReloadCancelDueMs = 0;
-        uint64_t reaperReloadCancelEpoch = 0;
-        uint64_t reaperReloadCancelOutputEpoch = 0;
+        OW::AimControl::ReaperReloadCancelState reaperReloadCancel{};
     };
     void ResetMagneticTriggerQuantization(
         RuntimeState& state,

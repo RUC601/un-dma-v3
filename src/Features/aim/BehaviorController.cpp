@@ -4508,9 +4508,14 @@ namespace AimbotDetail {
                         OrdinaryFlickPhase(state), flickFireEvidencePreview, true, true));
                 const bool stopAssistInsideHitbox = OW::Config::AimBehaviorStopAssistInsideHitbox(
                     ordinaryFlick ? OW::Config::kAimBehaviorFlick : OW::Config::kAimBehaviorFlick2nd);
-                const bool applyInHitboxStop = contactBeforeMove &&
-                    (willFireFromContact || stopAssistInsideHitbox ||
-                     (ordinaryFlick && !OrdinaryFlickPhase(state).movementAllowed));
+                const bool applyInHitboxStop = OW::AimControl::ShouldApplyFlickInHitboxStop(
+                    twoStagePlan.active,
+                    twoStagePlan.triggerOpen,
+                    contactBeforeMove,
+                    willFireFromContact,
+                    stopAssistInsideHitbox,
+                    ordinaryFlick,
+                    !ordinaryFlick || OrdinaryFlickPhase(state).movementAllowed);
                 if (applyInHitboxStop) {
                     // Once the measured crosshair is inside an allowed hitbox:
                     // - If firing immediately, or movement is gated by repeat cadence, hold steady.

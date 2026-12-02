@@ -18,6 +18,11 @@ inline double SafeCountsPerRadian(float v) noexcept
     return (std::isfinite(v) && v > 1.0f) ? static_cast<double>(v) : 1000.0;
 }
 
+inline double SafeFiniteCount(float v) noexcept
+{
+    return std::isfinite(v) ? static_cast<double>(v) : 0.0;
+}
+
 inline int ClampEmitCount(double v) noexcept
 {
     if (!std::isfinite(v))
@@ -599,8 +604,8 @@ bool AbCurvesFullBackend::StepNativeAbCurves(const HumanizerMacroCommand& cmd,
 
         if (cmd.commandSeq != lastConsumedSeq_) {
             lastConsumedSeq_ = cmd.commandSeq;
-            microFollowRemX_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsX) * gain : 0.0;
-            microFollowRemY_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsY) * gain : 0.0;
+            microFollowRemX_ = cmd.insideHitboxStop ? SafeFiniteCount(cmd.microFollowCountsX) * gain : 0.0;
+            microFollowRemY_ = cmd.insideHitboxStop ? SafeFiniteCount(cmd.microFollowCountsY) * gain : 0.0;
         }
         if (!cmd.insideHitboxStop) {
             microFollowRemX_ = 0.0;
@@ -678,8 +683,8 @@ bool AbCurvesFullBackend::StepNativeAbCurves(const HumanizerMacroCommand& cmd,
     // Submit fresh macro observation to SegmentController whenever commandSeq advances.
     if (cmd.commandSeq != lastConsumedSeq_) {
         lastConsumedSeq_ = cmd.commandSeq;
-        const double targetRadX = static_cast<double>(cmd.targetDeltaCountsX) / yawCpr;
-        const double targetRadY = -static_cast<double>(cmd.targetDeltaCountsY) / pitchCpr;
+        const double targetRadX = SafeFiniteCount(cmd.targetDeltaCountsX) / yawCpr;
+        const double targetRadY = -SafeFiniteCount(cmd.targetDeltaCountsY) / pitchCpr;
         const double commonX = targetRadX / Abi::kCommonRadiansPerCount;
         const double commonY = targetRadY / Abi::kCommonRadiansPerCount;
 
@@ -767,15 +772,15 @@ bool AbCurvesFullBackend::StepMockReference(const HumanizerMacroCommand& cmd,
     if (cmd.commandSeq != lastConsumedSeq_) {
         lastConsumedSeq_ = cmd.commandSeq;
         if (cmd.hasTarget && !cmd.insideHitboxStop) {
-            mockRemainingX_ = static_cast<double>(cmd.targetDeltaCountsX);
-            mockRemainingY_ = static_cast<double>(cmd.targetDeltaCountsY);
+            mockRemainingX_ = SafeFiniteCount(cmd.targetDeltaCountsX);
+            mockRemainingY_ = SafeFiniteCount(cmd.targetDeltaCountsY);
             microFollowRemX_ = 0.0;
             microFollowRemY_ = 0.0;
         } else {
             mockRemainingX_ = 0.0;
             mockRemainingY_ = 0.0;
-            microFollowRemX_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsX) * gain : 0.0;
-            microFollowRemY_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsY) * gain : 0.0;
+            microFollowRemX_ = cmd.insideHitboxStop ? SafeFiniteCount(cmd.microFollowCountsX) * gain : 0.0;
+            microFollowRemY_ = cmd.insideHitboxStop ? SafeFiniteCount(cmd.microFollowCountsY) * gain : 0.0;
         }
     }
 

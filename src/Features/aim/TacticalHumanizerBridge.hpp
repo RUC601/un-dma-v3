@@ -71,7 +71,10 @@ struct TacticalRuntimeStorage {
     uint32_t airborneApexFlickCount = 0;
     uint64_t lastCountedAirborneKey = 0;
     OW::Tactical::AirborneTacticalMode lastCountedAirborneMode = OW::Tactical::AirborneTacticalMode::None;
+    uint64_t lastCountedShoulderPeekKey = 0;
+    bool shoulderPeekSuppressedActive = false;
     bool humanizerArmedByBehavior = false;
+    bool softFadeIssued = false;
     bool reactionConfigSynced = false;
     OW::Config::TacticalPolicyConfig lastSyncedConfig{};
     uint64_t lastPostKillStepUs = 0;
@@ -109,7 +112,7 @@ inline OW::Tactical::TacticalPolicyConfig ReadActiveTacticalConfig() noexcept {
     out.peekHold.shoulderPeekMaxMs = cfg.tacticalShoulderPeekMaxMs;
     out.peekHold.dynamicParkMarginMinM = cfg.tacticalDynamicParkMarginM;
     out.peekHold.dynamicParkMarginMaxM = (std::max)(out.peekHold.dynamicParkMarginMaxM, cfg.tacticalDynamicParkMarginM);
-    out.peekHold.baseParkMarginM = (std::max)(out.peekHold.baseParkMarginM, cfg.tacticalDynamicParkMarginM);
+    out.peekHold.baseParkMarginM = cfg.tacticalDynamicParkMarginM;
 
     out.airborne.enabled = cfg.tacticalAirborneMixedPolicy;
     out.airborne.hitscanSingleHoldLandingProb = cfg.tacticalAirborneHoldProb;
@@ -234,7 +237,14 @@ inline void RecordTacticalTelemetryDecision(const OW::TargetCandidate& candidate
                                             const OW::Tactical::TacticalTickDecision& tDec) noexcept {
     auto& rt = RuntimeTactical();
     if (tDec.peekHold.classification == OW::Tactical::PeekBehaviorClass::ShoulderPeekHold) {
-        ++rt.shoulderPeekSuppressedCount;
+        if (!rt.shoulderPeekSuppressedActive || rt.lastCountedShoulderPeekKey != candidate.entityKey) {
+            rt.shoulderPeekSuppressedActive = true;
+            rt.lastCountedShoulderPeekKey = candidate.entityKey;
+            ++rt.shoulderPeekSuppressedCount;
+        }
+    } else {
+        rt.shoulderPeekSuppressedActive = false;
+        rt.lastCountedShoulderPeekKey = 0;
     }
     if (tDec.airborne.active &&
         (tDec.airborne.mode == OW::Tactical::AirborneTacticalMode::PreHoldLanding ||
@@ -258,6 +268,8 @@ inline void RecordTacticalTelemetryDecision(const OW::TargetCandidate& candidate
 inline void DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition transition) noexcept {
     auto& rt = RuntimeTactical();
     if (transition == OW::Humanizer::HumanizerTransition::HardReset) {
+        rt.engine.InitiationGate().Reset();
+        rt.softFadeIssued = false;
         if (rt.humanizerArmedByBehavior || OW::RuntimeMicroTickPacer().IsArmed()) {
             OW::RuntimeMicroTickPacer().SetArmed(false);
             OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
@@ -265,7 +277,8 @@ inline void DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition transition) 
             rt.humanizerArmedByBehavior = false;
         }
     } else if (transition == OW::Humanizer::HumanizerTransition::SoftFade) {
-        if (rt.humanizerArmedByBehavior) {
+        if (rt.humanizerArmedByBehavior && !rt.softFadeIssued) {
+            rt.softFadeIssued = true;
             OW::Humanizer::HumanizerMacroCommand fadeCmd{};
             fadeCmd.commandSeq = ++rt.macroCommandSeq;
             fadeCmd.receiptTimeUs = OW::TargetingDetail::MonotonicNowUs();
@@ -280,9 +293,8 @@ inline void DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition transition) 
             fadeCmd.intentGain = 0.0f;
             fadeCmd.reversalEaseScale = 1.0f;
             fadeCmd.transition = OW::Humanizer::HumanizerTransition::SoftFade;
+            // UpdateMacroCommand already dispatches OnTransition(fadeCmd.transition).
             OW::Humanizer::ActiveHumanizerRuntime().UpdateMacroCommand(fadeCmd);
-            OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
-                OW::Humanizer::HumanizerTransition::SoftFade);
         }
     }
 }
@@ -374,7 +386,11 @@ inline bool TryDispatchHumanizerMotion(
         cmd = *preFilledTakeoverCmd;
     }
     cmd.commandSeq = ++rt.macroCommandSeq;
-    cmd.targetKey = targetKey;
+    // Salt targetKey with actorGeneration so same-slot respawns cleanly reset
+    // StaticTakeover engagement and initiation prefix in the 1kHz backend.
+    cmd.targetKey = (candidate.actorGeneration != 0)
+        ? (targetKey ^ (candidate.actorGeneration * 0x9E3779B97F4A7C15ULL))
+        : targetKey;
     cmd.captureTimeUs = candidate.entitySnapshot.sample_time_us;
     cmd.receiptTimeUs = OW::TargetingDetail::MonotonicNowUs();
     cmd.hasTarget = aim.valid;
@@ -401,12 +417,13 @@ inline bool TryDispatchHumanizerMotion(
     cmd.taskMode = OW::Config::IsHumanizerStaticSelected()
         ? OW::Humanizer::HumanizerTaskMode::StaticTakeover
         : OW::Humanizer::HumanizerTaskMode::Continuous;
+    const auto tacCfg = OW::Config::ReadTacticalPolicyConfig();
     cmd.staticTakeover = {
-        OW::Config::humanizerStaticMinSpeedDegPerSec,
-        OW::Config::humanizerStaticAlignmentThreshold,
-        OW::Config::humanizerStaticTakeoverFovDeg,
-        OW::Config::humanizerStaticMicroAdjustHandsOff,
-        OW::Config::humanizerStaticMicroAdjustThresholdDeg
+        tacCfg.staticMinSpeedDegPerSec,
+        tacCfg.staticAlignmentThreshold,
+        tacCfg.staticTakeoverFovDeg,
+        tacCfg.staticMicroAdjustHandsOff,
+        tacCfg.staticMicroAdjustThresholdDeg
     };
     if (cmd.taskMode == OW::Humanizer::HumanizerTaskMode::StaticTakeover &&
         cmd.initiationSampleCount == 0) {
@@ -429,6 +446,7 @@ inline bool TryDispatchHumanizerMotion(
     humRt.UpdateMacroCommand(cmd);
     pacer.SetArmed(true);
     rt.humanizerArmedByBehavior = true;
+    rt.softFadeIssued = false;
     return true;
 }
 

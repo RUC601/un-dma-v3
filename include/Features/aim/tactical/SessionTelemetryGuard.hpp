@@ -85,13 +85,11 @@ public:
             hasTuningBaseline_ = true;
             return false;
         }
-        if (snap.heroId != 0 && tuningBaseline_.heroId != 0 &&
-            snap.heroId != tuningBaseline_.heroId) {
+        if (snap.heroId != 0 && snap.heroId != tuningBaseline_.heroId) {
+            // Transitioning from lobby (heroId == 0) into a match or swapping heroes loads
+            // an independent hero preset; re-anchor baseline cleanly without false-positive jumps.
             tuningBaseline_ = snap;
             return abruptJumpFlagged_;
-        }
-        if (tuningBaseline_.heroId == 0 && snap.heroId != 0) {
-            tuningBaseline_.heroId = snap.heroId;
         }
 
         auto checkParam = [&](float base, float curr, const char* name) noexcept {

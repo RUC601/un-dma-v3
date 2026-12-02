@@ -44,6 +44,7 @@ public:
         latchedEntityKey_ = 0;
         latchedActorGen_ = 0;
         latchedAtUs_ = 0;
+        latchedSampleCount_ = 0;
     }
 
     bool IsLatchedFor(uint64_t entityKey, uint64_t actorGen) const noexcept {
@@ -81,14 +82,29 @@ public:
                 Reset();
             } else if (entityKey != 0) {
                 // Already latched onto this target for B->C completion: keep engaged
-                // even after the player stops moving their hand or IntentEngine cancels output.
+                // even after the player stops moving their hand, and replay the cached
+                // A->B initiation prefix so fast 300Hz updates never starve the 1kHz backend.
                 out.engaged = true;
+                out.sampleCount = latchedSampleCount_;
+                if (outCmd != nullptr && latchedSampleCount_ > 0) {
+                    outCmd->initiationSampleCount = latchedSampleCount_;
+                    for (uint16_t i = 0; i < latchedSampleCount_; ++i) {
+                        outCmd->initiationSamples[i] = latchedSamples_[i];
+                    }
+                }
                 return out;
             }
         }
 
         if (!std::isfinite(targetErrYawDeg) || !std::isfinite(targetErrPitchDeg) ||
             !std::isfinite(targetAngularErrDeg) || targetAngularErrDeg > cfg.takeoverFovDeg) {
+            return out;
+        }
+
+        // Stay hands-off when crosshair is already within the fine micro-adjustment envelope
+        // before takeover engages (mirrors AbCurvesFullBackend::EvaluateStaticTakeoverGate).
+        if (cfg.microAdjustHandsOff && targetAngularErrDeg < cfg.microAdjustThresholdDeg) {
+            out.handsOffMicroAdjust = true;
             return out;
         }
 
@@ -135,20 +151,32 @@ public:
         }
 
         out.engaged = true;
+        std::array<IntentEngine::HumanResidualSample, Humanizer::Abi::kRawHistorySampleCount> hist{};
+        const size_t n = intentEngine.CopyRecentHumanResiduals(
+            hist.data(), hist.size(), cfg.historyWindowUs, nowUs,
+            yawCountsPerRad, pitchCountsPerRad);
+        const uint16_t count = static_cast<uint16_t>(
+            (std::min<size_t>)(n, Humanizer::Abi::kRawHistorySampleCount));
+        out.sampleCount = count;
+
         if (entityKey != 0) {
             latched_ = true;
             latchedEntityKey_ = entityKey;
             latchedActorGen_ = actorGeneration;
             latchedAtUs_ = nowUs;
+            latchedSampleCount_ = count;
+            for (uint16_t i = 0; i < count; ++i) {
+                latchedSamples_[i] = Humanizer::HumanizerPlayerSample{
+                    hist[i].residualCountX,
+                    hist[i].residualCountY,
+                    static_cast<uint32_t>(std::clamp<uint64_t>(hist[i].dtUs, 1ULL, 100000ULL)),
+                    hist[i].timestampUs
+                };
+            }
         }
         if (outCmd != nullptr) {
-            std::array<IntentEngine::HumanResidualSample, Humanizer::Abi::kRawHistorySampleCount> hist{};
-            const size_t n = intentEngine.CopyRecentHumanResiduals(
-                hist.data(), hist.size(), cfg.historyWindowUs, nowUs,
-                yawCountsPerRad, pitchCountsPerRad);
-            out.sampleCount = static_cast<uint16_t>(n);
-            outCmd->initiationSampleCount = out.sampleCount;
-            for (size_t i = 0; i < n; ++i) {
+            outCmd->initiationSampleCount = count;
+            for (uint16_t i = 0; i < count; ++i) {
                 outCmd->initiationSamples[i] = Humanizer::HumanizerPlayerSample{
                     hist[i].residualCountX,
                     hist[i].residualCountY,
@@ -156,9 +184,6 @@ public:
                     hist[i].timestampUs
                 };
             }
-        } else {
-            out.sampleCount = static_cast<uint16_t>(
-                (std::min<size_t>)(summary.sampleCount, Humanizer::Abi::kRawHistorySampleCount));
         }
 
         return out;
@@ -169,6 +194,8 @@ private:
     uint64_t latchedEntityKey_ = 0;
     uint64_t latchedActorGen_ = 0;
     uint64_t latchedAtUs_ = 0;
+    uint16_t latchedSampleCount_ = 0;
+    std::array<Humanizer::HumanizerPlayerSample, Humanizer::Abi::kRawHistorySampleCount> latchedSamples_{};
 };
 
 }  // namespace OW::Tactical

@@ -7,20 +7,21 @@ bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
 {
     std::lock_guard<std::mutex> lock(syncMutex_);
 
-    const std::uint32_t targetCommitment = NormalizeCommitmentMs(OW::Config::humanizerCommitmentMs);
-    const bool targetUseGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
-    const std::uint64_t targetRngSeed = OW::Config::humanizerRngSeed;
-    const std::string targetProfilesDir = OW::Config::humanizerProfilesDir;
-    const std::string targetDllPath = OW::Config::humanizerDllPathOverride;
-    const std::string targetProfile = OW::Config::humanizerTextureProfile;
-
-    // Pick up any freshly completed 3s Raw Input calibration automatically.
+    // Pick up any freshly completed 3s Raw Input calibration first so both
+    // hot-reload and re-initialization paths see the newly calibrated profile name.
     MouseTextureProfile freshlyCalibrated{};
     if (calibrator_.ConsumeCompletedProfile(freshlyCalibrated)) {
         OW::Config::humanizerTextureProfile = freshlyCalibrated.name;
         backend_.SetTextureProfile(freshlyCalibrated);
         initializedProfileName_ = freshlyCalibrated.name;
     }
+
+    const std::uint32_t targetCommitment = NormalizeCommitmentMs(OW::Config::humanizerCommitmentMs);
+    const bool targetUseGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
+    const std::uint64_t targetRngSeed = OW::Config::humanizerRngSeed;
+    const std::string targetProfilesDir = OW::Config::humanizerProfilesDir;
+    const std::string targetDllPath = OW::Config::humanizerDllPathOverride;
+    const std::string targetProfile = OW::Config::humanizerTextureProfile;
 
     const bool needsInit = forceReloadDll ||
                            !attemptedInit_ ||

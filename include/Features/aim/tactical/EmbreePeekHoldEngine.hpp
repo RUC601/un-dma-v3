@@ -147,12 +147,17 @@ public:
                     const float approachSpeed =
                         candidate.motion.worldVelocity.X * peekDir.X +
                         candidate.motion.worldVelocity.Z * peekDir.Z;
+                    const float baseOffset = (std::max)(0.0f, candidate.peekDistanceMeters);
                     float effectiveDoorwayMax = doorwayMaxMeters;
                     if (embreeScene != nullptr && embreeScene->Valid()) {
-                        // Measure actual corridor/doorway width outward from the corner along peekDir
-                        // so adjustedParkPoint never punches into the opposite wall.
+                        // Measure actual corridor/doorway width outward from the exact corner
+                        // along peekDir (matching proposedPark's origin) so narrow doorways
+                        // neither under-measure by bodyMargin nor punch into the opposite wall.
                         const float probeDist = (std::max)(doorwayMaxMeters, cfg.dynamicParkMarginMaxM) + 0.25f;
-                        const Vector3 probeStart = candidate.aimPoint;
+                        Vector3 probeStart = (std::isfinite(baseOffset) && baseOffset < 20.0f)
+                            ? (candidate.rawAimPoint + peekDir * (baseOffset + 0.02f))
+                            : candidate.aimPoint;
+                        probeStart.Y = candidate.aimPoint.Y;
                         const Vector3 probeEnd = probeStart + peekDir * probeDist;
                         const auto oppHit = embreeScene->TraceSegment(probeStart, probeEnd);
                         if (oppHit.valid && oppHit.hit) {
@@ -163,7 +168,6 @@ public:
                     const float desiredOffset = ComputeDynamicParkOffset(
                         approachSpeed, effectiveDoorwayMax, cfg);
                     out.computedParkOffsetMeters = desiredOffset;
-                    const float baseOffset = (std::max)(0.0f, candidate.peekDistanceMeters);
                     if (std::isfinite(baseOffset) && baseOffset < 20.0f) {
                         Vector3 proposedPark = candidate.rawAimPoint +
                             peekDir * (baseOffset + desiredOffset);

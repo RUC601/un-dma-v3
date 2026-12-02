@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 
+#include "Features/aim/ReaperReloadCancel.hpp"
 #include "Features/aim/tactical/TacticalPolicyEngine.hpp"
 #include "Game/EmbreeWorldScene.hpp"
 #include "Game/IntentEngine.hpp"
@@ -637,15 +638,31 @@ bool TestRefinementEdgeCases() {
         if (!d1.engaged || !gate.IsLatchedFor(0x8801, 1)) return false;
 
         // Player hand stops moving (zero residual) -> latch MUST keep B->C engaged for same target
+        // AND replay cached A->B initiation prefix so fast 300Hz updates never starve the 1kHz backend.
         intent.Reset();
         tUs += 50000ULL;
         intent.ObserveCamera(tUs, yaw, 0.0f, 1, true);
-        const auto d2 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8801, 1);
-        if (!d2.engaged) return false;
+        Humanizer::HumanizerMacroCommand latchedCmd{};
+        const auto d2 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs, 1000.0f, 1000.0f, cfg, &latchedCmd, 0x8801, 1);
+        if (!d2.engaged || latchedCmd.initiationSampleCount < 5) return false;
 
         // Switching target key MUST clear latch and re-evaluate (zero motion -> disengaged)
         const auto d3 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs + 10000ULL, 1000.0f, 1000.0f, cfg, nullptr, 0x8802, 1);
         if (d3.engaged || gate.IsLatchedFor(0x8801, 1)) return false;
+
+        // Pre-latch tiny target error (< microAdjustThresholdDeg) must stay hands-off
+        // even with fast hand motion (aligned with AbCurvesFullBackend::EvaluateStaticTakeoverGate).
+        intent.Reset();
+        tUs = 2000000ULL;
+        yaw = 0.0f;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        for (int i = 1; i <= 10; ++i) {
+            tUs += 10000ULL;
+            yaw += 0.6f;
+            intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        }
+        const auto dTinyErr = gate.Evaluate(intent, 0.5f, 0.0f, 0.5f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8803, 1);
+        if (dTinyErr.engaged || !dTinyErr.handsOffMicroAdjust) return false;
     }
 
     // 8D. RandomizedReactionGate widens bounds for customized slider means
@@ -658,11 +675,13 @@ bool TestRefinementEdgeCases() {
         if (!(preCfg.standardMaxMs > 320.0f && preCfg.standardMinMs < 320.0f)) return false;
     }
 
-    // 8E. SessionTelemetryGuard hero-swap re-anchor avoids false-positive abrupt-jump flag
+    // 8E. SessionTelemetryGuard lobby (heroId=0) -> match entry & hero-swap re-anchor cleanly
     {
         SessionTelemetryGuard guard;
+        SessionTuningSnapshot lobby{ 12.0f, 18.0f, 100.0f, 155.0f, 0ULL };
         SessionTuningSnapshot heroA{ 8.0f, 12.0f, 100.0f, 155.0f, 0x101ULL };
         SessionTuningSnapshot heroB{ 20.0f, 22.0f, 100.0f, 155.0f, 0x202ULL };
+        if (guard.ObserveTuning(lobby)) return false;
         if (guard.ObserveTuning(heroA)) return false;
         if (guard.ObserveTuning(heroB)) return false;
         if (guard.Status().abruptTuningJumpFlagged) return false;
@@ -675,6 +694,151 @@ bool TestRefinementEdgeCases() {
         const Vector3 viewAngle(0.0f, 3.135f, 0.0f);
         const Vector3 targetAngle(0.0f, -3.135f, 0.0f); // 0.013 rad away across seam
         if (!OW::HitWindowAngleInside(viewAngle, targetAngle, cam, aimPt, 0.25f)) return false;
+    }
+
+    // 8G. AirborneTacticalPolicy ledge-drop secondary -Y probe re-projects X/Z + pit fallback
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // High takeoff ledge: x in [-2, 1], y = 5.0, z in [8, 12]
+        AppendQuad(verts, indices, {-2.0f, 5.0f, 8.0f}, {1.0f, 5.0f, 8.0f}, {1.0f, 5.0f, 12.0f}, {-2.0f, 5.0f, 12.0f});
+        // Lower destination floor: x in [1, 10], y = 0.0, z in [8, 12]
+        AppendQuad(verts, indices, {1.0f, 0.0f, 8.0f}, {10.0f, 0.0f, 8.0f}, {10.0f, 0.0f, 12.0f}, {1.0f, 0.0f, 12.0f});
+        EmbreeWorld::EmbreeWorldScene world;
+        if (!world.LoadFromTriangles(verts, indices, 0x0688, "ledge_drop_test")) return false;
+        const auto scene = world.Snapshot();
+        if (!scene || !scene->Valid()) return false;
+
+        WeaponSpec hitscanSpec{};
+        hitscanSpec.aimClass = AimClass::HitscanSingle;
+        AirborneTacticalPolicy air(0x1234ULL);
+        AirbornePolicyConfig aCfg{};
+        aCfg.hitscanSingleHoldLandingProb = 1.0f;
+
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::Engageable;
+        c.entityKey = 0x9101;
+        c.actorGeneration = 1;
+        c.weaponSpec = &hitscanSpec;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.entitySnapshot.pos = Vector3(0.0f, 5.2f, 10.0f);
+        c.rawAimPoint = Vector3(0.0f, 6.6f, 10.0f);
+        c.motion.kind = EntityMotionState::Kind::AirborneRising;
+        c.motion.isBallistic = true;
+        c.motion.worldVelocity = Vector3(5.5f, 3.5f, 0.0f);
+
+        const Vector3 cam(0.0f, 6.0f, 0.0f);
+        const auto dec = air.Evaluate(c, 1000, scene.get(), aCfg, nullptr, &cam);
+        if (!dec.active || dec.mode != AirborneTacticalMode::PreHoldLanding || !dec.overrideAimPoint) return false;
+        // Ledge-only tLand (~0.45s) would have stopped X near ~2.5m; re-projected drop to y=0 (~1.0s) must reach >4.5m!
+        if (!Near(dec.groundY, 0.0f, 0.05f) || dec.tacticalAimPoint.X < 4.5f) return false;
+
+        // Jumping in -X direction off the ledge into an open pit (no floor below x < -2) -> NormalTrackFallback
+        TargetCandidate pitCand = c;
+        pitCand.entityKey = 0x9102;
+        pitCand.entitySnapshot.pos = Vector3(-1.5f, 5.2f, 10.0f);
+        pitCand.rawAimPoint = Vector3(-1.5f, 6.6f, 10.0f);
+        pitCand.motion.worldVelocity = Vector3(-5.5f, 3.5f, 0.0f);
+        const auto pitDec = air.Evaluate(pitCand, 1000, scene.get(), aCfg, nullptr, &cam);
+        if (pitDec.mode != AirborneTacticalMode::NormalTrackFallback || pitDec.overrideAimPoint) return false;
+    }
+
+    // 8H. EmbreePeekHoldEngine corridor width probe anchored at exact corner (not bodyMargin-shifted aimPoint)
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // Opposite corridor wall at x = 1.60m (0.60m clear span from exact corner at x = 1.00m)
+        AppendQuad(verts, indices, {1.60f, 0.0f, 8.0f}, {1.60f, 4.0f, 8.0f}, {1.60f, 4.0f, 12.0f}, {1.60f, 0.0f, 12.0f});
+        EmbreeWorld::EmbreeWorldScene world;
+        if (!world.LoadFromTriangles(verts, indices, 0x0688, "corridor_width_test")) return false;
+        const auto scene = world.Snapshot();
+        if (!scene || !scene->Valid()) return false;
+
+        EmbreePeekHoldEngine peek;
+        EmbreePeekHoldConfig pCfg{};
+        pCfg.dynamicParkMarginMinM = 0.25f;
+        pCfg.dynamicParkMarginMaxM = 0.85f;
+        pCfg.baseParkMarginM = 0.30f;
+
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::PreAim;
+        c.preAimPhase = PreAimPhase::Positioning;
+        c.preAimParkPointValid = true;
+        c.entityKey = 0x9201;
+        c.actorGeneration = 1;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.rawAimPoint = Vector3(0.0f, 1.5f, 10.0f);
+        c.peekDistanceMeters = 1.00f; // Exact corner at x = 1.00m
+        c.aimPoint = Vector3(1.40f, 1.5f, 10.0f); // Already shifted by 0.40m bodyMargin!
+        c.motion.worldVelocity = Vector3(3.0f, 0.0f, 0.0f);
+        const Vector3 cam(0.5f, 1.5f, 0.0f);
+        const auto pDec = peek.Evaluate(c, 1000, false, 0.85f, pCfg, scene.get(), &cam);
+        // Free span from x=1.02 to x=1.60 is 0.58m -> minus 0.15m margin = ~0.43m (NOT 0.05m from x=1.40!).
+        if (!pDec.overrideParkPoint || pDec.computedParkOffsetMeters < 0.35f ||
+            pDec.adjustedParkPoint.X > 1.50f) {
+            return false;
+        }
+    }
+
+    // 8I. Non-blocking Reaper reload-cancel state machine & Flick2nd Stage-1 in-hitbox stop invariant
+    {
+        OW::AimControl::ReaperReloadCancelState rs{};
+        OW::AimControl::ReaperReloadCancelInput in{};
+        in.workersAndCameraReady = true;
+        in.connected = true;
+        in.isReaper = true;
+        in.isReloading = true;
+        in.connectionEpoch = 10;
+        in.outputTransitionEpoch = 3;
+        in.outputTransitionMatchesPending = true;
+        in.nowMs = 1000;
+
+        // Tick 0: arms 300ms timer, does NOT pulse immediately
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        // Tick +250ms: still waiting
+        in.nowMs = 1250;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        // Reload aborted at 260ms -> cancels cleanly without pulsing
+        in.nowMs = 1260;
+        in.isReloading = false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+
+        // New reload at 2000ms -> fires ONCE at >=2300ms, never duplicates while still reloading
+        in.isReloading = true;
+        in.nowMs = 2000;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false;
+        in.nowMs = 2300;
+        if (!OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.firedForReload || rs.pending) return false;
+        in.nowMs = 2400;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false; // No duplicate!
+
+        // Reload ends and starts again -> epoch mismatch mid-wait cancels cleanly
+        in.isReloading = false;
+        in.nowMs = 2600;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false;
+        in.isReloading = true;
+        in.nowMs = 3000;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        in.nowMs = 3350;
+        in.outputTransitionMatchesPending = false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending) return false;
+
+        // Flick2nd Stage-1 (twoStageActive && !twoStageTriggerOpen) MUST NOT halt inside hitbox
+        if (OW::AimControl::ShouldApplyFlickInHitboxStop(
+                /*twoStageActive=*/true, /*twoStageTriggerOpen=*/false,
+                /*contactBeforeMove=*/true, /*willFireFromContact=*/false,
+                /*stopAssistInsideHitbox=*/true, /*ordinaryFlick=*/false, true)) {
+            return false;
+        }
+        // Flick2nd Stage-2 (twoStageTriggerOpen == true) MUST honor stopAssistInsideHitbox
+        if (!OW::AimControl::ShouldApplyFlickInHitboxStop(
+                /*twoStageActive=*/true, /*twoStageTriggerOpen=*/true,
+                /*contactBeforeMove=*/true, /*willFireFromContact=*/false,
+                /*stopAssistInsideHitbox=*/true, /*ordinaryFlick=*/false, true)) {
+            return false;
+        }
     }
 
     return true;

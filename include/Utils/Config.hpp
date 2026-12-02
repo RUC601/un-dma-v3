@@ -2753,6 +2753,11 @@ namespace OW { namespace Config {
         tacticalReactionPreparedMeanMs = cfg.tacticalReactionPreparedMeanMs;
         tacticalTargetMicroOffset = cfg.tacticalTargetMicroOffset;
         tacticalTelemetryGuard = cfg.tacticalTelemetryGuard;
+        humanizerStaticMinSpeedDegPerSec = cfg.staticMinSpeedDegPerSec;
+        humanizerStaticAlignmentThreshold = cfg.staticAlignmentThreshold;
+        humanizerStaticTakeoverFovDeg = cfg.staticTakeoverFovDeg;
+        humanizerStaticMicroAdjustHandsOff = cfg.staticMicroAdjustHandsOff;
+        humanizerStaticMicroAdjustThresholdDeg = cfg.staticMicroAdjustThresholdDeg;
     }
 
     // Lock-free SessionTelemetryGuard live readout published by Wave 2A (300Hz) and read by SettingsPages.cpp (UI).
