@@ -8,6 +8,9 @@ bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
     std::lock_guard<std::mutex> lock(syncMutex_);
 
     const std::uint32_t targetCommitment = NormalizeCommitmentMs(OW::Config::humanizerCommitmentMs);
+    const bool targetUseGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
+    const std::uint64_t targetRngSeed = OW::Config::humanizerRngSeed;
+    const std::string targetProfilesDir = OW::Config::humanizerProfilesDir;
     const std::string targetDllPath = OW::Config::humanizerDllPathOverride;
     const std::string targetProfile = OW::Config::humanizerTextureProfile;
 
@@ -22,17 +25,20 @@ bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
     const bool needsInit = forceReloadDll ||
                            !attemptedInit_ ||
                            initializedCommitmentMs_ != targetCommitment ||
+                           initializedUseGlobalRenderer_ != targetUseGlobalRenderer ||
+                           initializedRngSeed_ != targetRngSeed ||
+                           initializedProfilesDir_ != targetProfilesDir ||
                            initializedDllPath_ != targetDllPath;
 
     if (needsInit) {
         HumanizerSettings settings{};
         settings.motionMode = OW::Config::humanizerMotionMode;
         settings.commitmentMs = targetCommitment;
-        settings.useGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
+        settings.useGlobalRenderer = targetUseGlobalRenderer;
         settings.textureProfileName = targetProfile;
-        settings.profilesDirectory = OW::Config::humanizerProfilesDir;
+        settings.profilesDirectory = targetProfilesDir;
         settings.dllPathOverride = targetDllPath;
-        settings.rngSeed = OW::Config::humanizerRngSeed;
+        settings.rngSeed = targetRngSeed;
         settings.staticTakeover.minSpeedDegPerSec = OW::Config::humanizerStaticMinSpeedDegPerSec;
         settings.staticTakeover.alignmentThreshold = OW::Config::humanizerStaticAlignmentThreshold;
         settings.staticTakeover.takeoverFovDeg = OW::Config::humanizerStaticTakeoverFovDeg;
@@ -42,10 +48,13 @@ bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
         backend_.Initialize(settings);
         attemptedInit_ = true;
         initializedCommitmentMs_ = targetCommitment;
+        initializedUseGlobalRenderer_ = targetUseGlobalRenderer;
+        initializedRngSeed_ = targetRngSeed;
+        initializedProfilesDir_ = targetProfilesDir;
         initializedDllPath_ = targetDllPath;
         initializedProfileName_ = targetProfile;
     } else if (initializedProfileName_ != targetProfile) {
-        backend_.ReloadTextureProfile(targetProfile, OW::Config::humanizerProfilesDir);
+        backend_.ReloadTextureProfile(targetProfile, targetProfilesDir);
         initializedProfileName_ = targetProfile;
     }
 

@@ -827,9 +827,9 @@ void DrawMiscBehaviorPage() {
             if (tele.sampleCount > 0u) {
                 ImGui::Indent(kDefaultLabelWidth);
                 ImGui::TextDisabled(
-                    "RT %.0f ms | Lock->Head %.1f%% | HS %.1f%% | PeekSuppr %u | Air H/A %u/%u",
+                    "RT %.0f ms | Lock->Head %.0f ms | HS %.1f%% | PeekSuppr %u | Air H/A %u/%u",
                     tele.rollingReactionMeanMs,
-                    tele.rollingLockToHeadRatio * 100.0f,
+                    tele.rollingLockToHeadMs,
                     tele.rollingHeadshotRatio * 100.0f,
                     tele.shoulderPeekSuppressedCount,
                     tele.airborneHoldCount,

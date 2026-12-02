@@ -67,6 +67,11 @@ namespace AimbotDetail {
         OW::AimStartLimiterState trackingStartLimiter{};
         OW::MouseMoveQuantizationState magneticMoveQuantization{};
         OW::HitboxMotionAssist::State hitboxMotionAssist{};
+        bool reaperReloadCancelPending = false;
+        bool reaperReloadCancelFiredForReload = false;
+        uint64_t reaperReloadCancelDueMs = 0;
+        uint64_t reaperReloadCancelEpoch = 0;
+        uint64_t reaperReloadCancelOutputEpoch = 0;
     };
     void ResetMagneticTriggerQuantization(
         RuntimeState& state,

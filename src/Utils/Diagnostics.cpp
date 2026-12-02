@@ -4,7 +4,9 @@
 #include "Utils/DiagnosticsDmaRingTest.hpp"
 #endif
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <Windows.h>
 #include <algorithm>
 #include <array>

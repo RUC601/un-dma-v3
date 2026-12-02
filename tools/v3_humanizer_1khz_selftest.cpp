@@ -8,6 +8,7 @@
 #include "Features/humanizer/HumanizerConfig.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Features/humanizer/RawInputTextureCalibrator.hpp"
+#include "config/HumanizerTacticalConfig.hpp"
 #include "Game/AimStartLimiter.hpp"
 #include "Utils/Config.hpp"
 
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -552,6 +554,140 @@ void TestTacticalPolicyConfigDefaultsAndClamping()
     PublishTacticalTelemetryReadout(TacticalTelemetryReadout{});
 }
 
+void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
+{
+    using namespace OW::Humanizer;
+    // 1. 300Hz variable-dt initiation history resampling onto exact 1kHz grid with Y-inversion
+    HumanizerMacroCommand cmd{};
+    cmd.yawCountsPerRadian = 1000.0f;
+    cmd.pitchCountsPerRadian = 1000.0f;
+    cmd.initiationSampleCount = 2u;
+    cmd.initiationSamples[0] = { 9.0f, -6.0f, 3000u, 1000000ULL }; // 3ms bucket -> (3, +2) counts/ms in ABC Y-up
+    cmd.initiationSamples[1] = { 4.0f,  8.0f, 2000u, 1003000ULL }; // 2ms bucket -> (2, -4) counts/ms in ABC Y-up
+
+    std::array<Abi::abc_vec2, Abi::kRawHistorySampleCount> resampled{};
+    const std::size_t filled = AbCurvesFullBackend::ResampleInitiationHistoryTo1kHz(cmd, resampled);
+    CHECK(filled == 5u);
+    double sumRadX = 0.0, sumRadY = 0.0;
+    for (std::size_t i = Abi::kRawHistorySampleCount - filled; i < Abi::kRawHistorySampleCount; ++i) {
+        sumRadX += resampled[i].x * Abi::kCommonRadiansPerCount;
+        sumRadY += resampled[i].y * Abi::kCommonRadiansPerCount;
+    }
+    // Total integrated angular displacement must equal raw sum: X=(9+4)/1000=0.013, Y=(-(-6+8))/1000=-0.002
+    CHECK(std::fabs(sumRadX - 0.013) < 1e-6);
+    CHECK(std::fabs(sumRadY - (-0.002)) < 1e-6);
+    // Earlier buckets remain zero-padded
+    CHECK(std::fabs(resampled[0].x) < 1e-12 && std::fabs(resampled[0].y) < 1e-12);
+
+    // 2. Micro-follow inside hitbox: bounded 1ms slice consumption without 3x multi-tick overshoot
+    AbCurvesFullBackend backend;
+    backend.SetMockModeForTesting(true);
+    HumanizerSettings settings{};
+    settings.motionMode = OW::Config::kHumanizerMotionAbCurvesContinuous;
+    settings.dllPathOverride = "C:\\nonexistent\\abcurves_mock_only.dll";
+    backend.Initialize(settings);
+
+    HumanizerMacroCommand followCmd{};
+    followCmd.commandSeq = 1u;
+    followCmd.hasTarget = true;
+    followCmd.insideHitboxStop = true;
+    followCmd.microFollowCountsX = 12.0f;
+    followCmd.microFollowCountsY = -8.0f;
+    followCmd.intentGain = 1.0f;
+    followCmd.reversalEaseScale = 1.0f;
+    backend.UpdateMacroCommand(followCmd);
+
+    int totalDx = 0, totalDy = 0;
+    for (int i = 0; i < 40; ++i) {
+        int dx = 0, dy = 0;
+        bool emit = false;
+        CHECK(backend.StepMicroTick(dx, dy, emit));
+        totalDx += dx;
+        totalDy += dy;
+    }
+    // Total emitted micro-follow must converge cleanly around (12, -8) and NEVER overshoot by 3x (~36)!
+    CHECK(totalDx >= 6 && totalDx <= 16);
+    CHECK(totalDy <= -4 && totalDy >= -12);
+
+    // 3. HumanizerTacticalIni persistence round-trip + rollingLockToHeadMs telemetry field
+    std::map<std::string, std::string> iniStore;
+    auto keyOf = [](const char* sec, const char* key) {
+        return std::string(sec) + "." + std::string(key);
+    };
+    OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesStatic);
+    OW::Config::humanizerCommitmentMs = 32u;
+    OW::Config::humanizerUseGlobalRenderer = false;
+    OW::Config::humanizerTextureProfile = "custom_1k";
+    OW::Config::humanizerProfilesDir = "custom_profiles";
+    OW::Config::humanizerRngSeed = 987654321ULL;
+    OW::Config::TacticalPolicyConfig customTac{};
+    customTac.tacticalEnabled = true;
+    customTac.tacticalDynamicParkMarginM = 0.65f;
+    customTac.tacticalPostKillDecayTauMs = 115.0f;
+    customTac.tacticalReactionStdMeanMs = 225.0f;
+    OW::Config::ApplyTacticalPolicyConfig(customTac);
+
+    OW::Config::HumanizerTacticalIni::SaveUnlocked(
+        [&](const char* s, const char* k, int v) { iniStore[keyOf(s, k)] = std::to_string(v); },
+        [&](const char* s, const char* k, bool v) { iniStore[keyOf(s, k)] = v ? "1" : "0"; },
+        [&](const char* s, const char* k, float v) { iniStore[keyOf(s, k)] = std::to_string(v); },
+        [&](const char* s, const char* k, const char* v) { iniStore[keyOf(s, k)] = v ? v : ""; });
+
+    // Clobber globals back to defaults before loading
+    OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+    OW::Config::humanizerCommitmentMs = 16u;
+    OW::Config::humanizerUseGlobalRenderer = true;
+    OW::Config::humanizerTextureProfile = "default";
+    OW::Config::humanizerProfilesDir = "profiles";
+    OW::Config::humanizerRngSeed = 7ULL;
+    OW::Config::ApplyTacticalPolicyConfig(OW::Config::TacticalPolicyConfig{});
+
+    OW::Config::HumanizerTacticalIni::LoadUnlocked(
+        [&](const char* s, const char* k, int def) {
+            auto it = iniStore.find(keyOf(s, k));
+            return it != iniStore.end() ? std::stoi(it->second) : def;
+        },
+        [&](const char* s, const char* k, bool def) {
+            auto it = iniStore.find(keyOf(s, k));
+            return it != iniStore.end() ? (it->second == "1") : def;
+        },
+        [&](const char* s, const char* k, float def) {
+            auto it = iniStore.find(keyOf(s, k));
+            return it != iniStore.end() ? std::stof(it->second) : def;
+        },
+        [&](const char* s, const char* k, const char* def) {
+            auto it = iniStore.find(keyOf(s, k));
+            return it != iniStore.end() ? it->second : std::string(def ? def : "");
+        });
+
+    CHECK(OW::Config::humanizerMotionMode == OW::Config::kHumanizerMotionAbCurvesStatic);
+    CHECK(OW::Config::humanizerCommitmentMs == 32u);
+    CHECK(!OW::Config::humanizerUseGlobalRenderer);
+    CHECK(OW::Config::humanizerTextureProfile == "custom_1k");
+    CHECK(OW::Config::humanizerProfilesDir == "custom_profiles");
+    CHECK(OW::Config::humanizerRngSeed == 987654321ULL);
+    const auto reloadedTac = OW::Config::ReadTacticalPolicyConfig();
+    CHECK(std::fabs(reloadedTac.tacticalDynamicParkMarginM - 0.65f) < 1e-4f);
+    CHECK(std::fabs(reloadedTac.tacticalPostKillDecayTauMs - 115.0f) < 1e-4f);
+    CHECK(std::fabs(reloadedTac.tacticalReactionStdMeanMs - 225.0f) < 1e-4f);
+
+    OW::Config::TacticalTelemetryReadout lockMsPub{};
+    lockMsPub.sampleCount = 5u;
+    lockMsPub.rollingLockToHeadMs = 142.5f;
+    OW::Config::PublishTacticalTelemetryReadout(lockMsPub);
+    CHECK(std::fabs(OW::Config::ReadTacticalTelemetryReadout().rollingLockToHeadMs - 142.5f) < 1e-4f);
+
+    // Restore clean defaults
+    OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+    OW::Config::humanizerCommitmentMs = 16u;
+    OW::Config::humanizerUseGlobalRenderer = true;
+    OW::Config::humanizerTextureProfile = "default";
+    OW::Config::humanizerProfilesDir = "profiles";
+    OW::Config::humanizerRngSeed = 7ULL;
+    OW::Config::ApplyTacticalPolicyConfig(OW::Config::TacticalPolicyConfig{});
+    OW::Config::PublishTacticalTelemetryReadout(OW::Config::TacticalTelemetryReadout{});
+}
+
 } // namespace
 
 int main()
@@ -563,6 +699,7 @@ int main()
     TestTextureExtractionAndAtomicJsonPersistence();
     TestAntiFightingBypassGuards();
     TestTacticalPolicyConfigDefaultsAndClamping();
+    TestResampleHistoryAndMicroFollowAndIniRoundTrip();
 
     std::cout << "V3Humanizer1kHzSelfTest: passed=" << g_passCount
               << " failed=" << g_failCount << "\n";

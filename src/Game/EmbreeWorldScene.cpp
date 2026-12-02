@@ -730,13 +730,15 @@ std::string EmbreeWorldScene::ResolveTriPathForMapIndex(uint32_t mapIndex,
             candidateDirs.push_back(root / "assets" / "maps");
         }
         if (const auto exeDir = GetExecutableDirectory(); !exeDir.empty()) {
-            candidateDirs.push_back(exeDir / "assets" / "maps");
-            if (exeDir.has_parent_path()) {
-                const auto parentDir = exeDir.parent_path();
-                candidateDirs.push_back(parentDir / "assets" / "maps");
-                if (parentDir.has_parent_path()) {
-                    candidateDirs.push_back(parentDir.parent_path() / "assets" / "maps");
+            // Probe exeDir plus up to 3 parent levels to cover portable releases (<exe>/assets/maps),
+            // build/Release/ (2 levels), and build/selftests/Release/ (3 levels).
+            std::filesystem::path probe = exeDir;
+            for (int depth = 0; depth <= 3; ++depth) {
+                candidateDirs.push_back(probe / "assets" / "maps");
+                if (!probe.has_parent_path() || probe.parent_path() == probe) {
+                    break;
                 }
+                probe = probe.parent_path();
             }
         }
         candidateDirs.emplace_back(std::filesystem::path("assets") / "maps");

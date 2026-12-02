@@ -213,6 +213,8 @@ bool AbCurvesFullBackend::CreateNativeObjectsLocked(std::uint32_t commitmentMs, 
     lastSubmittedReceiptUs_ = -1;
     plannerResidualX_ = 0.0;
     plannerResidualY_ = 0.0;
+    microFollowRemX_ = 0.0;
+    microFollowRemY_ = 0.0;
     staticPrefixAppliedForTarget_ = false;
     return true;
 }
@@ -425,6 +427,8 @@ void AbCurvesFullBackend::ResetNativeSession() noexcept
     lastSubmittedReceiptUs_ = -1;
     plannerResidualX_ = 0.0;
     plannerResidualY_ = 0.0;
+    microFollowRemX_ = 0.0;
+    microFollowRemY_ = 0.0;
     staticPrefixAppliedForTarget_ = false;
 }
 
@@ -457,6 +461,46 @@ void AbCurvesFullBackend::ApplyPendingTransition(HumanizerTransition transition)
     }
 }
 
+std::size_t AbCurvesFullBackend::ResampleInitiationHistoryTo1kHz(
+    const HumanizerMacroCommand& cmd,
+    std::array<Abi::abc_vec2, Abi::kRawHistorySampleCount>& outRawCommon) noexcept
+{
+    outRawCommon.fill(Abi::abc_vec2{ 0.0, 0.0 });
+    const double yawCpr = SafeCountsPerRadian(cmd.yawCountsPerRadian);
+    const double pitchCpr = SafeCountsPerRadian(cmd.pitchCountsPerRadian);
+    const std::size_t n = (std::min)(static_cast<std::size_t>(cmd.initiationSampleCount),
+                                     Abi::kRawHistorySampleCount);
+    if (n == 0u)
+        return 0u;
+
+    // Distribute each variable-dt (typically ~3.3ms / 300Hz) camera-residual sample
+    // uniformly across its exact 1ms (1kHz) duration buckets, right-aligned to the
+    // most recent 64ms tail expected by abc_prepare_history.
+    std::size_t writeFromEnd = 0u;
+    for (std::size_t rev = 0; rev < n && writeFromEnd < Abi::kRawHistorySampleCount; ++rev) {
+        const auto& s = cmd.initiationSamples[n - 1u - rev];
+        if (!std::isfinite(s.dxCounts) || !std::isfinite(s.dyCounts))
+            continue;
+        const std::uint32_t dtUs = (s.dtUs > 0u) ? s.dtUs : 1000u;
+        const std::size_t slots = static_cast<std::size_t>(
+            (std::clamp)(static_cast<int>(std::llround(static_cast<double>(dtUs) / 1000.0)), 1, 32));
+        const double invSlots = 1.0 / static_cast<double>(slots);
+        const double radXPerMs = (static_cast<double>(s.dxCounts) / yawCpr) * invSlots;
+        // Invert Y: V3 (+Y down) -> ABCurves (+Y up).
+        const double radYPerMs = (-static_cast<double>(s.dyCounts) / pitchCpr) * invSlots;
+        const Abi::abc_vec2 perMsCommon{
+            radXPerMs / Abi::kCommonRadiansPerCount,
+            radYPerMs / Abi::kCommonRadiansPerCount
+        };
+        for (std::size_t k = 0; k < slots && writeFromEnd < Abi::kRawHistorySampleCount; ++k) {
+            const std::size_t idx = Abi::kRawHistorySampleCount - 1u - writeFromEnd;
+            outRawCommon[idx] = perMsCommon;
+            ++writeFromEnd;
+        }
+    }
+    return writeFromEnd;
+}
+
 bool AbCurvesFullBackend::PrepareAndReinitializeStaticPrefix(const HumanizerMacroCommand& cmd) noexcept
 {
     if (!loader_.IsLoaded() || plannerHandle_ == 0u || segmentHandle_ == 0u)
@@ -466,23 +510,9 @@ bool AbCurvesFullBackend::PrepareAndReinitializeStaticPrefix(const HumanizerMacr
     if (!api.prepare_history || !api.planner_reinitialize)
         return false;
 
-    const double yawCpr = SafeCountsPerRadian(cmd.yawCountsPerRadian);
-    const double pitchCpr = SafeCountsPerRadian(cmd.pitchCountsPerRadian);
-    const std::size_t n = (std::min)(static_cast<std::size_t>(cmd.initiationSampleCount),
-                                     Abi::kRawHistorySampleCount);
-
     std::array<Abi::abc_vec2, Abi::kRawHistorySampleCount> rawCommon{};
-    const std::size_t padOffset = Abi::kRawHistorySampleCount - n;
-    for (std::size_t i = 0; i < n; ++i) {
-        const auto& s = cmd.initiationSamples[i];
-        const double radX = static_cast<double>(s.dxCounts) / yawCpr;
-        // Invert Y: V3 (+Y down) -> ABCurves (+Y up).
-        const double radY = -static_cast<double>(s.dyCounts) / pitchCpr;
-        rawCommon[padOffset + i] = Abi::abc_vec2{
-            radX / Abi::kCommonRadiansPerCount,
-            radY / Abi::kCommonRadiansPerCount
-        };
-    }
+    if (ResampleInitiationHistoryTo1kHz(cmd, rawCommon) == 0u)
+        return false;
 
     std::array<Abi::abc_vec2, Abi::kPreparedHistorySampleCount> prepared{};
     Abi::abc_vec2 filteredAnchor{ 0.0, 0.0 };
@@ -557,8 +587,8 @@ bool AbCurvesFullBackend::StepNativeAbCurves(const HumanizerMacroCommand& cmd,
     const double gain = static_cast<double>((std::clamp)(cmd.intentGain, 0.0f, 1.0f)) *
                         static_cast<double>((std::clamp)(cmd.reversalEaseScale, 0.0f, 1.0f));
 
-    // Inside-hitbox stop: NEVER reset the GRU renderer! Feed zero or micro-follow
-    // intent directly so the GRU hidden state decays smoothly to (0,0).
+    // Inside-hitbox stop: NEVER reset the GRU renderer! Feed bounded 1ms micro-follow
+    // slices (or zero) so the GRU hidden state decays smoothly without 3x multi-tick overshoot.
     if (cmd.insideHitboxStop || !cmd.hasTarget) {
         if (cmd.insideHitboxStop && !mockLastInsideHitboxStop_) {
             softFadeCount_.fetch_add(1u, std::memory_order_relaxed);
@@ -567,24 +597,50 @@ bool AbCurvesFullBackend::StepNativeAbCurves(const HumanizerMacroCommand& cmd,
         }
         mockLastInsideHitboxStop_ = cmd.insideHitboxStop;
 
-        const double followX = cmd.insideHitboxStop
-            ? static_cast<double>(cmd.microFollowCountsX) * gain
-            : 0.0;
-        const double followY = cmd.insideHitboxStop
-            ? static_cast<double>(cmd.microFollowCountsY) * gain
-            : 0.0;
+        if (cmd.commandSeq != lastConsumedSeq_) {
+            lastConsumedSeq_ = cmd.commandSeq;
+            microFollowRemX_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsX) * gain : 0.0;
+            microFollowRemY_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsY) * gain : 0.0;
+        }
+        if (!cmd.insideHitboxStop) {
+            microFollowRemX_ = 0.0;
+            microFollowRemY_ = 0.0;
+        }
+
+        // Convert remaining 300Hz-frame micro-follow error into a bounded 1ms step (~4ms horizon).
+        constexpr double kMicroFollowStepAlpha = 0.25;
+        const double stepX = (std::clamp)(microFollowRemX_ * kMicroFollowStepAlpha, -8.0, 8.0);
+        const double stepY = (std::clamp)(microFollowRemY_ * kMicroFollowStepAlpha, -8.0, 8.0);
+        const bool hasMicroFollow = (std::fabs(stepX) > 1e-6 || std::fabs(stepY) > 1e-6);
 
         if (rendererHandle_ != 0u && rendererReady_.load(std::memory_order_acquire)) {
             Abi::abc_report rep{ 0, 0 };
             // Invert Y into ABCurves (X right, Y up), invert back to V3 (X right, Y down).
-            const Abi::abc_vec2 intent{ followX, -followY };
+            const Abi::abc_vec2 intent{ stepX, -stepY };
             if (api.renderer_step(rendererHandle_, intent, &rep) == Abi::ABC_OK) {
                 outDx = static_cast<int>(rep.dx);
                 outDy = -static_cast<int>(rep.dy);
+                if (hasMicroFollow) {
+                    microFollowRemX_ -= stepX;
+                    microFollowRemY_ -= stepY;
+                }
                 outEmit = (outDx != 0 || outDy != 0);
                 if (outEmit)
                     packetsEmitted_.fetch_add(1u, std::memory_order_relaxed);
             }
+        } else if (std::hypot(stepX, stepY) > 1e-4) {
+            // Planner-only Delta-Sigma fallback when global GRU renderer is disabled.
+            plannerResidualX_ += stepX;
+            plannerResidualY_ += stepY;
+            outDx = ClampEmitCount(plannerResidualX_);
+            outDy = ClampEmitCount(plannerResidualY_);
+            plannerResidualX_ -= static_cast<double>(outDx);
+            plannerResidualY_ -= static_cast<double>(outDy);
+            microFollowRemX_ -= stepX;
+            microFollowRemY_ -= stepY;
+            outEmit = (outDx != 0 || outDy != 0);
+            if (outEmit)
+                packetsEmitted_.fetch_add(1u, std::memory_order_relaxed);
         }
         return true;
     }
@@ -713,25 +769,29 @@ bool AbCurvesFullBackend::StepMockReference(const HumanizerMacroCommand& cmd,
         if (cmd.hasTarget && !cmd.insideHitboxStop) {
             mockRemainingX_ = static_cast<double>(cmd.targetDeltaCountsX);
             mockRemainingY_ = static_cast<double>(cmd.targetDeltaCountsY);
+            microFollowRemX_ = 0.0;
+            microFollowRemY_ = 0.0;
         } else {
             mockRemainingX_ = 0.0;
             mockRemainingY_ = 0.0;
+            microFollowRemX_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsX) * gain : 0.0;
+            microFollowRemY_ = cmd.insideHitboxStop ? static_cast<double>(cmd.microFollowCountsY) * gain : 0.0;
         }
     }
 
     // Inside-hitbox stop or target loss:
     // NEVER hard-reset hidden velocity (`mockVelX_`, `mockVelY_`) or Delta-Sigma
-    // residual! Decay smoothly toward zero (or micro-follow error) like the real GRU.
+    // residual! Decay smoothly toward zero (or bounded 1ms micro-follow step) like the real GRU.
     if (cmd.insideHitboxStop || !cmd.hasTarget) {
         if (cmd.insideHitboxStop && !mockLastInsideHitboxStop_)
             softFadeCount_.fetch_add(1u, std::memory_order_relaxed);
         mockLastInsideHitboxStop_ = cmd.insideHitboxStop;
 
         const double followTargetX = cmd.insideHitboxStop
-            ? static_cast<double>(cmd.microFollowCountsX) * gain
+            ? (std::clamp)(microFollowRemX_ * 0.25, -8.0, 8.0)
             : 0.0;
         const double followTargetY = cmd.insideHitboxStop
-            ? static_cast<double>(cmd.microFollowCountsY) * gain
+            ? (std::clamp)(microFollowRemY_ * 0.25, -8.0, 8.0)
             : 0.0;
 
         constexpr double kGruDecay = 0.86;
@@ -750,6 +810,13 @@ bool AbCurvesFullBackend::StepMockReference(const HumanizerMacroCommand& cmd,
         outDy = ClampEmitCount(mockAccY_);
         mockAccX_ -= static_cast<double>(outDx);
         mockAccY_ -= static_cast<double>(outDy);
+        if (cmd.insideHitboxStop &&
+            (std::fabs(followTargetX) > 1e-6 || std::fabs(followTargetY) > 1e-6)) {
+            // Consume only the micro-follow slice fed this tick; never let decaying GRU
+            // momentum drive microFollowRem negative when zero-error SoftFade is active.
+            microFollowRemX_ -= followTargetX;
+            microFollowRemY_ -= followTargetY;
+        }
         if (mockVelX_ == 0.0 && mockVelY_ == 0.0) {
             mockAccX_ *= 0.85;
             mockAccY_ *= 0.85;

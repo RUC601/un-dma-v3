@@ -64,7 +64,8 @@ public:
                                       uint64_t nowMs,
                                       const EmbreeWorld::CompiledScene* embreeScene,
                                       const AirbornePolicyConfig& cfg = {},
-                                      const float* explicitGroundY = nullptr) noexcept {
+                                      const float* explicitGroundY = nullptr,
+                                      const Vector3* cameraPos = nullptr) noexcept {
         AirborneTacticalDecision out{};
         if (!cfg.enabled || !candidate.valid || candidate.tier != VisibilityTier::Engageable) {
             return out;
@@ -203,10 +204,38 @@ public:
                     landRoot.Z = rootPos.Z + (landRoot.Z - rootPos.Z) * frac;
                 }
             }
+            // Secondary -Y ground probe at the projected landing (X, Z) so ledge/high-ground
+            // jumps resolve the true destination floor height rather than the takeoff ledge.
+            if (explicitGroundY == nullptr &&
+                std::hypot(landRoot.X - rootPos.X, landRoot.Z - rootPos.Z) > 0.35f) {
+                const Vector3 landProbeStart(landRoot.X, rootPos.Y + 0.35f, landRoot.Z);
+                const Vector3 landProbeEnd(landRoot.X, rootPos.Y - cfg.maxGroundProbeMeters, landRoot.Z);
+                const auto landFloorHit = embreeScene->TraceSegment(landProbeStart, landProbeEnd);
+                if (landFloorHit.valid && landFloorHit.hit && std::isfinite(landFloorHit.hitPosition.Y)) {
+                    groundY = landFloorHit.hitPosition.Y;
+                    landRoot.Y = groundY;
+                    out.groundY = groundY;
+                    out.predictedLandingTimeSec = TrajectoryRay::PredictActorLandingTimeSec(
+                        rootPos.Y, vel.Y, groundY);
+                }
+            }
         }
 
         const float boneHeightAboveRoot = (std::max)(0.2f, candidate.rawAimPoint.Y - rootPos.Y);
-        out.tacticalAimPoint = Vector3(landRoot.X, groundY + boneHeightAboveRoot, landRoot.Z);
+        const Vector3 candidateLandAim(landRoot.X, groundY + boneHeightAboveRoot, landRoot.Z);
+
+        // Never pre-hold a landing point that is hidden behind static map cover while the
+        // target is visible in mid-air (e.g. enemy jumping above a parapet/bridge).
+        if (embreeScene != nullptr && embreeScene->Valid() && cameraPos != nullptr &&
+            std::isfinite(cameraPos->X) && std::isfinite(cameraPos->Y) && std::isfinite(cameraPos->Z) &&
+            (*cameraPos - candidateLandAim).Size() > 0.25f) {
+            if (embreeScene->IsSegmentOccluded(*cameraPos, candidateLandAim)) {
+                out.mode = AirborneTacticalMode::NormalTrackFallback;
+                return out;
+            }
+        }
+
+        out.tacticalAimPoint = candidateLandAim;
         out.overrideAimPoint = true;
         return out;
     }

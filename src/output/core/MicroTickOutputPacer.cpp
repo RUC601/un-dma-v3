@@ -128,53 +128,58 @@ void MicroTickOutputPacer::SetOwnershipArbiter(MouseMoveOwnershipArbiter* arbite
 void MicroTickOutputPacer::SetStepCallback(StepCallback callback)
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
-    stepCallback_ = std::move(callback);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->stepCallback = std::move(callback);
+    callbacks_ = std::move(next);
 }
 
 void MicroTickOutputPacer::ClearStepCallback()
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
-    stepCallback_ = {};
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->stepCallback = {};
+    callbacks_ = std::move(next);
 }
 
 void MicroTickOutputPacer::SetDispatchSink(DispatchSink sink)
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
-    dispatchSink_ = std::move(sink);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->dispatchSink = std::move(sink);
+    callbacks_ = std::move(next);
 }
 
 void MicroTickOutputPacer::SetGatePredicate(GatePredicate predicate)
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
-    gatePredicate_ = std::move(predicate);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->gatePredicate = std::move(predicate);
+    callbacks_ = std::move(next);
 }
 
-bool MicroTickOutputPacer::EvaluateGateLocked(
+bool MicroTickOutputPacer::EvaluateGateWithHooks(
     const GatePredicate& gateOverride,
+    const MicroTickProductionHooks& hooks,
     std::uint64_t expectedGeneration,
-    std::uint64_t expectedConnectionEpoch) const
+    std::uint64_t expectedConnectionEpoch)
 {
     if (gateOverride)
         return gateOverride(expectedGeneration, expectedConnectionEpoch);
-
-    const MicroTickProductionHooks hooks = GetMicroTickProductionHooks();
     if (hooks.gateOpen)
         return hooks.gateOpen(expectedGeneration, expectedConnectionEpoch);
-
     return false;
 }
 
-int MicroTickOutputPacer::DispatchRawLocked(
+int MicroTickOutputPacer::DispatchRawWithHooks(
     const DispatchSink& dispatchOverride,
+    const MicroTickProductionHooks& hooks,
     int dx,
     int dy,
     std::uint64_t expectedGeneration,
-    std::uint64_t expectedConnectionEpoch) const
+    std::uint64_t expectedConnectionEpoch)
 {
     if (dispatchOverride)
         return dispatchOverride(dx, dy, expectedGeneration, expectedConnectionEpoch);
-
-    const MicroTickProductionHooks hooks = GetMicroTickProductionHooks();
     if (hooks.dispatchRawCount) {
         return hooks.dispatchRawCount(
             dx,
@@ -183,7 +188,6 @@ int MicroTickOutputPacer::DispatchRawLocked(
             expectedConnectionEpoch,
             MouseMoveOwner::AimPacer1kHz);
     }
-
     return err_queue_stopped;
 }
 
@@ -205,22 +209,25 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
     const std::uint64_t expectedGen = expectedGeneration_.load(std::memory_order_acquire);
     const std::uint64_t expectedEpoch = expectedConnectionEpoch_.load(std::memory_order_acquire);
 
-    StepCallback stepCb;
-    DispatchSink dispatchOverride;
-    GatePredicate gateOverride;
+    // Single immutable shared_ptr copy under lock (zero std::function copies / heap allocs at 1kHz).
+    std::shared_ptr<const CallbackBundle> bundle;
     {
         std::lock_guard<std::mutex> lock(callbackMutex_);
-        stepCb = stepCallback_;
-        dispatchOverride = dispatchSink_;
-        gateOverride = gatePredicate_;
+        bundle = callbacks_;
     }
 
-    if (!stepCb) {
+    if (!bundle || !bundle->stepCallback) {
         skippedByCallback_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    if (!EvaluateGateLocked(gateOverride, expectedGen, expectedEpoch)) {
+    // Fetch production hooks at most once per 1ms tick instead of 3-4 mutex locks per tick.
+    const bool needProdHooks = !bundle->gatePredicate || !bundle->dispatchSink;
+    const MicroTickProductionHooks prodHooks = needProdHooks
+        ? GetMicroTickProductionHooks()
+        : MicroTickProductionHooks{};
+
+    if (!EvaluateGateWithHooks(bundle->gatePredicate, prodHooks, expectedGen, expectedEpoch)) {
         skippedByGate_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -228,7 +235,7 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
     int dx = 0;
     int dy = 0;
     bool emit = false;
-    const bool stepOk = stepCb(dx, dy, emit);
+    const bool stepOk = bundle->stepCallback(dx, dy, emit);
     if (!stepOk || !emit || (dx == 0 && dy == 0)) {
         skippedByCallback_.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -243,12 +250,12 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
         skippedByOwnership_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (!EvaluateGateLocked(gateOverride, expectedGen, expectedEpoch)) {
+    if (!EvaluateGateWithHooks(bundle->gatePredicate, prodHooks, expectedGen, expectedEpoch)) {
         skippedByGate_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    const int status = DispatchRawLocked(dispatchOverride, dx, dy, expectedGen, expectedEpoch);
+    const int status = DispatchRawWithHooks(bundle->dispatchSink, prodHooks, dx, dy, expectedGen, expectedEpoch);
     if (status != success) {
         dispatchErrors_.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -261,7 +268,9 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
         float pitchCpr = pitchCountsPerRad_.load(std::memory_order_acquire);
         if (!(std::isfinite(yawCpr) && yawCpr > 0.0f &&
               std::isfinite(pitchCpr) && pitchCpr > 0.0f)) {
-            const MicroTickProductionHooks hooks = GetMicroTickProductionHooks();
+            const MicroTickProductionHooks hooks = needProdHooks
+                ? prodHooks
+                : GetMicroTickProductionHooks();
             if (hooks.readCountsPerRadian) {
                 (void)hooks.readCountsPerRadian(yawCpr, pitchCpr);
             }

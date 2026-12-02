@@ -13,6 +13,7 @@ struct SessionTuningSnapshot {
     float fovDeg = 0.0f;
     float hitboxScale = 100.0f;
     float reactionMeanMs = 155.0f;
+    uint64_t heroId = 0;
 };
 
 struct SessionTelemetryGuardStatus {
@@ -75,13 +76,22 @@ public:
     }
 
     // Observes current tuning parameters and returns true if any parameter jumped > +/-5%
-    // relative to the session baseline.
+    // relative to the session baseline for the same hero. Legitimate hero swaps re-anchor
+    // cleanly without raising a false-positive abrupt-jump flag.
     bool ObserveTuning(const SessionTuningSnapshot& snap) noexcept {
         if (!enabled_) return false;
         if (!hasTuningBaseline_) {
             tuningBaseline_ = snap;
             hasTuningBaseline_ = true;
             return false;
+        }
+        if (snap.heroId != 0 && tuningBaseline_.heroId != 0 &&
+            snap.heroId != tuningBaseline_.heroId) {
+            tuningBaseline_ = snap;
+            return abruptJumpFlagged_;
+        }
+        if (tuningBaseline_.heroId == 0 && snap.heroId != 0) {
+            tuningBaseline_.heroId = snap.heroId;
         }
 
         auto checkParam = [&](float base, float curr, const char* name) noexcept {

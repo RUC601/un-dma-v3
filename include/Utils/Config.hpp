@@ -2759,6 +2759,7 @@ namespace OW { namespace Config {
     struct TacticalTelemetryReadout {
         std::uint32_t sampleCount = 0u;
         float rollingReactionMeanMs = 0.0f;
+        float rollingLockToHeadMs = 0.0f;
         float rollingLockToHeadRatio = 0.0f;
         float rollingHeadshotRatio = 0.0f;
         float maxBaselineDriftPercent = 0.0f;
@@ -2771,6 +2772,7 @@ namespace OW { namespace Config {
     namespace TacticalTelemetryDetail {
         inline std::atomic<std::uint32_t> sampleCount{ 0u };
         inline std::atomic<float> rollingReactionMeanMs{ 0.0f };
+        inline std::atomic<float> rollingLockToHeadMs{ 0.0f };
         inline std::atomic<float> rollingLockToHeadRatio{ 0.0f };
         inline std::atomic<float> rollingHeadshotRatio{ 0.0f };
         inline std::atomic<float> maxBaselineDriftPercent{ 0.0f };
@@ -2784,6 +2786,7 @@ namespace OW { namespace Config {
     {
         TacticalTelemetryDetail::sampleCount.store(r.sampleCount, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingReactionMeanMs.store(r.rollingReactionMeanMs, std::memory_order_relaxed);
+        TacticalTelemetryDetail::rollingLockToHeadMs.store(r.rollingLockToHeadMs, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingLockToHeadRatio.store(r.rollingLockToHeadRatio, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingHeadshotRatio.store(r.rollingHeadshotRatio, std::memory_order_relaxed);
         TacticalTelemetryDetail::maxBaselineDriftPercent.store(r.maxBaselineDriftPercent, std::memory_order_relaxed);
@@ -2799,6 +2802,7 @@ namespace OW { namespace Config {
         r.abruptJumpFlagged = TacticalTelemetryDetail::abruptJumpFlagged.load(std::memory_order_acquire);
         r.sampleCount = TacticalTelemetryDetail::sampleCount.load(std::memory_order_relaxed);
         r.rollingReactionMeanMs = TacticalTelemetryDetail::rollingReactionMeanMs.load(std::memory_order_relaxed);
+        r.rollingLockToHeadMs = TacticalTelemetryDetail::rollingLockToHeadMs.load(std::memory_order_relaxed);
         r.rollingLockToHeadRatio = TacticalTelemetryDetail::rollingLockToHeadRatio.load(std::memory_order_relaxed);
         r.rollingHeadshotRatio = TacticalTelemetryDetail::rollingHeadshotRatio.load(std::memory_order_relaxed);
         r.maxBaselineDriftPercent = TacticalTelemetryDetail::maxBaselineDriftPercent.load(std::memory_order_relaxed);

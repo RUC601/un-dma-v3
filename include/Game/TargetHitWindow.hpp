@@ -22,7 +22,14 @@ inline bool HitWindowAngleInside(const Vector3& viewAngle,
     const float distance = camera.DistTo(aimPoint);
     if (!std::isfinite(distance) || distance <= 0.0001f || !std::isfinite(radius) || radius <= 0.0f)
         return false;
-    return viewAngle.DistTo(targetAngle) <= radius / distance;
+    const float dPitch = viewAngle.X - targetAngle.X;
+    float dYaw = viewAngle.Y - targetAngle.Y;
+    if (!std::isfinite(dPitch) || !std::isfinite(dYaw))
+        return false;
+    constexpr float kPi = 3.14159265358979323846f;
+    while (dYaw >  kPi) dYaw -= 2.0f * kPi;
+    while (dYaw < -kPi) dYaw += 2.0f * kPi;
+    return std::hypot(dPitch, dYaw) <= radius / distance;
 }
 
 inline Vector3 HitWindowDirectionFromEuler(const Vector3& viewAngle)

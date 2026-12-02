@@ -8,6 +8,7 @@
 #include "Game/EmbreeWorldScene.hpp"
 #include "Game/IntentEngine.hpp"
 #include "Game/PreAimState.hpp"
+#include "Game/TargetHitWindow.hpp"
 #include "Game/TargetSolutionTypes.hpp"
 
 #include <algorithm>
@@ -565,30 +566,147 @@ bool TestSessionTelemetryGuard() {
     return true;
 }
 
+// ============================================================================
+// 8. Refinement Edge Cases: Narrow Corridor, Takeover Latch, Reaction Bounds,
+//    Hero-Swap Re-anchor, Yaw-Seam HitWindow, and Micro-Offset Decoupling
+// ============================================================================
+bool TestRefinementEdgeCases() {
+    using namespace OW;
+    using namespace OW::Tactical;
+
+    // 8A. EmbreePeekHoldEngine::ComputeDynamicParkOffset narrow corridor & slider > max
+    {
+        EmbreePeekHoldConfig cfg{};
+        cfg.dynamicParkMarginMinM = 0.25f;
+        cfg.dynamicParkMarginMaxM = 0.85f;
+        cfg.baseParkMarginM = 0.30f;
+        // Narrow doorway (0.10m < min 0.25m) MUST clamp to <= 0.10m (never punch opposite wall)
+        const float narrow = EmbreePeekHoldEngine::ComputeDynamicParkOffset(5.0f, 0.10f, cfg);
+        if (!(narrow >= 0.0f && narrow <= 0.101f)) return false;
+
+        // Inverted min > max from high UI slider must NOT UB and must return valid finite offset
+        cfg.dynamicParkMarginMinM = 1.20f;
+        cfg.dynamicParkMarginMaxM = 0.85f;
+        const float highSlider = EmbreePeekHoldEngine::ComputeDynamicParkOffset(2.0f, 1.50f, cfg);
+        if (!std::isfinite(highSlider) || highSlider < 1.19f || highSlider > 1.50f) return false;
+    }
+
+    // 8B. EmbreePeekHoldEngine staleness reset (>500ms gap clears wasFullSwing)
+    {
+        EmbreePeekHoldEngine engine;
+        EmbreePeekHoldConfig cfg{};
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::Engageable;
+        c.entityKey = 0x7701;
+        c.actorGeneration = 1;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.exposureRatioMeasured = true;
+        c.multipointExposureRatio = 0.80f; // Clearly exposed -> latches wasFullSwing
+        const auto dFull = engine.Evaluate(c, 1000, false, 0.85f, cfg);
+        if (dFull.classification != PeekBehaviorClass::FullSwingRelease) return false;
+
+        // 700ms unobserved gap -> stale latch cleared -> brief low-exposure peek suppressed again
+        c.multipointExposureRatio = 0.15f;
+        const auto dAfterGap = engine.Evaluate(c, 1700, false, 0.85f, cfg);
+        if (dAfterGap.classification != PeekBehaviorClass::ShoulderPeekHold || !dAfterGap.suppressPull) {
+            return false;
+        }
+    }
+
+    // 8C. InitiationTakeoverGate per-target latch survives zero human residual after handoff
+    {
+        IntentEngineConfig iCfg{};
+        iCfg.noiseFloorDeg = 0.01f;
+        IntentEngine intent(iCfg);
+        InitiationTakeoverGate gate;
+        InitiationTakeoverConfig cfg{};
+        cfg.minSpeedDegPerSec = 18.0f;
+        cfg.alignmentThreshold = 0.65f;
+        cfg.takeoverFovDeg = 12.0f;
+
+        uint64_t tUs = 1000000ULL;
+        float yaw = 0.0f;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        for (int i = 1; i <= 10; ++i) {
+            tUs += 10000ULL;
+            yaw += 0.6f;
+            intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        }
+        const auto d1 = gate.Evaluate(intent, 8.0f, 0.0f, 8.0f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8801, 1);
+        if (!d1.engaged || !gate.IsLatchedFor(0x8801, 1)) return false;
+
+        // Player hand stops moving (zero residual) -> latch MUST keep B->C engaged for same target
+        intent.Reset();
+        tUs += 50000ULL;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, true);
+        const auto d2 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8801, 1);
+        if (!d2.engaged) return false;
+
+        // Switching target key MUST clear latch and re-evaluate (zero motion -> disengaged)
+        const auto d3 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs + 10000ULL, 1000.0f, 1000.0f, cfg, nullptr, 0x8802, 1);
+        if (d3.engaged || gate.IsLatchedFor(0x8801, 1)) return false;
+    }
+
+    // 8D. RandomizedReactionGate widens bounds for customized slider means
+    {
+        RandomizedReactionConfig rCfg{};
+        rCfg.enabled = true;
+        rCfg.standardMeanMs = 320.0f;
+        rCfg.standardSigmaMs = 30.0f;
+        const auto preCfg = RandomizedReactionGate::ToPreAimConfig(rCfg);
+        if (!(preCfg.standardMaxMs > 320.0f && preCfg.standardMinMs < 320.0f)) return false;
+    }
+
+    // 8E. SessionTelemetryGuard hero-swap re-anchor avoids false-positive abrupt-jump flag
+    {
+        SessionTelemetryGuard guard;
+        SessionTuningSnapshot heroA{ 8.0f, 12.0f, 100.0f, 155.0f, 0x101ULL };
+        SessionTuningSnapshot heroB{ 20.0f, 22.0f, 100.0f, 155.0f, 0x202ULL };
+        if (guard.ObserveTuning(heroA)) return false;
+        if (guard.ObserveTuning(heroB)) return false;
+        if (guard.Status().abruptTuningJumpFlagged) return false;
+    }
+
+    // 8F. HitWindowAngleInside wraps across +/-pi yaw seam cleanly
+    {
+        const Vector3 cam(0.0f, 1.6f, 0.0f);
+        const Vector3 aimPt(0.0f, 1.6f, -10.0f); // yaw ~ +/-pi
+        const Vector3 viewAngle(0.0f, 3.135f, 0.0f);
+        const Vector3 targetAngle(0.0f, -3.135f, 0.0f); // 0.013 rad away across seam
+        if (!OW::HitWindowAngleInside(viewAngle, targetAngle, cam, aimPt, 0.25f)) return false;
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    std::cout << "[1/7] Testing AirborneTacticalPolicy (30-jump HitscanSingle mix, !isBallistic, Genji)...\n";
+    std::cout << "[1/8] Testing AirborneTacticalPolicy (30-jump HitscanSingle mix, !isBallistic, Genji)...\n";
     if (!TestAirborneTacticalPolicy()) return Fail("TestAirborneTacticalPolicy");
 
-    std::cout << "[2/7] Testing EmbreePeekHoldEngine (Shoulder Peek vs Full Swing, Dynamic Park, TTV)...\n";
+    std::cout << "[2/8] Testing EmbreePeekHoldEngine (Shoulder Peek vs Full Swing, Dynamic Park, TTV)...\n";
     if (!TestEmbreePeekHoldEngine()) return Fail("TestEmbreePeekHoldEngine");
 
-    std::cout << "[3/7] Testing PostKillInertiaController (90-160ms glide & immediate reverse yield)...\n";
+    std::cout << "[3/8] Testing PostKillInertiaController (90-160ms glide & immediate reverse yield)...\n";
     if (!TestPostKillInertiaController()) return Fail("TestPostKillInertiaController");
 
-    std::cout << "[4/7] Testing RandomizedReactionGate & PreAim::ReactionDelayGate...\n";
+    std::cout << "[4/8] Testing RandomizedReactionGate & PreAim::ReactionDelayGate...\n";
     if (!TestRandomizedReactionGate()) return Fail("TestRandomizedReactionGate");
 
-    std::cout << "[5/7] Testing InitiationTakeoverGate (aligned A->B vs micro-adjust/oscillation)...\n";
+    std::cout << "[5/8] Testing InitiationTakeoverGate (aligned A->B vs micro-adjust/oscillation)...\n";
     if (!TestInitiationTakeoverGate()) return Fail("TestInitiationTakeoverGate");
 
-    std::cout << "[6/7] Testing TargetPointMicroOffset (constant per lock & bounded)...\n";
+    std::cout << "[6/8] Testing TargetPointMicroOffset (constant per lock & bounded)...\n";
     if (!TestTargetPointMicroOffset()) return Fail("TestTargetPointMicroOffset");
 
-    std::cout << "[7/7] Testing SessionTelemetryGuard (rolling baseline & >5% jump flag)...\n";
+    std::cout << "[7/8] Testing SessionTelemetryGuard (rolling baseline & >5% jump flag)...\n";
     if (!TestSessionTelemetryGuard()) return Fail("TestSessionTelemetryGuard");
 
-    std::cout << "PASS V3TacticalEmbreeSelfTest (7/7)\n";
+    std::cout << "[8/8] Testing Refinement Edge Cases (corridor clamp, latch, reaction bounds, hero swap, yaw seam)...\n";
+    if (!TestRefinementEdgeCases()) return Fail("TestRefinementEdgeCases");
+
+    std::cout << "PASS V3TacticalEmbreeSelfTest (8/8)\n";
     return EXIT_SUCCESS;
 }

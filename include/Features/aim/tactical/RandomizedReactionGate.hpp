@@ -91,22 +91,43 @@ public:
     }
 
     // Builds a PreAim::ReactionDelayConfig synchronized with tactical settings.
+    // Automatically widens [minMs, maxMs] whenever the user moves a mean outside the
+    // default envelope so customized slider values never collapse into a constant clamp.
     static PreAim::ReactionDelayConfig ToPreAimConfig(const RandomizedReactionConfig& cfg) noexcept {
         PreAim::ReactionDelayConfig out{};
         out.enabled = true;
         out.randomizeWindow = cfg.enabled;
+
+        auto resolvedBounds = [](float mean, float sigma, float defMin, float defMax, float floorMin) noexcept {
+            const float safeSigma = (std::max)(0.0f, sigma);
+            const float lo = (mean < defMin + safeSigma * 0.5f)
+                ? (std::max)(floorMin, mean - safeSigma * 2.0f)
+                : defMin;
+            const float hi = (mean > defMax - safeSigma * 0.5f)
+                ? (std::max)(lo + 1.0f, mean + safeSigma * 3.0f)
+                : (std::max)(lo + 1.0f, defMax);
+            return std::pair<float, float>{ lo, hi };
+        };
+
+        const auto [stdMin, stdMax] = resolvedBounds(
+            cfg.standardMeanMs, cfg.standardSigmaMs, cfg.standardMinMs, cfg.standardMaxMs, 20.0f);
+        const auto [hiMin, hiMax] = resolvedBounds(
+            cfg.highMobilityMeanMs, cfg.highMobilitySigmaMs, cfg.highMobilityMinMs, cfg.highMobilityMaxMs, 30.0f);
+        const auto [prepMin, prepMax] = resolvedBounds(
+            cfg.preparedHoldMeanMs, cfg.preparedHoldSigmaMs, cfg.preparedHoldMinMs, cfg.preparedHoldMaxMs, 10.0f);
+
         out.standardWindowMs = cfg.standardMeanMs;
         out.standardSigmaMs = cfg.standardSigmaMs;
-        out.standardMinMs = cfg.standardMinMs;
-        out.standardMaxMs = cfg.standardMaxMs;
+        out.standardMinMs = stdMin;
+        out.standardMaxMs = stdMax;
         out.highMobilityWindowMs = cfg.highMobilityMeanMs;
         out.highMobilitySigmaMs = cfg.highMobilitySigmaMs;
-        out.highMobilityMinMs = cfg.highMobilityMinMs;
-        out.highMobilityMaxMs = cfg.highMobilityMaxMs;
+        out.highMobilityMinMs = hiMin;
+        out.highMobilityMaxMs = hiMax;
         out.preparedHoldMeanMs = cfg.preparedHoldMeanMs;
         out.preparedHoldSigmaMs = cfg.preparedHoldSigmaMs;
-        out.preparedHoldMinMs = cfg.preparedHoldMinMs;
-        out.preparedHoldMaxMs = cfg.preparedHoldMaxMs;
+        out.preparedHoldMinMs = prepMin;
+        out.preparedHoldMaxMs = prepMax;
         return out;
     }
 

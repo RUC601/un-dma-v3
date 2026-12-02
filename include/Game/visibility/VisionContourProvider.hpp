@@ -60,20 +60,9 @@ public:
         out.ray.fraction = 1.0f;
         out.hitKind = TraceHitKind::None;
 
-        if (ctx.barrierPolicy == BarrierPolicy::WaitBarrierDrop) {
-            out.ray.barrierCheckRequired = true;
-            out.ray.barrierAgeMs = 0;
-            const bool blocked = ctx.analyticBarrierBlockedFn &&
-                ctx.analyticBarrierBlockedFn(ctx.camera, out.resolvedChordPlan.impactPoint);
-            if (blocked) {
-                out.ray.barrier = RayDecisionStatus::Occluded;
-                out.barrierOccluded = true;
-                out.hitKind = TraceHitKind::Barrier;
-                return false;
-            }
-            out.ray.barrier = RayDecisionStatus::Clear;
-        }
-
+        // Vision (Contour) mode intentionally omits spatial barrier checks (pixel contours
+        // remain visible through translucent barriers, and Aim/Trigger UI hides BarrierPolicy
+        // in Vision mode to keep runtime behavior aligned with visible controls).
         out.allowsSelection = true;
         out.allowsAutoFire = true;
         return true;

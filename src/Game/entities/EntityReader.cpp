@@ -129,10 +129,6 @@ ColdWorkerTelemetrySnapshot GetColdWorkerTelemetrySnapshot() {
     return out;
 }
 
-void NotifyColdWorkerWake() noexcept {
-    OW::EntityMaintenance::ColdWorkerBridge::Global().NotifyWake();
-}
-
 void entity_cold_thread() {
     Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::EntityDecrypt);
     auto& bridge = OW::EntityMaintenance::ColdWorkerBridge::Global();

@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -279,15 +280,23 @@ public:
     void ResetStats() noexcept;
 
 private:
+    struct CallbackBundle {
+        StepCallback stepCallback{};
+        DispatchSink dispatchSink{};
+        GatePredicate gatePredicate{};
+    };
+
     static std::uint64_t SteadyNowUs() noexcept;
-    bool EvaluateGateLocked(const GatePredicate& gateOverride,
-                            std::uint64_t expectedGeneration,
-                            std::uint64_t expectedConnectionEpoch) const;
-    int DispatchRawLocked(const DispatchSink& dispatchOverride,
-                          int dx,
-                          int dy,
-                          std::uint64_t expectedGeneration,
-                          std::uint64_t expectedConnectionEpoch) const;
+    static bool EvaluateGateWithHooks(const GatePredicate& gateOverride,
+                                      const MicroTickProductionHooks& hooks,
+                                      std::uint64_t expectedGeneration,
+                                      std::uint64_t expectedConnectionEpoch);
+    static int DispatchRawWithHooks(const DispatchSink& dispatchOverride,
+                                    const MicroTickProductionHooks& hooks,
+                                    int dx,
+                                    int dy,
+                                    std::uint64_t expectedGeneration,
+                                    std::uint64_t expectedConnectionEpoch);
     void ExecuteTick(std::uint64_t nowUs);
     void WorkerLoop();
 
@@ -307,9 +316,7 @@ private:
     std::atomic<MouseMoveOwnershipArbiter*> ownershipArbiter_{ nullptr };
 
     mutable std::mutex callbackMutex_;
-    StepCallback stepCallback_;
-    DispatchSink dispatchSink_;
-    GatePredicate gatePredicate_;
+    std::shared_ptr<const CallbackBundle> callbacks_{ std::make_shared<CallbackBundle>() };
 
     std::atomic<std::uint64_t> totalTicks_{ 0 };
     std::atomic<std::uint64_t> emittedPackets_{ 0 };

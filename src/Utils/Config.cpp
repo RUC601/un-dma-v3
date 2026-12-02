@@ -11,6 +11,7 @@
 #include "config/AimModeJson.hpp"
 #include "config/AimTargetMigration.hpp"
 #include "config/AlertJson.hpp"
+#include "config/HumanizerTacticalConfig.hpp"
 #include "config/SlotStorageInternal.hpp"
 #include "output/settings/OutputProfilesJson.hpp"
 
@@ -7093,6 +7094,11 @@ namespace OW { namespace Config {
             SaveAimbotSettingsUnlocked(path);
             SaveAimMethodSettingsUnlocked(path);
             SaveOutputSettingsUnlocked(path);
+            HumanizerTacticalIni::SaveUnlocked(
+                [&](const char* sec, const char* key, int val) { WriteIntValue(path, sec, key, val); },
+                [&](const char* sec, const char* key, bool val) { WriteBoolValue(path, sec, key, val); },
+                [&](const char* sec, const char* key, float val) { WriteFixedFloatValue(path, sec, key, val); },
+                [&](const char* sec, const char* key, const char* val) { WriteStringValue(path, sec, key, val); });
             // The active hero view is transient. Persist the independent global default.
             rapidjson::Document defaults;
             auto value = HeroPresetToJson(gSystemHeroFallbackReady
@@ -7315,6 +7321,11 @@ namespace OW { namespace Config {
             aimRoleUtilityMode = static_cast<int>(ClampRoleUtilityMode(
                 ReadInt(ini, kAimbotSection, "roleUtilityMode", aimRoleUtilityMode)));
             LoadOutputSettingsUnlocked(ini);
+            HumanizerTacticalIni::LoadUnlocked(
+                [&](const char* sec, const char* key, int def) { return ReadInt(ini, sec, key, def); },
+                [&](const char* sec, const char* key, bool def) { return ReadBool(ini, sec, key, def); },
+                [&](const char* sec, const char* key, float def) { return ReadFixedFloat(ini, sec, key, def); },
+                [&](const char* sec, const char* key, const char* def) { return ReadString(ini, sec, key, def); });
             V2::HeroSettings::Migrate(V2::Alerts::GetSettings());
             rapidjson::Document defaults;
             defaults.Parse(ReadString(ini, kAimbotSection, "globalDefaultsJson", "{}").c_str());

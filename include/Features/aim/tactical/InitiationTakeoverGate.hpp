@@ -34,9 +34,24 @@ struct InitiationTakeoverDecision {
 
 // Evaluates player A->B physical initiation from IntentEngine's recent human residual
 // history (50-150ms). Stays hands-off during fine micro-adjustment or counter-strafing,
-// and supplies aligned A->B samples to ABCurves Static Planner for smooth B->C completion.
+// latches takeover per (entityKey, actorGeneration) once engaged so B->C completion is
+// never aborted when human residual drops to zero after handoff, and supplies aligned
+// A->B samples to ABCurves Static Planner for smooth B->C completion.
 class InitiationTakeoverGate {
 public:
+    void Reset() noexcept {
+        latched_ = false;
+        latchedEntityKey_ = 0;
+        latchedActorGen_ = 0;
+        latchedAtUs_ = 0;
+    }
+
+    bool IsLatchedFor(uint64_t entityKey, uint64_t actorGen) const noexcept {
+        return latched_ && entityKey != 0 &&
+               latchedEntityKey_ == entityKey &&
+               latchedActorGen_ == actorGen;
+    }
+
     InitiationTakeoverDecision Evaluate(
         const IntentEngine& intentEngine,
         float targetErrYawDeg,
@@ -46,12 +61,31 @@ public:
         float yawCountsPerRad,
         float pitchCountsPerRad,
         const InitiationTakeoverConfig& cfg,
-        Humanizer::HumanizerMacroCommand* outCmd = nullptr) noexcept {
+        Humanizer::HumanizerMacroCommand* outCmd = nullptr,
+        uint64_t entityKey = 0,
+        uint64_t actorGeneration = 0) noexcept {
         InitiationTakeoverDecision out{};
         if (!cfg.enabled) {
+            Reset();
             return out;
         }
         out.evaluated = true;
+
+        // Release stale latch on target change or explicit player reverse-pull break.
+        const auto intentSnap = intentEngine.Snapshot();
+        if (latched_) {
+            const bool targetChanged = (entityKey != 0 &&
+                (entityKey != latchedEntityKey_ || actorGeneration != latchedActorGen_));
+            const bool timedOut = (nowUs > latchedAtUs_ && (nowUs - latchedAtUs_) > 1200000ULL);
+            if (targetChanged || intentSnap.reverseBreakTriggered || timedOut) {
+                Reset();
+            } else if (entityKey != 0) {
+                // Already latched onto this target for B->C completion: keep engaged
+                // even after the player stops moving their hand or IntentEngine cancels output.
+                out.engaged = true;
+                return out;
+            }
+        }
 
         if (!std::isfinite(targetErrYawDeg) || !std::isfinite(targetErrPitchDeg) ||
             !std::isfinite(targetAngularErrDeg) || targetAngularErrDeg > cfg.takeoverFovDeg) {
@@ -101,6 +135,12 @@ public:
         }
 
         out.engaged = true;
+        if (entityKey != 0) {
+            latched_ = true;
+            latchedEntityKey_ = entityKey;
+            latchedActorGen_ = actorGeneration;
+            latchedAtUs_ = nowUs;
+        }
         if (outCmd != nullptr) {
             std::array<IntentEngine::HumanResidualSample, Humanizer::Abi::kRawHistorySampleCount> hist{};
             const size_t n = intentEngine.CopyRecentHumanResiduals(
@@ -123,6 +163,12 @@ public:
 
         return out;
     }
+
+private:
+    bool latched_ = false;
+    uint64_t latchedEntityKey_ = 0;
+    uint64_t latchedActorGen_ = 0;
+    uint64_t latchedAtUs_ = 0;
 };
 
 }  // namespace OW::Tactical
