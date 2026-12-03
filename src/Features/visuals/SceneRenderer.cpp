@@ -1060,7 +1060,7 @@ void V2::Visuals::DrawFrame()
     if (!entityListEmpty) {
         playerInfoCalled = true;
         PlayerInfoFromSnapshot(frameEntitySnapshot(), frameLocalSnapshot(), false);
-        if (OW::Config::ult || (OW::Config::skillinfo && OW::Config::skillDisplayMode != 0)) {
+        if (OW::Config::ult) {
             skillInfoCalled = true;
             skillinfo(frameEntitySnapshot());
         }

@@ -76,13 +76,6 @@ namespace AimbotDetail {
     inline bool IsInputVkDownQuiet(int vk);
     inline bool IsSlotKeyDownQuiet(int vk);
 
-    inline int PhysicalMouseVkForAction(int action) {
-        using A=V2::HeroSettings::Action;
-        const A mapped=action==0||action==3?A::Primary:action==1||action==2?A::Secondary:
-            action==4?A::Ability1:action==5?A::Ability2:action==6?A::Ability3:A::Ultimate;
-        return V2::HeroSettings::Key(LocalEntity().HeroID,mapped);
-    }
-
     struct TrackingSessionIdentity {
         uint64_t slotId = 0;
         uint64_t heroId = 0;
@@ -1042,32 +1035,8 @@ namespace AimbotDetail {
         return IsAimActivationKeyDown();
     }
 
-    inline bool IsSecondAimKeyPressed() {
-        if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices())
-            return false;
-        return IsConfiguredAimKeyPressed(OW::Config::aim_key2);
-    }
-
     inline bool HasEntitySnapshot() {
         return OW::TargetingDetail::HasPublishedEntities();
-    }
-
-    inline void MaintainSensitivity(float& origin_sens) {
-        // Use the already-cached output conversion snapshot (refreshed at <=1Hz by
-        // RefreshAutoGameMouseSensitivity when enabled) instead of issuing a dead
-        // per-tick DMA read right before Triggerbot while SetSensitivityLocked is a no-op.
-        const auto snapshot = OW::Config::ReadOutputConversionSnapshot();
-        const float cached_sens = snapshot.gameMouseSensitivityAutoDetected
-            ? snapshot.detectedGameSensitivity
-            : snapshot.effectiveGameSensitivity;
-        if (std::isfinite(cached_sens) && cached_sens > 0.0f) {
-            origin_sens = cached_sens;
-        }
-    }
-
-    inline void SetSensitivityLocked(bool locked, float origin_sens) {
-        (void)locked;
-        (void)origin_sens;
     }
 
     void MoveAimDelta(const Vector3& current_angle, const Vector3& target_angle, int move_time_ms) {
@@ -1205,12 +1174,11 @@ namespace AimbotDetail {
         OW::TargetCandidate selected{};
         OW::TargetingDetail::TargetLockRuntime lock{};
         int index=-1;
-        float health=0;
         ScopedIndependentAimSelection() {
             if(!preserve) return;
             selected=OW::TargetingDetail::SnapshotLastTargetCandidate();
             lock=OW::TargetingDetail::SnapshotTargetLockRuntime();
-            index=OW::Config::Targetenemyi;health=OW::Config::health;
+            index=OW::Config::Targetenemyi;
         }
         ~ScopedIndependentAimSelection() {
             if(!preserve) return;
@@ -1219,7 +1187,7 @@ namespace AimbotDetail {
             }
             OW::TargetingDetail::StoreLastTargetCandidate(selected);
             OW::PublishSelectedAimPlan(selected);
-            OW::Config::Targetenemyi=index;OW::Config::health=health;
+            OW::Config::Targetenemyi=index;
             std::lock_guard<std::mutex> guard(OW::TargetingDetail::target_lock_mutex);
             OW::TargetingDetail::target_lock_runtime=lock;
         }
@@ -1875,29 +1843,6 @@ namespace AimbotDetail {
         return ClickDmaMouseKey(fireKey, actionDuration, ownerSource, ownerKey);
     }
 
-    inline bool PressWithSensitivity(
-        uint32_t key,
-        float origin_sens,
-        DWORD sleep_ms = 1,
-        OW::OutputOwnerSource ownerSource = OW::OutputOwnerSource::GlobalAim,
-        const char* ownerKey = kGlobalAimGeneratedFireOwnerKey,
-        bool requireNewPress = false) {
-        if (key == 0)
-            return false;
-        SetSensitivityLocked(true, origin_sens);
-        const bool accepted = ClickDmaMouseKey(
-            key, sleep_ms, ownerSource, ownerKey, requireNewPress);
-        SetSensitivityLocked(false, origin_sens);
-        return accepted;
-    }
-
-    inline bool ClickConfiguredFire(
-        DWORD sleep_ms = 10,
-        OW::OutputOwnerSource ownerSource = OW::OutputOwnerSource::GlobalAim,
-        const char* ownerKey = kGlobalAimGeneratedFireOwnerKey) {
-        return FireConfiguredAction(LocalEntity(), sleep_ms, ownerSource, ownerKey);
-    }
-
     inline bool CurrentTarget(c_entity& target, bool requireVisible = false) {
         // R3 fix: when requireVisible is false, validate hard Stage 0 entity health/freshness
         // without re-evaluating visibility-dependent AimPlan rules that would veto valid Hybrid solutions.
@@ -2371,19 +2316,6 @@ namespace AimbotDetail {
                 (kMaxTrackingPresentationOffsetMeters / offsetLength);
         }
         return target + offset;
-    }
-
-    inline bool IsTriggerTargetActionable() {
-        c_entity target{};
-        if (!CurrentTarget(target)) return false;
-
-        c_entity local = LocalEntity();
-        if (target.skill2act &&
-            target.HeroID == OW::eHero::HERO_GENJI &&
-            !target.SameTeamAs(local)) {
-            return false;
-        }
-        return true;
     }
 
     struct TwoStageScreenBox {
@@ -2867,67 +2799,6 @@ namespace AimbotDetail {
         return data;
     }
 
-    inline float AimNoise(float divisor) {
-        const float direction = (rand() % 10 > 5) ? 1.f : -1.f;
-        return direction * static_cast<float>(rand()) / RAND_MAX / divisor;
-    }
-
-    inline void ApplyAiAimNoise(Vector3& target, float divisor, bool clampSecondaryFov) {
-        if (!OW::Config::aiaim || OW::Config::ShouldBypassAiAimNoise()) return;
-        target.X += AimNoise(divisor);
-        target.Y += AimNoise(divisor);
-        target.Z += AimNoise(divisor);
-
-        if (OW::Config::View_minFov1() > OW::Config::kMaxFovDeg) OW::Config::View_minFov1() = OW::Config::kMaxFovDeg;
-        if (OW::Config::View_Fov() > OW::Config::kMaxFovDeg) OW::Config::View_Fov() = OW::Config::kMaxFovDeg;
-        if (clampSecondaryFov) {
-            if (OW::Config::View_minFov2() > OW::Config::kMaxFovDeg) OW::Config::View_minFov2() = OW::Config::kMaxFovDeg;
-            if (OW::Config::View_Fov2() > OW::Config::kMaxFovDeg) OW::Config::View_Fov2() = OW::Config::kMaxFovDeg;
-        }
-    }
-
-    inline bool TargetDelayReady(RuntimeState* state, bool stampHitDelay, bool resetWhenDisabled) {
-        if (!OW::Config::targetdelay) {
-            if (resetWhenDisabled && OW::Config::doingdelay) OW::Config::doingdelay = false;
-            return true;
-        }
-
-        if (OW::Config::lastenemy != OW::Config::Targetenemyi) {
-            Diagnostics::Aim("target_delay retarget last=%d current=%d targetdelaytime=%d",
-                OW::Config::lastenemy,
-                OW::Config::Targetenemyi,
-                OW::Config::targetdelaytime);
-            OW::Config::doingdelay = true;
-        }
-        if (!OW::Config::doingdelay) return true;
-
-        OW::Config::lastenemy = OW::Config::Targetenemyi;
-        if (OW::Config::timebeforedelay == 0) {
-            OW::Config::timebeforedelay = GetTickCount();
-            Diagnostics::Aim("target_delay early_return reason=started_wait target=%d waitMs=%d",
-                OW::Config::Targetenemyi,
-                OW::Config::targetdelaytime);
-            return false;
-        }
-
-        const DWORD elapsed = GetTickCount() - OW::Config::timebeforedelay;
-        if (elapsed < static_cast<DWORD>(OW::Config::targetdelaytime)) {
-            Diagnostics::Aim("target_delay early_return reason=waiting target=%d elapsedMs=%lu waitMs=%d",
-                OW::Config::Targetenemyi,
-                static_cast<unsigned long>(elapsed),
-                OW::Config::targetdelaytime);
-            return false;
-        }
-
-        OW::Config::timebeforedelay = 0;
-        OW::Config::doingdelay = false;
-        if (stampHitDelay && state) state->hitbotdelaytime = GetTickCount();
-        Diagnostics::Aim("target_delay ready target=%d elapsedMs=%lu",
-            OW::Config::Targetenemyi,
-            static_cast<unsigned long>(elapsed));
-        return true;
-    }
-
     inline void ArmDelayedShot(RuntimeState& state) {
         if (!OW::Config::hitboxdelayshoot) return;
         if (FireCycleShotIssued(state) || !IsAimKeyPressed()) {
@@ -3064,7 +2935,6 @@ namespace AimbotDetail {
         const DWORD elapsed = GetTickCount() - state.lastFlickFireTick;
         if (elapsed >= ResolveFlickRestartDelayMs()) {
             ProjectFireCycleShot(state, false);
-            OW::Config::lasttime = 0;
         }
     }
 
@@ -3269,45 +3139,6 @@ namespace AimbotDetail {
         return accepted;
     }
 
-    inline void RunAutoScaleFov() {
-        if (!OW::Config::View_autoscalefov()) return;
-
-        auto fvec = OW::GetVector3forfov();
-        c_entity fov_target{};
-        if (IsZeroVector(fvec) || !OW::TryGetTargetEntity(OW::Config::Targetenemyifov, fov_target)) {
-            OW::Config::View_Fov() = OW::Config::View_minFov1();
-            OW::Config::View_Fov2() = OW::Config::View_minFov2();
-            return;
-        }
-
-        const Vector3 camera = CameraPosition();
-        const float bodyAngleDeg = OW::TargetingDetail::AngularSeparationDegFromCamera(
-            camera,
-            fov_target.head_pos,
-            fov_target.chest_pos);
-        if (std::isfinite(bodyAngleDeg) && bodyAngleDeg > 0.0f) {
-            const float scaledFovDeg = OW::Config::ClampFovDeg(bodyAngleDeg * 4.0f);
-            OW::Config::View_Fov() = (std::max)(scaledFovDeg, OW::Config::View_minFov1());
-            OW::Config::View_Fov2() = (std::max)(scaledFovDeg, OW::Config::View_minFov2());
-        } else {
-            OW::Config::View_Fov() = OW::Config::View_minFov1();
-            OW::Config::View_Fov2() = OW::Config::View_minFov2();
-        }
-    }
-
-    inline void RunCloseRangeActions(
-        const Vector3& target_pos,
-        OW::OutputOwnerSource ownerSource) {
-        if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices())
-            return;
-        const float dist = CameraPosition().DistTo(target_pos);
-        if (OW::Config::health <= OW::Config::meleehealth &&
-            dist <= OW::Config::meleedistance &&
-            OW::Config::AutoMelee) {
-            OW::PulseAction(OW::GameAction::Melee);
-        }
-    }
-
     inline bool IsTriggerKeyPressed(int keySetting) {
         return IsConfiguredAimKeyPressed(keySetting);
     }
@@ -3345,27 +3176,26 @@ namespace AimbotDetail {
         return IsLocalReloading();
     }
 
-    inline void RunTriggerbot(bool secondary, float origin_sens) {
+    inline void RunTriggerbot(bool secondary = false, float origin_sens = 0.0f) {
+        (void)origin_sens;
+        if (secondary)
+            return;
         if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices())
             return;
-        if (InputSequenceBlocksAim(secondary ? "triggerbot2" : "triggerbot", ExecutionSource::Trigger))
+        if (InputSequenceBlocksAim("triggerbot", ExecutionSource::Trigger))
             return;
 
-        const int mode = secondary ? OW::Config::triggerbotMode2 : OW::Config::View_triggerbotMode();
-        const int keySetting = secondary ? OW::Config::triggerbotKey2 : OW::Config::View_triggerbotKey();
-        const float shotInterval = secondary ? OW::Config::triggerbotShotInterval2 : OW::Config::View_triggerbotShotInterval();
-        const bool chargeAware = secondary ? OW::Config::triggerbotChargeAware2 : OW::Config::View_triggerbotChargeAware();
-        const float minCharge = secondary ? OW::Config::triggerbotMinCharge2 : OW::Config::View_triggerbotMinCharge();
-        const float maxCharge = secondary ? OW::Config::triggerbotMaxCharge2 : OW::Config::View_triggerbotMaxCharge();
-        const bool disableWhileReloading = secondary
-            ? OW::Config::triggerbotDisableWhileReloading2
-            : OW::Config::View_triggerbotDisableWhileReloading();
-        const bool ignoreInvisible = secondary ? OW::Config::triggerbotIgnoreInvisible2 : OW::Config::View_triggerbotIgnoreInvisible();
-        const OW::TriggerBoneMask boneMask = secondary
-            ? OW::Config::triggerbotBoneMask2
-            : OW::Config::View_triggerbotBoneMask();
-        bool& toggleActive = secondary ? OW::Config::triggerbotToggleActive2 : OW::Config::triggerbotToggleActive;
-        DWORD& lastFireTick = secondary ? OW::Config::triggerbotLastFireTick2 : OW::Config::triggerbotLastFireTick;
+        const int mode = OW::Config::View_triggerbotMode();
+        const int keySetting = OW::Config::View_triggerbotKey();
+        const float shotInterval = OW::Config::View_triggerbotShotInterval();
+        const bool chargeAware = OW::Config::View_triggerbotChargeAware();
+        const float minCharge = OW::Config::View_triggerbotMinCharge();
+        const float maxCharge = OW::Config::View_triggerbotMaxCharge();
+        const bool disableWhileReloading = OW::Config::View_triggerbotDisableWhileReloading();
+        const bool ignoreInvisible = OW::Config::View_triggerbotIgnoreInvisible();
+        const OW::TriggerBoneMask boneMask = OW::Config::View_triggerbotBoneMask();
+        bool& toggleActive = OW::Config::triggerbotToggleActive;
+        DWORD& lastFireTick = OW::Config::triggerbotLastFireTick;
 
         // 1. Determine armed state
         bool armed = false;
@@ -3378,11 +3208,8 @@ namespace AimbotDetail {
             const KeyState::KeyStateVkSample sample =
                 SampleSlotKey(bindingVk);
             static OW::SampledToggleState primaryToggleState{};
-            static OW::SampledToggleState secondaryToggleState{};
-            OW::SampledToggleState& toggleState =
-                secondary ? secondaryToggleState : primaryToggleState;
             armed = OW::UpdateSampledToggle(
-                toggleState, sample.available, sample.down, toggleActive,
+                primaryToggleState, sample.available, sample.down, toggleActive,
                 OW::ProcessConnection::ConnectionEpoch(), bindingVk);
             break;
         }
@@ -3400,17 +3227,11 @@ namespace AimbotDetail {
             OW::Config::ShouldBlockTriggerForReload(
                 disableWhileReloading,
                 RefreshTriggerReloadingState())) {
-            static DWORD lastReloadBlockLogTickPrimary = 0;
-            static DWORD lastReloadBlockLogTickSecondary = 0;
-            DWORD& lastLogTick = secondary
-                ? lastReloadBlockLogTickSecondary
-                : lastReloadBlockLogTickPrimary;
+            static DWORD lastReloadBlockLogTick = 0;
             const DWORD now = GetTickCount();
-            if (lastLogTick == 0 || now - lastLogTick >= 500) {
-                Diagnostics::Aim(
-                    "triggerbot blocked reason=reloading lane=%s",
-                    secondary ? "secondary" : "primary");
-                lastLogTick = now;
+            if (lastReloadBlockLogTick == 0 || now - lastReloadBlockLogTick >= 500) {
+                Diagnostics::Aim("triggerbot blocked reason=reloading lane=primary");
+                lastReloadBlockLogTick = now;
             }
             return;
         }
@@ -3434,20 +3255,20 @@ namespace AimbotDetail {
             *frame, boneMask,
             predit,
             ignoreInvisible,
-            secondary);
+            false);
         if (!triggerTarget.valid)
             return;
         const c_entity target = triggerTarget.entitySnapshot;
 
         // 5. The direct skeleton intersection already passed; Flick2nd keeps
         // its additional stage gate on top of that hit.
-        const bool triggerReady = (!secondary && OW::Config::IsFlick2ndBehavior(OW::Config::View_aimBehavior()))
+        const bool triggerReady = OW::Config::IsFlick2ndBehavior(OW::Config::View_aimBehavior())
             ? TwoStageTriggerOpenForTarget(target)
             : true;
         if (!triggerReady)
             return;
 
-        if (InputSequenceBlocksAim(secondary ? "triggerbot2_fire" : "triggerbot_fire", ExecutionSource::Trigger))
+        if (InputSequenceBlocksAim("triggerbot_fire", ExecutionSource::Trigger))
             return;
 
         // 6. Charge awareness & empty-magazine guard (pure O(1) snapshot read, zero DMA in Trigger loop)
@@ -3459,7 +3280,7 @@ namespace AimbotDetail {
                     return;
             }
             if (chargeAware) {
-                const int attackAction = secondary ? 1 : OW::Config::View_aimbotAttack();
+                const int attackAction = OW::Config::View_aimbotAttack();
                 if (OW::HeroSupportsWeaponCharge(local.HeroID, attackAction)) {
                     const float heroCap = OW::WeaponChargeSliderMax(local.HeroID);
                     const float charge = OW::ReadWeaponChargePercent(local, attackAction);
@@ -3473,38 +3294,31 @@ namespace AimbotDetail {
         const c_entity local = LocalEntity();
         bool accepted = false;
         if (local.HeroID == OW::eHero::HERO_HANJO) {
-            SetSensitivityLocked(true, origin_sens);
             accepted = FireHanzo(
                 OW::OutputOwnerSource::Trigger,
                 kTriggerGeneratedFireOwnerKey,
                 true);
-            SetSensitivityLocked(false, origin_sens);
         } else {
             const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(local.HeroID, OW::Config::View_aimbotAttack());
-            accepted = PressWithSensitivity(
-                OW::ResolveGeneratedFireKeyMask(
-                    weapon,
-                    OW::Config::View_aimbotAttack()),
-                origin_sens,
+            const uint32_t fireKey = OW::ResolveGeneratedFireKeyMask(
+                weapon,
+                OW::Config::View_aimbotAttack());
+            accepted = fireKey != 0 && ClickDmaMouseKey(
+                fireKey,
                 2,
                 OW::OutputOwnerSource::Trigger,
                 kTriggerGeneratedFireOwnerKey,
                 true);
         }
         if (!accepted) {
-            static DWORD lastRejectedTickPrimary = 0;
-            static DWORD lastRejectedTickSecondary = 0;
-            DWORD& lastRejectedTick = secondary
-                ? lastRejectedTickSecondary
-                : lastRejectedTickPrimary;
+            static DWORD lastRejectedTick = 0;
             const DWORD now = GetTickCount();
             if (lastRejectedTick == 0 || now - lastRejectedTick >= 500) {
                 const auto runtime = V2::Output::ActiveRuntimeSnapshot();
                 const bool lmbHeld = OW::RuntimeOutputScheduler().IsControlHeld(
                     { OW::OutputControlKind::MouseButton, 0 });
                 Diagnostics::Warn(
-                    "[V3 trigger.no_fire] reason=output lane=%s target=0x%llX lmbHeld=%d paused=%d menu=%d canDisp=%d gen=%llu",
-                    secondary ? "secondary" : "primary",
+                    "[V3 trigger.no_fire] reason=output lane=primary target=0x%llX lmbHeld=%d paused=%d menu=%d canDisp=%d gen=%llu",
                     static_cast<unsigned long long>(triggerTarget.entityKey),
                     lmbHeld ? 1 : 0,
                     V2::HostInteraction::paused.load(std::memory_order_acquire) ? 1 : 0,
@@ -3539,17 +3353,12 @@ namespace AimbotDetail {
         return WaitForAimbotFrameOrTimeout(g_lastAimbotFrameSeq, fallbackMs);
     }
 
-    inline void RunConfiguredTriggerbots(float origin_sens) {
-        if (!OW::Config::View_triggerbot() && !OW::Config::View_triggerbot2())
+    inline void RunConfiguredTriggerbots() {
+        if (!OW::Config::View_triggerbot())
             return;
         ScopedIndependentAimSelection independentSelection;
         ScopedHeroTriggerPresetOverride triggerPresetOverride;
-        if (OW::Config::View_triggerbot()) RunTriggerbot(false, origin_sens);
-        if (OW::Config::View_triggerbot2()) RunTriggerbot(true, origin_sens);
-    }
-
-    inline bool ShouldYieldToSecondaryAim() {
-        return OW::Config::highPriority && IsSecondAimKeyPressed();
+        RunTriggerbot();
     }
 
     inline bool AimSessionTimedOut(DWORD sessionStartedTick, const char* caller) {
@@ -3605,7 +3414,7 @@ namespace AimbotDetail {
         return true;
     }
 
-    inline void RunTracking(RuntimeState& state, float origin_sens) {
+    inline void RunTracking(RuntimeState& state) {
         const std::uint64_t connectionEpoch =
             OW::ProcessConnection::ConnectionEpoch();
         const std::uint64_t outputTransitionEpoch =
@@ -3659,14 +3468,12 @@ namespace AimbotDetail {
         const OW::AimStartLimiterProfile entryStartLimiter =
             OW::Config::ResolveAimStartLimiterProfile(behavior);
 
-        Diagnostics::Aim("tracking.enter originSens=%.6f reloading=%d scale=%.6f baseSpeed=%.6f method=%d prediction=%d targetDelay=%d startLimiter=%d initialCapDegPerSec=%.3f capRiseDegPerSec2=%.3f restartOnTargetChange=%d",
-            origin_sens,
+        Diagnostics::Aim("tracking.enter reloading=%d scale=%.6f baseSpeed=%.6f method=%d prediction=%d startLimiter=%d initialCapDegPerSec=%.3f capRiseDegPerSec2=%.3f restartOnTargetChange=%d",
             IsLocalReloading() ? 1 : 0,
             OW::Config::View_Tracking_smooth(),
             OW::Config::AimBehaviorBaseSpeed(behavior),
             OW::Config::AimBehaviorMethod(behavior),
             OW::Config::View_Prediction() ? 1 : 0,
-            OW::Config::targetdelay ? 1 : 0,
             entryStartLimiter.enabled ? 1 : 0,
             entryStartLimiter.initialCapDegPerSec,
             entryStartLimiter.capRiseDegPerSec2,
@@ -3770,7 +3577,7 @@ namespace AimbotDetail {
             trackingFrameSeq = RefreshAimbotConsumerFrame();
             synchronizeHeldFireState();
             if (!fireHeld)
-                RunConfiguredTriggerbots(origin_sens);
+                RunConfiguredTriggerbots();
             const OW::AimStartLimiterProfile startLimiterProfile =
                 OW::Config::ResolveAimStartLimiterProfile(behavior);
             if (!startLimiterProfile.enabled && state.trackingStartLimiter.started)
@@ -3927,8 +3734,6 @@ namespace AimbotDetail {
                     DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     OW::HoldAimSmoothingState();
                     if (!WaitForAimbotFrameOrTimeout(trackingFrameSeq, 1)) break;
-                    RunAutoScaleFov();
-                    if (ShouldYieldToSecondaryAim()) break;
                     continue;
                 }
 
@@ -3956,8 +3761,6 @@ namespace AimbotDetail {
                         releaseHeldFire();
                     }
                     if (!WaitForAimbotFrameOrTimeout(trackingFrameSeq, 1)) break;
-                    RunAutoScaleFov();
-                    if (ShouldYieldToSecondaryAim()) break;
                     continue;
                 }
                 if (state.trackingInDeadzone) {
@@ -4012,8 +3815,6 @@ namespace AimbotDetail {
                             motionAssist.speedMps,
                             motionAssist.assistScale);
                     }
-                } else {
-                    ApplyAiAimNoise(aim.smoothed_angle, 500.f, true);
                 }
                 bool trackingChargeAllows = true;
                 {
@@ -4044,7 +3845,6 @@ namespace AimbotDetail {
                 }
 
                 if (applyInHitboxStop || !IsZeroVector(aim.smoothed_angle)) {
-                    if (!TargetDelayReady(nullptr, false, false)) continue;
                     Vector3 outputAngle = zeroAssistInsideHitbox ? aim.local_angle : aim.smoothed_angle;
                     OW::AimStartLimiterResult limiterResult{};
                     if (startLimiterProfile.enabled && !insideEffectiveHitbox) {
@@ -4123,11 +3923,6 @@ namespace AimbotDetail {
                             outputDelta.X * OW::Config::OutputPitchCountsPerRadian(),
                             CameraPosition().DistTo(aimTarget));
                     }
-                    if (moved) {
-                        RunCloseRangeActions(
-                            aimTarget,
-                            OW::OutputOwnerSource::GlobalAim);
-                    }
 
                     // Single Shot is a complete fire cycle even when the
                     // selected motion behavior is Tracking.  Wait for a
@@ -4155,16 +3950,12 @@ namespace AimbotDetail {
                         aim.target_angle.Y,
                         aim.target_angle.Z);
                 }
-
-                if (LocalEntity().PlayerHealth < OW::Config::SkillHealth) break;
             }
 
             if (!holdThisTick)
                 releaseHeldFire();
 
             if (!WaitForAimbotFrameOrTimeout(trackingFrameSeq, 1)) break;
-            RunAutoScaleFov();
-            if (ShouldYieldToSecondaryAim()) break;
         }
         releaseHeldFire();
         DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
@@ -4172,7 +3963,7 @@ namespace AimbotDetail {
             ResetTrackingTargetContinuity(state, "tracking_loop_exit");
     }
 
-    inline void RunMagneticTrigger(RuntimeState& state, float origin_sens) {
+    inline void RunMagneticTrigger(RuntimeState& state) {
         const std::uint64_t connectionEpoch =
             OW::ProcessConnection::ConnectionEpoch();
         const std::uint64_t outputTransitionEpoch =
@@ -4217,16 +4008,14 @@ namespace AimbotDetail {
         g_flickAttempts++;
         const int behavior = OW::Config::ClampAimBehaviorIndex(OW::Config::View_aimBehavior());
         const c_entity localAtEntry = LocalEntity();
-        Diagnostics::Aim("magnetic_trigger.enter originSens=%.6f shooted=%d reloading=%d trackingScale=%.6f baseSpeed=%.6f method=%d acceleration=%.6f prediction=%d targetDelay=%d",
-            origin_sens,
+        Diagnostics::Aim("magnetic_trigger.enter shooted=%d reloading=%d trackingScale=%.6f baseSpeed=%.6f method=%d acceleration=%.6f prediction=%d",
             FireCycleShotIssued(state) ? 1 : 0,
             IsLocalReloading(localAtEntry) ? 1 : 0,
             OW::Config::View_Tracking_smooth(),
             OW::Config::AimBehaviorBaseSpeed(behavior),
             OW::Config::AimBehaviorMethod(behavior),
             OW::Config::AimBehaviorAcceleration(behavior),
-            OW::Config::View_Prediction() ? 1 : 0,
-            OW::Config::targetdelay ? 1 : 0);
+            OW::Config::View_Prediction() ? 1 : 0);
 
 
 
@@ -4353,8 +4142,6 @@ namespace AimbotDetail {
                     OW::Config::Targetenemyi,
                     OW::TargetingDetail::SnapshotEntities().size());
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
-                RunAutoScaleFov();
-                if (ShouldYieldToSecondaryAim()) break;
                 continue;
             }
 
@@ -4366,8 +4153,6 @@ namespace AimbotDetail {
                     state, candidate.tier == OW::VisibilityTier::PreAim ? "preaim_hold" : "reaction_gate");
                 OW::HoldAimSmoothingState();
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
-                RunAutoScaleFov();
-                if (ShouldYieldToSecondaryAim()) break;
                 continue;
             }
 
@@ -4381,8 +4166,6 @@ namespace AimbotDetail {
                     vec.Y,
                     vec.Z);
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
-                RunAutoScaleFov();
-                if (ShouldYieldToSecondaryAim()) break;
                 continue;
             }
 
@@ -4397,8 +4180,6 @@ namespace AimbotDetail {
             const uint64_t magNowUs = OW::TargetingDetail::MonotonicNowUs();
             SyncTacticalRuntimeConfig(magTacticalCfg, magNowMs);
 
-            if (!TargetDelayReady(&state, true, true))
-                continue;
             if (!FlickTrajectoryWaitReady(state, target)) {
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
                 continue;
@@ -4423,8 +4204,6 @@ namespace AimbotDetail {
                 DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                 OW::HoldAimSmoothingState();
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
-                RunAutoScaleFov();
-                if (ShouldYieldToSecondaryAim()) break;
                 continue;
             }
 
@@ -4446,7 +4225,6 @@ namespace AimbotDetail {
                 -1,
                 -1.0f,
                 false); // R7 fix: commit smoothing feedback only after phase & intent gain attenuation.
-            ApplyAiAimNoise(aim.smoothed_angle, 500.f, true);
             if (!IsZeroVector(aim.smoothed_angle)) {
                 Vector3 phasedDelta = aim.smoothed_angle - aim.local_angle;
                 phasedDelta.X *= firePhase.pitchScale; // pitch drives screen Y
@@ -4508,7 +4286,6 @@ namespace AimbotDetail {
                     ResetMagneticTriggerQuantization(state, "inside_hit_window_humanizer");
                 } else if (magneticIntentGain > 0.001f) {
                     g_trackingMoves++;
-                    RunCloseRangeActions(aimTarget, OW::OutputOwnerSource::GlobalAim);
                 }
             } else if (hitBeforeMove && (stopAssistInsideHitbox || willFireNow)) {
                 ResetMagneticTriggerQuantization(state, "inside_hit_window");
@@ -4630,11 +4407,6 @@ namespace AimbotDetail {
                             rawDelta.Y,
                             rawDelta.Z);
                     }
-                    if (moveResult.dispatched) {
-                        RunCloseRangeActions(
-                            aimTarget,
-                            OW::OutputOwnerSource::GlobalAim);
-                    }
                 } else {
                     ResetMagneticTriggerQuantization(state, "invalid_raw_target_delta");
                     Diagnostics::Aim("magnetic_trigger no_move reason=invalid_raw_target_delta inside_hit_window=0 raw_delta=(%.9f,%.9f,%.9f)",
@@ -4654,46 +4426,16 @@ namespace AimbotDetail {
                         hitBeforeMove ? 1 : 0,
                         hitAfterMove ? 1 : 0);
                 }
-                SetSensitivityLocked(true, origin_sens);
                 const bool submitted=FirePrimaryNormal();
-                SetSensitivityLocked(false, origin_sens);
                 if(!submitted) { if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break; continue; }
                 RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
                 StampFlickFire(state);
                 ++g_flickFires;
-                SetSensitivityLocked(false, origin_sens);
                 MarkAimShot(state);
-                if (OW::Config::dontshot)
-                    OW::Config::shotcount++;
                 break;
             }
 
-            if (!FireCycleShotIssued(state) &&
-                GlobalAimFirePolicyAllowsGeneratedFire() &&
-                magneticAutoFireRayAllowed &&
-                !contourActive &&
-                OW::Config::dontshot &&
-                OW::Config::shotcount >= OW::Config::shotmanydont &&
-                OW::in_range(aim.local_angle, aim.target_angle, aim.local_pos, aimTarget, OW::Config::missbox)) {
-                const int previousShotCount = OW::Config::shotcount;
-                const c_entity local = LocalEntity();
-                ResetMagneticTriggerQuantization(state, "dontshot_forced_fire");
-                Diagnostics::Aim("magnetic_trigger dontshot forced_fire target=%d previousShotCount=%d missbox=%.6f",
-                    OW::Config::Targetenemyi,
-                    previousShotCount,
-                    OW::Config::missbox);
-                if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break; continue; }
-                OW::Config::shotcount = 0;
-                StampFlickFire(state);
-                MarkAimShot(state);
-                continue;
-            }
-
-            if (LocalEntity().PlayerHealth < OW::Config::SkillHealth) break;
-
             if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
-            RunAutoScaleFov();
-            if (ShouldYieldToSecondaryAim()) break;
         }
 
         DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
@@ -4712,8 +4454,6 @@ namespace AimbotDetail {
                 exitReason = "fire_finished";
             } else if (OW::ShouldBlockForActiveSequence(ExecutionSource::GlobalAim)) {
                 exitReason = "sequence_preempted";
-            } else if (ShouldYieldToSecondaryAim()) {
-                exitReason = "secondary_aim_preempted";
             } else if (TrackingHoldTimedOut(state)) {
                 exitReason = "session_timeout";
             }
@@ -4748,7 +4488,7 @@ namespace AimbotDetail {
 
 
 
-    inline void RunFlick(RuntimeState& state, float origin_sens) {
+    inline void RunFlick(RuntimeState& state) {
         const std::uint64_t connectionEpoch =
             OW::ProcessConnection::ConnectionEpoch();
         const std::uint64_t outputTransitionEpoch =
@@ -4802,8 +4542,7 @@ namespace AimbotDetail {
             return;
         g_flickAttempts++;
 
-        Diagnostics::Aim("flick.enter originSens=%.6f shooted=%d reloading=%d scale=%.6f baseSpeed=%.6f method=%d acceleration=%.6f prediction=%d",
-            origin_sens,
+        Diagnostics::Aim("flick.enter shooted=%d reloading=%d scale=%.6f baseSpeed=%.6f method=%d acceleration=%.6f prediction=%d",
             FireCycleShotIssued(state) ? 1 : 0,
             IsLocalReloading() ? 1 : 0,
             OW::Config::View_Flick_smooth(),
@@ -4958,8 +4697,6 @@ namespace AimbotDetail {
                 if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
                 OW::HoldAimSmoothingState();
                 if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
-                RunAutoScaleFov();
-                if (ShouldYieldToSecondaryAim()) break;
                 continue;
             }
 
@@ -4970,12 +4707,6 @@ namespace AimbotDetail {
                 const uint64_t flickNowUs = OW::TargetingDetail::MonotonicNowUs();
                 SyncTacticalRuntimeConfig(flickTacticalCfg, flickNowMs);
 
-                if (!TargetDelayReady(&state, true, true)) {
-                    if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
-                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                    if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
-                    continue;
-                }
                 if (!FlickTrajectoryWaitReady(state, target)) {
                     if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
                     DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
@@ -5002,8 +4733,6 @@ namespace AimbotDetail {
                     DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     OW::HoldAimSmoothingState();
                     if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
-                    RunAutoScaleFov();
-                    if (ShouldYieldToSecondaryAim()) break;
                     continue;
                 }
 
@@ -5071,8 +4800,6 @@ namespace AimbotDetail {
                         OW::AimSmoothingDetail::ComputeDeltaTime(),
                         OW::Config::flickRepeatMaxSpeedDegPerSec,
                         contactBeforeMove && stopAssistInsideHitbox);
-                } else {
-                    ApplyAiAimNoise(aim.smoothed_angle, 300.f, false);
                 }
                 const float hitWindow = OW::Config::aimbotEffectiveHitWindow;
 
@@ -5143,8 +4870,8 @@ namespace AimbotDetail {
                     if (OW::Config::aimVerboseLog) {
                         const float deltaDegX = RAD2DEG(aim.target_angle.X - aim.local_angle.X);
                         const float deltaDegY = RAD2DEG(aim.target_angle.Y - aim.local_angle.Y);
-                        Diagnostics::Aim("flick.tick delta_deg=(%.4f,%.4f) hitbox=%.4f missbox=%.4f",
-                            deltaDegX, deltaDegY, hitWindow, OW::Config::missbox);
+                        Diagnostics::Aim("flick.tick delta_deg=(%.4f,%.4f) hitbox=%.4f",
+                            deltaDegX, deltaDegY, hitWindow);
                     }
                     const bool hitAfterMove = OW::InCandidateHitWindow(
                         candidate, flickOutputAngle, aim.target_angle, aim.local_pos, aimTarget, allowedMask);
@@ -5258,12 +4985,10 @@ namespace AimbotDetail {
                                 hitBeforeMove ? 1 : 0,
                                 hitAfterMove ? 1 : 0);
                         }
-                        SetSensitivityLocked(true, origin_sens);
                         DWORD submittedAt = GetTickCount();
                         const bool submitted = FirePrimaryNormal(OW::OutputOwnerSource::GlobalAim,
                             kGlobalAimGeneratedFireOwnerKey, ordinaryFlick, &submittedAt,
                             ordinaryFlick ? &state.ordinaryFlick.identity : nullptr);
-                        SetSensitivityLocked(false, origin_sens);
                         if (!submitted) {
                             static DWORD lastSubmitFailLogTick = 0;
                             const DWORD now = GetTickCount();
@@ -5299,27 +5024,7 @@ namespace AimbotDetail {
                         RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
                         g_flickFires++;
                         MarkAimShot(state);
-                        if (!ordinaryFlick && OW::Config::dontshot) OW::Config::shotcount++;
                         break;
-                    }
-
-                    if (FlickRepeat::AllowsFirePath(ordinaryFlick, FlickRepeat::FirePath::ForcedMiss) &&
-                        GlobalAimFirePolicyAllowsGeneratedFire() &&
-                        flickAutoFireRayAllowed &&
-                        OW::Config::dontshot &&
-                        OW::Config::shotcount >= OW::Config::shotmanydont &&
-                        OW::in_range(aim.local_angle, aim.target_angle, aim.local_pos, aimTarget, OW::Config::missbox)) {
-                        const int previousShotCount = OW::Config::shotcount;
-                        OW::Config::shotcount = 0;
-                        const c_entity local = LocalEntity();
-                        Diagnostics::Aim("flick dontshot forced_fire target=%d previousShotCount=%d missbox=%.6f",
-                            OW::Config::Targetenemyi,
-                            previousShotCount,
-                            OW::Config::missbox);
-                        if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break; continue; }
-                        StampFlickFire(state);
-                        MarkAimShot(state);
-                        continue;
                     }
                 } else {
                     Diagnostics::Aim("flick no_move reason=smoothed_angle_zero local=(%.9f,%.9f,%.9f) target=(%.9f,%.9f,%.9f)",
@@ -5342,30 +5047,9 @@ namespace AimbotDetail {
             }
 
             if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
-            RunAutoScaleFov();
-            if (ShouldYieldToSecondaryAim()) break;
         }
         DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
-    }
-
-    inline void RunAutoMelee() {
-        if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices())
-            return;
-        if (!OW::Config::AutoMelee) return;
-
-        const Vector3 vec = OW::GetVector3(false);
-            OW::AimCandidateConfig selectedSettings7(OW::Config::selectedAimHero);
-        c_entity target{};
-        if (!IsZeroVector(vec) && CurrentTarget(target) && target.Team) {
-            const float dist = CameraPosition().DistTo(vec);
-            if (OW::Config::health <= OW::Config::meleehealth &&
-                dist <= OW::Config::meleedistance &&
-                !(target.skill1act && target.HeroID == OW::eHero::HERO_VENTURE)) {
-                OW::PulseAction(OW::GameAction::Melee);
-                OW::RuntimeWorkerSleep(1);
-            }
-        }
     }
 
     inline void ResetShootStateOnRelease(RuntimeState& state) {
@@ -5373,211 +5057,11 @@ namespace AimbotDetail {
         EndOrdinaryFlickActivation(state);
 
         ProjectFireCycleShot(state, false);
-        OW::Config::lasttime = 0;
-        if (IsLocalReloading()) {
-            OW::Config::lasttime = 0;
-            ProjectFireCycleShot(state, false);
-        }
         OW::Config::Targetenemyi = -1;
         OW::TargetingDetail::ResetTargetLockRuntime();
         DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         ResetTwoStageState();
         ResetTrackingSession(state);
-    }
-
-    inline void RunReaperReloadCancel() {
-        if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices())
-            return;
-        const std::uint64_t connectionEpoch =
-            OW::ProcessConnection::ConnectionEpoch();
-        const std::uint64_t outputTransitionEpoch =
-            OW::RuntimeOutputTransitionEpoch();
-        const c_entity local = LocalEntity();
-        if (connectionEpoch != 0 &&
-            OW::ProcessConnection::IsConnected() &&
-            local.HeroID == OW::eHero::HERO_REAPER &&
-            IsLocalReloading(local)) {
-            OW::RuntimeWorkerSleep(300);
-            if (OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
-                OW::ProcessConnection::IsConnected() &&
-                OW::ProcessConnection::ConnectionEpoch() == connectionEpoch &&
-                OW::RuntimeOutputTransitionMatches(outputTransitionEpoch)) {
-                OW::PulseAction(OW::GameAction::Melee);
-            }
-        }
-    }
-
-    inline void RunSecondAim() {
-        const std::uint64_t connectionEpoch =
-            OW::ProcessConnection::ConnectionEpoch();
-        const std::uint64_t outputTransitionEpoch =
-            OW::RuntimeOutputTransitionEpoch();
-        if (connectionEpoch == 0 || !OW::ProcessConnection::IsConnected())
-            return;
-        if (!OW::Config::secondaim) return;
-        if (InputSequenceBlocksAim("secondaim"))
-            return;
-
-        const DWORD sessionStartedTick = GetTickCount();
-        uint64_t secondAimFrameSeq = OW::CurrentPublishedFrameSequence();
-        while (OW::RuntimeWorkersRunning() && IsSecondAimKeyPressed() &&
-               OW::ProcessConnection::IsConnected() &&
-               OW::ProcessConnection::ConnectionEpoch() == connectionEpoch &&
-               OW::RuntimeOutputTransitionMatches(outputTransitionEpoch) &&
-               !OW::Config::shooted2 &&
-               !OW::ShouldBlockForActiveSequence(ExecutionSource::GlobalAim)) {
-            secondAimFrameSeq = RefreshAimbotConsumerFrame();
-            if (AimSessionTimedOut(sessionStartedTick, "secondaim")) {
-                break;
-            }
-            OW::TargetingDetail::ObserveIntentCamera(
-                OW::TargetingDetail::SnapshotFovRuntimeContext(),
-                connectionEpoch,
-                OW::TargetingDetail::SnapshotTargetLockRuntime().active);
-            const OW::TargetSolution solution = OW::AcquireCurrentSecondaryAimSolution(
-                ResolveCurrentAimSlotPredictionEnabled());
-            const OW::TargetCandidate candidate = solution.ToCandidate();
-            const Vector3 vec = candidate.valid ? candidate.aimPoint : Vector3{};
-            const OW::Tactical::TacticalPolicyConfig secTacticalCfg = ReadActiveTacticalConfig();
-            const uint64_t secNowMs = GetTickCount64();
-            const uint64_t secNowUs = OW::TargetingDetail::MonotonicNowUs();
-            SyncTacticalRuntimeConfig(secTacticalCfg, secNowMs);
-            c_entity target{};
-            if (!IsZeroVector(vec) && CurrentTarget(target) &&
-                !(target.skill2act && target.HeroID == OW::eHero::HERO_GENJI)) {
-                OW::Humanizer::HumanizerMacroCommand secTakeoverCmd{};
-                const auto secFovSnap = OW::TargetingDetail::SnapshotFovRuntimeContext();
-                float secErrYawDeg = 0.0f, secErrPitchDeg = 0.0f;
-                if (secFovSnap.valid) {
-                    OW::TargetingDetail::ComputeAngularErrorDeg(secFovSnap, vec, secErrYawDeg, secErrPitchDeg);
-                }
-                const auto secTactical = EvaluateBehaviorTacticalTick(
-                    candidate, secFovSnap.valid ? secFovSnap.camera : CameraPosition(),
-                    vec, secNowMs, secNowUs,
-                    OW::HeroSupportsWeaponCharge(LocalEntity().HeroID, OW::Config::View_aimbotAttack()),
-                    secErrYawDeg, secErrPitchDeg, secTacticalCfg, &secTakeoverCmd);
-                if (secTactical.suppressPull || secTactical.deferFlickUntilReady) {
-                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                    OW::HoldAimSmoothingState();
-                    if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
-                    continue;
-                }
-                const Vector3 secAimTarget = secTactical.effectiveAimPoint;
-                const float intentGain = std::clamp(candidate.intentGain * secTactical.gainScale, 0.0f, 1.0f);
-                if (OW::Config::Tracking2) {
-                    const OW::TrackingStageDecision stageDecision =
-                        OW::EvaluateTrackingStageDecision(candidate);
-                    if (stageDecision == OW::TrackingStageDecision::NoOutput) {
-                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                        OW::HoldAimSmoothingState();
-                        if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
-                        continue;
-                    }
-                    const int method = OW::Config::SecondaryAimMethod(0);
-                    AimData aim = BuildAimData(
-                        secAimTarget,
-                        false,
-                        OW::Config::AimBehaviorSmoothInput(0, OW::Config::Tracking_smooth2),
-                        OW::Config::RuntimeAimMethodAcceleration(method),
-                        method,
-                        -1.0f,
-                        false);
-                    if (aim.valid && !IsZeroVector(aim.smoothed_angle) && intentGain > 0.001f) {
-                        if (!TryDispatchHumanizerMotion(
-                                connectionEpoch, TwoStageEntityKey(target), aim, candidate,
-                                false, aim.local_angle, false, intentGain, 1.0f, &secTakeoverCmd)) {
-                            const Vector3 outDelta = (aim.smoothed_angle - aim.local_angle) * intentGain;
-                            OW::CommitAimSmoothingOutput(outDelta);
-                            if (outDelta.Size() > 0.000001f) {
-                                if (stageDecision != OW::TrackingStageDecision::PreAimParkMove) {
-                                    RunCloseRangeActions(secAimTarget, OW::OutputOwnerSource::GlobalAim);
-                                }
-                                MoveAimDelta(aim.local_angle, aim.local_angle + outDelta);
-                            }
-                        }
-                    } else {
-                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                        OW::HoldAimSmoothingState();
-                    }
-                } else {
-                    if (candidate.tier != OW::VisibilityTier::Engageable ||
-                        candidate.reactionRemainingMs > 0.0f) {
-                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                        OW::HoldAimSmoothingState();
-                        if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
-                        continue;
-                    }
-                    AimData aim{};
-                    if (OW::Config::Flick2) {
-                        const int method = OW::Config::SecondaryAimMethod(1);
-                        aim = BuildAimData(
-                            secAimTarget,
-                            true,
-                            OW::Config::AimBehaviorSmoothInput(1, OW::Config::Flick_smooth2),
-                            OW::Config::RuntimeAimMethodAcceleration(method),
-                            method,
-                            -1.0f,
-                            false);
-                    } else {
-                        aim = BuildAimData(secAimTarget, false, 1.0f, 0.0f, -1, -1.0f, false);
-                    }
-
-                    if (aim.valid && !IsZeroVector(aim.smoothed_angle)) {
-                        const float contactDistance = aim.local_pos.DistTo(secAimTarget);
-                        const OW::SkeletonBoneMask allowedMask =
-                            ResolveAllowedBoneMaskForCandidate(target, contactDistance);
-                        const Vector3 outDelta = (aim.smoothed_angle - aim.local_angle) * intentGain;
-                        if (intentGain > 0.001f) {
-                            if (!TryDispatchHumanizerMotion(
-                                    connectionEpoch, TwoStageEntityKey(target), aim, candidate,
-                                    false, aim.local_angle, false, intentGain, 1.0f, &secTakeoverCmd)) {
-                                OW::CommitAimSmoothingOutput(outDelta);
-                                RunCloseRangeActions(secAimTarget, OW::OutputOwnerSource::GlobalAim);
-                                MoveAimDelta(aim.local_angle, aim.local_angle + outDelta);
-                            }
-                        } else {
-                            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                            OW::HoldAimSmoothingState();
-                        }
-                        if (OW::Config::Flick2 &&
-                            !secTactical.suppressFire &&
-                            GlobalAimFirePolicyAllowsGeneratedFire() &&
-                            OW::CandidateAutoFireGateAllowed(candidate) &&
-                            OW::InCandidateHitWindow(
-                                candidate, aim.local_angle, aim.target_angle,
-                                aim.local_pos, secAimTarget, allowedMask)) {
-                            if (OW::Config::aimVerboseLog) {
-                                const OW::c_entity local = LocalEntity();
-                                const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(
-                                    local.HeroID, OW::Config::View_aimbotAttack());
-                                Diagnostics::Aim("secondaim.fire action=%d keyMask=0x%X",
-                                    OW::Config::View_aimbotAttack(),
-                                    OW::ResolveGeneratedFireKeyMask(weapon, OW::Config::View_aimbotAttack()));
-                            }
-                            const bool fireAccepted = ClickConfiguredFire();
-                            OW::RuntimeWorkerSleep(1);
-                            if (fireAccepted) {
-                                RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
-                                OW::Config::shooted2 = true;
-                            }
-                        }
-                    } else {
-                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
-                        OW::HoldAimSmoothingState();
-                    }
-                }
-
-                if (LocalEntity().PlayerHealth < OW::Config::SkillHealth) break;
-            }
-            if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
-        }
-
-        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
-        if (!IsSecondAimKeyPressed())
-            OW::TargetingDetail::ResetTargetLockRuntime();
-
-        if (OW::Config::shooted2 && !IsSecondAimKeyPressed())
-            OW::Config::shooted2 = false;
     }
 
     inline bool RefreshAimScene(RuntimeState& state) {
@@ -5603,7 +5087,7 @@ namespace AimbotDetail {
         return true;
     }
 
-    inline void RunConfiguredAimBehavior(RuntimeState& state, float origin_sens) {
+    inline void RunConfiguredAimBehavior(RuntimeState& state) {
         if(state.releaseNeedsActivationUp) return;
         const auto* tuning=OW::Config::ActiveSlotBehaviorTuning();
         if(tuning && tuning->releaseToFire && tuning->autoCharge &&
@@ -5622,16 +5106,16 @@ namespace AimbotDetail {
             }
         }
         if(!HasEntitySnapshot()) return;
-        if (OW::Config::View_Tracking()) RunTracking(state, origin_sens);
+        if (OW::Config::View_Tracking()) RunTracking(state);
         else if (OW::Config::View_Flick()) {
             if (OW::Config::IsMagneticTriggerBehavior(OW::Config::View_aimBehavior()))
-                RunMagneticTrigger(state, origin_sens);
+                RunMagneticTrigger(state);
             else
-                RunFlick(state, origin_sens);
+                RunFlick(state);
         }
     }
 
-    inline void RunAimbotTick(RuntimeState& state, float& origin_sens) {
+    inline void RunAimbotTick(RuntimeState& state) {
         OW::ScopedConsumptionFrame frame;
         g_lastAimbotFrameSeq = frame.publishSequence;
         if(!RefreshAimScene(state)) return;
@@ -5652,8 +5136,6 @@ namespace AimbotDetail {
         }
         const std::uint64_t connectionEpoch =
             OW::ProcessConnection::ConnectionEpoch();
-        const std::uint64_t outputTransitionEpoch =
-            OW::RuntimeOutputTransitionEpoch();
         if (connectionEpoch == 0 || !OW::ProcessConnection::IsConnected()) {
             ReleaseKeepFiringOutput(state, "connection_unavailable");
             return;
@@ -5661,18 +5143,6 @@ namespace AimbotDetail {
         if (InputSequenceBlocksAim("aimbot_tick")) {
             ReleaseKeepFiringOutput(state, "sequence_preempted");
             return;
-        }
-
-        if (OW::Config::AntiAFK) {
-            OW::PulseAction(OW::GameAction::MoveForward);
-            OW::RuntimeWorkerSleep(1000);
-            if (!OW::RuntimeWorkersRunning() || !OW::HasFreshViewMatrices() ||
-                !OW::ProcessConnection::IsConnected() ||
-                OW::ProcessConnection::ConnectionEpoch() != connectionEpoch ||
-                !OW::RuntimeOutputTransitionMatches(outputTransitionEpoch)) {
-                ReleaseKeepFiringOutput(state, "runtime_transition");
-                return;
-            }
         }
 
         if (!HasEntitySnapshot()) {
@@ -5687,7 +5157,6 @@ namespace AimbotDetail {
             // Trigger still samples its own hotkey; release Aim can charge without targets.
         }
 
-        MaintainSensitivity(origin_sens);
         OW::TargetingDetail::ObserveIntentCamera(
             OW::TargetingDetail::SnapshotFovRuntimeContext(),
             connectionEpoch,
@@ -5697,11 +5166,10 @@ namespace AimbotDetail {
         {
             ScopedIndependentAimSelection independentSelection;
             ScopedHeroTriggerPresetOverride triggerPresetOverride;
-            if (OW::Config::View_triggerbot()) RunTriggerbot(false, origin_sens);
-            if (OW::Config::View_triggerbot2()) RunTriggerbot(true, origin_sens);
+            if (OW::Config::View_triggerbot()) RunTriggerbot();
         }
 
-        RunConfiguredAimBehavior(state, origin_sens);
+        RunConfiguredAimBehavior(state);
         MaintainKeepFiringOutput(state);
         if(!HasEntitySnapshot()) return;
 
@@ -5711,21 +5179,11 @@ namespace AimbotDetail {
             ReleaseKeepFiringOutput(state, "runtime_unavailable_after_behavior");
             return;
         }
-        {
-            ScopedIndependentAimSelection independentSelection;
-            RunAutoScaleFov();
-            RunAutoMelee();
-        }
         ResetShootStateOnRelease(state);
         MaintainKeepFiringOutput(state);
-        {
-            ScopedIndependentAimSelection independentSelection;
-            RunReaperReloadCancel();
-            RunSecondAim();
-        }
     }
 
-    inline void RunAimbotTickWithHeroPreset(RuntimeState& state, float& origin_sens) {
+    inline void RunAimbotTickWithHeroPreset(RuntimeState& state) {
         if (OW::Config::configLoadGeneration.load(std::memory_order_acquire) & 1u) {
             EndOrdinaryFlickActivation(state);CancelConfiguredAimShot(state);
             ReleaseKeepFiringOutput(state, "config_load");
@@ -5774,7 +5232,7 @@ namespace AimbotDetail {
         if (OW::Config::View_aimBehavior() != OW::Config::kAimBehaviorFlick || !IsAimKeyPressed() ||
             localReloading)
             EndOrdinaryFlickActivation(state);
-        RunAimbotTick(state, origin_sens);
+        RunAimbotTick(state);
         const bool activationOngoing=UsesReleaseKeyUpExecution()
             ? IsAimActivationKeyDown()||state.releasePending : IsAimKeyPressed();
         const bool unfinishedCharge=state.releaseOwnedDown||state.releasePending||chargedAimPreset.has_value();
@@ -5784,6 +5242,12 @@ namespace AimbotDetail {
            !AimModeStructureCurrent()||
            (OW::Config::IsMagneticTriggerBehavior(OW::Config::View_aimBehavior())&&IsAimKeyPressed()&&TrackingHoldTimedOut(state))||
            OW::ShouldBlockForActiveSequence(ExecutionSource::GlobalAim)) CancelConfiguredAimShot(state);
+    }
+
+    // Compatibility overload for offline self-test harnesses.
+    inline void RunAimbotTickWithHeroPreset(RuntimeState& state, float& origin_sens) {
+        (void)origin_sens;
+        RunAimbotTickWithHeroPreset(state);
     }
 #ifdef UNLEASHED_SELF_TESTS
 #include "AimReleaseOutputSelfTest.inl"
@@ -5795,7 +5259,6 @@ void aimbot_thread() {
     Diagnostics::ScopedDmaCallsite::Push(Diagnostics::DmaCallsite::Aimbot);
     __try {
         AimbotDetail::RuntimeState state{};
-        static float origin_sens = 0.f;
         static uint64_t totalTicks = 0;
         static DWORD lastSummaryTick = 0;
 
@@ -5828,7 +5291,7 @@ void aimbot_thread() {
             }
 
             AimbotDetail::g_lastAimbotFrameSeq = OW::CurrentPublishedFrameSequence();
-            AimbotDetail::RunAimbotTickWithHeroPreset(state, origin_sens);
+            AimbotDetail::RunAimbotTickWithHeroPreset(state);
             if (!AimbotDetail::WaitForAimbotFrameOrTimeout(2)) {
                 break;
             }

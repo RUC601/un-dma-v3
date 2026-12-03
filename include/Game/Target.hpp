@@ -383,13 +383,6 @@ namespace OW {
         constexpr float kNoTargetScore = 100000.f;
         inline std::atomic<size_t> published_entity_count{0};
 
-        struct SelectionResult {
-            int index = -1;
-            Vector3 target{};
-            c_entity entity{};
-            float score = kNoTargetScore;
-        };
-
         struct VelocitySample {
             Vector3 velocity{}, filteredVelocity{}, acceleration{};
             uint64_t tick = 0;
@@ -1347,15 +1340,6 @@ namespace OW {
             return CoreBoneHitboxCenter(entity, boneId);
         }
 
-        inline int ResolveAimBoneForDistance(int configuredBone, float distance) {
-            const int normalized = Config::NormalizeAimBone(configuredBone);
-            const bool headRequested = normalized == Config::kAimBoneHead;
-            const float headGate = std::clamp(Config::View_aimbotMaxHead(), 0.0f, 500.0f);
-            if (headRequested && headGate > 0.0f && distance > headGate)
-                return Config::kAimBoneNeck;
-            return normalized;
-        }
-
         inline bool TrySelectClosestCoreAimPoint(const c_entity& entity,
                                                  const FovRuntimeContext& fovContext,
                                                  const Matrix& view,
@@ -1386,44 +1370,6 @@ namespace OW {
                     found = true;
                     bestScore = score;
                     outBoneId = boneId;
-                    outPoint = point;
-                }
-            }
-
-            if (found && outScore)
-                *outScore = bestScore;
-            return found;
-        }
-
-        inline bool TrySelectClosestSkeletonAimPoint(const c_entity& entity,
-                                                     const FovRuntimeContext& fovContext,
-                                                     const Matrix& view,
-                                                     const Vector2& crosshair,
-                                                     size_t maxSkeletonBones,
-                                                     Vector3& outPoint,
-                                                     float* outScore = nullptr) {
-            const size_t limit = (std::min)(
-                maxSkeletonBones,
-                (std::min)(entity.skeleton_bones.size(), entity.skeleton_bone_valid.size()));
-            if (limit == 0)
-                return false;
-
-            bool found = false;
-            float bestScore = (std::numeric_limits<float>::max)();
-            for (size_t i = 0; i < limit; ++i) {
-                const Vector3 point = SemanticSkeletonRawPosition(entity, static_cast<SkeletonSemantics::Slot>(i));
-                if (IsZeroVector(point) || point == entity.pos || !IsFiniteVector(point))
-                    continue;
-
-                const float score = fovContext.valid
-                    ? TargetingDetail::FovScoreDeg(fovContext, point)
-                    : crosshair.Distance(view.WorldToScreen(point));
-                if (!std::isfinite(score))
-                    continue;
-
-                if (!found || score < bestScore) {
-                    found = true;
-                    bestScore = score;
                     outPoint = point;
                 }
             }
@@ -1874,84 +1820,6 @@ namespace OW {
         }
 
         #include "Game/TargetPredictionPipeline.inl"
-
-        inline float CandidateScore(const Vector3& position, const FovRuntimeContext& fovContext) {
-            return TargetingDetail::FovScoreDeg(fovContext, position);
-        }
-
-        inline SelectionResult SelectTargetFromSnapshot(const std::vector<c_entity>& snapshot,
-                                                        const c_entity& local,
-                                                        bool predit,
-                                                        bool secondary,
-                                                        int teamMode,
-                                                        int boneSetting,
-                                                        float fov) {
-            SelectionResult result{};
-            Config::ScopedConfigRead configRead;
-            const FovRuntimeContext fovContext = SnapshotFovRuntimeContext();
-
-            for (size_t i = 0; i < snapshot.size(); ++i) {
-                c_entity entity = snapshot[i];
-                if (!IsSelectableCandidate(entity, teamMode, local)) continue;
-
-                Vector3 rootPosition = ConfiguredBonePosition(entity, boneSetting);
-                if (IsZeroVector(rootPosition)) continue;
-
-                Vector3 aimPosition = ApplyPrediction(entity, rootPosition, predit, secondary);
-                const float score = CandidateScore(aimPosition, fovContext);
-                if (score >= result.score) continue;
-                const float distance = fovContext.valid
-                    ? fovContext.camera.DistTo(rootPosition)
-                    : local.pos.DistTo(rootPosition);
-                const float effectiveFov = Config::ResolveDynamicAimFovForDistance(fov, distance);
-                if (score > FovAngleLimitDeg(effectiveFov)) continue;
-
-                result.index = static_cast<int>(i);
-                result.target = aimPosition;
-                result.entity = entity;
-                result.score = score;
-            }
-
-            return result;
-        }
-
-        inline Vector3 SelectAutoBone(c_entity entity, const Vector2& crosshair, bool predit, bool secondary, size_t maxSkeletonBones) {
-            const Matrix view = OW::SnapshotViewMatrix();
-            Config::ScopedConfigRead configRead;
-            const FovRuntimeContext fovContext = SnapshotFovRuntimeContext();
-            int bestBoneId = BONE_CHEST;
-            Vector3 bestRoot{};
-            if (!TrySelectClosestCoreAimPoint(entity, fovContext, view, crosshair, bestBoneId, bestRoot)) {
-                const Vector3 configuredRoot =
-                    ConfiguredBonePosition(entity, secondary ? Config::Bone2 : Config::View_Bone());
-                if (!IsZeroVector(configuredRoot) &&
-                    configuredRoot != entity.pos &&
-                    IsFiniteVector(configuredRoot)) {
-                    bestRoot = configuredRoot;
-                } else if (!TrySelectClosestSkeletonAimPoint(
-                    entity, fovContext, view, crosshair, maxSkeletonBones, bestRoot)) {
-                    return Vector3{};
-                }
-            }
-            return ApplyPrediction(entity, bestRoot, predit, secondary);
-        }
-
-        inline void ApplyTargetOutline(const c_entity& entity, bool secondary) {
-            (void)entity;
-            (void)secondary;
-        }
-
-        inline void UpdateHanzoAutoSpeed(const c_entity& local) {
-            if (!Config::hanzoautospeed || local.HeroID != eHero::HERO_HANJO) return;
-            const float chargePct = OW::ReadHanzoChargePercent(local, 0);
-            const float charge = (chargePct >= 0.0f) ? std::clamp(chargePct * 0.01f, 0.0f, 1.0f) : 1.0f;
-            Config::predit_level = charge * 85.f + 25.f;
-        }
-    }
-
-    inline bool IsValidTargetIndex(int index) {
-        c_entity target{};
-        return TargetingDetail::TryEntityAt(index, target, false);
     }
 
     inline bool TryGetTargetEntity(int index, c_entity& entity, bool requireVisible = false) {
@@ -1970,14 +1838,6 @@ namespace OW {
         float dist = MyPosition.DistTo(EnemyPosition);
         radius /= dist;
         return MyAngle.DistTo(EnemyAngle) <= radius;
-    }
-
-    inline XMFLOAT3 CalcAngle(XMFLOAT3 Target, XMFLOAT3 CameraPos) {
-        XMFLOAT3 Result;
-        float Distance = XMVectorGetX(XMVector3Length(XMLoadFloat3(&Target) - XMLoadFloat3(&CameraPos)));
-        if (Distance < 0.0001f) Distance = 0.0001f;
-        XMStoreFloat3(&Result, (XMLoadFloat3(&Target) - XMLoadFloat3(&CameraPos)) / Distance);
-        return Result;
     }
 
     // =========================================================================
@@ -2336,10 +2196,11 @@ namespace OW {
             UI::Preferences::IsVisionVisibilityMode(activeVisibilityMode);
         TargetingDetail::ContourEvaluation contour(frame, globalVisionMode);
         TargetSolution lockedSolution{};
-        const float baseFovDeg = secondary ? Config::View_Fov2() : Config::View_Fov();
-        const float activeHitboxScale = secondary ? Config::hitbox2 : Config::View_hitbox();
+        (void)secondary;
+        const float baseFovDeg = Config::View_Fov();
+        const float activeHitboxScale = Config::View_hitbox();
         const float commonFov = TrackingContinuityPolicy::EffectiveFovDeg(
-            secondary ? (std::max)(baseFovDeg, AimRankingFovScale()) : AimRankingFovScale(),
+            AimRankingFovScale(),
             trackingContinuityGraceMs != 0);
         float commonDistance=Config::View_aimbotMaxDist();
         if(commonDistance<=0) commonDistance=500;
@@ -2363,11 +2224,7 @@ namespace OW {
             // A local death or body handoff must not leave the previous enemy
             // highlighted while the renderer continues showing the scene.
             Config::Targetenemyi = -1;
-            Config::health = 0.0f;
-            if (secondary)
-                Config::aimbotEffectiveHitWindow2 = 0.0f;
-            else
-                Config::aimbotEffectiveHitWindow = 0.0f;
+            Config::aimbotEffectiveHitWindow = 0.0f;
             TargetingDetail::ResetTargetLockRuntime();
             TargetingDetail::ResetPhase2RuntimeState();
             TargetingDetail::StoreLastTargetSolution(best);
@@ -2482,8 +2339,8 @@ namespace OW {
             static_cast<unsigned long long>(local_entity.address),
             static_cast<unsigned long long>(local_entity.HeroID),
             baseFovDeg,
-            secondary ? Config::Bone2 : Config::View_Bone(),
-            (secondary ? Config::autobone2 : Config::View_autobone()) ? 1 : 0,
+            Config::View_Bone(),
+            Config::View_autobone() ? 1 : 0,
             static_cast<unsigned int>(Config::View_aimbotBoneMask()),
             Config::View_aimbotTeam(),
             Config::View_aimbotMinDist(),
@@ -2979,30 +2836,9 @@ namespace OW {
                 ? Config::slotTargetRules.boneSelectionMode : Config::aimBoneSelectionMode;
             const int preferredBone = Config::slotTargetRules.active
                 ? Config::slotTargetRules.preferredBone
-                : (secondary ? Config::Bone2 : Config::aimPreferredBone);
+                : Config::aimPreferredBone;
             AimPriority aimPriority = ClampAimPriority(Config::slotTargetRules.active
                 ? Config::slotTargetRules.aimPriority : Config::aimPriority);
-            if (secondary && !Config::slotTargetRules.active) {
-                if (Config::autobone2) {
-                    aimPriority = AimPriority::NearestHitbox;
-                    if (rawCandidateMask == 0) {
-                        rawCandidateMask = kSkeletonBoneHead | kSkeletonBoneNeck |
-                            kSkeletonBoneChest | kSkeletonBonePelvis;
-                    }
-                } else {
-                    const int secBone = AimBoneToSkeletonBoneId(entity.Team ? Config::Bone2 : Config::View_Bone());
-                    if (secBone == BONE_HEAD) {
-                        aimPriority = AimPriority::HeadOnly;
-                        rawCandidateMask = kSkeletonBoneHead;
-                    } else if (secBone == BONE_NECK) {
-                        aimPriority = AimPriority::NeckSpread;
-                        rawCandidateMask = kSkeletonBoneNeck | kSkeletonBoneChest;
-                    } else {
-                        aimPriority = AimPriority::BodyCenter;
-                        rawCandidateMask = kSkeletonBoneChest | kSkeletonBonePelvis;
-                    }
-                }
-            }
             const HitAcceptance hitAcceptance = ClampHitAcceptance(Config::slotTargetRules.active
                 ? Config::slotTargetRules.hitAcceptance : Config::aimHitAcceptance);
             const bool allowLimbExecute = (aimPriority == AimPriority::HeadThenBody) &&
@@ -4283,10 +4119,6 @@ namespace OW {
         }
 
         Config::Targetenemyi = best.valid ? best.entityIndex : -1;
-        if (best.valid && best.entityIndex >= 0 &&
-            static_cast<size_t>(best.entityIndex) < entities.size()) {
-            Config::health = entities[static_cast<size_t>(best.entityIndex)].PlayerHealth;
-        }
         if (best.valid) {
             AimCandidateConfig selectedConfig(best.entitySnapshot.HeroID);
             if (best.effectiveFovDeg <= 0.0f) {
@@ -4301,11 +4133,7 @@ namespace OW {
                 Config::SetRuntimeDrawFov(best.effectiveFovDeg, drawState.slotKind, drawState.slotIndex);
             }
         }
-        if (secondary) {
-            Config::aimbotEffectiveHitWindow2 = best.valid ? best.effectiveHitWindow : 0.0f;
-        } else {
-            Config::aimbotEffectiveHitWindow = best.valid ? best.effectiveHitWindow : 0.0f;
-        }
+        Config::aimbotEffectiveHitWindow = best.valid ? best.effectiveHitWindow : 0.0f;
 
         // Update Stage 2 rotating fallback cursor (R5 fix): reset to 0 when a valid target
         // is acquired so top-ranked candidates always take priority; advance by topK when
@@ -4514,8 +4342,8 @@ namespace OW {
             weaponSpec,
             predit);
         const ProjectileRuntimeSpec projectileSpec =
-            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, localEntity, secondary);
-        const float hitboxScale = secondary ? Config::hitbox2 : Config::View_hitbox();
+            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, localEntity, false);
+        const float hitboxScale = Config::View_hitbox();
         const uint64_t triggerNowUs = RuntimeTrace::NowUs();
         const int activeVisibilityMode = UI::Preferences::ActiveVisibilityMode();
         const bool globalVisionMode =
@@ -4939,12 +4767,7 @@ namespace OW {
         }
 
         Config::Targetenemyi = best.valid ? best.entityIndex : -1;
-        if (best.valid)
-            Config::health = best.entitySnapshot.PlayerHealth;
-        if (secondary)
-            Config::aimbotEffectiveHitWindow2 = best.valid ? best.effectiveHitWindow : 0.0f;
-        else
-            Config::aimbotEffectiveHitWindow = best.valid ? best.effectiveHitWindow : 0.0f;
+        Config::aimbotEffectiveHitWindow = best.valid ? best.effectiveHitWindow : 0.0f;
 
         TargetingDetail::StoreLastTargetCandidate(best);
         if (contour.enabled && best.valid && best.contour.evidence.fresh && best.contour.evidence.exposed &&
@@ -4975,245 +4798,14 @@ namespace OW {
         return best;
     }
 
-    inline TargetSolution AcquireCurrentAimSolution(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
-        const auto frame=consumerFrame?consumerFrame:SnapshotFrame();
-        return AcquireTargetSolution(*frame, predit, ignoreInvisible);
-    }
-
     inline TargetCandidate AcquireCurrentAimTarget(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
         const auto frame=consumerFrame?consumerFrame:SnapshotFrame();
         return AcquireTarget(*frame, predit, ignoreInvisible);
     }
 
-    inline TargetSolution AcquireCurrentSecondaryAimSolution(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
-        const auto frame = consumerFrame ? consumerFrame : SnapshotFrame();
-        return AcquireTargetSolution(*frame, predit, ignoreInvisible, 0, nullptr, /*secondary=*/true);
-    }
-
-    inline TargetCandidate AcquireCurrentSecondaryAimTarget(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
-        return AcquireCurrentSecondaryAimSolution(predit, ignoreInvisible).ToCandidate();
-    }
-
     inline Vector3 GetVector3(bool predit = false, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
         const TargetCandidate candidate = AcquireCurrentAimTarget(predit, ignoreInvisible);
         return candidate.valid ? candidate.aimPoint : Vector3{};
-    }
-
-    // =========================================================================
-    // GetVector3 for track back
-    // =========================================================================
-
-    inline Vector3 GetVector3fortrackback(bool predit = false) {
-        int TarGetIndex = -1;
-        Vector3 target{};
-        auto local_entity = TargetingDetail::SnapshotLocalEntity();
-        if (local_entity.HeroID == eHero::HERO_HANJO) predit = true;
-        const WeaponSpec* weaponSpec = ResolveWeaponSpec(local_entity.HeroID, Config::View_aimbotAttack());
-        const bool resolvedPrediction = ResolvePredictionEnabled(
-            ClampPredictionOverride(Config::View_aimbotPredictionMode()),
-            weaponSpec,
-            predit);
-        const ProjectileRuntimeSpec projectileSpec =
-            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local_entity, false);
-        Vector2 CrossHair = TargetingDetail::CrosshairCenter();
-        const Matrix aimViewMatrix = OW::SnapshotViewMatrix();
-        Config::ScopedConfigRead configRead;
-        const TargetingDetail::FovRuntimeContext fovContext = TargetingDetail::SnapshotFovRuntimeContext();
-        auto entities = TargetingDetail::SnapshotEntities();
-        float origin = 100000.f;
-        if (entities.size() > 0) {
-            Vector3 PreditPos, RootPos;
-            for (size_t i = 0; i < entities.size(); i++) {
-            AimCandidateConfig candidateConfig(entities[i].HeroID);
-            if(!candidateConfig.Passes(entities[i])) continue;
-                const bool teamPass = TargetingDetail::TargetTeamMatches(
-                    entities[i], Config::View_aimbotTeam(), local_entity);
-                if (TargetingDetail::IsRuntimeTargetValid(entities[i], false) && teamPass) {
-                    RootPos = TargetingDetail::CoreBoneRawPosition(entities[i],
-                        AimBoneToSkeletonBoneId(Config::View_Bone()));
-                    if (TargetingDetail::IsZeroVector(RootPos))
-                        continue;
-                    const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
-                        entities[i],
-                        RootPos,
-                        projectileSpec,
-                        resolvedPrediction,
-                        false);
-                    PreditPos = lead.finalAimPoint;
-                    FovGeometry::CandidateFovEvaluation fovEvaluation{};
-                    if (TargetingDetail::EvaluateCandidateFov(
-                            fovContext,
-                            RootPos,
-                            lead.finalAimPoint,
-                            Config::View_Fov(),
-                            &Config::ResolveDynamicAimFovForDistance,
-                            fovEvaluation)) {
-                        const float distance = fovEvaluation.distance;
-                        const float fovScoreDeg = fovEvaluation.scoreDeg;
-                        float score;
-                        if (Config::View_aimbotPriority() == 0) {
-                            score = fovScoreDeg;
-                        } else if (Config::View_aimbotPriority() == 1) {
-                            score = entities[i].PlayerHealth;
-                        } else {
-                            score = distance;
-                        }
-                        if (score < origin) {
-                            target = lead.finalAimPoint;
-                            origin = score;
-                            TarGetIndex = i;
-                        }
-                    }
-                }
-            }
-            if (TarGetIndex != -1) {
-                if ((Config::View_autobone() || Config::autobone2) && entities[TarGetIndex].HeroID != 0x16dd && entities[TarGetIndex].HeroID != 0x16ee) {
-                    int closestBoneId = BONE_CHEST;
-                    Vector3 closestRoot{};
-                    if (TargetingDetail::TrySelectClosestCoreAimPoint(
-                            entities[TarGetIndex],
-                            fovContext,
-                            aimViewMatrix,
-                            CrossHair,
-                            closestBoneId,
-                            closestRoot)) {
-                        RootPos = closestRoot;
-                        PreditPos = RootPos;
-                        target = RootPos;
-                        if (resolvedPrediction) {
-                            const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
-                                entities[TarGetIndex],
-                                RootPos,
-                                projectileSpec,
-                                true,
-                                false);
-                            PreditPos = lead.finalAimPoint;
-                            target = lead.finalAimPoint;
-                        }
-                    }
-                }
-                Config::health = entities[TarGetIndex].PlayerHealth;
-            }
-        }
-        return target;
-    }
-
-    // =========================================================================
-    // GetVector3 for Genji blade
-    // =========================================================================
-
-    inline Vector3 GetVector3forgenji(bool predit = false) {
-        PublishSelectedAimPlan({});
-        int TarGetIndex = -1;
-        Vector3 target{};
-        Vector2 CrossHair = TargetingDetail::CrosshairCenter();
-        auto entities = TargetingDetail::SnapshotEntities();
-        auto local_entity = TargetingDetail::SnapshotLocalEntity();
-        const Vector3 camera = TargetingDetail::CameraPosition();
-        float origin = 100000.f;
-        if (entities.size() > 0) {
-            for (size_t i = 0; i < entities.size(); i++) {
-                if (entities[i].HeroID == 0x16dd || entities[i].HeroID == 0x16ee) continue;
-                if (entities[i].HeroID == eHero::HERO_GENJI && entities[i].skill2act) continue;
-                const bool teamPass = TargetingDetail::TargetTeamMatches(
-                    entities[i], Config::View_aimbotTeam(), local_entity);
-                if (TargetingDetail::IsRuntimeTargetValid(entities[i], false) && teamPass) {
-                    const bool isBot = GameData::IsTrainingBotHeroId(entities[i].HeroID);
-                    const auto targetSlot = !local_entity.skillcd1 && !isBot
-                        ? SkeletonSemantics::Slot::FootRight
-                        : SkeletonSemantics::Slot::Chest;
-                    Vector3 PreditPos = TargetingDetail::SemanticSkeletonRawPosition(entities[i], targetSlot);
-                    if (TargetingDetail::IsZeroVector(PreditPos))
-                        continue;
-                    if (isBot) {
-                        if (!local_entity.skillcd1) PreditPos.Y -= 0.4f;
-                    }
-                    Vector3 RootPos = PreditPos;
-                    if (entities[i].HeroID == eHero::HERO_WRECKINGBALL) {
-                        PreditPos.Y -= 0.7f;
-                        RootPos.Y -= 0.7f;
-                    }
-                    float score;
-                    if (Config::View_aimbotPriority() == 0) {
-                        score = camera.DistTo(PreditPos);
-                        if (entities[i].PlayerHealth > 200.f) score = entities[i].PlayerHealth;
-                        if (entities[i].HeroID == eHero::HERO_ZENYATTA && entities[i].ultimate == 0.f) score = 1000.f;
-                    } else if (Config::View_aimbotPriority() == 1) {
-                        score = entities[i].PlayerHealth;
-                    } else {
-                        score = camera.DistTo(PreditPos);
-                    }
-                    if (score < origin && score <= 6000.f) {
-                        target = RootPos;
-                        origin = score;
-                        TarGetIndex = i;
-                    }
-                }
-            }
-            if (TarGetIndex != -1) {
-                Config::health = entities[TarGetIndex].PlayerHealth;
-                Config::Targetenemyi = TarGetIndex;
-            }
-        }
-        return target;
-    }
-
-    // =========================================================================
-    // GetVector3 for secondary aim
-    // =========================================================================
-
-    inline Vector3 GetVector3aim2(bool predit = false, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
-        const TargetCandidate candidate = AcquireCurrentSecondaryAimTarget(predit, ignoreInvisible);
-        return candidate.valid ? candidate.aimPoint : Vector3{};
-    }
-
-    // =========================================================================
-    // GetVector3 for auto-FOV target
-    // =========================================================================
-
-    inline Vector3 GetVector3forfov(bool predit = false) {
-        int TarGetIndex = -1;
-        Vector3 target{};
-        Config::ScopedConfigRead configRead;
-        const TargetingDetail::FovRuntimeContext fovContext = TargetingDetail::SnapshotFovRuntimeContext();
-        const Vector3 camera = TargetingDetail::CameraPosition();
-        auto entities = TargetingDetail::SnapshotEntities();
-        auto local_entity = TargetingDetail::SnapshotLocalEntity();
-        float origin = 100000.f;
-        if (entities.size() > 0) {
-            Vector3 Vel, PreditPos, RootPos;
-            for (size_t i = 0; i < entities.size(); i++) {
-                const bool teamPass = TargetingDetail::TargetTeamMatches(
-                    entities[i], Config::View_aimbotTeam(), local_entity);
-                if (TargetingDetail::IsRuntimeTargetValid(entities[i], false) && teamPass) {
-                    const float distance = camera.DistTo(entities[i].chest_pos);
-                    if (!TargetingDetail::DistancePassesAimFilter(distance))
-                        continue;
-                    RootPos = TargetingDetail::CoreBoneRawPosition(entities[i], BONE_HEAD);
-                    if (TargetingDetail::IsZeroVector(RootPos))
-                        continue;
-                    PreditPos = RootPos;
-                    float score;
-                    if (Config::View_aimbotPriority() == 0) {
-                        score = TargetingDetail::FovScoreDeg(fovContext, RootPos);
-                    } else if (Config::View_aimbotPriority() == 1) {
-                        score = entities[i].PlayerHealth;
-                    } else {
-                        score = distance;
-                    }
-                    if (score < origin) {
-                        target = RootPos;
-                        origin = score;
-                        TarGetIndex = i;
-                    }
-                }
-            }
-            if (TarGetIndex != -1) {
-                Config::health = entities[TarGetIndex].PlayerHealth;
-                Config::Targetenemyifov = TarGetIndex;
-            }
-        }
-        return target;
     }
 
 } // namespace OW

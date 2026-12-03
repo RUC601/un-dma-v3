@@ -386,7 +386,6 @@ void SetupDefaultAimConfig() {
     OW::Config::View_aimbotTeam() = 0;  // Enemies only
     OW::Config::View_Bone() = 0;        // Head
     OW::Config::View_hitbox() = 100.0f;
-    OW::Config::hitbox2 = 100.0f;
     OW::Config::View_aimbotPredictionMode() = 2;  // ForceOff for deterministic static/edge/corner tests
     OW::Config::targetAimPlanEnabled = false;
     OW::Config::slotTargetRules.active = false;

@@ -153,8 +153,6 @@ namespace OW { namespace Config {
     using namespace Detail;
 
     int config_version = 12;
-    bool draw_edge = false;
-    bool drawbox3d = false;
     bool manualsave = false;
 
     namespace Detail {
@@ -887,11 +885,7 @@ namespace OW { namespace Config {
         {
             const std::string setting = name ? name : "";
             return setting == "Tracking_smooth" ||
-                   setting == "Tracking_smooth2" ||
                    setting == "Flick_smooth" ||
-                   setting == "Flick_smooth2" ||
-                   setting == "accvalue" ||
-                   setting == "accvalue2" ||
                    setting == "aimPidDeadzone" ||
                    setting == "aimBezierSpeed" ||
                    setting == "aimPiecewiseNearDegrees" ||
@@ -916,7 +910,6 @@ namespace OW { namespace Config {
                    setting == "hybridPidAngularSpeedScale" ||
                    setting == "shuwuAngularSpeedScale" ||
                    setting == "aim_key" ||
-                   setting == "aim_key2" ||
                    setting == "catBoxPort" ||
                    setting == "catBoxMonitorPort" ||
                    setting == "dhzBoxPort" ||
@@ -2809,79 +2802,43 @@ namespace OW { namespace Config {
         void ResetHeroDefaultsUnlocked()
         {
             // Defaults match Config.hpp inline initializers for per-hero/runtime aim settings.
-            enableAimbot = true;          // default: true
             triggerbot = false;           // default: false
             triggerbot2 = false;          // default: false
             Tracking = false;             // default: false
-            Tracking2 = false;            // default: false
             Flick = false;                // default: false
-            Flick2 = false;               // default: false
 
-            projectile_arc = false;       // default: false
             Prediction = true;            // V2 prediction is always enabled
-            Gravitypredit = false;        // default: false
-            predit_level = 110.0f;        // default: 110
-            hanzoautospeed = false;       // default: false
 
-            AimKey = 0x01;                // default: VK_LBUTTON
             aim_key = 1;                  // default: Left Mouse
-            aim_key2 = 1;                 // default: Left Mouse
-            togglekey = 0;                // default: disabled
 
             Fov = kDefaultAimFovDeg;      // default: 5 deg
             Fov2 = kDefaultFovDeg;        // default: 15 deg
-            minFov1 = kDefaultAimFovDeg;   // default: 5 deg
-            minFov2 = kDefaultFovDeg;     // default: 15 deg
             Smooth = 20.0f;               // default: 20
             autoscalefov = false;         // default: false
             hitbox = kDefaultHitboxScalePercent;  // default: 100%
-            hitbox2 = kDefaultHitboxScalePercent; // default: 100%
-            missbox = 0.6f;               // default: 0.6
             Tracking_smooth = 0.1f;       // default: 0.1
-            Tracking_smooth2 = 0.1f;      // default: 0.1
             Flick_smooth = 0.1f;          // default: 0.1
-            Flick_smooth2 = 0.1f;         // default: 0.1
-            accvalue = 0.1f;              // default: 0.1
-            accvalue2 = 0.1f;             // default: 0.1
-            bladespeed = 0.1f;            // default: 0.1
 
-            TargetBone = kAimBoneHead;    // default: head
             Bone = kAimBoneHead;          // default: head
-            Bone2 = kAimBoneHead;         // default: head
             autobone = false;             // default: false
-            autobone2 = false;            // default: false
             aimbotBoneMask = kDefaultAimBoneMask;
-            aimbotBoneMask2 = kDefaultAimBoneMask;
             aimBoneSelectionMode = 2;
             aimPreferredBone = kAimBoneChest;
             aimPriority = static_cast<int>(AimPriority::HeadOnly);
             aimHitAcceptance = static_cast<int>(HitAcceptance::SelectedOnly);
             aimBarrierPolicy = static_cast<int>(BarrierPolicy::IgnoreBarrier);
             aimRoleUtilityMode = static_cast<int>(RoleUtilityMode::Auto);
-            switch_team = false;          // default: false
-            switch_team2 = false;         // default: false
-            BoneName = "Head";            // default: Head
-            BoneName2 = "Head";           // default: Head
 
-            lockontarget = false;         // default: false
             trackcompensate = false;      // default: false
             comarea = 0.01f;              // default: 0.01
             comspeed = 0.5f;              // default: 0.5
-            aiaim = false;                // default: false
-            targetdelay = false;          // default: false
-            targetdelaytime = 200;        // default: 200 ms
             hitboxdelayshoot = false;     // default: false
             hiboxdelaytime = 200;         // default: 200 ms
-            dontshot = false;             // default: false
-            shotcount = 0;                // default: 0
-            shotmanydont = 3;             // default: 3
 
             GenjiBlade = false;           // default: false
             AutoShiftGenji = false;       // default: false
-            widowautounscope = false;     // default: false
 
             AutoShoot = false;            // default: false
-            Shoottime = 500;              // default: 500 ms
             shooted = false;              // default: false
             shooted2 = false;             // default: false
             lasttime = 0;                 // default: 0
@@ -2895,20 +2852,9 @@ namespace OW { namespace Config {
             lastenemy = -1;               // default: -1
             doingdelay = false;           // default: false
             timebeforedelay = 0;          // default: 0
-
-            AutoMelee = false;            // default: false
-            meleehealth = 30.0f;          // default: 30
-            meleedistance = 5.0f;         // default: 5
-            AutoRMB = false;              // default: false
-            AutoRMBhealth = 100.0f;       // default: 100
-            AutoRMBdistance = 30.0f;      // default: 30
-            AutoSkill = false;            // default: false
-            SkillHealth = 50.0f;          // default: 50
             AntiAFK = false;              // default: false
 
             secondaim = false;            // default: false
-            highPriority = false;         // default: false
-            targetPriority = 0;           // default: FOV priority
 
             Targetenemyi = -1;            // default: -1
             Targetenemyifov = -1;         // default: -1
@@ -2926,11 +2872,8 @@ namespace OW { namespace Config {
             aimbotFovEntryMaxOutsideDeg = 1.5f;
             aimBehavior = 0;
             aimbotFirePolicy = 0;
-            aimbotTriggerDelay = 0.0f;
             aimbotMaxHead = 100.0f;
-            aimbotSmoothType = 0;
             aimbotStickiness = 100.0f;
-            aimbotSmoothY = 50.0f;
             aimbotPitchScale = 1.0f;
             aimbotMaxAim = 100.0f;
             aimbotMinCharge = 5.0f;
@@ -2965,11 +2908,6 @@ namespace OW { namespace Config {
             aimbotFlick2ndInnerRadius = 34.0f;
             aimbotFlick2ndInnerSmoothScale = 0.55f;
             aimbotFlick2ndInnerMethod = 2;
-            aimbotTwoStage = false;
-            aimbotTwoStageTriggerGate = true;
-            aimbotTwoStageBoxPadding = 8.0f;
-            aimbotTwoStageInnerRadius = 34.0f;
-            aimbotTwoStageInnerSmoothScale = 0.55f;
             aimOvershootCurve = false;
             aimOvershootGain = 0.25f;
             aimOvershootResetPixels = 56.0f;
@@ -2985,15 +2923,6 @@ namespace OW { namespace Config {
             triggerbotDisableWhileReloading = false;
             triggerbotIgnoreInvisible = true;
             triggerbotBoneMask = kDefaultTriggerBoneMask;
-            triggerbotMode2 = 0;
-            triggerbotKey2 = 1;
-            triggerbotShotInterval2 = 0.0f;
-            triggerbotChargeAware2 = false;
-            triggerbotMinCharge2 = 30.0f;
-            triggerbotMaxCharge2 = 100.0f;
-            triggerbotDisableWhileReloading2 = false;
-            triggerbotIgnoreInvisible2 = true;
-            triggerbotBoneMask2 = kDefaultTriggerBoneMask;
         }
 
         void ResetAimMethodDefaultsUnlocked()
@@ -3005,12 +2934,10 @@ namespace OW { namespace Config {
             aimBehaviorMethodPreset = { -1, -1, -1, -1, -1 };
             aimBehaviorBaseSpeed = { 100.0f, 100.0f, 100.0f, 100.0f, 100.0f };
             aimBehaviorStartLimiterProfiles = {};
-            aimBehaviorAcceleration = { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f };
             aimBehaviorMoveSplitEnabled = { true, false, false, true, true };
             aimBehaviorMoveSplitMaxPixels = { 4, 50, 50, 4, 4 };
             aimBehaviorMoveSplitDelayUs = { 800, 0, 0, 800, 800 };
             aimMethodAngularSpeedScale.fill(100.0f);
-            secondaryAimMethodOverride = { -1, -1 };
             aimPidP = 0.5f;
             aimPidI = 0.01f;
             aimPidD = 0.1f;
@@ -3053,7 +2980,6 @@ namespace OW { namespace Config {
             drawhealth = false;           // current box theme: disable health-gradient line colours
             healthbar = false;            // legacy vertical healthbar is disabled
             healthbar2 = false;           // default: false
-            healthbartextsize = 16.0f;    // default: 16
             dist = true;                  // default: true
             visualMaxDist = 100.0f;       // default: 100m
             name = false;                 // name labels are no longer shown in the UI
@@ -3078,10 +3004,7 @@ namespace OW { namespace Config {
             heroStatusPosY = 0.0f;
             heroStatusScale = 0.7f;
 
-            ultimateDisplayMode = 1;      // default: left side panel
             ultimateRosterFilter = 1;     // default: enemy roster
-            skillDisplayMode = 0;         // default: Above head
-            radarCorner = 0;              // default: Bottom Right
             radar = false;                // default: false
             radarline = false;            // default: false
             drawline = false;             // default: false
@@ -3131,12 +3054,6 @@ namespace OW { namespace Config {
             overlayFrameLimit = 0;
             overlayTransparentBackground = false;
             overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
-
-            locx = 0;                     // default: 0
-            locy = 0;                     // default: 0
-            therad = 0;                   // default: 0
-            pon = 0;                      // default: 0
-            crss = 0;                     // default: 0
         }
 
         void ApplyAimMode(int mode)
@@ -3191,7 +3108,6 @@ namespace OW { namespace Config {
             preset.aimBehavior = aimBehavior;
             preset.aimBehaviorPresetId = aimBehaviorPresetId;
             preset.aimMethod = AimBehaviorMethod(aimBehavior);
-            preset.smoothType = aimbotSmoothType;
             preset.pidP = aimPidP;
             preset.pidI = aimPidI;
             preset.pidD = aimPidD;
@@ -3276,15 +3192,12 @@ namespace OW { namespace Config {
             const HeroPreset preset = ValidateHeroPresetValue(rawPreset);
             aimModeState={true,static_cast<const AimBehaviorTuning&>(preset),preset.aimPlan.motion,preset.behaviorConfigs};
             Fov = preset.fov;
-            minFov1 = preset.fov;
             aimbotFovMode = preset.fovMode;
             aimbotDynamicFovPresetId = preset.dynamicFovPresetId;
             Smooth = preset.smooth;
             Tracking_smooth = preset.smooth;
             Flick_smooth = preset.smooth;
             Bone = NormalizeAimBone(preset.bone);
-            TargetBone = Bone;
-            BoneName = AimBoneName(Bone);
             autobone = preset.autoBone;
             aimbotBoneMask = preset.aimBoneMask;
             aimBoneSelectionMode = preset.boneSelectionMode;
@@ -3305,7 +3218,6 @@ namespace OW { namespace Config {
             aimbotAttack = preset.trigger.action;
             aimBehavior = preset.aimBehavior;
             aimBehaviorPresetId = preset.aimBehaviorPresetId;
-            aimbotSmoothType = preset.smoothType;
             aim_key = preset.key;
             aimbotAutoshot = preset.autoshot;
             aimbotKeepFiring = preset.keepFiring;
@@ -3342,11 +3254,6 @@ namespace OW { namespace Config {
             aimbotFlick2ndInnerRadius = preset.flick2ndInnerRadius;
             aimbotFlick2ndInnerSmoothScale = preset.flick2ndInnerSmoothScale;
             aimbotFlick2ndInnerMethod = preset.flick2ndInnerMethod;
-            aimbotTwoStage = IsFlick2ndBehavior(preset.aimBehavior);
-            aimbotTwoStageTriggerGate = aimbotFlick2ndTriggerGate;
-            aimbotTwoStageBoxPadding = aimbotFlick2ndBoxPadding;
-            aimbotTwoStageInnerRadius = aimbotFlick2ndInnerRadius;
-            aimbotTwoStageInnerSmoothScale = aimbotFlick2ndInnerSmoothScale;
             ApplyAimMode(IsTrackingBehavior(preset.aimBehavior) ? 0 : 1);
         }
 
@@ -4950,9 +4857,9 @@ namespace OW { namespace Config {
                 display.radar.markerSize=std::clamp(18.f*radarScale,3.f,48.f);
                 display.radar.enemy=enargb;display.radar.ally=allyargb;
                 display.elements[int(V2::VisualSettings::Element::Crosshair)].visible=fovcol;
-                display.elements[int(V2::VisualSettings::Element::Crosshair)].size=float(therad>0?therad:8)*2;
+                display.elements[int(V2::VisualSettings::Element::Crosshair)].size=16.0f;
                 display.crosshair.color=fovcol;
-                display.crosshair.size=float(therad>0?therad:8)*2;
+                display.crosshair.size=16.0f;
                 display.world.enabled=draw_hp_pack;display.world.types[0]=draw_hp_pack;
                 V2::HeroSettings::SetDisplay(display);
             } else {
@@ -5661,11 +5568,8 @@ namespace OW { namespace Config {
                 aimbotKeepFiring,
                 hasAutoshot,
                 aimbotAutoshot);
-            aimbotTriggerDelay = ReadFixedFloat(ini, section, "aimbotTriggerDelay", aimbotTriggerDelay);
             aimbotMaxHead = ReadFixedFloat(ini, section, "aimbotMaxHead", aimbotMaxHead);
-            aimbotSmoothType = ReadInt(ini, section, "aimbotSmoothType", aimbotSmoothType);
             aimbotStickiness = ReadFixedFloat(ini, section, "aimbotStickiness", aimbotStickiness);
-            aimbotSmoothY = ReadFixedFloat(ini, section, "aimbotSmoothY", aimbotSmoothY);
             aimbotPitchScale = ReadFixedFloat(ini, section, "aimbotPitchScale", aimbotPitchScale);
             aimbotMaxAim = ReadFixedFloat(ini, section, "aimbotMaxAim", aimbotMaxAim);
             aimbotMinCharge = ReadFixedFloat(ini, section, "aimbotMinCharge", aimbotMinCharge);
@@ -5687,8 +5591,6 @@ namespace OW { namespace Config {
             aimbotTrackingDeadzone = ReadFixedFloat(ini, section, "aimbotTrackingDeadzone", aimbotTrackingDeadzone);
             aimbotBoneMask = static_cast<SkeletonBoneMask>(
                 ReadInt(ini, section, "aimbotBoneMask", static_cast<int>(aimbotBoneMask)));
-            aimbotBoneMask2 = static_cast<SkeletonBoneMask>(
-                ReadInt(ini, section, "aimbotBoneMask2", static_cast<int>(aimbotBoneMask2)));
             aimbotFlickShotClampMs = ReadFixedFloat(ini, section, "aimbotFlickShotClampMs", aimbotFlickShotClampMs);
             aimbotFlickPostFireDelayMs = ReadFixedFloat(ini, section, "aimbotFlickPostFireDelayMs", aimbotFlickPostFireDelayMs);
             aimbotMagneticShotIntervalMs = ReadFixedFloat(ini, section, "aimbotMagneticShotIntervalMs", aimbotMagneticShotIntervalMs);
@@ -5706,24 +5608,20 @@ namespace OW { namespace Config {
             aimbotFlick2ndInnerRadius = ReadFixedFloat(ini, section, "aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius);
             aimbotFlick2ndInnerSmoothScale = ReadFixedFloat(ini, section, "aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
             aimbotFlick2ndInnerMethod = ReadInt(ini, section, "aimbotFlick2ndInnerMethod", aimbotFlick2ndInnerMethod);
-            aimbotTwoStage = ReadBool(ini, section, "aimbotTwoStage", aimbotTwoStage);
-            aimbotTwoStageTriggerGate = ReadBool(ini, section, "aimbotTwoStageTriggerGate", aimbotTwoStageTriggerGate);
-            aimbotTwoStageBoxPadding = ReadFixedFloat(ini, section, "aimbotTwoStageBoxPadding", aimbotTwoStageBoxPadding);
-            aimbotTwoStageInnerRadius = ReadFixedFloat(ini, section, "aimbotTwoStageInnerRadius", aimbotTwoStageInnerRadius);
-            aimbotTwoStageInnerSmoothScale = ReadFixedFloat(ini, section, "aimbotTwoStageInnerSmoothScale", aimbotTwoStageInnerSmoothScale);
+            const bool legacyTwoStage = ReadBool(ini, section, "aimbotTwoStage", false);
             if (!KeyExists(ini, section, "aimbotFlick2ndTriggerGate"))
-                aimbotFlick2ndTriggerGate = aimbotTwoStageTriggerGate;
+                aimbotFlick2ndTriggerGate = ReadBool(ini, section, "aimbotTwoStageTriggerGate", aimbotFlick2ndTriggerGate);
             if (!KeyExists(ini, section, "aimbotFlick2ndBoxPadding"))
-                aimbotFlick2ndBoxPadding = aimbotTwoStageBoxPadding;
+                aimbotFlick2ndBoxPadding = ReadFixedFloat(ini, section, "aimbotTwoStageBoxPadding", aimbotFlick2ndBoxPadding);
             if (!KeyExists(ini, section, "aimbotFlick2ndInnerRadius"))
-                aimbotFlick2ndInnerRadius = aimbotTwoStageInnerRadius;
+                aimbotFlick2ndInnerRadius = ReadFixedFloat(ini, section, "aimbotTwoStageInnerRadius", aimbotFlick2ndInnerRadius);
             if (!KeyExists(ini, section, "aimbotFlick2ndInnerSmoothScale"))
-                aimbotFlick2ndInnerSmoothScale = aimbotTwoStageInnerSmoothScale;
+                aimbotFlick2ndInnerSmoothScale = ReadFixedFloat(ini, section, "aimbotTwoStageInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
             const int fileVersion = ReadInt(ini, kMetaSection, kVersionKey, 0);
             aimBehavior = NormalizeAimBehaviorForLoad(
                 aimBehavior,
                 fileVersion < kAimBehaviorSemanticsVersion);
-            if (aimbotTwoStage && IsFlickBehavior(aimBehavior))
+            if (legacyTwoStage && IsFlickBehavior(aimBehavior))
                 aimBehavior = kAimBehaviorFlick2nd;
             aimOvershootCurve = ReadBool(ini, section, "aimOvershootCurve", aimOvershootCurve);
             aimOvershootGain = ReadFixedFloat(ini, section, "aimOvershootGain", aimOvershootGain);
@@ -5752,26 +5650,9 @@ namespace OW { namespace Config {
             triggerbotBoneMask = static_cast<TriggerBoneMask>(
                 ReadInt(ini, section, "triggerbotBoneMask", static_cast<int>(triggerbotBoneMask)));
 
-            triggerbotMode2 = ReadInt(ini, section, "triggerbotMode2", triggerbotMode2);
-            triggerbotKey2 = ReadInt(ini, section, "triggerbotKey2", triggerbotKey2);
-            triggerbotShotInterval2 = ReadFixedFloat(ini, section, "triggerbotShotInterval2", triggerbotShotInterval2);
-            triggerbotChargeAware2 = ReadBool(ini, section, "triggerbotChargeAware2", triggerbotChargeAware2);
-            triggerbotMinCharge2 = ReadFixedFloat(ini, section, "triggerbotMinCharge2", triggerbotMinCharge2);
-            triggerbotMaxCharge2 = ReadFixedFloat(ini, section, "triggerbotMaxCharge2", triggerbotMaxCharge2);
-            triggerbotDisableWhileReloading2 = ReadBool(
-                ini,
-                section,
-                "triggerbotDisableWhileReloading2",
-                triggerbotDisableWhileReloading2);
-            triggerbotIgnoreInvisible2 = LegacyIgnoreInvisible(ReadTargetVisibilityMode(
-                ini, section, "triggerVisibilityMode2", "triggerbotIgnoreInvisible2", triggerbotIgnoreInvisible2));
-            triggerbotBoneMask2 = static_cast<TriggerBoneMask>(
-                ReadInt(ini, section, "triggerbotBoneMask2", static_cast<int>(triggerbotBoneMask2)));
-
             triggerbotToggleActive = false;
             triggerbotToggleActive2 = false;
             triggerbotLastFireTick = 0;
-            triggerbotLastFireTick2 = 0;
         }
 
         AimMethodPreset ReadAimMethodPresetSection(const IniFile& ini, const char* section, int fallbackIndex)
@@ -5970,13 +5851,6 @@ namespace OW { namespace Config {
                 "reacquireMethodPresetId",
                 "magneticTriggerMethodPresetId"
             };
-            constexpr std::array<const char*, kAimBehaviorCount> accelerationKeys = {
-                "trackingAcceleration",
-                "flickAcceleration",
-                "flick2ndAcceleration",
-                "reacquireAcceleration",
-                "magneticTriggerAcceleration"
-            };
             constexpr std::array<const char*, kAimBehaviorCount> splitEnabledKeys = {
                 "trackingMoveSplitEnabled",
                 "flickMoveSplitEnabled",
@@ -6006,9 +5880,6 @@ namespace OW { namespace Config {
             };
             constexpr std::array<const char*, kAimBehaviorCount> legacyMethodPresetKeys = {
                 nullptr, nullptr, nullptr, nullptr, "assistFlickMethodPresetId"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacyAccelerationKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickAcceleration"
             };
             constexpr std::array<const char*, kAimBehaviorCount> legacySplitEnabledKeys = {
                 nullptr, nullptr, nullptr, nullptr, "assistFlickMoveSplitEnabled"
@@ -6066,9 +5937,6 @@ namespace OW { namespace Config {
                 const float speedFallback = legacySpeedKeys[index] && KeyExists(ini, section, legacySpeedKeys[index])
                     ? ReadFixedFloat(ini, section, legacySpeedKeys[index], 100.0f)
                     : 100.0f;
-                const float accelerationFallback = legacyAccelerationKeys[index] && KeyExists(ini, section, legacyAccelerationKeys[index])
-                    ? ReadFixedFloat(ini, section, legacyAccelerationKeys[index], accvalue)
-                    : accvalue;
                 const bool splitEnabledFallback = legacySplitEnabledKeys[index] && KeyExists(ini, section, legacySplitEnabledKeys[index])
                     ? ReadBool(ini, section, legacySplitEnabledKeys[index], aimBehaviorMoveSplitEnabled[index])
                     : aimBehaviorMoveSplitEnabled[index];
@@ -6091,7 +5959,6 @@ namespace OW { namespace Config {
                     ini, section, startLimiterRestartKeys[index], startLimiter.restartOnTargetChange);
                 aimBehaviorStartLimiterProfiles[index] =
                     ValidateAimStartLimiterProfile(startLimiter);
-                aimBehaviorAcceleration[index] = ReadFixedFloat(ini, section, accelerationKeys[index], accelerationFallback);
                 aimBehaviorMoveSplitEnabled[index] = ReadBool(
                     ini,
                     section,
@@ -6114,9 +5981,6 @@ namespace OW { namespace Config {
             if (!KeyExists(ini, section, "flick2ndBaseSpeed"))
                 aimBehaviorBaseSpeed[static_cast<size_t>(kAimBehaviorFlick2nd)] =
                     ReadFixedFloat(ini, section, "flickClampBaseSpeed", aimBehaviorBaseSpeed[static_cast<size_t>(kAimBehaviorFlick2nd)]);
-            if (!KeyExists(ini, section, "flick2ndAcceleration"))
-                aimBehaviorAcceleration[static_cast<size_t>(kAimBehaviorFlick2nd)] =
-                    ReadFixedFloat(ini, section, "flickClampAcceleration", aimBehaviorAcceleration[static_cast<size_t>(kAimBehaviorFlick2nd)]);
             for (size_t index = 0; index < aimMethodAngularSpeedScale.size(); ++index)
                 aimMethodAngularSpeedScale[index] = ReadFixedFloat(ini, section, angularSpeedKeys[index], 100.0f);
             LoadAimCustomPresetsUnlocked(ini);
@@ -6127,10 +5991,6 @@ namespace OW { namespace Config {
                 aimBehaviorMethodPreset[index] = ReadInt(ini, section, methodPresetKeys[index], methodPresetFallback);
             }
             aimBehaviorPresetId = ReadInt(ini, section, "aimBehaviorPresetId", aimBehaviorPresetId);
-            secondaryAimMethodOverride[0] = ReadInt(
-                ini, section, "secondaryTrackingMethod", secondaryAimMethodOverride[0]);
-            secondaryAimMethodOverride[1] = ReadInt(
-                ini, section, "secondaryFlickMethod", secondaryAimMethodOverride[1]);
         }
 
         void SaveAimbotSettingsUnlocked(const std::string& path)
@@ -6146,11 +6006,8 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, section, "aimbotFovEntryMaxOutsideDeg", ClampFovEntryMaxOutsideDeg(aimbotFovEntryMaxOutsideDeg));
             WriteIntValue(path, section, "aimBehavior", aimBehavior);
             WriteIntValue(path, section, "aimbotFirePolicy", aimbotFirePolicy);
-            WriteFixedFloatValue(path, section, "aimbotTriggerDelay", aimbotTriggerDelay);
             WriteFixedFloatValue(path, section, "aimbotMaxHead", aimbotMaxHead);
-            WriteIntValue(path, section, "aimbotSmoothType", aimbotSmoothType);
             WriteFixedFloatValue(path, section, "aimbotStickiness", aimbotStickiness);
-            WriteFixedFloatValue(path, section, "aimbotSmoothY", aimbotSmoothY);
             WriteFixedFloatValue(path, section, "aimbotPitchScale", aimbotPitchScale);
             WriteFixedFloatValue(path, section, "aimbotMaxAim", aimbotMaxAim);
             WriteFixedFloatValue(path, section, "aimbotMinCharge", aimbotMinCharge);
@@ -6171,7 +6028,6 @@ namespace OW { namespace Config {
             WriteStringValue(path,section,"modeStateJson",ModeJson::Encode(stateValue).c_str());
             WriteFixedFloatValue(path, section, "aimbotTrackingDeadzone", aimbotTrackingDeadzone);
             WriteIntValue(path, section, "aimbotBoneMask", static_cast<int>(aimbotBoneMask));
-            WriteIntValue(path, section, "aimbotBoneMask2", static_cast<int>(aimbotBoneMask2));
             WriteFixedFloatValue(path, section, "aimbotFlickShotClampMs", aimbotFlickShotClampMs);
             WriteFixedFloatValue(path, section, "aimbotFlickPostFireDelayMs", aimbotFlickPostFireDelayMs);
             WriteFixedFloatValue(path, section, "aimbotMagneticShotIntervalMs", aimbotMagneticShotIntervalMs);
@@ -6189,11 +6045,6 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, section, "aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius);
             WriteFixedFloatValue(path, section, "aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
             WriteIntValue(path, section, "aimbotFlick2ndInnerMethod", ClampAimMethodOverride(aimbotFlick2ndInnerMethod));
-            WriteBoolValue(path, section, "aimbotTwoStage", aimbotTwoStage);
-            WriteBoolValue(path, section, "aimbotTwoStageTriggerGate", aimbotTwoStageTriggerGate);
-            WriteFixedFloatValue(path, section, "aimbotTwoStageBoxPadding", aimbotTwoStageBoxPadding);
-            WriteFixedFloatValue(path, section, "aimbotTwoStageInnerRadius", aimbotTwoStageInnerRadius);
-            WriteFixedFloatValue(path, section, "aimbotTwoStageInnerSmoothScale", aimbotTwoStageInnerSmoothScale);
             WriteBoolValue(path, section, "aimOvershootCurve", aimOvershootCurve);
             WriteFixedFloatValue(path, section, "aimOvershootGain", aimOvershootGain);
             WriteFixedFloatValue(path, section, "aimOvershootResetPixels", aimOvershootResetPixels);
@@ -6212,17 +6063,6 @@ namespace OW { namespace Config {
             WriteIntValue(path, section, "triggerVisibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(triggerbotIgnoreInvisible)));
             WriteIntValue(path, section, "triggerbotBoneMask", static_cast<int>(triggerbotBoneMask));
-
-            WriteIntValue(path, section, "triggerbotMode2", triggerbotMode2);
-            WriteIntValue(path, section, "triggerbotKey2", triggerbotKey2);
-            WriteFixedFloatValue(path, section, "triggerbotShotInterval2", triggerbotShotInterval2);
-            WriteBoolValue(path, section, "triggerbotChargeAware2", triggerbotChargeAware2);
-            WriteFixedFloatValue(path, section, "triggerbotMinCharge2", triggerbotMinCharge2);
-            WriteFixedFloatValue(path, section, "triggerbotMaxCharge2", triggerbotMaxCharge2);
-            WriteBoolValue(path, section, "triggerbotDisableWhileReloading2", triggerbotDisableWhileReloading2);
-            WriteIntValue(path, section, "triggerVisibilityMode2",
-                static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(triggerbotIgnoreInvisible2)));
-            WriteIntValue(path, section, "triggerbotBoneMask2", static_cast<int>(triggerbotBoneMask2));
         }
 
         void WriteAimMethodPresetSection(const std::string& path,
@@ -6397,13 +6237,6 @@ namespace OW { namespace Config {
                 "reacquireMethodPresetId",
                 "magneticTriggerMethodPresetId"
             };
-            constexpr std::array<const char*, kAimBehaviorCount> accelerationKeys = {
-                "trackingAcceleration",
-                "flickAcceleration",
-                "flick2ndAcceleration",
-                "reacquireAcceleration",
-                "magneticTriggerAcceleration"
-            };
             constexpr std::array<const char*, kAimBehaviorCount> splitEnabledKeys = {
                 "trackingMoveSplitEnabled",
                 "flickMoveSplitEnabled",
@@ -6481,10 +6314,6 @@ namespace OW { namespace Config {
                 WriteFixedFloatValue(path, section, startLimiterInitialCapKeys[index], startLimiter.initialCapDegPerSec);
                 WriteFixedFloatValue(path, section, startLimiterCapRiseKeys[index], startLimiter.capRiseDegPerSec2);
                 WriteBoolValue(path, section, startLimiterRestartKeys[index], startLimiter.restartOnTargetChange);
-                const float legacyAcceleration = std::isfinite(aimBehaviorAcceleration[index])
-                    ? std::clamp(aimBehaviorAcceleration[index], 0.0f, 20.0f)
-                    : 0.1f;
-                WriteFixedFloatValue(path, section, accelerationKeys[index], legacyAcceleration);
                 WriteBoolValue(path, section, splitEnabledKeys[index], aimBehaviorMoveSplitEnabled[index]);
                 WriteIntValue(path, section, splitMaxPixelsKeys[index], ClampMoveSplitMaxPixels(aimBehaviorMoveSplitMaxPixels[index]));
                 WriteIntValue(path, section, splitDelayUsKeys[index], ClampMoveSplitDelayUs(aimBehaviorMoveSplitDelayUs[index]));
@@ -6492,8 +6321,6 @@ namespace OW { namespace Config {
             for (size_t index = 0; index < aimMethodAngularSpeedScale.size(); ++index)
                 WriteFixedFloatValue(path, section, angularSpeedKeys[index],
                     AimMethodAngularSpeedScale(static_cast<int>(index)) * 100.0f);
-            WriteIntValue(path, section, "secondaryTrackingMethod", ClampAimMethodOverride(secondaryAimMethodOverride[0]));
-            WriteIntValue(path, section, "secondaryFlickMethod", ClampAimMethodOverride(secondaryAimMethodOverride[1]));
             SaveAimCustomPresetsUnlocked(path);
         }
 
@@ -6509,7 +6336,6 @@ namespace OW { namespace Config {
             drawhealth = ReadBool(ini, section, "drawhealth", drawhealth);
             healthbar = ReadBool(ini, section, "healthbar", healthbar);
             healthbar2 = ReadBool(ini, section, "healthbar2", healthbar2);
-            healthbartextsize = ReadFixedFloat(ini, section, "healthbartextsize", healthbartextsize);
             dist = ReadBool(ini, section, "dist", dist);
             visualMaxDist = ReadFixedFloat(ini, section, "visualMaxDist", visualMaxDist);
             name = ReadBool(ini, section, "name", name);
@@ -6522,9 +6348,7 @@ namespace OW { namespace Config {
             draw_avatar = ReadBool(ini, section, "draw_avatar", draw_avatar);
             draw_hitbox = ReadBool(ini, section, "draw_hitbox", draw_hitbox);
             skillinfo = ReadBool(ini, section, "skillinfo", skillinfo);
-            ultimateDisplayMode = ReadInt(ini, section, "ultimateDisplayMode", ultimateDisplayMode);
             ultimateRosterFilter = ReadInt(ini, section, "ultimateRosterFilter", ultimateRosterFilter);
-            skillDisplayMode = ReadInt(ini, section, "skillDisplayMode", skillDisplayMode);
             showOverlayInfo = ReadBool(ini, section, "showOverlayInfo", showOverlayInfo);
             showSlotStatus = ReadBool(ini, section, "showSlotStatus", showSlotStatus);
             heroStatusStyle = ReadInt(ini, section, "heroStatusStyle", heroStatusStyle);
@@ -6537,7 +6361,6 @@ namespace OW { namespace Config {
             heroStatusPosY = ReadFixedFloat(ini, section, "heroStatusPosY", heroStatusPosY);
             heroStatusScale = ReadFixedFloat(ini, section, "heroStatusScale", heroStatusScale);
 
-            radarCorner = ReadInt(ini, section, "radarCorner", radarCorner);
             radar = ReadBool(ini, section, "radar", radar);
             radarline = ReadBool(ini, section, "radarline", radarline);
             drawline = ReadBool(ini, section, "drawline", drawline);
@@ -6545,7 +6368,6 @@ namespace OW { namespace Config {
             drawTrackingDeadzones = ReadBool(ini, section, "drawTrackingDeadzones", drawTrackingDeadzones);
             boxPerfMode = ReadBool(ini, section, "boxPerfMode", boxPerfMode);
             boxPerfFastRect = ReadBool(ini, section, "boxPerfFastRect", boxPerfFastRect);
-            targetPriority = ReadInt(ini, section, "targetPriority", targetPriority);
             MenuToggleKey = ReadInt(ini, section, "MenuToggleKey", MenuToggleKey);
             CacheRefreshKey = ReadInt(ini, section, "CacheRefreshKey", CacheRefreshKey);
             ReconnectKey = ReadInt(ini, section, "ReconnectKey", ReconnectKey);
@@ -6749,10 +6571,7 @@ namespace OW { namespace Config {
         {
             config_version = kCurrentConfigVersion;
 
-            ClampSetting("AimKey", AimKey, 1, 255, 0x01);
             ClampSetting("aim_key", aim_key, 0, MaxAimActivationKeyIndex(), 1);
-            ClampSetting("aim_key2", aim_key2, 0, MaxAimActivationKeyIndex(), 1);
-            ClampSetting("togglekey", togglekey, 0, 54, 0);
             ClampSetting("MenuToggleKey", MenuToggleKey, 1, 255, VK_HOME);
             ClampSetting("CacheRefreshKey", CacheRefreshKey, 0, 255, VK_F8);
             if (CacheRefreshKey == MenuToggleKey)
@@ -6771,14 +6590,7 @@ namespace OW { namespace Config {
             overlaySolidBackgroundColor.z = std::clamp(std::isfinite(overlaySolidBackgroundColor.z) ? overlaySolidBackgroundColor.z : 1.0f / 255.0f, 0.0f, 1.0f);
             overlaySolidBackgroundColor.w = 1.0f;
             ClampSetting("aimDryRunLogIntervalMs", aimDryRunLogIntervalMs, 50, 1000, 100);
-            if (ultimateDisplayMode != 1) {
-                LogConfig(Diagnostics::LogLevel::Warn,
-                    "ultimateDisplayMode=%d is legacy-only; using left side panel.",
-                    ultimateDisplayMode);
-                ultimateDisplayMode = 1;
-            }
             ClampSetting("ultimateRosterFilter", ultimateRosterFilter, 0, 2, 1);
-            ClampSetting("skillDisplayMode", skillDisplayMode, 0, 2, 0);
             ClampSetting("heroStatusStyle", heroStatusStyle, 0, 1, 1);
             ClampFloatSetting("radarPosX", radarPosX, 0.0f, 1.0f, 1.0f);
             ClampFloatSetting("radarPosY", radarPosY, 0.0f, 1.0f, 1.0f);
@@ -6789,27 +6601,14 @@ namespace OW { namespace Config {
             ClampFloatSetting("heroStatusPosY", heroStatusPosY, 0.0f, 1.0f, 0.0f);
             ClampFloatSetting("heroStatusScale", heroStatusScale, 0.35f, 2.5f, 0.7f);
 
-            ClampSetting("radarCorner", radarCorner, 0, 3, 0);
-
             ClampFloatSetting("Fov", Fov, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
             ClampFloatSetting("Fov2", Fov2, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
-            ClampFloatSetting("minFov1", minFov1, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
-            ClampFloatSetting("minFov2", minFov2, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
             ClampFloatSetting("Smooth", Smooth, 0.0f, 100.0f, 20.0f);
             ClampFloatSetting("hitbox", hitbox, kMinHitboxScalePercent, kMaxHitboxScalePercent, kDefaultHitboxScalePercent);
-            ClampFloatSetting("hitbox2", hitbox2, kMinHitboxScalePercent, kMaxHitboxScalePercent, kDefaultHitboxScalePercent);
-            ClampFloatSetting("missbox", missbox, 0.0f, 5.0f, 0.6f);
             ClampFloatSetting("Tracking_smooth", Tracking_smooth, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("Tracking_smooth2", Tracking_smooth2, 0.0f, 20.0f, 0.1f);
             ClampFloatSetting("Flick_smooth", Flick_smooth, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("Flick_smooth2", Flick_smooth2, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("accvalue", accvalue, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("accvalue2", accvalue2, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("bladespeed", bladespeed, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("predit_level", predit_level, 0.0f, 2000.0f, 110.0f);
             ClampFloatSetting("comarea", comarea, 0.0f, 20.0f, 0.01f);
             ClampFloatSetting("comspeed", comspeed, 0.0f, 20.0f, 0.5f);
-            ClampFloatSetting("aimbotTriggerDelay", aimbotTriggerDelay, 0.0f, 5000.0f, 0.0f);
             ClampFloatSetting("aimbotMaxHead", aimbotMaxHead, 0.0f, 100.0f, 100.0f);
             ClampFloatSetting("aimPidP", aimPidP, 0.0f, 2.0f, 0.5f);
             ClampFloatSetting("aimPidI", aimPidI, 0.0f, 0.5f, 0.01f);
@@ -6827,7 +6626,6 @@ namespace OW { namespace Config {
             ClampFloatSetting("aimAccelLimitedAcceleration", aimAccelLimitedAcceleration, 0.0f, 20.0f, 0.1f);
             ClampFloatSetting("aimConstantAngularSpeedDeg", aimConstantAngularSpeedDeg, 0.0f, kAimConstantAngularSpeedMaxDeg, 30.0f);
             ClampFloatSetting("aimbotStickiness", aimbotStickiness, 0.0f, 100.0f, 100.0f);
-            ClampFloatSetting("aimbotSmoothY", aimbotSmoothY, 0.0f, 100.0f, 50.0f);
             ClampFloatSetting("aimbotPitchScale", aimbotPitchScale, 0.1f, 3.0f, 1.0f);
             ClampFloatSetting("aimbotMaxAim", aimbotMaxAim, 0.0f, 100.0f, 100.0f);
             ClampFloatSetting("aimbotMinCharge", aimbotMinCharge, 0.0f, 100.0f, 5.0f);
@@ -6851,17 +6649,8 @@ namespace OW { namespace Config {
             ClampFloatSetting("aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius, 0.0f, 250.0f, 34.0f);
             ClampFloatSetting("aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale, 0.1f, 1.0f, 0.55f);
             aimbotFlick2ndInnerMethod = ClampAimMethodOverride(aimbotFlick2ndInnerMethod);
-            ClampFloatSetting("aimbotTwoStageBoxPadding", aimbotTwoStageBoxPadding, 0.0f, 80.0f, 8.0f);
-            ClampFloatSetting("aimbotTwoStageInnerRadius", aimbotTwoStageInnerRadius, 0.0f, 250.0f, 34.0f);
-            ClampFloatSetting("aimbotTwoStageInnerSmoothScale", aimbotTwoStageInnerSmoothScale, 0.1f, 1.0f, 0.55f);
             ClampFloatSetting("aimOvershootGain", aimOvershootGain, 0.0f, 1.0f, 0.25f);
             ClampFloatSetting("aimOvershootResetPixels", aimOvershootResetPixels, 1.0f, 250.0f, 56.0f);
-            ClampFloatSetting("meleehealth", meleehealth, 0.0f, 1000.0f, 30.0f);
-            ClampFloatSetting("meleedistance", meleedistance, 0.0f, 500.0f, 5.0f);
-            ClampFloatSetting("AutoRMBhealth", AutoRMBhealth, 0.0f, 1000.0f, 100.0f);
-            ClampFloatSetting("AutoRMBdistance", AutoRMBdistance, 0.0f, 500.0f, 30.0f);
-            ClampFloatSetting("SkillHealth", SkillHealth, 0.0f, 1000.0f, 50.0f);
-            ClampFloatSetting("healthbartextsize", healthbartextsize, 4.0f, 72.0f, 16.0f);
             ClampFloatSetting("visualMaxDist", visualMaxDist, 0.0f, 1000.0f, 100.0f);
             ClampFloatSetting("lasthealth", lasthealth, 0.0f, 1000.0f, 0.0f);
             ClampFloatSetting("health", health, 0.0f, 1000.0f, 0.0f);
@@ -6875,31 +6664,11 @@ namespace OW { namespace Config {
             ClampFloatSetting("triggerbotShotInterval", triggerbotShotInterval, 0.0f, 100.0f, 0.0f);
             ClampFloatSetting("triggerbotMinCharge", triggerbotMinCharge, 0.0f, 150.0f, 30.0f);
             ClampFloatSetting("triggerbotMaxCharge", triggerbotMaxCharge, triggerbotMinCharge, 150.0f, 100.0f);
-            ClampSetting("triggerbotMode2", triggerbotMode2, 0, 2, 0);
-            ClampSetting("triggerbotKey2", triggerbotKey2, 0, MaxActivationKeyIndex(), 1);
-            if (triggerbotMode2 == 2) {
-                triggerbotKey2 = OW::Labels::kAimActivationKeyNoneIndex;
-                triggerbotToggleActive2 = false;
-            }
-            ClampFloatSetting("triggerbotShotInterval2", triggerbotShotInterval2, 0.0f, 100.0f, 0.0f);
-            ClampFloatSetting("triggerbotMinCharge2", triggerbotMinCharge2, 0.0f, 150.0f, 30.0f);
-            ClampFloatSetting("triggerbotMaxCharge2", triggerbotMaxCharge2, triggerbotMinCharge2, 150.0f, 100.0f);
             triggerbotBoneMask = NormalizeTriggerBoneMask(triggerbotBoneMask);
-            triggerbotBoneMask2 = NormalizeTriggerBoneMask(triggerbotBoneMask2);
             aimbotBoneMask = NormalizeSkeletonBoneMask(aimbotBoneMask);
-            aimbotBoneMask2 = NormalizeSkeletonBoneMask(aimbotBoneMask2);
 
-            NormalizeBoneSetting("TargetBone", TargetBone);
             NormalizeBoneSetting("Bone", Bone);
-            NormalizeBoneSetting("Bone2", Bone2);
-            TargetBone = Bone;
-            BoneName = AimBoneName(Bone);
-            BoneName2 = AimBoneName(Bone2);
-            ClampSetting("targetdelaytime", targetdelaytime, 0, 10000, 200);
             ClampSetting("hiboxdelaytime", hiboxdelaytime, 0, 10000, 200);
-            ClampSetting("shotcount", shotcount, 0, 1000, 0);
-            ClampSetting("shotmanydont", shotmanydont, 0, 1000, 3);
-            ClampSetting("Shoottime", Shoottime, 0, 10000, 500);
             ClampSetting("lasttime", lasttime, 0, (std::numeric_limits<int>::max)(), 0);
             ClampSetting("slasttime", slasttime, 0, (std::numeric_limits<int>::max)(), 0);
             ClampSetting("Qstarttime", Qstarttime, 0, (std::numeric_limits<int>::max)(), 0);
@@ -6909,17 +6678,13 @@ namespace OW { namespace Config {
             ClampSetting("Targetenemyi", Targetenemyi, -1, 100000, -1);
             ClampSetting("Targetenemyifov", Targetenemyifov, -1, 100000, -1);
             ClampSetting("lastheroid", lastheroid, -2, (std::numeric_limits<int>::max)(), -2);
-            ClampSetting("targetPriority", targetPriority, 0, 2, 0);
             ClampSetting("aimMethod", aimMethod, 0, kAimMethodCount - 1, 0);
             for (size_t index = 0; index < aimBehaviorMethod.size(); ++index) {
                 aimBehaviorMethod[index] = ClampAimMethodIndex(aimBehaviorMethod[index]);
                 aimBehaviorMethodPreset[index] = ClampAimMethodPresetId(aimBehaviorMethodPreset[index]);
                 if (!std::isfinite(aimBehaviorBaseSpeed[index]))
                     aimBehaviorBaseSpeed[index] = 100.0f;
-                if (!std::isfinite(aimBehaviorAcceleration[index]))
-                    aimBehaviorAcceleration[index] = 0.1f;
                 aimBehaviorBaseSpeed[index] = std::clamp(aimBehaviorBaseSpeed[index], 0.0f, 100.0f);
-                aimBehaviorAcceleration[index] = std::clamp(aimBehaviorAcceleration[index], 0.0f, 20.0f);
                 aimBehaviorStartLimiterProfiles[index] =
                     ValidateAimStartLimiterProfile(aimBehaviorStartLimiterProfiles[index]);
                 aimBehaviorMoveSplitMaxPixels[index] = ClampMoveSplitMaxPixels(aimBehaviorMoveSplitMaxPixels[index]);
@@ -6930,10 +6695,7 @@ namespace OW { namespace Config {
                     speedScale = 100.0f;
                 speedScale = std::clamp(speedScale, 0.0f, 200.0f);
             }
-            for (int& method : secondaryAimMethodOverride)
-                method = ClampAimMethodOverride(method);
             ValidateAimCustomPresetsUnlocked();
-            ClampSetting("aimbotSmoothType", aimbotSmoothType, 0, 2, 0);
             ClampSetting("aimbotPredictionMode", aimbotPredictionMode, 0, 2, 0);
             // Force On/Force Off belonged to the pre-V2 override model. Keep
             // accepting the persisted field, then publish one normalized
@@ -6951,11 +6713,6 @@ namespace OW { namespace Config {
                 aimbotFirePolicy,
                 aimbotKeepFiring,
                 aimbotAutoshot);
-            aimbotTwoStage = IsFlick2ndBehavior(aimBehavior);
-            aimbotTwoStageTriggerGate = aimbotFlick2ndTriggerGate;
-            aimbotTwoStageBoxPadding = aimbotFlick2ndBoxPadding;
-            aimbotTwoStageInnerRadius = aimbotFlick2ndInnerRadius;
-            aimbotTwoStageInnerSmoothScale = aimbotFlick2ndInnerSmoothScale;
             ApplyAimMode(IsTrackingBehavior(aimBehavior) ? 0 : 1);
             ClampSetting("aimBezierControlPoints", aimBezierControlPoints, 2, 6, 2);
             ClampFloatSetting("aimHybridConstantSpeedDeg", aimHybridConstantSpeedDeg, 0.0f, kAimConstantAngularSpeedMaxDeg, 45.0f);
@@ -7021,7 +6778,7 @@ namespace OW { namespace Config {
             const float baseCountsPerRadian = OutputBaseCountsPerRadian();
             const float yawCountsPerRadian = OutputYawCountsPerRadian();
             const float pitchCountsPerRadian = OutputPitchCountsPerRadian();
-            Diagnostics::Aim("config.validated outputEnabled=%d deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f calibratedPitchCountsPerRadian=%.6f baseCountsPerRadian=%.6f gameMouseSensitivity=%.6f effectiveGameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d autoReadGameMouseSensitivity=%d autoDetected=%d hostMouseDpi=%.6f yawCountsPerRadian=%.6f pitchCountsPerRadian=%.6f inputDelayMs=%d suppressWhileMenuOpen=%d aimKey=%d aimKey2=%d trackingSmooth=%.6f flickSmooth=%.6f aimMethod=%d pidDeadzone=%.6f bezierSpeed=%.6f",
+            Diagnostics::Aim("config.validated outputEnabled=%d deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f calibratedPitchCountsPerRadian=%.6f baseCountsPerRadian=%.6f gameMouseSensitivity=%.6f effectiveGameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d autoReadGameMouseSensitivity=%d autoDetected=%d hostMouseDpi=%.6f yawCountsPerRadian=%.6f pitchCountsPerRadian=%.6f inputDelayMs=%d suppressWhileMenuOpen=%d aimKey=%d trackingSmooth=%.6f flickSmooth=%.6f aimMethod=%d pidDeadzone=%.6f bezierSpeed=%.6f",
                 outputEnabled ? 1 : 0,
                 outputDeviceType,
                 outputIp,
@@ -7045,7 +6802,6 @@ namespace OW { namespace Config {
                 outputInputDelayMs,
                 outputSuppressOutputWhileMenuOpen ? 1 : 0,
                 aim_key,
-                aim_key2,
                 Tracking_smooth,
                 Flick_smooth,
                 aimMethod,
@@ -7055,11 +6811,6 @@ namespace OW { namespace Config {
                 Diagnostics::Aim("config.warning yawCountsPerRadian=%.6f is very low; small angle deltas may remain sub-count for many frames",
                     yawCountsPerRadian);
             }
-            ClampSetting("locx", locx, 0, 100000, 0);
-            ClampSetting("locy", locy, 0, 100000, 0);
-            ClampSetting("therad", therad, 0, 10000, 0);
-            ClampSetting("pon", pon, 0, 10000, 0);
-            ClampSetting("crss", crss, 0, 10000, 0);
             ValidateHeroPresetsUnlocked();
             ValidateHeroSkillPresetsUnlocked();
 
@@ -7092,46 +6843,38 @@ namespace OW { namespace Config {
         void DumpUnlocked(Diagnostics::LogLevel level)
         {
             LogConfig(level, "Dump: config_version=%d", config_version);
-            LogConfig(level, "Dump: aim modes enableAimbot=%s triggerbot=%s triggerbot2=%s triggerDisableWhileReloading=%s triggerDisableWhileReloading2=%s triggerIgnoreInvisible=%s triggerIgnoreInvisible2=%s triggerBoneMask=0x%03X triggerBoneMask2=0x%03X Tracking=%s Tracking2=%s Flick=%s Flick2=%s",
-                ToText(enableAimbot).c_str(), ToText(triggerbot).c_str(), ToText(triggerbot2).c_str(),
-                ToText(triggerbotDisableWhileReloading).c_str(), ToText(triggerbotDisableWhileReloading2).c_str(),
-                ToText(triggerbotIgnoreInvisible).c_str(), ToText(triggerbotIgnoreInvisible2).c_str(),
+            LogConfig(level, "Dump: aim modes triggerbot=%s triggerDisableWhileReloading=%s triggerIgnoreInvisible=%s triggerBoneMask=0x%03X Tracking=%s Flick=%s",
+                ToText(triggerbot).c_str(),
+                ToText(triggerbotDisableWhileReloading).c_str(),
+                ToText(triggerbotIgnoreInvisible).c_str(),
                 static_cast<unsigned int>(triggerbotBoneMask),
-                static_cast<unsigned int>(triggerbotBoneMask2),
-                ToText(Tracking).c_str(), ToText(Tracking2).c_str(), ToText(Flick).c_str(),
-                ToText(Flick2).c_str());
-            LogConfig(level, "Dump: prediction projectile_arc=%s Prediction=%s Gravitypredit=%s predit_level=%.3f hanzoautospeed=%s",
-                ToText(projectile_arc).c_str(), ToText(Prediction).c_str(),
-                ToText(Gravitypredit).c_str(), predit_level,
-                ToText(hanzoautospeed).c_str());
-            LogConfig(level, "Dump: keys AimKey=%d aim_key=%d aim_key2=%d togglekey=%d MenuToggleKey=%d",
-                AimKey, aim_key, aim_key2, togglekey, MenuToggleKey);
-            LogConfig(level, "Dump: aim FovDeg=%.3f Fov2Deg=%.3f minFov1Deg=%.3f minFov2Deg=%.3f Smooth=%.3f autoscalefov=%s hitboxScalePct=%.3f hitbox2ScalePct=%.3f missbox=%.3f",
-                Fov, Fov2, minFov1, minFov2, Smooth, ToText(autoscalefov).c_str(),
-                hitbox, hitbox2, missbox);
-            LogConfig(level, "Dump: smoothing Tracking_smooth=%.3f Tracking_smooth2=%.3f Flick_smooth=%.3f Flick_smooth2=%.3f accvalue=%.3f accvalue2=%.3f bladespeed=%.3f",
-                Tracking_smooth, Tracking_smooth2, Flick_smooth, Flick_smooth2, accvalue, accvalue2, bladespeed);
-            LogConfig(level, "Dump: bones TargetBone=%d Bone=%d Bone2=%d autobone=%s autobone2=%s aimBoneMask=0x%03X aimBoneMask2=0x%03X switch_team=%s switch_team2=%s BoneName=%s BoneName2=%s",
-                TargetBone, Bone, Bone2, ToText(autobone).c_str(), ToText(autobone2).c_str(),
-                static_cast<unsigned int>(aimbotBoneMask),
-                static_cast<unsigned int>(aimbotBoneMask2),
-                ToText(switch_team).c_str(), ToText(switch_team2).c_str(), BoneName.c_str(), BoneName2.c_str());
-            LogConfig(level, "Dump: targeting lockontarget=%s trackcompensate=%s comarea=%.3f comspeed=%.3f aiaim=%s targetdelay=%s targetdelaytime=%d hitboxdelayshoot=%s hiboxdelaytime=%d dontshot=%s shotcount=%d shotmanydont=%d",
-                ToText(lockontarget).c_str(), ToText(trackcompensate).c_str(), comarea, comspeed, ToText(aiaim).c_str(),
-                ToText(targetdelay).c_str(), targetdelaytime, ToText(hitboxdelayshoot).c_str(), hiboxdelaytime,
-                ToText(dontshot).c_str(), shotcount, shotmanydont);
-            LogConfig(level, "Dump: aimbot ui autoshot=%s keepFiring=%s requireActionHeld=%s predictionMode=%d fovEntry=(enabled=%s horizonMs=%.3f marginDeg=%.3f) behavior=%d firePolicy=%d triggerDelay=%.3f maxHead=%.3f smoothType=%d stickiness=%.3f smoothY=%.3f pitchScale=%.3f maxAim=%.3f minCharge=%.3f maxCharge=%.3f ignoreInvisible=%s trace=%d unlock=%d lockTime=%.3f maxDist=%.3f minDist=%.3f attack=%d team=%d priority=%d",
+                ToText(Tracking).c_str(), ToText(Flick).c_str());
+            LogConfig(level, "Dump: prediction Prediction=%s",
+                ToText(Prediction).c_str());
+            LogConfig(level, "Dump: keys aim_key=%d MenuToggleKey=%d",
+                aim_key, MenuToggleKey);
+            LogConfig(level, "Dump: aim FovDeg=%.3f Fov2Deg=%.3f Smooth=%.3f autoscalefov=%s hitboxScalePct=%.3f",
+                Fov, Fov2, Smooth, ToText(autoscalefov).c_str(), hitbox);
+            LogConfig(level, "Dump: smoothing Tracking_smooth=%.3f Flick_smooth=%.3f",
+                Tracking_smooth, Flick_smooth);
+            LogConfig(level, "Dump: bones Bone=%d autobone=%s aimBoneMask=0x%03X",
+                Bone, ToText(autobone).c_str(),
+                static_cast<unsigned int>(aimbotBoneMask));
+            LogConfig(level, "Dump: targeting trackcompensate=%s comarea=%.3f comspeed=%.3f hitboxdelayshoot=%s hiboxdelaytime=%d",
+                ToText(trackcompensate).c_str(), comarea, comspeed,
+                ToText(hitboxdelayshoot).c_str(), hiboxdelaytime);
+            LogConfig(level, "Dump: aimbot ui autoshot=%s keepFiring=%s requireActionHeld=%s predictionMode=%d fovEntry=(enabled=%s horizonMs=%.3f marginDeg=%.3f) behavior=%d firePolicy=%d maxHead=%.3f stickiness=%.3f pitchScale=%.3f maxAim=%.3f minCharge=%.3f maxCharge=%.3f ignoreInvisible=%s trace=%d unlock=%d lockTime=%.3f maxDist=%.3f minDist=%.3f attack=%d team=%d priority=%d",
                 ToText(aimbotAutoshot).c_str(), ToText(aimbotKeepFiring).c_str(),
                 ToText(aimbotRequireActionHeld).c_str(), aimbotPredictionMode,
                 ToText(aimbotPredictFovEntry).c_str(), aimbotFovEntryPredictionMs, aimbotFovEntryMaxOutsideDeg,
-                aimBehavior, aimbotFirePolicy, aimbotTriggerDelay,
-                aimbotMaxHead, aimbotSmoothType, aimbotStickiness, aimbotSmoothY, aimbotPitchScale, aimbotMaxAim,
+                aimBehavior, aimbotFirePolicy,
+                aimbotMaxHead, aimbotStickiness, aimbotPitchScale, aimbotMaxAim,
                 aimbotMinCharge, aimbotMaxCharge, ToText(aimbotIgnoreInvisible).c_str(), aimbotTrace,
                 aimbotUnlock, aimbotLockTime, aimbotMaxDist, aimbotMinDist, aimbotAttack, aimbotTeam,
                 aimbotPriority);
-            LogConfig(level, "Dump: aim two_stage=%s triggerGate=%s boxPadding=%.3f innerRadius=%.3f innerSmoothScale=%.3f overshoot=%s overshootGain=%.3f overshootResetPx=%.3f",
-                ToText(aimbotTwoStage).c_str(), ToText(aimbotTwoStageTriggerGate).c_str(),
-                aimbotTwoStageBoxPadding, aimbotTwoStageInnerRadius, aimbotTwoStageInnerSmoothScale,
+            LogConfig(level, "Dump: aim flick2nd triggerGate=%s boxPadding=%.3f innerRadius=%.3f innerSmoothScale=%.3f overshoot=%s overshootGain=%.3f overshootResetPx=%.3f",
+                ToText(aimbotFlick2ndTriggerGate).c_str(),
+                aimbotFlick2ndBoxPadding, aimbotFlick2ndInnerRadius, aimbotFlick2ndInnerSmoothScale,
                  ToText(aimOvershootCurve).c_str(), aimOvershootGain, aimOvershootResetPixels);
             LogConfig(level, "Dump: magnetic phase intervalMs=%.3f postPauseMs=%.3f recoveryMs=%.3f pauseScale=(yaw=%.3f,pitch=%.3f) preFire=(windowMs=%.3f,scale=%.3f)",
                 aimbotMagneticShotIntervalMs,
@@ -7181,18 +6924,10 @@ namespace OW { namespace Config {
                 trackingStartLimiter.initialCapDegPerSec,
                 trackingStartLimiter.capRiseDegPerSec2,
                 ToText(trackingStartLimiter.restartOnTargetChange).c_str());
-            LogConfig(level, "Dump: hero GenjiBlade=%s AutoShiftGenji=%s widowautounscope=%s",
-                ToText(GenjiBlade).c_str(), ToText(AutoShiftGenji).c_str(), ToText(widowautounscope).c_str());
-            LogConfig(level, "Dump: shoot AutoShoot=%s Shoottime=%d shooted=%s shooted2=%s lasttime=%d lasthealth=%.3f skilled=%s slasttime=%d sskilled=%s reloading=%s",
-                ToText(AutoShoot).c_str(), Shoottime, ToText(shooted).c_str(), ToText(shooted2).c_str(), lasttime,
-                lasthealth, ToText(skilled).c_str(), slasttime, ToText(sskilled).c_str(), ToText(reloading).c_str());
-            LogConfig(level, "Dump: blade Qstarttime=%d Qtime=%d lastenemy=%d doingdelay=%s timebeforedelay=%d",
-                Qstarttime, Qtime, lastenemy, ToText(doingdelay).c_str(), timebeforedelay);
-            LogConfig(level, "Dump: auto AutoMelee=%s meleehealth=%.3f meleedistance=%.3f AutoRMB=%s AutoRMBhealth=%.3f AutoRMBdistance=%.3f AutoSkill=%s SkillHealth=%.3f AntiAFK=%s",
-                ToText(AutoMelee).c_str(), meleehealth, meleedistance, ToText(AutoRMB).c_str(), AutoRMBhealth,
-                AutoRMBdistance, ToText(AutoSkill).c_str(), SkillHealth, ToText(AntiAFK).c_str());
-            LogConfig(level, "Dump: secondary secondaim=%s highPriority=%s targetPriority=%d",
-                ToText(secondaim).c_str(), ToText(highPriority).c_str(), targetPriority);
+            LogConfig(level, "Dump: hero GenjiBlade=%s AutoShiftGenji=%s",
+                ToText(GenjiBlade).c_str(), ToText(AutoShiftGenji).c_str());
+            LogConfig(level, "Dump: shoot shooted=%s lasttime=%d reloading=%s",
+                ToText(shooted).c_str(), lasttime, ToText(reloading).c_str());
             LogConfig(level, "Dump: output enabled=%s deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%s mac=%s comPort=%s countsPerRadian=%.3f calibratedCountsPerRadian=%.3f calibratedPitchCountsPerRadian=%.3f gameMouseSensitivity=%.3f effectiveGameMouseSensitivity=%.3f referenceGameSensitivity=%.3f autoScaleByGameSensitivity=%s autoReadGameMouseSensitivity=%s autoDetectedGameSensitivity=%s hostMouseDpi=%.3f detectedHostMouseDpi=%.3f hostMouseDpiAutoDetected=%s inputDelayMs=%d debugLog=%s suppressWhileMenuOpen=%s",
                 ToText(outputEnabled).c_str(), outputDeviceType, outputIp, outputPort, outputMonitorPort,
                 EffectiveOutputMonitorPort(), ToText(outputMonitorPortManualOverride).c_str(), outputMac,
@@ -7207,11 +6942,11 @@ namespace OW { namespace Config {
                 ToText(outputSuppressOutputWhileMenuOpen).c_str());
             LogConfig(level, "Dump: manual screen width=%d height=%d",
                 manualScreenWidth, manualScreenHeight);
-            LogConfig(level, "Dump: visuals draw_info=%s drawbattletag=%s drawhealth=%s healthbar=%s healthbar2=%s healthbartextsize=%.3f dist=%s visualMaxDist=%.3f name=%s ult=%s draw_skel=%s draw_avatar=%s draw_hitbox=%s skillinfo=%s ultimateDisplayMode=%d ultimateRosterFilter=%d",
+            LogConfig(level, "Dump: visuals draw_info=%s drawbattletag=%s drawhealth=%s healthbar=%s healthbar2=%s dist=%s visualMaxDist=%.3f name=%s ult=%s draw_skel=%s draw_avatar=%s draw_hitbox=%s skillinfo=%s ultimateRosterFilter=%d",
                 ToText(draw_info).c_str(), ToText(drawbattletag).c_str(), ToText(drawhealth).c_str(), ToText(healthbar).c_str(),
-                ToText(healthbar2).c_str(), healthbartextsize, ToText(dist).c_str(), visualMaxDist, ToText(name).c_str(), ToText(ult).c_str(),
+                ToText(healthbar2).c_str(), ToText(dist).c_str(), visualMaxDist, ToText(name).c_str(), ToText(ult).c_str(),
                 ToText(draw_skel).c_str(), ToText(draw_avatar).c_str(), ToText(draw_hitbox).c_str(), ToText(skillinfo).c_str(),
-                ultimateDisplayMode, ultimateRosterFilter);
+                ultimateRosterFilter);
             LogConfig(level, "Dump: overlays radar=%s radarline=%s drawline=%s draw_fov=%s drawTrackingDeadzones=%s draw_hp_pack=%s crosscircle=%s eyeray=%s boxPerfMode=%s boxPerfFastRect=%s",
                 ToText(radar).c_str(), ToText(radarline).c_str(),
                 ToText(drawline).c_str(), ToText(draw_fov).c_str(), ToText(drawTrackingDeadzones).c_str(), ToText(draw_hp_pack).c_str(),
@@ -7222,9 +6957,9 @@ namespace OW { namespace Config {
                 ColorText(EnemyCol).c_str(), ColorText(fovcol).c_str(),
                 ColorText(enargb).c_str(), ColorText(invisnenargb).c_str(), ColorText(targetargb).c_str(),
                 ColorText(allyargb).c_str());
-            LogConfig(level, "Dump: state Targetenemyi=%d Targetenemyifov=%d health=%.3f runtimeWorkersRunning=%d lastheroid=%d Menu=%s nowhero=%s locx=%d locy=%d therad=%d pon=%d crss=%d",
-                Targetenemyi, Targetenemyifov, health, RuntimeWorkersRunning() ? 1 : 0, lastheroid, ToText(Menu).c_str(),
-                nowhero.c_str(), locx, locy, therad, pon, crss);
+            LogConfig(level, "Dump: state Targetenemyi=%d health=%.3f runtimeWorkersRunning=%d lastheroid=%d Menu=%s nowhero=%s",
+                Targetenemyi, health, RuntimeWorkersRunning() ? 1 : 0, lastheroid, ToText(Menu).c_str(),
+                nowhero.c_str());
         }
 
     } // namespace
@@ -7372,7 +7107,6 @@ namespace OW { namespace Config {
             WriteBoolValue(path, "Global", "drawhealth", drawhealth);
             WriteBoolValue(path, "Global", "healthbar", healthbar);
             WriteBoolValue(path, "Global", "healthbar2", healthbar2);
-            WriteFixedFloatValue(path, "Global", "healthbartextsize", healthbartextsize);
             WriteBoolValue(path, "Global", "dist", dist);
             WriteFixedFloatValue(path, "Global", "visualMaxDist", visualMaxDist);
             WriteBoolValue(path, "Global", "name", name);
@@ -7385,9 +7119,7 @@ namespace OW { namespace Config {
             WriteBoolValue(path, "Global", "draw_avatar", draw_avatar);
             WriteBoolValue(path, "Global", "draw_hitbox", draw_hitbox);
             WriteBoolValue(path, "Global", "skillinfo", skillinfo);
-            WriteIntValue(path, "Global", "ultimateDisplayMode", 1);
             WriteIntValue(path, "Global", "ultimateRosterFilter", ultimateRosterFilter);
-            WriteIntValue(path, "Global", "skillDisplayMode", skillDisplayMode);
             WriteBoolValue(path, "Global", "showOverlayInfo", showOverlayInfo);
             WriteBoolValue(path, "Global", "showSlotStatus", showSlotStatus);
             WriteIntValue(path, "Global", "heroStatusStyle", heroStatusStyle);
@@ -7400,7 +7132,6 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, "Global", "heroStatusPosY", heroStatusPosY);
             WriteFixedFloatValue(path, "Global", "heroStatusScale", heroStatusScale);
 
-            WriteIntValue(path, "Global", "radarCorner", radarCorner);
             WriteBoolValue(path, "Global", "radar", radar);
             WriteBoolValue(path, "Global", "radarline", radarline);
             WriteBoolValue(path, "Global", "drawline", drawline);
@@ -7408,7 +7139,6 @@ namespace OW { namespace Config {
             WriteBoolValue(path, "Global", "boxPerfMode", boxPerfMode);
             WriteBoolValue(path, "Global", "boxPerfFastRect", boxPerfFastRect);
             WriteBoolValue(path, "Global", "drawTrackingDeadzones", drawTrackingDeadzones);
-            WriteIntValue(path, "Global", "targetPriority", targetPriority);
             WriteIntValue(path, "Global", "MenuToggleKey", MenuToggleKey);
             WriteIntValue(path, "Global", "CacheRefreshKey", CacheRefreshKey);
             WriteIntValue(path, "Global", "ReconnectKey", ReconnectKey);
@@ -7564,8 +7294,6 @@ namespace OW { namespace Config {
             LoadGlobalSettingsUnlocked(ini);
             if (!KeyExists(ini, kAimbotSection, "aimbotBoneMask"))
                 aimbotBoneMask = AimBoneMaskFromLegacy(Bone, autobone);
-            if (!KeyExists(ini, kAimbotSection, "aimbotBoneMask2"))
-                aimbotBoneMask2 = AimBoneMaskFromLegacy(Bone2, autobone2);
             {
                 AimPriority migratedPriority = ClampAimPriority(aimPriority);
                 HitAcceptance migratedAcceptance = ClampHitAcceptance(aimHitAcceptance);
@@ -7604,8 +7332,6 @@ namespace OW { namespace Config {
             const bool stillExactV13AimDefaults =
                 SameFloatForDefaultMigration(Fov, 100.0f) &&
                 SameFloatForDefaultMigration(Fov2, 100.0f) &&
-                SameFloatForDefaultMigration(minFov1, 100.0f) &&
-                SameFloatForDefaultMigration(minFov2, 100.0f) &&
                 SameFloatForDefaultMigration(Smooth, 5.0f) &&
                 IsTrackingBehavior(aimBehavior) &&
                 aimbotFirePolicy == static_cast<int>(OW::FirePolicyType::HoldWhileTracking) &&
@@ -7615,8 +7341,6 @@ namespace OW { namespace Config {
             if (stillExactV13AimDefaults) {
                 Fov = kDefaultFovDeg;
                 Fov2 = kDefaultFovDeg;
-                minFov1 = kDefaultFovDeg;
-                minFov2 = kDefaultFovDeg;
                 Smooth = 20.0f;
                 aimbotFirePolicy = static_cast<int>(OW::FirePolicyType::ManualOnly);
                 aimbotKeepFiring = false;
@@ -8092,15 +7816,12 @@ namespace OW { namespace Config {
             PopulateSlotTargetRulesFromPreset(slotTargetRules, preset, preset.ignoreInvisible);
             View_aimModeState()={true,static_cast<const AimBehaviorTuning&>(preset),preset.aimPlan.motion,preset.behaviorConfigs};
             View_Fov() = preset.fov;
-            View_minFov1() = preset.fov;
             View_aimbotFovMode() = preset.fovMode;
             View_aimbotDynamicFovPresetId() = preset.dynamicFovPresetId;
             View_Smooth() = preset.smooth;
             View_Tracking_smooth() = preset.smooth;
             View_Flick_smooth() = preset.smooth;
             View_Bone() = NormalizeAimBone(preset.bone);
-            View_TargetBone() = View_Bone();
-            View_BoneName() = AimBoneName(View_Bone());
             View_autobone() = preset.autoBone;
             View_aimbotBoneMask() = preset.aimBoneMask;
             View_hitbox() = preset.hitbox;
@@ -8115,7 +7836,6 @@ namespace OW { namespace Config {
             View_aimbotAttack() = preset.trigger.action;
             View_aimBehavior() = preset.aimBehavior;
             View_aimBehaviorPresetId() = preset.aimBehaviorPresetId;
-            View_aimbotSmoothType() = preset.smoothType;
             View_aim_key() = preset.key;
             View_aimbotAutoshot() = preset.autoshot;
             View_aimbotKeepFiring() = preset.keepFiring;
@@ -8152,11 +7872,6 @@ namespace OW { namespace Config {
             View_aimbotFlick2ndInnerRadius() = preset.flick2ndInnerRadius;
             View_aimbotFlick2ndInnerSmoothScale() = preset.flick2ndInnerSmoothScale;
             View_aimbotFlick2ndInnerMethod() = preset.flick2ndInnerMethod;
-            View_aimbotTwoStage() = IsFlick2ndBehavior(preset.aimBehavior);
-            View_aimbotTwoStageTriggerGate() = View_aimbotFlick2ndTriggerGate();
-            View_aimbotTwoStageBoxPadding() = View_aimbotFlick2ndBoxPadding();
-            View_aimbotTwoStageInnerRadius() = View_aimbotFlick2ndInnerRadius();
-            View_aimbotTwoStageInnerSmoothScale() = View_aimbotFlick2ndInnerSmoothScale();
             View_Tracking() = IsTrackingBehavior(preset.aimBehavior); View_Flick() = !View_Tracking();
         }
 

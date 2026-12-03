@@ -715,7 +715,7 @@ namespace OW {
     }
 
     void CommitAimMotionCommand(const Vector3& acceptedAngularCommand) {
-        // Flick2nd and secondary aim may dispatch a different method than the Slot default.
+        // Flick2nd may dispatch a different method than the Slot default.
         if(AimSmoothingDetail::ShuwuDispatched())
             AimShuwu::CommitCommand(AimSmoothingDetail::ShuwuState(),acceptedAngularCommand.X,acceptedAngularCommand.Y);
     }

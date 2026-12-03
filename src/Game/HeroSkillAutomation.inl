@@ -164,7 +164,7 @@ bool EvaluateAutomaticAim(const std::string& key, const HeroSkillDefinition& def
     ScopedTrackingConfig tracking(settings.tracking);
     const bool follows = kind == SkillAutomation::FollowAim;
     const auto selectedAddress = follows ? [&]() -> uint64_t {
-        if (!Config::enableAimbot || !AimbotDetail::IsInputVkDown(
+        if (!AimbotDetail::IsInputVkDown(
                 Labels::AimActivationKeyVk(Config::View_aim_key()))) return 0;
         const auto targets = TargetingDetail::SnapshotEntities();
         const int index = Config::Targetenemyi;

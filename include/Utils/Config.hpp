@@ -188,17 +188,14 @@ namespace OW { namespace Config {
 
 
     // ---- Aim modes ----
-    inline bool enableAimbot  = true;
     inline bool triggerbot    = false;
     inline decltype(triggerbot)& View_triggerbot();
     inline bool triggerbot2   = false;
     inline decltype(triggerbot2)& View_triggerbot2();
     inline bool Tracking      = false;
     inline decltype(Tracking)& View_Tracking();
-    inline bool Tracking2     = false;
     inline bool Flick         = false;
     inline decltype(Flick)& View_Flick();
-    inline bool Flick2        = false;
 
     // ---- Triggerbot (primary) ----
     inline int   triggerbotMode = 0;
@@ -220,36 +217,17 @@ namespace OW { namespace Config {
     inline TriggerBoneMask triggerbotBoneMask = kDefaultTriggerBoneMask;
     inline decltype(triggerbotBoneMask)& View_triggerbotBoneMask();
 
-    // ---- Triggerbot (secondary / triggerbot2) ----
-    inline int   triggerbotMode2 = 0;
-    inline int   triggerbotKey2  = 1;
-    inline float triggerbotShotInterval2 = 0.0f;
-    inline bool  triggerbotChargeAware2  = false;
-    inline float triggerbotMinCharge2    = 30.0f;
-    inline float triggerbotMaxCharge2    = 100.0f;
-    inline bool  triggerbotDisableWhileReloading2 = false;
-    inline bool  triggerbotIgnoreInvisible2 = true;
-    inline TriggerBoneMask triggerbotBoneMask2 = kDefaultTriggerBoneMask;
-
     // ---- Triggerbot runtime state (not persisted) ----
     inline bool  triggerbotToggleActive  = false;  // current toggle state (mode=Toggle)
-    inline bool  triggerbotToggleActive2 = false;
+    inline bool  triggerbotToggleActive2 = false;  // legacy compat state (unused at runtime)
     inline DWORD triggerbotLastFireTick  = 0;      // GetTickCount of last primary fire
-    inline DWORD triggerbotLastFireTick2 = 0;      // GetTickCount of last secondary fire
 
     // ---- Prediction ----
-    inline bool projectile_arc  = false; // Ballistic arc correction for projectiles
     inline bool Prediction      = true;
     inline decltype(Prediction)& View_Prediction();
-    inline bool Gravitypredit   = false;
-    inline float predit_level   = 110.f;
-    inline bool hanzoautospeed  = false;
     // ---- Keys ----
-    inline int AimKey      = 0x01;   // VK_LBUTTON
     inline int aim_key     = 1;
     inline decltype(aim_key)& View_aim_key();      // Left Mouse
-    inline int aim_key2    = 1;      // Left Mouse
-    inline int togglekey   = 0;
     inline int MenuToggleKey = VK_HOME;
     inline int CacheRefreshKey = VK_F8;
     inline int ReconnectKey = 0; // 0 = unbound; triggers ProcessConnection::RequestReconnect()
@@ -264,37 +242,22 @@ namespace OW { namespace Config {
     inline decltype(Fov)& View_Fov();
     inline float Fov2       = kDefaultFovDeg;
     inline decltype(Fov2)& View_Fov2();
-    inline float minFov1    = kDefaultAimFovDeg;
-    inline decltype(minFov1)& View_minFov1();
-    inline float minFov2    = kDefaultFovDeg;
-    inline decltype(minFov2)& View_minFov2();
     inline float Smooth     = 20.0f;
     inline decltype(Smooth)& View_Smooth();
     inline bool  autoscalefov = false;
     inline decltype(autoscalefov)& View_autoscalefov();
     inline float hitbox     = kDefaultHitboxScalePercent;
     inline decltype(hitbox)& View_hitbox(); // scale applied to resolved bone+projectile window
-    inline float hitbox2    = kDefaultHitboxScalePercent;
-    inline float missbox    = 0.6f;
 
     inline float Tracking_smooth  = 0.1f;
     inline decltype(Tracking_smooth)& View_Tracking_smooth();
-    inline float Tracking_smooth2 = 0.1f;
     inline float Flick_smooth     = 0.1f;
     inline decltype(Flick_smooth)& View_Flick_smooth();
-    inline float Flick_smooth2    = 0.1f;
-    inline float accvalue   = 0.1f;
-    inline float accvalue2  = 0.1f;
-    inline float bladespeed = 0.1f;
 
-    inline int  TargetBone  = kAimBoneHead;
-    inline decltype(TargetBone)& View_TargetBone(); // aim-bone choice mirror: 0=chest, 1=head, 2=neck
     inline int  Bone        = kAimBoneHead;
     inline decltype(Bone)& View_Bone();
-    inline int  Bone2       = kAimBoneHead;
     inline bool autobone    = false;
     inline decltype(autobone)& View_autobone();
-    inline bool autobone2   = false;
     inline SkeletonBoneMask aimbotBoneMask = kDefaultAimBoneMask;
     inline decltype(aimbotBoneMask)& View_aimbotBoneMask();
     // 0 = only the mask, 1 = prefer the configured point while it is valid,
@@ -307,27 +270,13 @@ namespace OW { namespace Config {
     inline int aimHitAcceptance = static_cast<int>(HitAcceptance::SelectedOnly);
     inline int aimBarrierPolicy = static_cast<int>(BarrierPolicy::IgnoreBarrier);
     inline int aimRoleUtilityMode = static_cast<int>(RoleUtilityMode::Auto);
-    inline SkeletonBoneMask aimbotBoneMask2 = kDefaultAimBoneMask;
-    inline bool switch_team  = false;
-    inline bool switch_team2 = false;
-    inline std::string BoneName  = "Head";
-    inline decltype(BoneName)& View_BoneName();
-    inline std::string BoneName2 = "Head";
 
-    inline bool lockontarget    = false;
     inline bool trackcompensate = false;
     inline float comarea   = 0.01f;
     inline float comspeed  = 0.5f;
 
-    inline bool aiaim       = false;
-    inline bool targetdelay = false;
-    inline int  targetdelaytime = 200;
     inline bool hitboxdelayshoot = false;
     inline int  hiboxdelaytime   = 200;
-
-    inline bool dontshot   = false;
-    inline int  shotcount  = 0;
-    inline int  shotmanydont = 3;
 
     // ---- Aimbot UI options ----
     inline constexpr int kAimBehaviorTracking = 0;
@@ -354,13 +303,10 @@ namespace OW { namespace Config {
     inline decltype(aimBehavior)& View_aimBehavior(); // 0=Tracking, 1=Flick, 2=Flick2nd, 3=Reacquire, 4=MagneticTrigger
     inline int   aimbotFirePolicy = 0;
     inline decltype(aimbotFirePolicy)& View_aimbotFirePolicy();     // 0=Manual, 1=TrackingHold, 2=SingleShot, 3=ReleaseDelay, 4=TimedBurst, 5=ChargeRelease, 6=KeepFiring
-    inline float aimbotTriggerDelay = 0.0f; // triggerbot delay in ms (scaled)
     inline float aimbotMaxHead = 100.0f;
     inline decltype(aimbotMaxHead)& View_aimbotMaxHead();
     inline int   aimMethod = 0;
     inline decltype(aimMethod)& View_aimMethod(); // 0=Linear, 1=PID, 2=Bezier, 3=Piecewise, 4=AccelLimited, 5=Constant, 6=HybridPID, 7=Shuwu, 8=ErrorResponseCurve, 9=KoiProportional
-    inline int   aimbotSmoothType = 0;
-    inline decltype(aimbotSmoothType)& View_aimbotSmoothType(); // 0=Constant Speed, 1=Linear, 2=Bezier
     inline constexpr int kAimMethodCount = AimPlan::kMotionMethodCount;
     inline constexpr float kAimConstantAngularSpeedMaxDeg = 3600.0f;
     inline std::array<int, kAimBehaviorCount> aimBehaviorMethod = { 0, 0, 0, 0, 0 };
@@ -369,9 +315,6 @@ namespace OW { namespace Config {
     inline decltype(aimBehaviorMethodPreset)& View_aimBehaviorMethodPreset();
     inline std::array<float, kAimBehaviorCount> aimBehaviorBaseSpeed = { 100.0f, 100.0f, 100.0f, 100.0f, 100.0f };
     inline std::array<AimStartLimiterProfile, kAimBehaviorCount> aimBehaviorStartLimiterProfiles{};
-    // Legacy behavior acceleration is kept for config compatibility; method-level
-    // acceleration now owns the Accel Limited controller tuning.
-    inline std::array<float, kAimBehaviorCount> aimBehaviorAcceleration = { 0.1f, 0.1f, 0.1f, 0.1f, 0.1f };
     inline std::array<bool, kAimBehaviorCount> aimBehaviorMoveSplitEnabled = { true, false, false, true, true };
     // Legacy Pixels names/INI keys below represent relative device counts.
     inline std::array<int, kAimBehaviorCount> aimBehaviorMoveSplitMaxPixels = { 4, 50, 50, 4, 4 };
@@ -379,7 +322,6 @@ namespace OW { namespace Config {
     inline std::array<float, kAimMethodCount> aimMethodAngularSpeedScale = {
         100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f
     };
-    inline std::array<int, 2> secondaryAimMethodOverride = { -1, -1 }; // -1=inherit, 0-9=kAimMethod
     inline float aimPidP = 0.5f;
     inline decltype(aimPidP)& View_aimPidP();
     inline float aimPidI = 0.01f;
@@ -473,7 +415,6 @@ namespace OW { namespace Config {
     inline decltype(aimbotDynamicFovPresetId)& View_aimbotDynamicFovPresetId();
     inline float aimbotStickiness = 100.0f;
     inline decltype(aimbotStickiness)& View_aimbotStickiness();
-    inline float aimbotSmoothY = 50.0f;
     inline float aimbotPitchScale = 1.0f;
     inline decltype(aimbotPitchScale)& View_aimbotPitchScale();
     inline float aimbotMaxAim = 100.0f;
@@ -528,7 +469,6 @@ namespace OW { namespace Config {
     inline int   aimbotPriority = 0;
     inline decltype(aimbotPriority)& View_aimbotPriority(); // 0=FOV, 1=HP, 2=Distance, 3=weighted
     inline float aimbotEffectiveHitWindow = kLegacyDefaultHitboxRadius; // runtime-only scaled TargetCandidate window
-    inline float aimbotEffectiveHitWindow2 = kLegacyDefaultHitboxRadius;
     inline float aimbotTrackingDeadzone = 0.0f;
     inline decltype(aimbotTrackingDeadzone)& View_aimbotTrackingDeadzone();
     inline float aimbotFlickShotClampMs = 0.0f;
@@ -565,16 +505,6 @@ namespace OW { namespace Config {
     inline decltype(aimbotFlick2ndInnerSmoothScale)& View_aimbotFlick2ndInnerSmoothScale();
     inline int   aimbotFlick2ndInnerMethod = 2;
     inline decltype(aimbotFlick2ndInnerMethod)& View_aimbotFlick2ndInnerMethod();
-    inline bool  aimbotTwoStage = false;
-    inline decltype(aimbotTwoStage)& View_aimbotTwoStage(); // legacy mirror: true only when active behavior is Flick2nd
-    inline bool  aimbotTwoStageTriggerGate = true;
-    inline decltype(aimbotTwoStageTriggerGate)& View_aimbotTwoStageTriggerGate();
-    inline float aimbotTwoStageBoxPadding = 8.0f;
-    inline decltype(aimbotTwoStageBoxPadding)& View_aimbotTwoStageBoxPadding();
-    inline float aimbotTwoStageInnerRadius = 34.0f;
-    inline decltype(aimbotTwoStageInnerRadius)& View_aimbotTwoStageInnerRadius();
-    inline float aimbotTwoStageInnerSmoothScale = 0.55f;
-    inline decltype(aimbotTwoStageInnerSmoothScale)& View_aimbotTwoStageInnerSmoothScale();
     inline bool  aimOvershootCurve = false;
     inline float aimOvershootGain = 0.25f;
     // Legacy name/INI key: device counts, not screen pixels.
@@ -968,13 +898,6 @@ namespace OW { namespace Config {
         return ClampAimMethodIndex(View_aimBehaviorMethod()[static_cast<size_t>(normalized)]);
     }
 
-    inline int SecondaryAimMethod(int aimMode)
-    {
-        const int mode = std::clamp(aimMode, 0, 1);
-        const int overrideMethod = ClampAimMethodOverride(secondaryAimMethodOverride[static_cast<size_t>(mode)]);
-        return overrideMethod >= 0 ? overrideMethod : AimBehaviorMethod(mode);
-    }
-
     inline float AimBehaviorBaseSpeed(int behavior)
     {
         if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->baseSpeed;
@@ -1158,14 +1081,12 @@ namespace OW { namespace Config {
         return (AimBehaviorBaseSpeed(behavior) / 100.0f) * (scale / 100.0f) * extraScale;
     }
 
-    // ---- Hero-specific ----
+    // ---- Hero-specific legacy INI migration flags ----
     inline bool GenjiBlade       = false;
     inline bool AutoShiftGenji   = false;
-    inline bool widowautounscope = false;
 
-    // ---- Shoot / fire ----
+    // ---- Shoot / fire (legacy compat state; unused at runtime unless noted) ----
     inline bool  AutoShoot  = false;
-    inline int   Shoottime  = 500;
     inline bool  shooted    = false;
     inline bool  shooted2   = false;
     inline int   lasttime   = 0;
@@ -1175,7 +1096,7 @@ namespace OW { namespace Config {
     inline bool  sskilled   = false;
     inline bool  reloading  = false;
 
-    // ---- Blade / Genji ----
+    // ---- Legacy compat runtime fields (unused at runtime; preserved for offline test harnesses) ----
     inline int  Qstarttime  = 0;
     inline int  Qtime       = 0;
     inline int  lastenemy   = -1;
@@ -1183,20 +1104,8 @@ namespace OW { namespace Config {
     inline bool doingdelay      = false;
     inline int  timebeforedelay = 0;
 
-    // ---- Misc auto ----
-    inline bool AutoMelee      = false;
-    inline float meleehealth   = 30.f;
-    inline float meleedistance = 5.f;
-    inline bool AutoRMB        = false;
-    inline float AutoRMBhealth   = 100.f;
-    inline float AutoRMBdistance = 30.f;
-    inline bool AutoSkill      = false;
-    inline float SkillHealth   = 50.f;
     inline bool AntiAFK        = false;
-
-    // ---- Secondary aim ----
     inline bool secondaim   = false;
-    inline bool highPriority = false;
 
     // ---- ESP toggles ----
     inline bool draw_info       = true;
@@ -1204,7 +1113,6 @@ namespace OW { namespace Config {
     inline bool drawhealth      = false;
     inline bool healthbar       = false;
     inline bool healthbar2      = false;
-    inline float healthbartextsize = 16.f;
     inline bool dist            = true;
     inline float visualMaxDist  = 100.f;
     inline bool name            = false;
@@ -1229,14 +1137,8 @@ namespace OW { namespace Config {
     inline float heroStatusPosX = 0.12f;
     inline float heroStatusPosY = 0.0f;
     inline float heroStatusScale = 0.7f;
-    // Ultimate / Skill display position
-    // Ultimate is normalized to the left side panel; 0/2 are legacy config values.
-    inline int ultimateDisplayMode = 1;
     // Ultimate roster team filter: 0=All, 1=Enemy, 2=Ally.
     inline int ultimateRosterFilter = 1;
-    inline int skillDisplayMode = 0;
-    // Radar corner: 0=BottomRight, 1=BottomLeft, 2=TopRight, 3=TopLeft
-    inline int radarCorner = 0;
     inline bool radar           = false;
     inline bool radarline       = false;
     inline bool drawline        = false;
@@ -1248,9 +1150,7 @@ namespace OW { namespace Config {
     inline bool boxPerfMode     = false;
     inline bool boxPerfFastRect = true;
 
-    // Legacy compile shims for untouched Overwatch.hpp references. Not persisted.
-    extern bool draw_edge;
-    extern bool drawbox3d;
+    // Legacy compat shim (not persisted, unused at runtime).
     extern bool manualsave;
 
     // ---- Outline colours (float4, 0-1 range) ----
@@ -2025,7 +1925,6 @@ namespace OW { namespace Config {
     inline std::mutex predictionProfilesMutex;
     inline float instantHitDefaultRadius = kDefaultInstantHitRadius; // guarded by predictionProfilesMutex
     inline std::atomic<std::uint64_t> predictionProfilesVersion{0};
-    inline int targetPriority = 0;
 
     // UI-only placeholders for heroes not present in the current local eHero enum.
     inline constexpr uint64_t HERO_PRESET_FREJA  = 0xFFFFFFFFFFFF0001ull;
@@ -2036,9 +1935,6 @@ namespace OW { namespace Config {
     // Used only when the target viewport cannot be read through DMA.
     inline int manualScreenWidth = 1920;
     inline int manualScreenHeight = 1080;
-
-    // ---- Crosshair tracking circle ----
-    inline int locx = 0, locy = 0, therad = 0, pon = 0, crss = 0;
 
     // ---- Persistence ----
     HeroPreset MakeHeroPresetFromCurrent();
@@ -2163,14 +2059,12 @@ namespace OW { namespace Config {
         AimModeRuntime aimModeState{};
         int nextAimBehaviorPresetId=1;
         decltype(Config::Bone) Bone;
-        decltype(Config::BoneName) BoneName;
         decltype(Config::Flick) Flick;
         decltype(Config::Flick_smooth) Flick_smooth;
         decltype(Config::Fov) Fov;
         decltype(Config::Fov2) Fov2;
         decltype(Config::Prediction) Prediction;
         decltype(Config::Smooth) Smooth;
-        decltype(Config::TargetBone) TargetBone;
         decltype(Config::Tracking) Tracking;
         decltype(Config::Tracking_smooth) Tracking_smooth;
         decltype(Config::aimBehavior) aimBehavior;
@@ -2230,16 +2124,10 @@ namespace OW { namespace Config {
         AimPlan::Plan aimPlan;
         decltype(Config::aimbotPriority) aimbotPriority;
         decltype(Config::aimbotRequireActionHeld) aimbotRequireActionHeld;
-        decltype(Config::aimbotSmoothType) aimbotSmoothType;
         decltype(Config::aimbotStickiness) aimbotStickiness;
         decltype(Config::aimbotTeam) aimbotTeam;
         decltype(Config::aimbotTrace) aimbotTrace;
         decltype(Config::aimbotTrackingDeadzone) aimbotTrackingDeadzone;
-        decltype(Config::aimbotTwoStage) aimbotTwoStage;
-        decltype(Config::aimbotTwoStageBoxPadding) aimbotTwoStageBoxPadding;
-        decltype(Config::aimbotTwoStageInnerRadius) aimbotTwoStageInnerRadius;
-        decltype(Config::aimbotTwoStageInnerSmoothScale) aimbotTwoStageInnerSmoothScale;
-        decltype(Config::aimbotTwoStageTriggerGate) aimbotTwoStageTriggerGate;
         decltype(Config::aimbotUnlock) aimbotUnlock;
         decltype(Config::autobone) autobone;
         decltype(Config::autoscalefov) autoscalefov;
@@ -2247,8 +2135,6 @@ namespace OW { namespace Config {
         SharedConfigStore<decltype(Config::heroAimPresets)> heroAimPresets;
         SharedConfigStore<decltype(Config::heroTriggerPresets)> heroTriggerPresets;
         decltype(Config::hitbox) hitbox;
-        decltype(Config::minFov1) minFov1;
-        decltype(Config::minFov2) minFov2;
         decltype(Config::triggerbot) triggerbot;
         decltype(Config::triggerbot2) triggerbot2;
         decltype(Config::triggerbotBoneMask) triggerbotBoneMask;
@@ -2267,14 +2153,12 @@ namespace OW { namespace Config {
         ConfigValues value;
         value.version = configValuesVersion;
         value.Bone = Bone;
-        value.BoneName = BoneName;
         value.Flick = Flick;
         value.Flick_smooth = Flick_smooth;
         value.Fov = Fov;
         value.Fov2 = Fov2;
         value.Prediction = Prediction;
         value.Smooth = Smooth;
-        value.TargetBone = TargetBone;
         value.Tracking = Tracking;
         value.Tracking_smooth = Tracking_smooth;
         value.aimBehavior = aimBehavior;
@@ -2336,16 +2220,10 @@ namespace OW { namespace Config {
         value.aimPlan = aimPlan;
         value.aimbotPriority = aimbotPriority;
         value.aimbotRequireActionHeld = aimbotRequireActionHeld;
-        value.aimbotSmoothType = aimbotSmoothType;
         value.aimbotStickiness = aimbotStickiness;
         value.aimbotTeam = aimbotTeam;
         value.aimbotTrace = aimbotTrace;
         value.aimbotTrackingDeadzone = aimbotTrackingDeadzone;
-        value.aimbotTwoStage = aimbotTwoStage;
-        value.aimbotTwoStageBoxPadding = aimbotTwoStageBoxPadding;
-        value.aimbotTwoStageInnerRadius = aimbotTwoStageInnerRadius;
-        value.aimbotTwoStageInnerSmoothScale = aimbotTwoStageInnerSmoothScale;
-        value.aimbotTwoStageTriggerGate = aimbotTwoStageTriggerGate;
         value.aimbotUnlock = aimbotUnlock;
         value.autobone = autobone;
         value.autoscalefov = autoscalefov;
@@ -2353,8 +2231,6 @@ namespace OW { namespace Config {
         value.heroAimPresets = heroAimPresets;
         value.heroTriggerPresets = heroTriggerPresets;
         value.hitbox = hitbox;
-        value.minFov1 = minFov1;
-        value.minFov2 = minFov2;
         value.triggerbot = triggerbot;
         value.triggerbot2 = triggerbot2;
         value.triggerbotBoneMask = triggerbotBoneMask;
@@ -2393,14 +2269,12 @@ namespace OW { namespace Config {
         return single;
     }
     inline decltype(Bone)& View_Bone() { return configAuthority ? Bone : CurrentConfigValues().Bone; }
-    inline decltype(BoneName)& View_BoneName() { return configAuthority ? BoneName : CurrentConfigValues().BoneName; }
     inline decltype(Flick)& View_Flick() { return configAuthority ? Flick : CurrentConfigValues().Flick; }
     inline decltype(Flick_smooth)& View_Flick_smooth() { return configAuthority ? Flick_smooth : CurrentConfigValues().Flick_smooth; }
     inline decltype(Fov)& View_Fov() { return configAuthority ? Fov : CurrentConfigValues().Fov; }
     inline decltype(Fov2)& View_Fov2() { return configAuthority ? Fov2 : CurrentConfigValues().Fov2; }
     inline decltype(Prediction)& View_Prediction() { return configAuthority ? Prediction : CurrentConfigValues().Prediction; }
     inline decltype(Smooth)& View_Smooth() { return configAuthority ? Smooth : CurrentConfigValues().Smooth; }
-    inline decltype(TargetBone)& View_TargetBone() { return configAuthority ? TargetBone : CurrentConfigValues().TargetBone; }
     inline decltype(Tracking)& View_Tracking() { return configAuthority ? Tracking : CurrentConfigValues().Tracking; }
     inline decltype(Tracking_smooth)& View_Tracking_smooth() { return configAuthority ? Tracking_smooth : CurrentConfigValues().Tracking_smooth; }
     inline decltype(aimBehavior)& View_aimBehavior() { return configAuthority ? aimBehavior : CurrentConfigValues().aimBehavior; }
@@ -2462,16 +2336,10 @@ namespace OW { namespace Config {
     inline AimPlan::Plan& View_aimPlan() { return configAuthority ? aimPlan : CurrentConfigValues().aimPlan; }
     inline decltype(aimbotPriority)& View_aimbotPriority() { return configAuthority ? aimbotPriority : CurrentConfigValues().aimbotPriority; }
     inline decltype(aimbotRequireActionHeld)& View_aimbotRequireActionHeld() { return configAuthority ? aimbotRequireActionHeld : CurrentConfigValues().aimbotRequireActionHeld; }
-    inline decltype(aimbotSmoothType)& View_aimbotSmoothType() { return configAuthority ? aimbotSmoothType : CurrentConfigValues().aimbotSmoothType; }
     inline decltype(aimbotStickiness)& View_aimbotStickiness() { return configAuthority ? aimbotStickiness : CurrentConfigValues().aimbotStickiness; }
     inline decltype(aimbotTeam)& View_aimbotTeam() { return configAuthority ? aimbotTeam : CurrentConfigValues().aimbotTeam; }
     inline decltype(aimbotTrace)& View_aimbotTrace() { return configAuthority ? aimbotTrace : CurrentConfigValues().aimbotTrace; }
     inline decltype(aimbotTrackingDeadzone)& View_aimbotTrackingDeadzone() { return configAuthority ? aimbotTrackingDeadzone : CurrentConfigValues().aimbotTrackingDeadzone; }
-    inline decltype(aimbotTwoStage)& View_aimbotTwoStage() { return configAuthority ? aimbotTwoStage : CurrentConfigValues().aimbotTwoStage; }
-    inline decltype(aimbotTwoStageBoxPadding)& View_aimbotTwoStageBoxPadding() { return configAuthority ? aimbotTwoStageBoxPadding : CurrentConfigValues().aimbotTwoStageBoxPadding; }
-    inline decltype(aimbotTwoStageInnerRadius)& View_aimbotTwoStageInnerRadius() { return configAuthority ? aimbotTwoStageInnerRadius : CurrentConfigValues().aimbotTwoStageInnerRadius; }
-    inline decltype(aimbotTwoStageInnerSmoothScale)& View_aimbotTwoStageInnerSmoothScale() { return configAuthority ? aimbotTwoStageInnerSmoothScale : CurrentConfigValues().aimbotTwoStageInnerSmoothScale; }
-    inline decltype(aimbotTwoStageTriggerGate)& View_aimbotTwoStageTriggerGate() { return configAuthority ? aimbotTwoStageTriggerGate : CurrentConfigValues().aimbotTwoStageTriggerGate; }
     inline decltype(aimbotUnlock)& View_aimbotUnlock() { return configAuthority ? aimbotUnlock : CurrentConfigValues().aimbotUnlock; }
     inline decltype(autobone)& View_autobone() { return configAuthority ? autobone : CurrentConfigValues().autobone; }
     inline decltype(autoscalefov)& View_autoscalefov() { return configAuthority ? autoscalefov : CurrentConfigValues().autoscalefov; }
@@ -2482,8 +2350,6 @@ namespace OW { namespace Config {
     inline decltype(heroTriggerPresets)& View_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Write(); }
     inline const decltype(heroTriggerPresets)& Read_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Read(); }
     inline decltype(hitbox)& View_hitbox() { return configAuthority ? hitbox : CurrentConfigValues().hitbox; }
-    inline decltype(minFov1)& View_minFov1() { return configAuthority ? minFov1 : CurrentConfigValues().minFov1; }
-    inline decltype(minFov2)& View_minFov2() { return configAuthority ? minFov2 : CurrentConfigValues().minFov2; }
     inline decltype(triggerbot)& View_triggerbot() { return configAuthority ? triggerbot : CurrentConfigValues().triggerbot; }
     inline decltype(triggerbot2)& View_triggerbot2() { return configAuthority ? triggerbot2 : CurrentConfigValues().triggerbot2; }
     inline decltype(triggerbotBoneMask)& View_triggerbotBoneMask() { return configAuthority ? triggerbotBoneMask : CurrentConfigValues().triggerbotBoneMask; }
@@ -2581,14 +2447,12 @@ namespace OW { namespace Config {
         };
         // Only edited fields commit. Concurrent edits to the same field: last explicit commit wins.
         assign(before.Bone, after.Bone, Bone);
-        assign(before.BoneName, after.BoneName, BoneName);
         assign(before.Flick, after.Flick, Flick);
         assign(before.Flick_smooth, after.Flick_smooth, Flick_smooth);
         assign(before.Fov, after.Fov, Fov);
         assign(before.Fov2, after.Fov2, Fov2);
         assign(before.Prediction, after.Prediction, Prediction);
         assign(before.Smooth, after.Smooth, Smooth);
-        assign(before.TargetBone, after.TargetBone, TargetBone);
         assign(before.Tracking, after.Tracking, Tracking);
         assign(before.Tracking_smooth, after.Tracking_smooth, Tracking_smooth);
         assign(before.aimBehavior, after.aimBehavior, aimBehavior);
@@ -2650,23 +2514,15 @@ namespace OW { namespace Config {
         assign(before.aimPlan, after.aimPlan, aimPlan);
         assign(before.aimbotPriority, after.aimbotPriority, aimbotPriority);
         assign(before.aimbotRequireActionHeld, after.aimbotRequireActionHeld, aimbotRequireActionHeld);
-        assign(before.aimbotSmoothType, after.aimbotSmoothType, aimbotSmoothType);
         assign(before.aimbotStickiness, after.aimbotStickiness, aimbotStickiness);
         assign(before.aimbotTeam, after.aimbotTeam, aimbotTeam);
         assign(before.aimbotTrace, after.aimbotTrace, aimbotTrace);
         assign(before.aimbotTrackingDeadzone, after.aimbotTrackingDeadzone, aimbotTrackingDeadzone);
-        assign(before.aimbotTwoStage, after.aimbotTwoStage, aimbotTwoStage);
-        assign(before.aimbotTwoStageBoxPadding, after.aimbotTwoStageBoxPadding, aimbotTwoStageBoxPadding);
-        assign(before.aimbotTwoStageInnerRadius, after.aimbotTwoStageInnerRadius, aimbotTwoStageInnerRadius);
-        assign(before.aimbotTwoStageInnerSmoothScale, after.aimbotTwoStageInnerSmoothScale, aimbotTwoStageInnerSmoothScale);
-        assign(before.aimbotTwoStageTriggerGate, after.aimbotTwoStageTriggerGate, aimbotTwoStageTriggerGate);
         assign(before.aimbotUnlock, after.aimbotUnlock, aimbotUnlock);
         assign(before.autobone, after.autobone, autobone);
         assign(before.autoscalefov, after.autoscalefov, autoscalefov);
         changed |= MergeConfigPresets(before.dynamicFovPresets.Read(), after.dynamicFovPresets.Read(), dynamicFovPresets);
         assign(before.hitbox, after.hitbox, hitbox);
-        assign(before.minFov1, after.minFov1, minFov1);
-        assign(before.minFov2, after.minFov2, minFov2);
         assign(before.triggerbot, after.triggerbot, triggerbot);
         assign(before.triggerbot2, after.triggerbot2, triggerbot2);
         assign(before.triggerbotBoneMask, after.triggerbotBoneMask, triggerbotBoneMask);

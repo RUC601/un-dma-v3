@@ -67,42 +67,11 @@
         inline ProjectileRuntimeSpec ResolveProjectileRuntimeSpec(const WeaponSpec* weapon,
                                                                   const c_entity& local,
                                                                   bool secondary) {
+            (void)secondary;
             const PredictionProfile predictionProfile = ResolvePredictionProfile(weapon);
             const int selectedAlgorithm = ClampPredictionAlgorithm(
                 Config::slotTargetRules.active ? Config::slotTargetRules.predictionAlgorithm :
                     predictionProfile.algorithm);
-            if (Config::hanzoautospeed &&
-                local.HeroID == eHero::HERO_HANJO) {
-                const float chargePct = OW::ReadHanzoChargePercent(local, 0);
-                const float charge = (chargePct >= 0.0f) ? std::clamp(chargePct * 0.01f, 0.0f, 1.0f) : 1.0f;
-                const float minSpd = predictionProfile.projectile.chargeMinSpeed > 0.0f
-                    ? predictionProfile.projectile.chargeMinSpeed : 25.0f;
-                const float maxSpd = predictionProfile.projectile.chargeMaxSpeed > minSpd
-                    ? predictionProfile.projectile.chargeMaxSpeed : 110.0f;
-                Config::predit_level = minSpd + charge * (maxSpd - minSpd);
-            }
-
-            const float fallbackSpeed = Config::predit_level;
-            const bool fallbackGravity = Config::projectile_arc ||
-                local.HeroID == eHero::HERO_HANJO ||
-                Config::Gravitypredit;
-
-            if (!secondary &&
-                Config::hanzoautospeed &&
-                local.HeroID == eHero::HERO_HANJO &&
-                fallbackSpeed > 0.0f) {
-                return ProjectileRuntimeSpec{
-                    fallbackSpeed,
-                    predictionProfile.projectile.gravity,
-                    weapon != nullptr,
-                    predictionProfile.projectile.launchDirectionUpBias,
-                    predictionProfile.projectile.gravityAcceleration,
-                    predictionProfile.projectile.castDelayMs,
-                    predictionProfile.projectile.projectileRadius,
-                    selectedAlgorithm,
-                    predictionProfile.projectile.directHitOnly
-                };
-            }
 
             if (weapon) {
                 return ProjectileRuntimeSpec{
@@ -119,8 +88,8 @@
             }
 
             return ProjectileRuntimeSpec{
-                fallbackSpeed,
-                fallbackGravity,
+                110.0f,
+                local.HeroID == eHero::HERO_HANJO,
                 false,
                 0.0f,
                 9.8f,
@@ -173,23 +142,13 @@
         }
 
         inline int ResolveLeadAimMethod(bool secondary) {
-            if (secondary) {
-                return Config::SecondaryAimMethod(Config::Flick2 ? 1 : 0);
-            }
-
+            (void)secondary;
             const int behavior = Config::ClampAimBehaviorIndex(Config::View_aimBehavior());
             return Config::AimBehaviorMethod(behavior);
         }
 
         inline float ResolveLeadSmoothInput(bool secondary) {
-            if (secondary) {
-                if (Config::Flick2)
-                    return Config::AimBehaviorSmoothInput(Config::kAimBehaviorFlick, Config::Flick_smooth2);
-                if (Config::Tracking2)
-                    return Config::AimBehaviorSmoothInput(Config::kAimBehaviorTracking, Config::Tracking_smooth2);
-                return 1.0f;
-            }
-
+            (void)secondary;
             const int behavior = Config::ClampAimBehaviorIndex(Config::View_aimBehavior());
             const float scalePercent = Config::IsFlickBehavior(behavior)
                 ? Config::View_Flick_smooth()

@@ -31,8 +31,8 @@
                     slot.enabled, slot.preset.trigger.mode == 2);
             }
         }
-        if (OW::Config::secondaim) append(OW::Config::Flick2 ? "Flick" : "Tracking", OW::Config::aim_key2, 1, true);
-        if (OW::Config::View_triggerbot2()) append("Trigger", OW::Config::triggerbotKey2, 1, true, OW::Config::triggerbotMode2 == 2);
+        if (OW::Config::secondaim) append("Tracking", 1, 1, true);
+        if (OW::Config::View_triggerbot2()) append("Trigger", 1, 1, true, false);
         if (rows.size() == 1) rows.push_back({heroId ? "No configured slots" : "Waiting for local player", IM_COL32(176,184,196,200), 11.5f});
         return rows;
     }

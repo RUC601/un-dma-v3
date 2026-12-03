@@ -43,7 +43,6 @@ void configsavenloadthread() {
             lastInvalidHeroLogTick = now;
         }
 
-        bool switchedHero = false;
         if (!OW::Config::Menu) {
             const auto profileSwitch = heroSwitchDebouncer.Observe(
                 currentHeroId,
@@ -76,25 +75,9 @@ void configsavenloadthread() {
                         static_cast<unsigned long long>(profileSwitch->nextHeroId),
                         outputReconcileStatus);
                 }
-                OW::Config::nowhero = "Now using: " +
-                    OW::GetHeroEngNames(
-                        profileSwitch->nextHeroId,
-                        profileSwitch->nextLinkBase);
-                switchedHero = true;
             }
         }
 
-        if (!switchedHero && OW::Config::manualsave &&
-            heroSwitchDebouncer.ConfirmedHeroId() != 0) {
-            if (OW::Config::SaveConfigForHero(
-                OW::Config::ConfigPath(),
-                heroSwitchDebouncer.ConfirmedHeroId(),
-                heroSwitchDebouncer.ConfirmedLinkBase())) {
-                OW::Config::manualsave = false;
-            } else {
-                OW::RuntimeWorkerSleep(1000);
-            }
-        }
         OW::RuntimeWorkerSleep(2);
     }
 

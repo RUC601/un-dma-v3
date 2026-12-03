@@ -1793,7 +1793,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             ultimateIndicatorCenter = Vector2(centerX, iconY + iconSize * 0.5f);
         }
 
-        if (OW::Config::draw_info || OW::Config::draw_edge || OW::Config::drawbox3d) {
+        if (OW::Config::draw_info) {
             const auto& style=elementStyle(VisualElement::Box);
             const float x=left+style.offsetX*uiScale,y=top+style.offsetY*uiScale;
             if(display.boxType==0)Render::DrawCorneredBox(x,y,width,bottom-top,boxColor,outlineThickness,boxOutlineColor);

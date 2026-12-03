@@ -1755,13 +1755,12 @@ void entity_thread() {
         OW::Config::ScopedConfigRead configRead;
         OW::SkeletonBoneMask neededBones=OW::kSkeletonBoneHead|OW::kSkeletonBoneNeck|OW::kSkeletonBoneChest;
         if(OW::Config::View_autobone())neededBones|=OW::Config::View_aimbotBoneMask();
-        if(OW::Config::autobone2)neededBones|=OW::Config::aimbotBoneMask2;
-        neededBones|=OW::Config::View_triggerbotBoneMask()|OW::Config::triggerbotBoneMask2;
+        if(OW::Config::View_triggerbot())neededBones|=OW::Config::View_triggerbotBoneMask();
         OW::Config::HeroSkillSettings meleeSettings;
         if (OW::Config::TryGetHeroSkillSettings(localCycleSnapshot.HeroID, "auto-melee", meleeSettings) &&
             meleeSettings.enabled)
             neededBones |= OW::kSkeletonBoneAllMask;
-        if(OW::Config::IsFlick2ndBehavior(OW::Config::View_aimBehavior()) || OW::Config::Flick2)
+        if(OW::Config::IsFlick2ndBehavior(OW::Config::View_aimBehavior()))
             neededBones|=OW::kSkeletonBoneShoulders|OW::kSkeletonBonePelvis;
         const auto& heroSlots=OW::Config::Read_heroAimPresets();
         if(const auto slots=heroSlots.find(localCycleSnapshot.HeroID);slots!=heroSlots.end())
@@ -1769,6 +1768,10 @@ void entity_thread() {
                 if(slot.preset.autoBone)neededBones|=slot.preset.aimBoneMask;
                 if(OW::Config::IsFlick2ndBehavior(slot.preset.aimBehavior))neededBones|=OW::kSkeletonBoneShoulders|OW::kSkeletonBonePelvis;
             }
+        const auto& heroTriggerSlots=OW::Config::Read_heroTriggerPresets();
+        if(const auto slots=heroTriggerSlots.find(localCycleSnapshot.HeroID);slots!=heroTriggerSlots.end())
+            for(const auto& slot:slots->second)if(slot.present && slot.enabled)
+                neededBones|=slot.preset.trigger.boneMask;
 
         const auto& activeOffsetsForHotBatch = offset::Active();
         const auto prepareSkeletonScatter=[&](VMMDLL_SCATTER_HANDLE scatter,uint64_t at,void* dst,size_t bytes,DWORD* actual) {

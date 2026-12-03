@@ -415,17 +415,14 @@ static int RunConfigCheckCli()
         OW::Config::EffectiveOutputMonitorPort(),
         OW::Config::outputMonitorPort,
         OW::Config::outputMonitorPortManualOverride ? 1 : 0);
-    std::printf("[CONFIG] triggerBoneMask=0x%03X triggerBoneMask2=0x%03X default=0x%03X all=0x%03X\n",
+    std::printf("[CONFIG] triggerBoneMask=0x%03X default=0x%03X all=0x%03X\n",
         static_cast<unsigned int>(OW::Config::View_triggerbotBoneMask()),
-        static_cast<unsigned int>(OW::Config::triggerbotBoneMask2),
         static_cast<unsigned int>(OW::kDefaultTriggerBoneMask),
         static_cast<unsigned int>(OW::kTriggerBoneAllMask));
-    std::printf("[CONFIG] triggerDisableWhileReloading=%d triggerDisableWhileReloading2=%d\n",
-        OW::Config::View_triggerbotDisableWhileReloading() ? 1 : 0,
-        OW::Config::triggerbotDisableWhileReloading2 ? 1 : 0);
-    std::printf("[CONFIG] aimBoneMask=0x%03X aimBoneMask2=0x%03X default=0x%03X all=0x%03X\n",
+    std::printf("[CONFIG] triggerDisableWhileReloading=%d\n",
+        OW::Config::View_triggerbotDisableWhileReloading() ? 1 : 0);
+    std::printf("[CONFIG] aimBoneMask=0x%03X default=0x%03X all=0x%03X\n",
         static_cast<unsigned int>(OW::Config::View_aimbotBoneMask()),
-        static_cast<unsigned int>(OW::Config::aimbotBoneMask2),
         static_cast<unsigned int>(OW::kDefaultAimBoneMask),
         static_cast<unsigned int>(OW::kSkeletonBoneAllMask));
     const OW::AimStartLimiterProfile trackingStartLimiter =
