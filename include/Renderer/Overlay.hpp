@@ -59,6 +59,9 @@ private:
     ImGuiContext*           m_canvasContext = nullptr;
     ImGuiContext*           m_menuContext = nullptr;
     std::wstring            m_overlayTitle;
+    std::string             m_loadedCanvasFontPath;
+    std::string             m_loadedCanvasChineseFontPath;
+    bool                    m_canvasFontsConfigured = false;
     int                     m_canvasX = 0;
     int                     m_canvasY = 0;
     UINT                    m_canvasWidth = 0;

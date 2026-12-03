@@ -69,6 +69,7 @@ namespace AimbotDetail {
         OW::MouseMoveQuantizationState magneticMoveQuantization{};
         OW::HitboxMotionAssist::State hitboxMotionAssist{};
         OW::AimControl::ReaperReloadCancelState reaperReloadCancel{};
+        OW::AimControl::AntiAfkState antiAfk{};
     };
     void ResetMagneticTriggerQuantization(
         RuntimeState& state,

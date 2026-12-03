@@ -22,7 +22,9 @@
 #include "Game/GenjiAssist.hpp"
 #include "Game/ProjectileThreat.hpp"
 #include "output/OutputRuntime.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 #include "output/GameMemoryActions.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -1667,11 +1669,20 @@ namespace {
         const OutputRuntimeState runtime = CurrentOutputRuntimeState();
         if (!runtime.outputGateOpen || runtime.backendGeneration == 0)
             return;
-        (void)V2::Output::DispatchMouseMoveForGeneration(
+        ScopedMouseMoveOwnership skillMouseLease(
+            MouseMoveOwner::HeroSkill,
+            /*trailingSoftMuteHoldUs=*/25000ULL);
+        const int status = V2::Output::DispatchMouseMoveForGeneration(
             runtime.backendGeneration,
             px,
             py,
             0);
+        const float yaw = Config::OutputYawCountsPerRadian();
+        const float pitch = Config::OutputPitchCountsPerRadian();
+        if (status == 0 && yaw > 0.0f && pitch > 0.0f) {
+            TargetingDetail::RecordIntentProgramSent(
+                Vector3{ static_cast<float>(py) / pitch, -static_cast<float>(px) / yaw, 0.0f });
+        }
     }
 
     bool MovePitchToward(float targetPitch, float speedDeg, float deltaSeconds)
@@ -1787,7 +1798,13 @@ namespace {
         const int method = Config::ActiveAimBehaviorPreset(behavior)
             ? Config::AimBehaviorMethod(behavior)
             : Config::ClampAimMethodIndex(params.method);
-        const Vector3 targetVector = GetVector3(prediction);
+        const TargetCandidate candidate = AcquireCurrentAimTarget(prediction);
+        const Vector3 targetVector =
+            (candidate.valid &&
+             candidate.tier == VisibilityTier::Engageable &&
+             candidate.reactionRemainingMs <= 0.0f)
+                ? candidate.aimPoint
+                : Vector3{};
         c_entity target{};
         if (AimbotDetail::IsZeroVector(targetVector) ||
             !AimbotDetail::IsPrimaryTargetActionable(target)) {
@@ -1811,6 +1828,9 @@ namespace {
             Config::AimBehaviorAcceleration(behavior),
             method, -1.0f, true, true, false);
         if (aim.valid && !AimbotDetail::IsZeroVector(aim.smoothed_angle)) {
+            ScopedMouseMoveOwnership skillMouseLease(
+                MouseMoveOwner::HeroSkill,
+                /*trailingSoftMuteHoldUs=*/25000ULL);
             const Vector3 outputAngle = ScaleSequenceAimStep(
                 aim.local_angle, aim.smoothed_angle, params, phase);
             AimbotDetail::MoveAimDelta(aim.local_angle, outputAngle);
@@ -2028,6 +2048,11 @@ namespace {
 
         const std::vector<c_entity> snapshot = TargetingDetail::SnapshotEntities();
         const float expansion = std::clamp(settings.meleeRadius, 0.0f, 2.0f);
+        const EmbreeWorld::CompiledScenePtr embreeSnap =
+            (Config::View_aimbotIgnoreInvisible() && UI::Preferences::ActiveUsesEmbree())
+                ? RayRuntime::SnapshotEmbreeScene()
+                : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
         float bestScore = (std::numeric_limits<float>::max)();
         float bestDistance = (std::numeric_limits<float>::max)();
 
@@ -2061,6 +2086,8 @@ namespace {
                     settings.tracking.hitbox,
                     expansion);
                 if (!AutoMelee::InWindow(view, point, radius, effectiveRange))
+                    continue;
+                if (checkEmbreeStaticWall && embreeSnap->IsSegmentOccluded(view.camera, point))
                     continue;
                 const float score = TargetingDetail::FovScoreDeg(view, point);
                 if (!std::isfinite(score) ||
@@ -2136,6 +2163,11 @@ namespace {
         const TargetingDetail::FovRuntimeContext fovContext =
             TargetingDetail::SnapshotFovRuntimeContext();
         const ProjectileRuntimeSpec projectileSpec = projectile.LeadSpec();
+        const EmbreeWorld::CompiledScenePtr embreeSnap =
+            (settings.requireVisible && !projectile.gravity && UI::Preferences::ActiveUsesEmbree())
+                ? RayRuntime::SnapshotEmbreeScene()
+                : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeDirectLoS = embreeSnap && embreeSnap->Valid();
 
         int matchingTargets = 0;
         float bestScore = (std::numeric_limits<float>::max)();
@@ -2190,6 +2222,8 @@ namespace {
 
             if (!IsUsablePosition(aimPoint))
                 continue;
+            if (checkEmbreeDirectLoS && embreeSnap->IsSegmentOccluded(source, aimPoint))
+                continue;
 
             const float aimedDistance = source.DistTo(aimPoint);
             if (!std::isfinite(aimedDistance) ||
@@ -2228,11 +2262,7 @@ namespace {
                 best.fovScore = fovScore;
                 best.rawAimPoint = rawAimPoint;
                 best.aimPoint = aimPoint;
-                best.hitWindow = ResolveSkillHitWindow(
-                    entity,
-                    selectedBoneId,
-                    projectile,
-                    settings.tracking.hitbox);
+                best.hitWindow = hitWindow;
                 bestScore = priorityScore;
                 bestDistance = aimedDistance;
             }
@@ -2894,6 +2924,9 @@ namespace {
 
         Vector3 targetAngle = aim.target_angle;
         targetAngle.Y += yawJitterDeg * kDegToRad;
+        ScopedMouseMoveOwnership skillMouseLease(
+            MouseMoveOwner::HeroSkill,
+            /*trailingSoftMuteHoldUs=*/25000ULL);
         AimbotDetail::MoveAimDelta(aim.local_angle, targetAngle, std::clamp(moveMs, 1, 20));
 
         Diagnostics::Aim("genji.combo flick skill=%s phase=%s moveMs=%d yawJitterDeg=%.2f deltaPitchDeg=%.2f deltaYawDeg=%.2f target=(%.3f,%.3f,%.3f)",
@@ -4019,6 +4052,10 @@ namespace {
         const float speed = DoomfistPunch::kNormalSpeed * scale;
         const auto fov = TargetingDetail::SnapshotFovRuntimeContext();
         const auto entities = TargetingDetail::SnapshotEntities();
+        const EmbreeWorld::CompiledScenePtr embreeSnap = UI::Preferences::ActiveUsesEmbree()
+            ? RayRuntime::SnapshotEmbreeScene()
+            : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
         float bestScore = (std::numeric_limits<float>::max)();
         for (size_t index = 0; index < entities.size(); ++index) {
             c_entity entity = entities[index];
@@ -4044,6 +4081,8 @@ namespace {
                 continue;
             rawPoint.Y = source.Y;
             point.Y = source.Y;
+            if (checkEmbreeStaticWall && embreeSnap->IsSegmentOccluded(source, point))
+                continue;
             FovGeometry::CandidateFovEvaluation fovEvaluation{};
             if (!TargetingDetail::EvaluateCandidateFov(
                     fov,
@@ -4211,6 +4250,9 @@ namespace {
             (rightDown && (runtime.charge.requested || assistHeld));
         const bool previouslyOwned = g_rocketPunchOwnsAim.exchange(ownsAim, std::memory_order_acq_rel);
         if (ownsAim && !previouslyOwned) {
+            OW::RuntimeMicroTickPacer().SetArmed(false);
+            OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+                OW::Humanizer::HumanizerTransition::HardReset);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         }
@@ -4245,6 +4287,9 @@ namespace {
         const float yawError = std::fabs(NormalizeAngle(aim.target_angle.Y - aim.local_angle.Y));
         const float tolerance = std::atan2(candidate.hitWindow, candidate.distance);
         if (yawError > tolerance) {
+            ScopedMouseMoveOwnership skillMouseLease(
+                MouseMoveOwner::HeroSkill,
+                /*trailingSoftMuteHoldUs=*/25000ULL);
             aim.smoothed_angle.X = aim.local_angle.X;
             aim.smoothed_angle.Z = aim.local_angle.Z;
             AimbotDetail::MoveAimDelta(aim.local_angle, aim.smoothed_angle);

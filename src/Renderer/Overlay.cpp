@@ -15,6 +15,8 @@
 #include "Game/Overwatch.hpp"
 #include "Memory/KeyState.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
+#include "output/MicroTickOutputPacer.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "resource.h"
@@ -525,7 +527,7 @@ bool IsWindowVisibleAndRestored(HWND hWnd) {
     return hWnd && IsWindow(hWnd) && IsWindowVisible(hWnd) && !IsIconic(hWnd);
 }
 
-void ConfigureCanvasFont(ImGuiIO& io) {
+void ConfigureCanvasFont(ImGuiIO& io, std::string* outFontPath = nullptr, std::string* outChineseFontPath = nullptr) {
     if (io.Fonts->Locked)
         return;
 
@@ -537,6 +539,10 @@ void ConfigureCanvasFont(ImGuiIO& io) {
 
     const auto settings=V2::HeroSettings::Snapshot();
     const auto& display=settings->display;
+    if (outFontPath)
+        *outFontPath = display.font;
+    if (outChineseFontPath)
+        *outChineseFontPath = display.chineseFont;
     UI::OverlayFonts::error.clear();
     auto add=[&](const std::string& path,const std::string& fallback,ImFontConfig& config,const ImWchar* ranges=nullptr){
         auto bytes=UI::OverlayFonts::Read(path);
@@ -868,6 +874,14 @@ void Overlay::Run(std::function<void()> renderCallback) {
         }
     }
 
+    // Immediately disarm active mouse/button output and the 1kHz Humanizer pacer
+    // as soon as the main message loop exits so background threads cannot emit
+    // hardware input while Shutdown() saves preferences and tears down DX11/HWNDs.
+    OW::SetRuntimeOutputSessionEnabled(false);
+    OW::RuntimeMicroTickPacer().EmergencyStop();
+    OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+        OW::Humanizer::HumanizerTransition::HardReset);
+
     Shutdown();
 }
 
@@ -885,6 +899,9 @@ void Overlay::Shutdown() {
     m_inFrame = false;
     m_recreatingCanvasWindow = false;
     m_forceCanvasRender = false;
+    m_canvasFontsConfigured = false;
+    m_loadedCanvasFontPath.clear();
+    m_loadedCanvasChineseFontPath.clear();
     UI::Vision::ReleasePreviewResources();
     if (m_uiResourcesInitialized) {
         UI::ShutdownResources();
@@ -1597,8 +1614,10 @@ bool Overlay::InitializeImGuiContext(ImGuiContext** context, HWND hWnd) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    if (hWnd == m_canvasHWnd)
-        ConfigureCanvasFont(io);
+    if (hWnd == m_canvasHWnd) {
+        ConfigureCanvasFont(io, &m_loadedCanvasFontPath, &m_loadedCanvasChineseFontPath);
+        m_canvasFontsConfigured = true;
+    }
 
     ImGui::StyleColorsDark();
 
@@ -1780,10 +1799,12 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
 
     ImGui::SetCurrentContext(m_canvasContext);
     const auto fonts=V2::HeroSettings::Snapshot();
-    static std::string fontPath,chinesePath;
-    if(fontPath!=fonts->display.font||chinesePath!=fonts->display.chineseFont) {
-        fontPath=fonts->display.font;chinesePath=fonts->display.chineseFont;
-        ImGui::GetIO().Fonts->Clear();ConfigureCanvasFont(ImGui::GetIO());
+    if(!m_canvasFontsConfigured ||
+       m_loadedCanvasFontPath!=fonts->display.font ||
+       m_loadedCanvasChineseFontPath!=fonts->display.chineseFont) {
+        ImGui::GetIO().Fonts->Clear();
+        ConfigureCanvasFont(ImGui::GetIO(), &m_loadedCanvasFontPath, &m_loadedCanvasChineseFontPath);
+        m_canvasFontsConfigured = true;
     }
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();

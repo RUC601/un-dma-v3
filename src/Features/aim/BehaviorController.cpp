@@ -2559,7 +2559,7 @@ namespace AimbotDetail {
                !OW::Config::doingdelay;
     }
 
-    inline DWORD ResolveCurrentWeaponCadenceIntervalMs() {
+    inline DWORD ResolveCurrentWeaponCadenceIntervalMs(int attackAction = OW::Config::View_aimbotAttack()) {
         const WeaponCadenceTable& cadenceTable = RuntimeWeaponCadenceTable();
         static std::once_flag cadenceStatusLog;
         std::call_once(cadenceStatusLog, [&cadenceTable] {
@@ -2568,7 +2568,7 @@ namespace AimbotDetail {
         });
 
         const c_entity local = LocalEntity();
-        const WeaponSpec* weapon = ResolveWeaponSpec(local.HeroID, OW::Config::View_aimbotAttack());
+        const WeaponSpec* weapon = ResolveWeaponSpec(local.HeroID, attackAction);
         if (!weapon)
             return 0;
 
@@ -2917,6 +2917,10 @@ namespace AimbotDetail {
         if (!OW::ShouldBlockForActiveSequence(requester))
             return false;
 
+        if (requester == ExecutionSource::GlobalAim) {
+            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+        }
+
         static DWORD lastLogTick = 0;
         const DWORD now = GetTickCount();
         if (lastLogTick == 0 || now - lastLogTick >= 500) {
@@ -2996,6 +3000,9 @@ namespace AimbotDetail {
             return;
         }
 
+        const int attackAction = OW::AimControl::ResolveTriggerAttackAction(
+            secondary, OW::Config::View_aimbotAttack());
+
         // 3. Shot interval cooldown. A zero slot value means that the
         // experimental weapon cadence table owns the interval; an explicit
         // user value remains the highest-priority override.
@@ -3003,7 +3010,7 @@ namespace AimbotDetail {
             const DWORD now = GetTickCount();
             const DWORD intervalMs = shotInterval > 0.0f
                 ? static_cast<DWORD>(shotInterval * 5.0f) // 0-100 -> 0-500 ms
-                : ResolveCurrentWeaponCadenceIntervalMs();
+                : ResolveCurrentWeaponCadenceIntervalMs(attackAction);
             if (intervalMs > 0 && lastFireTick != 0 && (now - lastFireTick) < intervalMs)
                 return;
         }
@@ -3617,8 +3624,12 @@ namespace AimbotDetail {
                             motionAssist.assistScale);
                     }
                 }
-                holdThisTick = OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
-                    autoFireRayAllowed && trackingChargeAllows && ShouldHoldFireWhileTracking(holdFireButton);
+                holdThisTick = OW::AimControl::ShouldHoldTrackingFire(
+                    OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices(),
+                    true,
+                    autoFireRayAllowed,
+                    trackingChargeAllows,
+                    ShouldHoldFireWhileTracking(holdFireButton));
                 if (holdThisTick && !fireHeld && holdFireButton >= 0) {
                     synchronizeHeldFireState();
                     fireHeld = OW::ActionOutputSucceeded(
@@ -3926,6 +3937,8 @@ namespace AimbotDetail {
             if (contourActive) {
                 if (!ContourModeSupported()) {
                     state.contourContact.Reset();
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                    if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
                     continue;
                 }
                 state.contourContact.Observe(
@@ -4070,6 +4083,7 @@ namespace AimbotDetail {
                 if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break; continue; }
                 StampFlickFire(state);
                 MarkAimShot(state);
+                if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
                 continue;
             }
 
@@ -4653,6 +4667,7 @@ namespace AimbotDetail {
                         if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break; continue; }
                         StampFlickFire(state);
                         MarkAimShot(state);
+                        if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
                         continue;
                     }
 
@@ -5083,6 +5098,8 @@ void aimbot_thread() {
                 OW::TargetingDetail::ResetIntentEngine();
                 OW::TargetingDetail::ResetPhase2RuntimeState();
                 OW::TargetingDetail::ClearActiveFirePhase();
+                OW::AimBridge::DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+                OW::AimBridge::RuntimeTactical().engine.Reset();
                 AimbotDetail::EndOrdinaryFlickActivation(state);
                 AimbotDetail::ObserveReleaseFireInput(state,true);
                 AimbotDetail::ReleaseKeepFiringOutput(state, "connection_unavailable");
@@ -5112,10 +5129,13 @@ void aimbot_thread() {
                 break;
             }
         }
+        OW::AimBridge::DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+        OW::AimBridge::RuntimeTactical().engine.Reset();
         AimbotDetail::ObserveReleaseFireInput(state,true);
         AimbotDetail::ReleaseKeepFiringOutput(state, "worker_stopped");
     } __except (1) {
         OW::SetRuntimeOutputSessionEnabled(false);
+        OW::RuntimeMicroTickPacer().EmergencyStop();
         OW::SetRuntimeWorkersRunning(false);
         Diagnostics::Error("UN behavior worker stopped after a structured exception; reconnect required.");
     }

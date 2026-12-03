@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 namespace OW::AimControl {
@@ -120,6 +121,122 @@ inline bool ShouldFireTrackingSingleShot(bool isSingleShotPolicy,
            insideEffectiveHitbox &&
            autoFireRayAllowed &&
            chargeAndAmmoAllows;
+}
+
+// Pure decision helper for Tracking held-fire button engagement:
+// Never engages hold-fire before TargetDelayReady has elapsed.
+inline bool ShouldHoldTrackingFire(bool workersAndCameraReady,
+                                   bool targetDelayReady,
+                                   bool autoFireRayAllowed,
+                                   bool trackingChargeAllows,
+                                   bool shouldHoldForWeapon) noexcept {
+    return workersAndCameraReady &&
+           targetDelayReady &&
+           autoFireRayAllowed &&
+           trackingChargeAllows &&
+           shouldHoldForWeapon;
+}
+
+// Resolves weapon attack action index (0 = Primary, 1 = Secondary) for primary vs secondary Triggerbot.
+inline int ResolveTriggerAttackAction(bool secondary, int configuredPrimaryAttack) noexcept {
+    return secondary ? 1 : configuredPrimaryAttack;
+}
+
+// Non-blocking AntiAFK pulse state machine: replaces the legacy 1000ms blocking sleep on
+// aimbot_thread so Triggerbot/Tracking/Flick remain responsive at full frame rate.
+struct AntiAfkState {
+    std::uint64_t lastPulseMs = 0;
+    std::uint64_t connectionEpoch = 0;
+    bool initializedForSession = false;
+};
+
+inline bool StepAntiAfk(AntiAfkState& state,
+                        bool enabled,
+                        bool workersAndCameraReady,
+                        bool connected,
+                        std::uint64_t connectionEpoch,
+                        std::uint64_t nowMs,
+                        std::uint64_t intervalMs = 1000ULL) noexcept {
+    if (!enabled || !workersAndCameraReady || !connected || connectionEpoch == 0) {
+        state = AntiAfkState{};
+        return false;
+    }
+    if (!state.initializedForSession || state.connectionEpoch != connectionEpoch) {
+        state.connectionEpoch = connectionEpoch;
+        state.lastPulseMs = nowMs;
+        state.initializedForSession = true;
+        return true;
+    }
+    if (nowMs >= state.lastPulseMs && (nowMs - state.lastPulseMs) >= intervalMs) {
+        state.lastPulseMs = nowMs;
+        return true;
+    }
+    return false;
+}
+
+// Debounced, visibility- and team-safe Close-Range / AutoMelee gate:
+// - Never melees teammates (e.g. Support healing low-HP allies at close range);
+// - Never punches walls/shields in PreAim, ReactionDelayGate, ObservationVacuum, or BarrierOccluded;
+// - Never punches burrowed Venture;
+// - Evaluates true enemy body distance (never tactical PreHoldLanding floor offset);
+// - Enforces a non-blocking cooldown debounce so PulseAction never stalls 300Hz aim every tick.
+struct CloseRangeMeleeState {
+    std::uint64_t lastPulseMs = 0;
+    std::uint64_t connectionEpoch = 0;
+    bool hasPulsed = false;
+};
+
+struct CloseRangeMeleeInput {
+    bool autoMeleeEnabled = false;
+    bool workersAndCameraReady = false;
+    bool connected = false;
+    std::uint64_t connectionEpoch = 0;
+    bool candidateValid = false;
+    bool targetAlive = false;
+    bool targetIsEnemy = false;
+    bool targetIsVentureBurrowed = false;
+    bool candidateEngageable = false;
+    float reactionRemainingMs = 0.0f;
+    bool autoFireGateAllowed = false;
+    float targetHealth = 0.0f;
+    float meleeHealthThreshold = 0.0f;
+    float trueEnemyDistance = 0.0f;
+    float meleeDistanceThreshold = 0.0f;
+    std::uint64_t nowMs = 0;
+    std::uint64_t cooldownMs = 500ULL;
+};
+
+inline bool StepCloseRangeMelee(CloseRangeMeleeState& state,
+                                const CloseRangeMeleeInput& in) noexcept {
+    if (!in.workersAndCameraReady || !in.connected || in.connectionEpoch == 0) {
+        state = CloseRangeMeleeState{};
+        return false;
+    }
+    if (state.connectionEpoch != in.connectionEpoch) {
+        state = CloseRangeMeleeState{};
+        state.connectionEpoch = in.connectionEpoch;
+    }
+    if (!in.autoMeleeEnabled || !in.candidateValid || !in.targetAlive || !in.targetIsEnemy ||
+        in.targetIsVentureBurrowed || !in.candidateEngageable ||
+        !std::isfinite(in.reactionRemainingMs) || in.reactionRemainingMs > 0.0f ||
+        !in.autoFireGateAllowed) {
+        return false;
+    }
+    if (!std::isfinite(in.targetHealth) || in.targetHealth <= 0.0f ||
+        !std::isfinite(in.meleeHealthThreshold) || in.targetHealth > in.meleeHealthThreshold) {
+        return false;
+    }
+    if (!std::isfinite(in.trueEnemyDistance) || in.trueEnemyDistance < 0.0f ||
+        !std::isfinite(in.meleeDistanceThreshold) || in.trueEnemyDistance > in.meleeDistanceThreshold) {
+        return false;
+    }
+    if (state.hasPulsed && in.nowMs >= state.lastPulseMs &&
+        (in.nowMs - state.lastPulseMs) < in.cooldownMs) {
+        return false;
+    }
+    state.lastPulseMs = in.nowMs;
+    state.hasPulsed = true;
+    return true;
 }
 
 }  // namespace OW::AimControl

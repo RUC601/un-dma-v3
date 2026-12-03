@@ -134,7 +134,7 @@ void AdvanceScene(const char* reason) {
     Broker().SetScene(epoch);
 }
 
-void DetachProbe() {
+void DetachProbe(const char* reason = nullptr) {
     ProbeRuntime& runtime = Runtime();
     if (!runtime.attached) {
         runtime.publishedEpoch.store(0, std::memory_order_release);
@@ -153,7 +153,11 @@ void DetachProbe() {
     runtime.attachedBase = 0;
     runtime.attachedEntryRva = 0;
     Broker().SetScene(0);
-    Diagnostics::Warn("[RAY-PROBE] detached; live world occlusion is unavailable");
+    if (reason && *reason) {
+        Diagnostics::Info("[RAY-PROBE] detached (reason=%s)", reason);
+    } else {
+        Diagnostics::Warn("[RAY-PROBE] detached; live world occlusion is unavailable");
+    }
 }
 
 bool AttachProbe() {
@@ -305,9 +309,14 @@ void WatchThread() {
             std::lock_guard<std::mutex> lock(runtime.probeMutex);
             const bool connected =
                 ProcessConnection::IsConnected() && SDK->dwGameBase != 0 && SDK->IsInitialized();
+            const bool useRayBackend = UI::Preferences::ActiveRayBackend() != 0;
             const auto& offsets = offset::Active();
             if (!connected || !offsets.rayEntryRva) {
-                if (runtime.attached) DetachProbe();
+                if (runtime.attached) DetachProbe("disconnected");
+                attachFailureLogged = false;
+            } else if (!useRayBackend) {
+                // Zero-ray modes (Lite / Vision) never allocate Unicorn engines or poll DMA ray context.
+                if (runtime.attached) DetachProbe("mode_switched_off");
                 attachFailureLogged = false;
             } else if (runtime.attached &&
                        (runtime.attachedBase != SDK->dwGameBase ||

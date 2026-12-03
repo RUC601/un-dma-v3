@@ -868,6 +868,112 @@ bool TestRefinementEdgeCases() {
         }
     }
 
+    // 8K. Close-Range / AutoMelee gate + debounce, TargetDelay hold-fire gate,
+    //     Secondary Triggerbot cadence action index, and non-blocking AntiAFK state machine
+    {
+        // Tracking hold-fire MUST NOT engage prematurely while waiting on TargetDelayReady
+        if (OW::AimControl::ShouldHoldTrackingFire(true, /*targetDelayReady=*/false, true, true, true)) {
+            return false;
+        }
+        if (!OW::AimControl::ShouldHoldTrackingFire(true, /*targetDelayReady=*/true, true, true, true)) {
+            return false;
+        }
+
+        // Secondary Triggerbot (triggerbot2) always resolves weapon cadence/charge on action 1 (Secondary)
+        if (OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/false, 0) != 0 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/false, 1) != 1 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/true, 0) != 1 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/true, 1) != 1) {
+            return false;
+        }
+
+        // Non-blocking AntiAFK: pulses on session entry, suppresses across 300Hz ticks, pulses at +1000ms
+        OW::AimControl::AntiAfkState afk{};
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/false, true, true, 7, 1000)) return false;
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1000)) return false;
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1003)) return false;
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1999)) return false;
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 2000)) return false;
+        // Connection epoch change re-initializes cleanly
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 8, 2100)) return false;
+        // Disabling clears session state
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/false, true, true, 8, 2200)) return false;
+        if (afk.initializedForSession) return false;
+
+        // Close-Range / AutoMelee safety & 500ms non-blocking debounce
+        OW::AimControl::CloseRangeMeleeState meleeState{};
+        auto makeValidMeleeInput = []() {
+            OW::AimControl::CloseRangeMeleeInput m{};
+            m.autoMeleeEnabled = true;
+            m.workersAndCameraReady = true;
+            m.connected = true;
+            m.connectionEpoch = 42;
+            m.candidateValid = true;
+            m.targetAlive = true;
+            m.targetIsEnemy = true;
+            m.targetIsVentureBurrowed = false;
+            m.candidateEngageable = true;
+            m.reactionRemainingMs = 0.0f;
+            m.autoFireGateAllowed = true;
+            m.targetHealth = 28.0f;
+            m.meleeHealthThreshold = 30.0f;
+            m.trueEnemyDistance = 2.6f;
+            m.meleeDistanceThreshold = 3.0f;
+            m.nowMs = 5000;
+            m.cooldownMs = 500ULL;
+            return m;
+        };
+
+        // 1) Never melee a low-HP teammate (e.g. Support healing ally within 3m)
+        {
+            auto m = makeValidMeleeInput();
+            m.targetIsEnemy = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 2) Never punch walls in PreAim (!candidateEngageable) or ReactionDelayGate (>0ms) or !autoFireGateAllowed
+        {
+            auto m = makeValidMeleeInput();
+            m.candidateEngageable = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.reactionRemainingMs = 45.0f;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.autoFireGateAllowed = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 3) Never punch burrowed Venture or dead/0-HP or NaN/out-of-range enemy (e.g. PreHoldLanding floor spot closer than airborne enemy)
+        {
+            auto m = makeValidMeleeInput();
+            m.targetIsVentureBurrowed = true;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.targetHealth = 0.0f;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.trueEnemyDistance = 4.2f; // Airborne enemy at 4.2m even if floor landing point was 2.5m
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.trueEnemyDistance = std::numeric_limits<float>::quiet_NaN();
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 4) Valid enemy triggers once, then debounces for 500ms (zero 10ms Sleep spam at 300Hz)
+        {
+            auto m = makeValidMeleeInput();
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5003;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5499;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5500;
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            // New connectionEpoch clears debounce immediately
+            m.connectionEpoch = 43;
+            m.nowMs = 5510;
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+    }
+
     return true;
 }
 

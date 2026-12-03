@@ -164,11 +164,11 @@ std::mutex g_ProcessConnectionMutex;
 bool StartBackgroundThreads()
 {
     try {
-        if (!V2::Output::FerrumLabMotionEnabled()) {
-            InstallMicroTickPacerRuntimeBindings();
-        }
         const bool committed = OW::TryCommitRuntimeOperation([] {
             if(g_Workers.Running())return;
+            if (!V2::Output::FerrumLabMotionEnabled()) {
+                InstallMicroTickPacerRuntimeBindings();
+            }
             OW::SetRuntimeWorkersRunning(true);
             // Enable Phase 3 dual-thread hot/cold acquisition split and serialized
             // priority DMA admission only for the active process session.
@@ -522,8 +522,16 @@ void StartProcessConnectionThread()
         Diagnostics::Info("Process connection thread started. target=%s interval_ms=%lu.",
             kTargetProcessName,
             static_cast<unsigned long>(kProcessScanIntervalMs));
-        InstallMicroTickPacerRuntimeBindings();
-        InitializeOutputFromConfig();
+        if (!OW::TryCommitRuntimeOperation([]() {
+                if (!V2::Output::FerrumLabMotionEnabled()) {
+                    InstallMicroTickPacerRuntimeBindings();
+                }
+                InitializeOutputFromConfig();
+            })) {
+            g_ProcessConnectionThreadRunning.store(false, std::memory_order_release);
+            Diagnostics::Info("Process connection thread aborted before startup because shutdown was requested.");
+            return;
+        }
 
         DWORD lastAttemptTick = 0;
         DmaDeviceRecovery::HealthFailures healthFailures;
@@ -620,6 +628,8 @@ void StopProcessConnectionThread()
 
 
 bool ThreadsStopped() {
-    return !g_Workers.Running() && !g_ProcessConnectionThread.joinable();
+    return !g_Workers.Running() &&
+           !g_ProcessConnectionThread.joinable() &&
+           !OW::RuntimeMicroTickPacer().IsRunning();
 }
 }
