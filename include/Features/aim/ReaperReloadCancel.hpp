@@ -91,4 +91,35 @@ inline bool ShouldApplyFlickInHitboxStop(bool twoStageActive,
             (ordinaryFlick && !ordinaryMovementAllowed));
 }
 
+// Pure decision helper for delayed-shot timeout firing in MagneticTrigger / Flick:
+// Timeout MUST still verify crosshair contact (hitBeforeMove), stage unlock, ray/tactical
+// auto-fire permission, and weapon charge/ammo readiness (never blind-fire off target).
+inline bool ShouldFireDelayedTimeout(bool fireCycleShotIssued,
+                                     bool policyAllows,
+                                     bool rayAndTacticalAllowed,
+                                     bool hitBeforeMove,
+                                     bool stageAllows,
+                                     bool chargeAndAmmoAllows,
+                                     bool delayedShotTimedOut) noexcept {
+    return !fireCycleShotIssued &&
+           policyAllows &&
+           rayAndTacticalAllowed &&
+           hitBeforeMove &&
+           stageAllows &&
+           chargeAndAmmoAllows &&
+           delayedShotTimedOut;
+}
+
+// Pure decision helper for Tracking + SingleShot fire policy:
+// Requires crosshair inside effective hitbox, auto-fire ray/tactical gate, and charge/ammo gate.
+inline bool ShouldFireTrackingSingleShot(bool isSingleShotPolicy,
+                                         bool insideEffectiveHitbox,
+                                         bool autoFireRayAllowed,
+                                         bool chargeAndAmmoAllows) noexcept {
+    return isSingleShotPolicy &&
+           insideEffectiveHitbox &&
+           autoFireRayAllowed &&
+           chargeAndAmmoAllows;
+}
+
 }  // namespace OW::AimControl

@@ -53,7 +53,6 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "output/MicroTickOutputPacer.hpp" // 1kHz QPC output pacer lifecycle
 #include "Features/humanizer/HumanizerRuntime.hpp" // 1kHz humanizer lifecycle
 #include "Utils/Config.hpp"       // OW::Config
-#include "Utils/HostMouseDpi.hpp" // OW::RefreshHostMouseDpi
 #include "Utils/ProcessConnection.hpp"
 #include "Renderer/IconManager.hpp" // IconManager
 #include "Renderer/Overlay.hpp"   // g_Overlay
@@ -265,7 +264,6 @@ static void LoadRuntimeConfigForDiagnostics()
     const std::string configPath = OW::Config::ConfigPath();
     const std::string configPathForLog = AbsolutePathForLog(configPath);
     OW::Config::LoadConfig(configPath);
-    OW::RefreshHostMouseDpi();
     OW::RefreshScreenSizeFromConfig();
     Diagnostics::Aim("main.config_loaded configPath=%s screen=%.0fx%.0f outputEnabled=%d deviceType=%d ip=%s commandPort=%d effectiveMonitorPort=%d monitorPortSetting=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d hostMouseDpi=%.6f hostDpiDetected=%d",
         configPathForLog.c_str(),
@@ -665,7 +663,6 @@ int main(int argc, char** argv)
         OW::Config::boxPerfMode = true;
         OW::Config::boxPerfFastRect = true;
     }
-    OW::RefreshHostMouseDpi();
     OW::RefreshScreenSizeFromConfig();
     Diagnostics::Aim("main.config_loaded configPath=%s screen=%.0fx%.0f outputEnabled=%d deviceType=%d ip=%s commandPort=%d effectiveMonitorPort=%d monitorPortSetting=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d hostMouseDpi=%.6f hostDpiDetected=%d",
         configPathForLog.c_str(),

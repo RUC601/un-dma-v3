@@ -2732,6 +2732,29 @@ namespace AimbotDetail {
             state.hitboxMotionAssist, sample, ResolveHitboxMotionAssistParams());
     }
 
+    inline bool SlotChargeAndAmmoAllowsFire(const c_entity& local,
+                                            int attackAction,
+                                            const OW::Config::AimBehaviorTuning* slotTuning,
+                                            bool checkEmptyAmmo = true) {
+        if (slotTuning && !slotTuning->releaseToFire &&
+            OW::HeroSupportsWeaponCharge(local.HeroID, attackAction)) {
+            const float heroCap = OW::WeaponChargeSliderMax(local.HeroID);
+            const bool chargeGateActive = slotTuning->minCharge > 0.0f ||
+                (slotTuning->maxCharge > 0.0f && slotTuning->maxCharge < heroCap - 0.01f);
+            if (chargeGateActive) {
+                const float curCharge = OW::ReadWeaponChargePercent(local, attackAction);
+                if (!OW::WeaponChargeWithinRange(curCharge, slotTuning->minCharge, slotTuning->maxCharge, heroCap))
+                    return false;
+            }
+        }
+        if (checkEmptyAmmo) {
+            int remainingAmmo = -1;
+            if (OW::TryReadCachedLocalAmmo(local, remainingAmmo) && remainingAmmo == 0)
+                return false;
+        }
+        return true;
+    }
+
     inline bool FlickTrajectoryWaitReady(RuntimeState& state, const c_entity& target) {
         if (!OW::Config::View_aimbotFlickTrajectoryWait())
             return true;
@@ -3536,22 +3559,16 @@ namespace AimbotDetail {
                             motionAssist.assistScale);
                     }
                 }
-                bool trackingChargeAllows = true;
-                {
-                    const auto* slotTuning = OW::Config::ActiveSlotBehaviorTuning();
-                    const int attackAction = OW::Config::View_aimbotAttack();
-                    if (slotTuning && !slotTuning->releaseToFire &&
-                        OW::HeroSupportsWeaponCharge(localForWeapon.HeroID, attackAction)) {
-                        const float heroCap = OW::WeaponChargeSliderMax(localForWeapon.HeroID);
-                        const bool chargeGateActive = slotTuning->minCharge > 0.0f ||
-                            (slotTuning->maxCharge > 0.0f && slotTuning->maxCharge < heroCap - 0.01f);
-                        if (chargeGateActive) {
-                            const float curCharge = OW::ReadWeaponChargePercent(localForWeapon, attackAction);
-                            if (!OW::WeaponChargeWithinRange(curCharge, slotTuning->minCharge, slotTuning->maxCharge, heroCap))
-                                trackingChargeAllows = false;
-                        }
-                    }
-                }
+                const bool trackingChargeAllows = SlotChargeAndAmmoAllowsFire(
+                    localForWeapon,
+                    OW::Config::View_aimbotAttack(),
+                    OW::Config::ActiveSlotBehaviorTuning(),
+                    /*checkEmptyAmmo=*/false);
+                const bool trackingChargeAndAmmoAllows = SlotChargeAndAmmoAllowsFire(
+                    localForWeapon,
+                    OW::Config::View_aimbotAttack(),
+                    OW::Config::ActiveSlotBehaviorTuning(),
+                    /*checkEmptyAmmo=*/true);
                 holdThisTick = OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
                     autoFireRayAllowed && trackingChargeAllows && ShouldHoldFireWhileTracking(holdFireButton);
                 if (holdThisTick && !fireHeld && holdFireButton >= 0) {
@@ -3615,6 +3632,15 @@ namespace AimbotDetail {
                     if (dispatchedViaHumanizer) {
                         moved = !zeroAssistInsideHitbox && combinedGain > 0.001f;
                         if (moved) {
+                            const float stepDtSec = (lastTrackingStepUs != 0 && trackNowUs > lastTrackingStepUs)
+                                ? std::clamp(static_cast<float>(trackNowUs - lastTrackingStepUs) / 1'000'000.0f, 0.0005f, 0.050f)
+                                : startLimiterDeltaTime;
+                            lastTrackingStepUs = trackNowUs;
+                            const Vector3 effectiveDelta = (combinedGain < 0.999f)
+                                ? (outputDelta * combinedGain)
+                                : outputDelta;
+                            RuntimeTactical().engine.PostKillInertia().ObserveActiveTrackingStep(
+                                effectiveDelta, stepDtSec);
                             g_trackingMoves++;
                         }
                     } else {
@@ -3622,12 +3648,12 @@ namespace AimbotDetail {
                             outputDelta = outputDelta * combinedGain;
                             outputAngle = aim.local_angle + outputDelta;
                         }
-                        if (!insideEffectiveHitbox) {
+                        if (!applyInHitboxStop) {
                             OW::CommitAimSmoothingOutput(outputDelta);
                         }
                         moved = !zeroAssistInsideHitbox &&
                             combinedGain > 0.001f &&
-                            ((!startLimiterProfile.enabled && !insideEffectiveHitbox) ||
+                            ((!startLimiterProfile.enabled && !applyInHitboxStop) ||
                              outputDelta.Size() > 0.000001f);
                         if (moved) {
                             MoveAimDelta(aim.local_angle, outputAngle);
@@ -3653,7 +3679,11 @@ namespace AimbotDetail {
                     // fresh sample that is already inside the effective
                     // native hit window, submit once, then leave the held
                     // activation cycle through the guard at function entry.
-                    if (IsSingleShotFirePolicy() && insideEffectiveHitbox && autoFireRayAllowed) {
+                    if (OW::AimControl::ShouldFireTrackingSingleShot(
+                            IsSingleShotFirePolicy(),
+                            insideEffectiveHitbox,
+                            autoFireRayAllowed,
+                            trackingChargeAndAmmoAllows)) {
                         const bool submitted = FirePrimaryNormal(
                             OW::OutputOwnerSource::GlobalAim,
                             kGlobalAimGeneratedFireOwnerKey);
@@ -3970,11 +4000,20 @@ namespace AimbotDetail {
 
             const bool magneticAutoFireRayAllowed = !magTactical.suppressFire &&
                 OW::CandidateAutoFireGateAllowed(candidate);
+            const bool magChargeAndAmmoAllows = SlotChargeAndAmmoAllowsFire(
+                LocalEntity(),
+                OW::Config::View_aimbotAttack(),
+                OW::Config::ActiveSlotBehaviorTuning(),
+                /*checkEmptyAmmo=*/true);
 
-            if (!FireCycleShotIssued(state) &&
-                GlobalAimFirePolicyAllowsGeneratedFire() &&
-                magneticAutoFireRayAllowed &&
-                DelayedShotTimedOut(state)) {
+            if (OW::AimControl::ShouldFireDelayedTimeout(
+                    FireCycleShotIssued(state),
+                    GlobalAimFirePolicyAllowsGeneratedFire(),
+                    magneticAutoFireRayAllowed,
+                    hitBeforeMove,
+                    /*stageAllows=*/true,
+                    magChargeAndAmmoAllows,
+                    DelayedShotTimedOut(state))) {
                 const c_entity local = LocalEntity();
                 ResetMagneticTriggerQuantization(state, "delayed_shot_timeout");
                 Diagnostics::Aim("magnetic_trigger delayed_shot timeout target=%d localHero=0x%llX",
@@ -3990,7 +4029,8 @@ namespace AimbotDetail {
             const bool stopAssistInsideHitbox = OW::Config::AimBehaviorStopAssistInsideHitbox(
                 OW::Config::kAimBehaviorMagneticTrigger);
             const bool willFireNow = hitBeforeMove &&
-                !magTactical.suppressFire &&
+                magneticAutoFireRayAllowed &&
+                magChargeAndAmmoAllows &&
                 !FireCycleShotIssued(state) &&
                 GlobalAimFirePolicyAllowsGeneratedFire() &&
                 firePhase.readyToFire;
@@ -4144,7 +4184,8 @@ namespace AimbotDetail {
             }
 
             if (!FireCycleShotIssued(state) &&
-                !magTactical.suppressFire &&
+                magneticAutoFireRayAllowed &&
+                magChargeAndAmmoAllows &&
                 GlobalAimFirePolicyAllowsGeneratedFire() &&
                 firePhase.readyToFire && hitBeforeMove) {
                 ResetMagneticTriggerQuantization(state, "inside_hit_window_fire");
@@ -4498,12 +4539,22 @@ namespace AimbotDetail {
                 const bool hitBeforeMove = aim.valid && EvaluateTrueCandidateHitWindow(
                     candidate, aim.local_angle, aim.local_pos, vec, allowedMask);
                 const bool contactBeforeMove = hitBeforeMove;
+                const bool flickAutoFireRayAllowed = !flickTactical.suppressFire &&
+                    OW::CandidateAutoFireGateAllowed(candidate);
+                const bool flickStageAllows = !twoStagePlan.active || twoStagePlan.triggerOpen;
+                const bool flickChargeAndAmmoAllows = SlotChargeAndAmmoAllowsFire(
+                    LocalEntity(),
+                    OW::Config::View_aimbotAttack(),
+                    OW::Config::ActiveSlotBehaviorTuning(),
+                    /*checkEmptyAmmo=*/true);
                 const auto flickFireEvidencePreview = IsLocalReloading()
                     ? FlickRepeat::FireStateEvidence::KnownProhibited
                     : FlickRepeat::FireStateEvidence::Missing;
                 const bool willFireFromContact = contactBeforeMove &&
+                    flickAutoFireRayAllowed &&
+                    flickChargeAndAmmoAllows &&
                     GlobalAimFirePolicyAllowsGeneratedFire() &&
-                    (!twoStagePlan.active || twoStagePlan.triggerOpen) &&
+                    flickStageAllows &&
                     (!ordinaryFlick || FlickRepeat::AllowsFire(
                         OrdinaryFlickPhase(state), flickFireEvidencePreview, true, true));
                 const bool stopAssistInsideHitbox = OW::Config::AimBehaviorStopAssistInsideHitbox(
@@ -4538,12 +4589,15 @@ namespace AimbotDetail {
                 const float hitWindow = OW::Config::aimbotEffectiveHitWindow;
 
                 if (ordinaryFlick || !IsZeroVector(aim.smoothed_angle)) {
-                    const bool flickAutoFireRayAllowed = !flickTactical.suppressFire &&
-                        OW::CandidateAutoFireGateAllowed(candidate);
                     if (FlickRepeat::AllowsFirePath(ordinaryFlick, FlickRepeat::FirePath::DelayedTimeout) &&
-                        GlobalAimFirePolicyAllowsGeneratedFire() &&
-                        flickAutoFireRayAllowed &&
-                        DelayedShotTimedOut(state)) {
+                        OW::AimControl::ShouldFireDelayedTimeout(
+                            /*fireCycleShotIssued=*/false,
+                            GlobalAimFirePolicyAllowsGeneratedFire(),
+                            flickAutoFireRayAllowed,
+                            hitBeforeMove,
+                            flickStageAllows,
+                            flickChargeAndAmmoAllows,
+                            DelayedShotTimedOut(state))) {
                         const c_entity local = LocalEntity();
                         Diagnostics::Aim("flick delayed_shot timeout target=%d localHero=0x%llX",
                             OW::Config::Targetenemyi,
@@ -4619,7 +4673,7 @@ namespace AimbotDetail {
                         ? FlickRepeat::FireStateEvidence::KnownProhibited
                         : FlickRepeat::FireStateEvidence::Missing;
                     const bool firePolicyAllows = GlobalAimFirePolicyAllowsGeneratedFire();
-                    const bool stageAllows = !twoStagePlan.active || twoStagePlan.triggerOpen;
+                    const bool stageAllows = flickStageAllows;
                     const bool fireSafetyAllows = OW::RuntimeWorkersRunning() &&
                         OW::HasFreshViewMatrices() && IsAimKeyPressed() &&
                         LocalEntity().SkillBase != 0 &&
@@ -4627,29 +4681,8 @@ namespace AimbotDetail {
                         !OW::ShouldBlockForActiveSequence(ExecutionSource::GlobalAim);
                     const bool cadenceAllows = !ordinaryFlick || FlickRepeat::AllowsFire(
                         OrdinaryFlickPhase(state), flickFireEvidence, fireSafetyAllows, hitBeforeMove);
-                    bool chargeAndAmmoAllows = true;
-                    {
-                        const c_entity localFlick = LocalEntity();
-                        const int attackAction = OW::Config::View_aimbotAttack();
-                        const auto* slotTuning = OW::Config::ActiveSlotBehaviorTuning();
-                        if (slotTuning && !slotTuning->releaseToFire &&
-                            OW::HeroSupportsWeaponCharge(localFlick.HeroID, attackAction)) {
-                            const float heroCap = OW::WeaponChargeSliderMax(localFlick.HeroID);
-                            const bool chargeGateActive = slotTuning->minCharge > 0.0f ||
-                                (slotTuning->maxCharge > 0.0f && slotTuning->maxCharge < heroCap - 0.01f);
-                            if (chargeGateActive) {
-                                const float curCharge = OW::ReadWeaponChargePercent(localFlick, attackAction);
-                                if (!OW::WeaponChargeWithinRange(curCharge, slotTuning->minCharge, slotTuning->maxCharge, heroCap))
-                                    chargeAndAmmoAllows = false;
-                            }
-                        }
-                        if (chargeAndAmmoAllows) {
-                            int remainingAmmo = -1;
-                            if (OW::TryReadCachedLocalAmmo(localFlick, remainingAmmo) && remainingAmmo == 0)
-                                chargeAndAmmoAllows = false;
-                        }
-                    }
-                    const bool fireEligible = firePolicyAllows && !flickTactical.suppressFire &&
+                    const bool chargeAndAmmoAllows = flickChargeAndAmmoAllows;
+                    const bool fireEligible = firePolicyAllows && flickAutoFireRayAllowed &&
                         hitBeforeMove && stageAllows && cadenceAllows && chargeAndAmmoAllows;
                     if (!hitBeforeMove) {
                         const float errDeg = RAD2DEG((aim.target_angle - aim.local_angle).Size());

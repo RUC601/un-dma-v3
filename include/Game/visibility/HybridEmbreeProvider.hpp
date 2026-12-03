@@ -166,10 +166,13 @@ public:
 
         const bool nativeUsable = NativeHitboxSampleUsable(*req.entity, ctx.nowMs);
 
-        // Behind-cover lead guard: prevent lead extrapolation past a static corner from
-        // firing into open air while the target's actual bone & capsule remain behind cover.
+        // Behind-cover lead guard: prevent straight-line lead extrapolation past a static corner
+        // from firing into open air while the target's actual bone & capsule remain behind cover.
+        // Exempt multi-segment parabolic arcs (segmentCount > 1, Decision #8): an over-wall
+        // ballistic arc legitimately clears a low wall even when the straight line to root is blocked.
         bool leadBlockedBehindStaticCover = false;
         if (!req.entity->Vis && !out.staticWorldOccluded &&
+            out.resolvedChordPlan.segmentCount == 1 &&
             (out.resolvedAimPoint - req.rootPosition).Size() > 0.05f &&
             embree.IsSegmentOccluded(ctx.camera, req.rootPosition)) {
             bool anyCurrentEdgeVisible = false;

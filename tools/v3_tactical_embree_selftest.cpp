@@ -841,6 +841,33 @@ bool TestRefinementEdgeCases() {
         }
     }
 
+    // 8J. Delayed-shot timeout & Tracking SingleShot fire-gate invariants
+    {
+        // Delayed timeout MUST NOT blind-fire when crosshair is off target (hitBeforeMove == false)
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, false, true, true, true)) {
+            return false;
+        }
+        // Delayed timeout MUST NOT fire during Flick2nd Stage 1 (stageAllows == false)
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, false, true, true)) {
+            return false;
+        }
+        // Delayed timeout MUST NOT fire when weapon charge/ammo gate fails
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, true, false, true)) {
+            return false;
+        }
+        // Delayed timeout fires when ALL gates pass
+        if (!OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, true, true, true)) {
+            return false;
+        }
+        // Tracking SingleShot MUST respect charge & ammo gate
+        if (OW::AimControl::ShouldFireTrackingSingleShot(true, true, true, false)) {
+            return false;
+        }
+        if (!OW::AimControl::ShouldFireTrackingSingleShot(true, true, true, true)) {
+            return false;
+        }
+    }
+
     return true;
 }
 
