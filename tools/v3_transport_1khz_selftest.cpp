@@ -728,6 +728,76 @@ void TestMicroTickPacerLifecycleParkingAndGenerationBump()
     s_hookEpoch = nullptr;
 }
 
+void TestHeroSkillMultiPhaseLeasePreemption()
+{
+    OW::MouseMoveOwnershipArbiter arbiter;
+    OW::MicroTickOutputPacer pacer(&arbiter);
+    std::atomic<int> pacerDispatches{ 0 };
+
+    pacer.SetGatePredicate([](std::uint64_t gen, std::uint64_t epoch) {
+        return gen == 21 && epoch == 9;
+    });
+    pacer.SetDispatchSink([&](int, int, std::uint64_t, std::uint64_t) -> int {
+        pacerDispatches.fetch_add(1, std::memory_order_acq_rel);
+        return success;
+    });
+    pacer.SetStepCallback([](int& outDx, int& outDy, bool& outEmit) -> bool {
+        outDx = 1;
+        outDy = 0;
+        outEmit = true;
+        return true;
+    });
+
+    Expect(pacer.Start(), "Multi-phase preemption: pacer Start() must succeed");
+    pacer.SetExpectedSession(21, 9);
+    pacer.SetArmed(true);
+    std::this_thread::sleep_for(20ms);
+    const int beforeSkill = pacerDispatches.load(std::memory_order_acquire);
+    Expect(beforeSkill >= 5, "Multi-phase preemption: pacer emits before skill sequence starts");
+
+    // Acquire sequence-lifetime HeroSkill preemption lease (simulating Genji Dash Combo / Ashe sequence / PauseAssists).
+    const std::uint64_t seqLease = arbiter.Acquire(OW::MouseMoveOwner::HeroSkill, 25000ULL);
+    Expect(seqLease != 0, "Multi-phase preemption: sequence HeroSkill lease must be non-zero");
+
+    // Wait 3ms for any in-flight tick, then simulate OpeningFlick (nested ScopedMouseMoveOwnership)
+    // followed by an 80ms DashWait (>3x longer than the 25ms per-move lease!).
+    std::this_thread::sleep_for(3ms);
+    const int atLeaseStart = pacerDispatches.load(std::memory_order_acquire);
+    {
+        OW::ScopedMouseMoveOwnership openingFlick(OW::MouseMoveOwner::HeroSkill, 25000ULL, arbiter);
+        Expect(arbiter.AllowsMove(OW::MouseMoveOwner::HeroSkill),
+               "Multi-phase preemption: nested HeroSkill moves must remain allowed");
+        Expect(!arbiter.AllowsMove(OW::MouseMoveOwner::AimPacer1kHz) &&
+               arbiter.IsPacerSoftMuted(),
+               "Multi-phase preemption: AimPacer1kHz must be soft-muted during nested HeroSkill moves");
+    }
+    // Opening flick scope ended; simulate 80ms DashWait with NO nested ScopedMouseMoveOwnership active:
+    std::this_thread::sleep_for(80ms);
+    Expect(pacerDispatches.load(std::memory_order_acquire) == atLeaseStart,
+           "Multi-phase preemption: sequence-lifetime lease must block 100% of 1kHz pacer ticks across >80ms DashWait");
+    Expect(!arbiter.AllowsMove(OW::MouseMoveOwner::AimPacer1kHz) &&
+           arbiter.ActiveExclusiveOwner() == OW::MouseMoveOwner::HeroSkill &&
+           arbiter.AllowsMove(OW::MouseMoveOwner::HeroSkill),
+           "Multi-phase preemption: HeroSkill stays active exclusive owner and AimPacer1kHz stays blocked throughout DashWait");
+
+    // Natural sequence completion: release sequence lease -> ActiveExclusiveLeaseCount drops to 0,
+    // while AimPacer1kHz stays soft-muted for 25ms trailing hold and then resumes cleanly!
+    arbiter.Release(seqLease);
+    Expect(arbiter.ActiveExclusiveLeaseCount() == 0,
+           "Multi-phase preemption: exclusive lease count drops to 0 immediately upon sequence lease release");
+    Expect(!arbiter.AllowsMove(OW::MouseMoveOwner::AimPacer1kHz),
+           "Multi-phase preemption: AimPacer1kHz remains soft-muted during 25ms trailing hold");
+
+    std::this_thread::sleep_for(35ms);
+    Expect(arbiter.AllowsMove(OW::MouseMoveOwner::AimPacer1kHz),
+           "Multi-phase preemption: AimPacer1kHz resumes after 25ms trailing hold expires");
+    Expect(pacerDispatches.load(std::memory_order_acquire) > atLeaseStart,
+           "Multi-phase preemption: pacer resumes packet emission after sequence + trailing hold");
+
+    pacer.EmergencyStop();
+    pacer.Stop();
+}
+
 } // namespace
 
 int main()
@@ -740,6 +810,7 @@ int main()
     TestOutputOwnershipArbitration();
     TestMicroTickPacerCadenceGateAndOwnership();
     TestMicroTickPacerLifecycleParkingAndGenerationBump();
+    TestHeroSkillMultiPhaseLeasePreemption();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAIL V3Transport1kHzSelfTest: %d failure(s)\n", g_failures);

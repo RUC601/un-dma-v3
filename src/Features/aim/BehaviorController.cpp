@@ -1858,8 +1858,7 @@ namespace AimbotDetail {
         return OW::TryGetTargetEntity(OW::Config::Targetenemyi, target, true);
     }
 
-    bool IsPrimaryTargetActionable(c_entity& target) {
-        if (!CurrentTarget(target)) return false;
+    bool IsPrimaryTargetSnapshotActionable(const c_entity& target) {
         if (!OW::TargetingDetail::IsRuntimeTargetValidStage0(target)) return false;
         if (target.skill2act && target.HeroID == OW::eHero::HERO_GENJI) return false;
         if (target.skill1act && target.HeroID == OW::eHero::HERO_VENTURE) return false;
@@ -1867,12 +1866,9 @@ namespace AimbotDetail {
         return true;
     }
 
-    inline bool IsPrimaryTargetSnapshotActionable(const c_entity& target) {
-        if (!OW::TargetingDetail::IsRuntimeTargetValidStage0(target)) return false;
-        if (target.skill2act && target.HeroID == OW::eHero::HERO_GENJI) return false;
-        if (target.skill1act && target.HeroID == OW::eHero::HERO_VENTURE) return false;
-        if (!ProtectionFilterPasses(target)) return false;
-        return true;
+    bool IsPrimaryTargetActionable(c_entity& target) {
+        if (!CurrentTarget(target)) return false;
+        return IsPrimaryTargetSnapshotActionable(target);
     }
 
     using OW::AimBridge::TacticalRuntimeStorage;
@@ -3039,7 +3035,6 @@ namespace AimbotDetail {
             return;
 
         // 6. Charge awareness & empty-magazine guard (pure O(1) snapshot read, zero DMA in Trigger loop)
-        const int attackAction = OW::Config::View_aimbotAttack();
         {
             const c_entity local = LocalEntity();
             if (disableWhileReloading) {
@@ -3973,8 +3968,8 @@ namespace AimbotDetail {
                 continue;
             }
 
-            c_entity target{};
-            if (!IsPrimaryTargetActionable(target)) {
+            const c_entity& target = candidate.entitySnapshot;
+            if (!IsPrimaryTargetSnapshotActionable(target)) {
                 if(CompleteReleasedAimAtCrosshair(state,true)) break;
                 ResetMagneticTriggerQuantization(state, "target_not_actionable");
                 DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
@@ -4081,6 +4076,8 @@ namespace AimbotDetail {
                     OW::Config::Targetenemyi,
                     static_cast<unsigned long long>(local.HeroID));
                 if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break; continue; }
+                RecordTacticalShotTelemetry(candidate, magNowMs);
+                ++g_flickFires;
                 StampFlickFire(state);
                 MarkAimShot(state);
                 if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
@@ -4531,8 +4528,8 @@ namespace AimbotDetail {
                 continue;
             }
 
-            c_entity target{};
-            if (IsPrimaryTargetActionable(target)) {
+            const c_entity& target = candidate.entitySnapshot;
+            if (IsPrimaryTargetSnapshotActionable(target)) {
                 const OW::Tactical::TacticalPolicyConfig flickTacticalCfg = ReadActiveTacticalConfig();
                 const uint64_t flickNowMs = GetTickCount64();
                 const uint64_t flickNowUs = OW::TargetingDetail::MonotonicNowUs();
@@ -4665,6 +4662,8 @@ namespace AimbotDetail {
                             OW::Config::Targetenemyi,
                             static_cast<unsigned long long>(local.HeroID));
                         if(!FirePrimaryNormal()) { if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break; continue; }
+                        RecordTacticalShotTelemetry(candidate, flickNowMs);
+                        ++g_flickFires;
                         StampFlickFire(state);
                         MarkAimShot(state);
                         if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;

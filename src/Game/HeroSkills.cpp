@@ -376,6 +376,34 @@ namespace {
     std::mutex g_randomMutex;
     std::atomic<bool> g_anyInputSequenceActive{ false };
     std::atomic<bool> g_anyInputSequenceActivationHeld{ false };
+    std::mutex g_skillGlobalAimPreemptMutex;
+    std::uint64_t g_skillGlobalAimPreemptLease = 0;
+
+    void DisarmGlobalAimPacerForSkillTakeover() noexcept {
+        OW::RuntimeMicroTickPacer().SetArmed(false);
+        OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+            OW::Humanizer::HumanizerTransition::HardReset);
+    }
+
+    void SyncSkillGlobalAimPreemptLease(bool active, bool clearTrailingHold = false) noexcept {
+        std::lock_guard<std::mutex> lock(g_skillGlobalAimPreemptMutex);
+        if (active) {
+            if (g_skillGlobalAimPreemptLease == 0) {
+                DisarmGlobalAimPacerForSkillTakeover();
+                g_skillGlobalAimPreemptLease = RuntimeMouseMoveOwnership().Acquire(
+                    MouseMoveOwner::HeroSkill,
+                    /*trailingSoftMuteHoldUs=*/25000ULL);
+            }
+            return;
+        }
+        if (g_skillGlobalAimPreemptLease != 0) {
+            RuntimeMouseMoveOwnership().Release(g_skillGlobalAimPreemptLease);
+            g_skillGlobalAimPreemptLease = 0;
+        }
+        if (clearTrailingHold) {
+            RuntimeMouseMoveOwnership().ClearSoftMuteHold();
+        }
+    }
     std::uint64_t g_lastTimedOutputGeneration = 0;
     bool g_lastTimedOutputGateOpen = false;
     SkillConditions::BodyIdentity g_lastSkillBody{};
@@ -1639,6 +1667,10 @@ namespace {
         runtime.phase = ViewpointPhase::PitchDown;
         runtime.phaseStarted = Clock::now();
         runtime.lastTick = runtime.phaseStarted;
+        g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
 
         Diagnostics::Info("Hero skill viewpoint started. skill=%s durationMs=%.2f requestedDownTarget=%.2f effectiveDownTarget=%.2f downSpeed=%.2f returnJitter=%.2f effectiveUpTarget=%.2f upSpeed=%.2f initialPitch=%.2f initialYaw=%.2f",
             skillId.c_str(),
@@ -1805,9 +1837,9 @@ namespace {
              candidate.reactionRemainingMs <= 0.0f)
                 ? candidate.aimPoint
                 : Vector3{};
-        c_entity target{};
+        const c_entity& target = candidate.entitySnapshot;
         if (AimbotDetail::IsZeroVector(targetVector) ||
-            !AimbotDetail::IsPrimaryTargetActionable(target)) {
+            !AimbotDetail::IsPrimaryTargetSnapshotActionable(target)) {
             if (runtime.aimTarget[0]) {
                 ResetAimSmoothingState();
                 runtime.aimTarget = {};
@@ -2164,10 +2196,10 @@ namespace {
             TargetingDetail::SnapshotFovRuntimeContext();
         const ProjectileRuntimeSpec projectileSpec = projectile.LeadSpec();
         const EmbreeWorld::CompiledScenePtr embreeSnap =
-            (settings.requireVisible && !projectile.gravity && UI::Preferences::ActiveUsesEmbree())
+            (settings.requireVisible && UI::Preferences::ActiveUsesEmbree())
                 ? RayRuntime::SnapshotEmbreeScene()
                 : EmbreeWorld::CompiledScenePtr{};
-        const bool checkEmbreeDirectLoS = embreeSnap && embreeSnap->Valid();
+        const bool checkEmbreeLoS = embreeSnap && embreeSnap->Valid();
 
         int matchingTargets = 0;
         float bestScore = (std::numeric_limits<float>::max)();
@@ -2210,20 +2242,48 @@ namespace {
             }
 
             Vector3 aimPoint = rawAimPoint;
+            LeadPredictionResult lead{};
+            bool hasLead = false;
             if (projectile.speed > 0.0f || projectile.preFireDelayMs > 0.0f) {
-                const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
+                lead = TargetingDetail::ResolveLeadPrediction(
                     entity,
                     rawAimPoint,
                     projectileSpec,
                     true,
                     false);
+                hasLead = true;
                 aimPoint = lead.finalAimPoint;
             }
 
             if (!IsUsablePosition(aimPoint))
                 continue;
-            if (checkEmbreeDirectLoS && embreeSnap->IsSegmentOccluded(source, aimPoint))
-                continue;
+            if (checkEmbreeLoS) {
+                if (projectileSpec.projectileSpeed > 0.0f &&
+                    projectileSpec.gravity &&
+                    projectileSpec.gravityAcceleration > 0.0f) {
+                    const TrajectoryRay::ParabolicChordPlan chordPlan =
+                        TrajectoryRay::BuildParabolicChordPlan(
+                            source,
+                            hasLead ? lead.preFireAimPoint : rawAimPoint,
+                            hasLead ? lead.targetVelocity : entity.velocity,
+                            projectileSpec.projectileSpeed,
+                            projectileSpec.gravityAcceleration,
+                            aimPoint);
+                    bool parabolicOccluded = false;
+                    for (uint8_t segIdx = 0; segIdx < chordPlan.segmentCount; ++segIdx) {
+                        if (embreeSnap->IsSegmentOccluded(
+                                chordPlan.segments[segIdx].first,
+                                chordPlan.segments[segIdx].second)) {
+                            parabolicOccluded = true;
+                            break;
+                        }
+                    }
+                    if (parabolicOccluded)
+                        continue;
+                } else if (embreeSnap->IsSegmentOccluded(source, aimPoint)) {
+                    continue;
+                }
+            }
 
             const float aimedDistance = source.DistTo(aimPoint);
             if (!std::isfinite(aimedDistance) ||
@@ -3000,6 +3060,9 @@ namespace {
         runtime.initialDistance = candidate.distance;
         runtime.dashWaitMs = GenjiDashWaitMs(candidate.distance);
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         MarkActionExecuted(runtimeKey);
 
         if (!MoveGenjiAimToPoint(
@@ -4250,9 +4313,7 @@ namespace {
             (rightDown && (runtime.charge.requested || assistHeld));
         const bool previouslyOwned = g_rocketPunchOwnsAim.exchange(ownsAim, std::memory_order_acq_rel);
         if (ownsAim && !previouslyOwned) {
-            OW::RuntimeMicroTickPacer().SetArmed(false);
-            OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
-                OW::Humanizer::HumanizerTransition::HardReset);
+            SyncSkillGlobalAimPreemptLease(true);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         }
@@ -4764,6 +4825,7 @@ void RunAsheInputSequence(const std::string& skillId, int key,
         runtime.active = true;
         runtime.activationKey = key;
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         ResetAimSmoothingState();
@@ -4849,6 +4911,7 @@ void RunInputSequence(const std::string& skillId,
         runtime.stepStarted = Clock::now();
         runtime.effectiveDurationMs = PickSequenceDurationMs(steps.front());
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         ResetAimSmoothingState();
@@ -5168,6 +5231,7 @@ void CancelActiveSkillStateLocked()
     g_skillAimSessions.clear();
     g_skillAimMotions.clear();
     RefreshAnyInputSequenceActive();
+    SyncSkillGlobalAimPreemptLease(false, /*clearTrailingHold=*/true);
 }
 
 } // namespace
@@ -5246,6 +5310,7 @@ void ProcessHeroSkills()
 
     if (heroId == 0) {
         g_anyInputSequenceActivationHeld.store(false, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(false);
         return;
     }
 
@@ -5268,7 +5333,10 @@ void ProcessHeroSkills()
     ProcessAutoMeleeMemory(localSnapshot, pause);
     if (!outputReady)
         g_anyInputSequenceActivationHeld.store(false, std::memory_order_release);
-    if (pause & SkillConditions::Aim) TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+    if (pause & SkillConditions::Aim) {
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+    }
     if (pause & SkillConditions::Trigger) TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
     for (const auto& definition : AllHeroSkillDefinitions()) {
         if (definition.automation != SkillAutomation::GenjiBlade || definition.heroId != heroId) continue;
@@ -5510,6 +5578,8 @@ void ProcessHeroSkills()
     g_anyInputSequenceActivationHeld.store(
         processedAnyForHero && anySequenceActivationHeld,
         std::memory_order_release);
+    SyncSkillGlobalAimPreemptLease(
+        ShouldBlockForActiveSequence(ExecutionSource::GlobalAim));
 }
 
 #ifdef UNLEASHED_SELF_TESTS

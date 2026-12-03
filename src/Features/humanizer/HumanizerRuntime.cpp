@@ -16,6 +16,16 @@ bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
         initializedProfileName_ = freshlyCalibrated.name;
     }
 
+    // Do not eagerly load abcurves.dll + neural models on the render/UI thread
+    // while Traditional smoothing (mode 0) is selected unless explicitly forced.
+    if (!forceReloadDll &&
+        !OW::Config::IsHumanizerSelected() &&
+        !backend_.IsMockModeActive() &&
+        !backend_.IsDllLoaded()) {
+        OW::Config::SetHumanizerRuntimeState(false, true);
+        return false;
+    }
+
     const std::uint32_t targetCommitment = NormalizeCommitmentMs(OW::Config::humanizerCommitmentMs);
     const bool targetUseGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
     const std::uint64_t targetRngSeed = OW::Config::humanizerRngSeed;

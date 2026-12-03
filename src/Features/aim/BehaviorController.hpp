@@ -85,6 +85,7 @@ namespace AimbotDetail {
     bool IsInputVkDown(int vk, int keySetting = -1);
     void MoveAimDelta(const OW::Vector3& current_angle, const OW::Vector3& target_angle, int move_time_ms = -1);
     bool IsPrimaryTargetActionable(OW::c_entity& target);
+    bool IsPrimaryTargetSnapshotActionable(const OW::c_entity& target);
     AimData BuildAimData(const OW::Vector3& world_target,
                                 bool accelerated,
                                 float smooth,

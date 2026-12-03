@@ -291,7 +291,7 @@ void DrawMiscOutputPage() {
             const bool zh = OW::Config::uiLanguage == 1;
             auto& humanizerRt = OW::Humanizer::ActiveHumanizerRuntime();
             static bool humanizerSyncedOnce = false;
-            if (!humanizerSyncedOnce) {
+            if (!humanizerSyncedOnce && OW::Config::IsHumanizerSelected()) {
                 humanizerRt.SyncFromConfig(false);
                 humanizerSyncedOnce = true;
             }
@@ -310,6 +310,10 @@ void DrawMiscOutputPage() {
                     humStatus.abiMajor,
                     humStatus.abiMinor,
                     humStatus.commitmentMs);
+            } else if (!OW::Config::IsHumanizerSelected()) {
+                ImGui::TextDisabled("%s",
+                    zh ? "待机（当前使用传统平滑，按需延迟加载）"
+                       : "Standby (Traditional smoothing active; lazy-loaded on demand)");
             } else {
                 ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.22f, 1.0f), "%s",
                     zh ? "回退传统平滑（未找到 abcurves.dll）"
@@ -333,13 +337,13 @@ void DrawMiscOutputPage() {
                 lastSyncedTextureName = OW::Config::humanizerTextureProfile;
             }
 
-            const std::vector<std::string> profiles = humanizerRt.EnumerateTextureProfiles();
             SettingRow(zh ? "纹理配置" : "Texture Profile");
             PushControlWidth();
             const char* previewName = OW::Config::humanizerTextureProfile.empty()
                 ? "default"
                 : OW::Config::humanizerTextureProfile.c_str();
             if (ImGui::BeginCombo("##HumanizerTextureProfile", previewName)) {
+                const std::vector<std::string> profiles = humanizerRt.EnumerateTextureProfiles();
                 if (profiles.empty()) {
                     ImGui::TextDisabled("%s", zh ? "尚无已校准配置" : "No calibrated profiles yet");
                 } else {

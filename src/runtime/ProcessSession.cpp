@@ -186,6 +186,7 @@ bool StartBackgroundThreads()
             }
             g_Workers.Start(entries, [] {
                 OW::SetRuntimeOutputSessionEnabled(false);
+                EmergencyStopMicroTickPacerAndHumanizer();
                 OW::SetRuntimeWorkersRunning(false);
                 OW::NotifyFrameWaiters();
                 OW::NotifyColdWorkerWake();
@@ -204,6 +205,7 @@ bool StartBackgroundThreads()
     } catch(const std::exception& error) {
         Diagnostics::Error("Runtime worker startup failed: %s",error.what());
         OW::SetRuntimeOutputSessionEnabled(false);
+        EmergencyStopMicroTickPacerAndHumanizer();
         // TryCommit lock has unwound: stopping here cannot deadlock its gate.
         OW::SetRuntimeWorkersRunning(false);
         OW::NotifyFrameWaiters();

@@ -13,8 +13,10 @@
 #include "Game/Offsets.hpp"
 #include "Game/SDK.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/HeroSkills.hpp"
 #include "Memory/KeyState.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
+#include "output/DeviceConnection.hpp"
 #include "output/MicroTickOutputPacer.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Config.hpp"
@@ -874,13 +876,22 @@ void Overlay::Run(std::function<void()> renderCallback) {
         }
     }
 
-    // Immediately disarm active mouse/button output and the 1kHz Humanizer pacer
-    // as soon as the main message loop exits so background threads cannot emit
-    // hardware input while Shutdown() saves preferences and tears down DX11/HWNDs.
+    // Immediately disarm active mouse/button output, cancel active skills/scheduled holds,
+    // and release hardware button/key/mask state as soon as the main message loop exits
+    // so held inputs are never stuck down while Shutdown() and outline restoration run.
     OW::SetRuntimeOutputSessionEnabled(false);
     OW::RuntimeMicroTickPacer().EmergencyStop();
     OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
         OW::Humanizer::HumanizerTransition::HardReset);
+    {
+        std::lock_guard<std::mutex> producerTransitionLock(
+            OW::RuntimeOutputProducerTransitionMutex());
+        OW::InvalidateRuntimeOutputContinuity();
+        OW::CancelActiveSkill();
+        OW::RuntimeOutputScheduler().CancelAllAndJoin(
+            OW::OutputActionCancelReason::RuntimeChanged);
+    }
+    (void)V2::Output::ReleaseOutputMouseStateForShutdown("overlay_loop_exit");
 
     Shutdown();
 }

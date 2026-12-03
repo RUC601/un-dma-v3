@@ -1835,9 +1835,21 @@ namespace OW {
     // =========================================================================
 
     inline bool in_range(Vector3 MyAngle, Vector3 EnemyAngle, Vector3 MyPosition, Vector3 EnemyPosition, float radius) {
-        float dist = MyPosition.DistTo(EnemyPosition);
-        radius /= dist;
-        return MyAngle.DistTo(EnemyAngle) <= radius;
+        if (!std::isfinite(radius) || radius <= 0.0f ||
+            !std::isfinite(MyAngle.X) || !std::isfinite(MyAngle.Y) || !std::isfinite(MyAngle.Z) ||
+            !std::isfinite(EnemyAngle.X) || !std::isfinite(EnemyAngle.Y) || !std::isfinite(EnemyAngle.Z)) {
+            return false;
+        }
+        const float dist = MyPosition.DistTo(EnemyPosition);
+        if (!std::isfinite(dist) || dist <= 0.0001f) {
+            return false;
+        }
+        const float dPitch = MyAngle.X - EnemyAngle.X;
+        const float dYaw = std::remainder(MyAngle.Y - EnemyAngle.Y, 6.28318530717958647692f);
+        const float dRoll = MyAngle.Z - EnemyAngle.Z;
+        const float angDistSq = dPitch * dPitch + dYaw * dYaw + dRoll * dRoll;
+        const float maxAng = radius / dist;
+        return std::isfinite(angDistSq) && std::isfinite(maxAng) && angDistSq <= (maxAng * maxAng);
     }
 
     // =========================================================================

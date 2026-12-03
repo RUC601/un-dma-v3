@@ -76,6 +76,15 @@ void TestAbiAndMissingDllFallback()
     CHECK(status.fallbackToTraditional);
     CHECK(!status.statusMessage.empty());
 
+    // Lazy init guard: SyncFromConfig(false) while Traditional mode (0) is selected MUST NOT eagerly load DLL
+    {
+        HumanizerRuntime lazyRt;
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+        CHECK(!lazyRt.SyncFromConfig(false));
+        CHECK(!lazyRt.Backend().IsDllLoaded());
+        CHECK(OW::Config::humanizerFallbackToTraditional.load(std::memory_order_acquire));
+    }
+
     // Runtime facade fallback sync with OW::Config
     OW::Config::humanizerDllPathOverride = settings.dllPathOverride;
     OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesContinuous);

@@ -468,6 +468,22 @@ std::string NormalizeProfileFileName(const char* rawName) {
         return loadResult;
     }
 
+    struct ConfigProfileCacheState {
+        ULONGLONG lastScanTickMs = 0;
+        std::string searchPath;
+        std::string activeProfileName;
+        std::vector<std::string> profiles;
+    };
+
+    ConfigProfileCacheState& ConfigProfileCache() {
+        static ConfigProfileCacheState cache;
+        return cache;
+    }
+
+    void InvalidateConfigProfileCache() noexcept {
+        ConfigProfileCache().lastScanTickMs = 0;
+    }
+
 bool SelectConfigProfile(const char* name, char (&profileName)[kConfigProfileNameBufferSize],
                              bool saveCurrent) {
         if (saveCurrent && !OW::Config::SaveAllConfig(OW::Config::ConfigPath()))
@@ -482,14 +498,24 @@ bool SelectConfigProfile(const char* name, char (&profileName)[kConfigProfileNam
         }
         CopyConfigProfileName(profileName, OW::Config::configFileName);
         OW::Config::lastConfigProfile = OW::Config::configFileName;
+        InvalidateConfigProfileCache();
         ApplySelectedTypePreset();
         return loadResult == OW::Config::ConfigLoadResult::Loaded;
     }
 
 std::vector<std::string> EnumerateConfigProfiles() {
+        const std::string searchPath = JoinPath(OW::Config::ConfigDirectoryPath(), "*.ini");
+        const ULONGLONG nowTickMs = GetTickCount64();
+        auto& cache = ConfigProfileCache();
+        if (cache.lastScanTickMs != 0 &&
+            (nowTickMs - cache.lastScanTickMs) < 1000ULL &&
+            cache.searchPath == searchPath &&
+            cache.activeProfileName == OW::Config::configFileName) {
+            return cache.profiles;
+        }
+
         std::vector<std::string> profiles;
         WIN32_FIND_DATAA findData{};
-        const std::string searchPath = JoinPath(OW::Config::ConfigDirectoryPath(), "*.ini");
         HANDLE findHandle = FindFirstFileA(searchPath.c_str(), &findData);
         if (findHandle != INVALID_HANDLE_VALUE) {
             do {
@@ -508,12 +534,20 @@ std::vector<std::string> EnumerateConfigProfiles() {
 
         std::sort(profiles.begin(), profiles.end());
         profiles.erase(std::unique(profiles.begin(), profiles.end()), profiles.end());
+
+        cache.lastScanTickMs = nowTickMs != 0 ? nowTickMs : 1ULL;
+        cache.searchPath = searchPath;
+        cache.activeProfileName = OW::Config::configFileName;
+        cache.profiles = profiles;
         return profiles;
     }
 
 bool CreateConfigProfileFromCurrent(const std::string& profileName) {
         const std::string targetPath = JoinPath(OW::Config::ConfigDirectoryPath(), profileName.c_str());
-        return OW::Config::CreateConfigProfileFromCurrent(targetPath);
+        const bool created = OW::Config::CreateConfigProfileFromCurrent(targetPath);
+        if (created)
+            InvalidateConfigProfileCache();
+        return created;
     }
 
 int FindConfigProfileIndex(const std::vector<std::string>& profiles, const std::string& name) {

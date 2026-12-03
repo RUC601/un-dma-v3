@@ -11,6 +11,7 @@
 #include "Game/PreAimState.hpp"
 #include "Game/TargetHitWindow.hpp"
 #include "Game/TargetSolutionTypes.hpp"
+#include "Game/TrajectoryRayPlanner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -782,7 +783,7 @@ bool TestRefinementEdgeCases() {
         }
     }
 
-    // 8I. Non-blocking Reaper reload-cancel state machine & Flick2nd Stage-1 in-hitbox stop invariant
+    // 8I. Non-blocking Reaper reload-cancel state machine (enabled + ammo-refill guards) & Flick2nd Stage-1 in-hitbox stop invariant
     {
         OW::AimControl::ReaperReloadCancelState rs{};
         OW::AimControl::ReaperReloadCancelInput in{};
@@ -795,7 +796,15 @@ bool TestRefinementEdgeCases() {
         in.outputTransitionMatchesPending = true;
         in.nowMs = 1000;
 
-        // Tick 0: arms 300ms timer, does NOT pulse immediately
+        // Default enabled == false MUST NEVER arm or pulse Melee even when Reaper is reloading!
+        if (in.enabled || in.delayMs != 550ULL) return false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+        in.nowMs = 1700;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+
+        // Enable AutoSkill: Tick 0 arms 550ms timer, does NOT pulse immediately
+        in.enabled = true;
+        in.nowMs = 1000;
         if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
         // Tick +250ms: still waiting
         in.nowMs = 1250;
@@ -805,23 +814,31 @@ bool TestRefinementEdgeCases() {
         in.isReloading = false;
         if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
 
-        // New reload at 2000ms -> fires ONCE at >=2300ms, never duplicates while still reloading
+        // Empty-gun reload (ammoKnown=true, currentAmmo=0): at >=550ms MUST hold pending WITHOUT pulsing
+        // until OW2 refills ammo (currentAmmo > 0), preventing infinite empty-gun reload-cancel loops!
         in.isReloading = true;
+        in.ammoKnown = true;
+        in.currentAmmo = 0;
         in.nowMs = 2000;
-        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false;
-        in.nowMs = 2300;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        in.nowMs = 2550;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending || rs.firedForReload) return false;
+        in.nowMs = 2620;
+        in.currentAmmo = 8; // Ammo refilled!
         if (!OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.firedForReload || rs.pending) return false;
-        in.nowMs = 2400;
+        in.nowMs = 2700;
         if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false; // No duplicate!
 
         // Reload ends and starts again -> epoch mismatch mid-wait cancels cleanly
         in.isReloading = false;
-        in.nowMs = 2600;
+        in.ammoKnown = false;
+        in.currentAmmo = -1;
+        in.nowMs = 2800;
         if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false;
         in.isReloading = true;
         in.nowMs = 3000;
         if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
-        in.nowMs = 3350;
+        in.nowMs = 3600;
         in.outputTransitionMatchesPending = false;
         if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending) return false;
 
@@ -972,6 +989,54 @@ bool TestRefinementEdgeCases() {
             m.nowMs = 5510;
             if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
         }
+    }
+
+    // 8L. Parabolic HeroSkill multi-chord Embree LoS: clears waist-high cover while rejecting indoor ceilings
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // Waist-high wall at z = 9.0m, y in [0.0, 1.35m] (blocks straight line from y=1.5 to y=1.0 at z=18m)
+        AppendQuad(verts, indices,
+            {-4.0f, 0.0f, 9.0f}, {4.0f, 0.0f, 9.0f}, {4.0f, 1.35f, 9.0f}, {-4.0f, 1.35f, 9.0f});
+        EmbreeWorld::EmbreeWorldScene lowCoverWorld;
+        if (!lowCoverWorld.LoadFromTriangles(verts, indices, 0x0689, "parabolic_skill_low_cover")) return false;
+        const auto lowCoverScene = lowCoverWorld.Snapshot();
+        if (!lowCoverScene || !lowCoverScene->Valid()) return false;
+
+        const Vector3 source(0.0f, 1.5f, 0.0f);
+        const Vector3 targetPt(0.0f, 1.0f, 18.0f);
+        // Straight-line segment MUST be blocked by the waist-high wall at z=9m (y_line(0.5) = 1.25m < 1.35m)
+        if (!lowCoverScene->IsSegmentOccluded(source, targetPt)) return false;
+
+        // Parabolic grenade (v=25 m/s, g=9.84 m/s^2 -> T ~= 0.73s, arch ~= 0.65m, midpoint y ~= 1.90m > 1.35m)
+        const auto overWallPlan = OW::TrajectoryRay::BuildParabolicChordPlan(
+            source, targetPt, Vector3(0.0f, 0.0f, 0.0f), 25.0f, 9.84f, targetPt);
+        if (overWallPlan.segmentCount < 2) return false;
+        bool overWallOccluded = false;
+        for (uint8_t s = 0; s < overWallPlan.segmentCount; ++s) {
+            if (lowCoverScene->IsSegmentOccluded(overWallPlan.segments[s].first, overWallPlan.segments[s].second)) {
+                overWallOccluded = true;
+                break;
+            }
+        }
+        if (overWallOccluded) return false; // Over-cover parabolic grenade arc MUST pass!
+
+        // Add low indoor ceiling at y = 1.75m across z in [4.0, 14.0]: parabolic arc MUST be blocked!
+        AppendQuad(verts, indices,
+            {-4.0f, 1.75f, 4.0f}, {4.0f, 1.75f, 4.0f}, {4.0f, 1.75f, 14.0f}, {-4.0f, 1.75f, 14.0f});
+        EmbreeWorld::EmbreeWorldScene indoorWorld;
+        if (!indoorWorld.LoadFromTriangles(verts, indices, 0x068A, "parabolic_skill_ceiling")) return false;
+        const auto indoorScene = indoorWorld.Snapshot();
+        if (!indoorScene || !indoorScene->Valid()) return false;
+
+        bool ceilingOccluded = false;
+        for (uint8_t s = 0; s < overWallPlan.segmentCount; ++s) {
+            if (indoorScene->IsSegmentOccluded(overWallPlan.segments[s].first, overWallPlan.segments[s].second)) {
+                ceilingOccluded = true;
+                break;
+            }
+        }
+        if (!ceilingOccluded) return false; // Indoor ceiling MUST block parabolic skill throw!
     }
 
     return true;

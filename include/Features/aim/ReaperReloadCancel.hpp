@@ -16,19 +16,23 @@ struct ReaperReloadCancelState {
 };
 
 struct ReaperReloadCancelInput {
+    bool enabled = false;
     bool workersAndCameraReady = false;
     bool connected = false;
     bool isReaper = false;
     bool isReloading = false;
+    bool ammoKnown = false;
+    int currentAmmo = -1;
     std::uint64_t connectionEpoch = 0;
     std::uint64_t outputTransitionEpoch = 0;
     bool outputTransitionMatchesPending = true;
     std::uint64_t nowMs = 0;
-    std::uint64_t delayMs = 300ULL;
+    std::uint64_t delayMs = 550ULL;
 };
 
 // Advances the state machine by one tick. Returns true on the single tick where
-// Melee should be pulsed to cancel Reaper's reload animation.
+// Melee should be pulsed to cancel Reaper's reload animation (only when explicitly
+// enabled via AutoSkill and after magazine ammo has refilled above 0).
 inline bool StepReaperReloadCancel(ReaperReloadCancelState& state,
                                    const ReaperReloadCancelInput& in) noexcept {
     auto cancelPending = [&]() noexcept {
@@ -38,7 +42,8 @@ inline bool StepReaperReloadCancel(ReaperReloadCancelState& state,
         state.outputTransitionEpoch = 0;
     };
 
-    if (!in.workersAndCameraReady || !in.connected || in.connectionEpoch == 0 || !in.isReaper) {
+    if (!in.enabled || !in.workersAndCameraReady || !in.connected ||
+        in.connectionEpoch == 0 || !in.isReaper) {
         cancelPending();
         state.firedForReload = false;
         return false;
@@ -66,6 +71,11 @@ inline bool StepReaperReloadCancel(ReaperReloadCancelState& state,
     }
 
     if (in.nowMs >= state.dueMs) {
+        // Never abort Reaper's reload before OW2 refills magazine ammo (>0);
+        // otherwise Melee interrupts reload at 0 ammo and triggers an infinite reload loop.
+        if (in.ammoKnown && in.currentAmmo <= 0) {
+            return false;
+        }
         cancelPending();
         state.firedForReload = true;
         return true;
