@@ -1094,12 +1094,18 @@ namespace AimbotDetail {
                 effectiveMoveTimeMs);
         }
 
+        const float yaw = OW::Config::OutputYawCountsPerRadian();
+        const float pitch = OW::Config::OutputPitchCountsPerRadian();
+        // Do not inject forced +-1 count pulses for sub-count (<0.75 count) errors;
+        // fractional residual accumulation avoids fighting physical mouse & FE pacing.
+        const float requestedCounts = std::hypot(rawDelta.Y * yaw, rawDelta.X * pitch);
+
         OW::MouseMoveQuantizationOptions quantization{};
         quantization.state = &state.magneticMoveQuantization;
         quantization.fallbackDirectionDelta = rawDelta;
-        quantization.forceNonZero = forceNonZero;
+        quantization.forceNonZero = forceNonZero &&
+            std::isfinite(requestedCounts) && requestedCounts >= 0.75f;
         const auto sent=OW::SendMouseMove(delta,effectiveMoveTimeMs,quantization);
-        const float yaw=OW::Config::OutputYawCountsPerRadian(), pitch=OW::Config::OutputPitchCountsPerRadian();
         const bool accepted=sent.dispatched && sent.status==0 && yaw>0 && pitch>0;
         const Vector3 acceptedAngular = accepted ? Vector3(sent.countY/pitch,-sent.countX/yaw,0) : Vector3{};
         OW::CommitAimMotionCommand(acceptedAngular);
@@ -1877,6 +1883,7 @@ namespace AimbotDetail {
     using OW::AimBridge::RecordTacticalShotTelemetry;
     using OW::AimBridge::RecordTacticalTelemetryDecision;
     using OW::AimBridge::DisarmHumanizerPacer;
+    using OW::AimBridge::DispatchHumanizerPostKillGlide;
     using OW::AimBridge::EvaluateBehaviorTacticalTick;
     using OW::AimBridge::TryDispatchHumanizerMotion;
     using OW::AimBridge::EvaluateTrueCandidateHitWindow;
@@ -1949,10 +1956,11 @@ namespace AimbotDetail {
             OW::HoldAimSmoothingState();
             OW::ResetMouseMoveQuantizationState(
                 OW::DefaultMouseMoveQuantizationState());
+            bool postKillStarted = false;
             if (tCfg.masterEnabled && tCfg.postKillInertia.enabled) {
-                rt.engine.PostKillInertia().BeginDropout(now64, tCfg.postKillInertia);
+                postKillStarted = rt.engine.PostKillInertia().BeginDropout(now64, tCfg.postKillInertia);
             }
-            if (OW::Config::IsHumanizerMotionActive()) {
+            if (OW::Config::IsHumanizerMotionActive() && !postKillStarted) {
                 DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
             }
         } else {
@@ -1960,7 +1968,8 @@ namespace AimbotDetail {
         }
 
         // Smooth human post-kill inertia glide (90-160ms perception lag, exponential tau=45-70ms),
-        // yielding immediately on player reverse intent pull.
+        // yielding immediately on player reverse intent pull. Works in BOTH traditional and 1kHz
+        // ABCurves Humanizer modes (via persistent GRU micro-follow channel without resetting GRU).
         if (tCfg.masterEnabled && tCfg.postKillInertia.enabled &&
             rt.engine.PostKillInertia().Active()) {
             bool reverseBroken = false;
@@ -1979,14 +1988,21 @@ namespace AimbotDetail {
                 ResetTrackingTargetContinuity(state, "post_kill_reverse_yield");
                 return false;
             }
-            if (inertiaStep.active && !OW::Config::IsHumanizerMotionActive() &&
-                inertiaStep.angularDeltaRad.Size() > 1e-6f) {
-                const Vector3 localAngle = OW::DirectionToAimEuler(
-                    OW::ReadPlayerControllerViewDirection(SDK->g_player_controller));
-                if (!IsZeroVector(localAngle)) {
-                    MoveAimDelta(localAngle, localAngle + inertiaStep.angularDeltaRad);
-                    g_trackingMoves++;
+            if (inertiaStep.active && inertiaStep.angularDeltaRad.Size() > 1e-6f) {
+                if (OW::Config::IsHumanizerMotionActive()) {
+                    if (DispatchHumanizerPostKillGlide(inertiaStep.angularDeltaRad)) {
+                        g_trackingMoves++;
+                    }
+                } else {
+                    const Vector3 localAngle = OW::DirectionToAimEuler(
+                        OW::ReadPlayerControllerViewDirection(SDK->g_player_controller));
+                    if (!IsZeroVector(localAngle)) {
+                        MoveAimDelta(localAngle, localAngle + inertiaStep.angularDeltaRad);
+                        g_trackingMoves++;
+                    }
                 }
+            } else if (!inertiaStep.active && OW::Config::IsHumanizerMotionActive()) {
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
             }
         }
 
@@ -3016,6 +3032,7 @@ namespace AimbotDetail {
             return;
 
         // 6. Charge awareness & empty-magazine guard (pure O(1) snapshot read, zero DMA in Trigger loop)
+        const int attackAction = OW::Config::View_aimbotAttack();
         {
             const c_entity local = LocalEntity();
             if (disableWhileReloading) {
@@ -3024,7 +3041,6 @@ namespace AimbotDetail {
                     return;
             }
             if (chargeAware) {
-                const int attackAction = OW::Config::View_aimbotAttack();
                 if (OW::HeroSupportsWeaponCharge(local.HeroID, attackAction)) {
                     const float heroCap = OW::WeaponChargeSliderMax(local.HeroID);
                     const float charge = OW::ReadWeaponChargePercent(local, attackAction);
@@ -3043,10 +3059,10 @@ namespace AimbotDetail {
                 kTriggerGeneratedFireOwnerKey,
                 true);
         } else {
-            const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(local.HeroID, OW::Config::View_aimbotAttack());
+            const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(local.HeroID, attackAction);
             const uint32_t fireKey = OW::ResolveGeneratedFireKeyMask(
                 weapon,
-                OW::Config::View_aimbotAttack());
+                attackAction);
             accepted = fireKey != 0 && ClickDmaMouseKey(
                 fireKey,
                 2,
@@ -3487,12 +3503,27 @@ namespace AimbotDetail {
                 const float deadzoneDampingScale = TrackingDeadzoneDampingScale(aimTarget, &deadzoneDistance);
                 const bool autoFireRayAllowed = !tacticalDec.suppressFire &&
                     OW::CandidateAutoFireGateAllowed(candidate);
+                // Snapshot fresh LocalEntity() each tick (never the stale pre-loop localForWeapon)
+                // so live weapon charge & ammo transitions update while the Aim key stays held.
+                const c_entity localTick = LocalEntity();
+                const int trackingAttackAction = OW::Config::View_aimbotAttack();
+                const auto* trackingSlotTuning = OW::Config::ActiveSlotBehaviorTuning();
+                const bool trackingChargeAllows = SlotChargeAndAmmoAllowsFire(
+                    localTick,
+                    trackingAttackAction,
+                    trackingSlotTuning,
+                    /*checkEmptyAmmo=*/false);
+                const bool trackingChargeAndAmmoAllows = SlotChargeAndAmmoAllowsFire(
+                    localTick,
+                    trackingAttackAction,
+                    trackingSlotTuning,
+                    /*checkEmptyAmmo=*/true);
                 if (deadzoneDampingScale <= 0.0f && !motionAssist.HasFollowDisplacement()) {
                     DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     OW::HoldAimSmoothingState();
                     state.trackingInDeadzone = true;
                     holdThisTick = OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
-                        autoFireRayAllowed && ShouldHoldFireWhileTracking(holdFireButton);
+                        autoFireRayAllowed && trackingChargeAllows && ShouldHoldFireWhileTracking(holdFireButton);
                     if (holdThisTick && !fireHeld && holdFireButton >= 0) {
                         synchronizeHeldFireState();
                         fireHeld = OW::ActionOutputSucceeded(
@@ -3503,6 +3534,33 @@ namespace AimbotDetail {
                                 kGlobalAimTrackingFireOwnerKey));
                     } else if (!holdThisTick) {
                         releaseHeldFire();
+                    }
+                    if (IsSingleShotFirePolicy() && autoFireRayAllowed && trackingChargeAndAmmoAllows) {
+                        const Vector3 deadzoneLocalPos = CameraPosition();
+                        const Vector3 deadzoneLocalAngle = OW::DirectionToAimEuler(
+                            OW::ReadPlayerControllerViewDirection(SDK->g_player_controller));
+                        const float deadzoneContactDist = deadzoneLocalPos.DistTo(vec);
+                        const OW::SkeletonBoneMask deadzoneAllowedMask =
+                            ResolveAllowedBoneMaskForCandidate(target, deadzoneContactDist);
+                        const bool deadzoneInsideHitbox = !IsZeroVector(deadzoneLocalAngle) &&
+                            EvaluateTrueCandidateHitWindow(
+                                candidate, deadzoneLocalAngle, deadzoneLocalPos, vec, deadzoneAllowedMask);
+                        if (OW::AimControl::ShouldFireTrackingSingleShot(
+                                true,
+                                deadzoneInsideHitbox,
+                                autoFireRayAllowed,
+                                trackingChargeAndAmmoAllows)) {
+                            const bool submitted = FirePrimaryNormal(
+                                OW::OutputOwnerSource::GlobalAim,
+                                kGlobalAimGeneratedFireOwnerKey);
+                            if (submitted) {
+                                RecordTacticalShotTelemetry(candidate, trackNowMs);
+                                MarkAimShot(state);
+                                ++g_flickFires;
+                                Diagnostics::Aim("tracking.single_shot fired deadzone=1 hitbox_check=passed");
+                                break;
+                            }
+                        }
                     }
                     if (!WaitForAimbotFrameOrTimeout(trackingFrameSeq, 1)) break;
                     continue;
@@ -3559,16 +3617,6 @@ namespace AimbotDetail {
                             motionAssist.assistScale);
                     }
                 }
-                const bool trackingChargeAllows = SlotChargeAndAmmoAllowsFire(
-                    localForWeapon,
-                    OW::Config::View_aimbotAttack(),
-                    OW::Config::ActiveSlotBehaviorTuning(),
-                    /*checkEmptyAmmo=*/false);
-                const bool trackingChargeAndAmmoAllows = SlotChargeAndAmmoAllowsFire(
-                    localForWeapon,
-                    OW::Config::View_aimbotAttack(),
-                    OW::Config::ActiveSlotBehaviorTuning(),
-                    /*checkEmptyAmmo=*/true);
                 holdThisTick = OW::RuntimeWorkersRunning() && OW::HasFreshViewMatrices() &&
                     autoFireRayAllowed && trackingChargeAllows && ShouldHoldFireWhileTracking(holdFireButton);
                 if (holdThisTick && !fireHeld && holdFireButton >= 0) {
@@ -4135,7 +4183,7 @@ namespace AimbotDetail {
                     }
                     if (moveResult.dispatched)
                         g_trackingMoves++;
-                    if (hasSmoothedDelta) {
+                    if (moveResult.dispatched && hasSmoothedDelta) {
                         hitAfterMove = EvaluateTrueCandidateHitWindow(
                             candidate,
                             outputAngle,

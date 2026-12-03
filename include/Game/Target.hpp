@@ -4336,7 +4336,8 @@ namespace OW {
         const Matrix& view = frame.view;
         const TargetingDetail::FovRuntimeContext fovContext =
             TargetingDetail::SnapshotFovRuntimeContext();
-        const WeaponSpec* weaponSpec = ResolveWeaponSpec(localEntity.HeroID, Config::View_aimbotAttack());
+        const int triggerAction = secondary ? 1 : Config::View_aimbotAttack();
+        const WeaponSpec* weaponSpec = ResolveWeaponSpec(localEntity.HeroID, triggerAction);
         const bool resolvedPrediction = ResolvePredictionEnabled(
             ClampPredictionOverride(Config::View_aimbotPredictionMode()),
             weaponSpec,
@@ -4481,13 +4482,21 @@ namespace OW {
                     std::optional<float> nativeScore;
                     NativeHitWindowInput nativeInput{};
                     const bool nativeUsable = weaponSpec && NativeHitboxSampleUsable(entity, now);
+                    bool nativeInputUsable = false;
                     if (nativeUsable) {
                         nativeInput = MakeNativeHitWindowInput(lead, weaponSpec->aimClass, hitboxScale);
-                        // Use the crosshair direction and preserve range for projectile flight time.
-                        nativeScore = NativeHitWindowScore(entity, boneId, now, fovContext.camera,
-                            fovContext.forward * distance, nativeInput, sampleDisplacement);
+                        // Unsupported weapon classes (Shotgun, Beam, Melee, or prediction-off
+                        // projectiles) intentionally carry projectileRadius < 0. Keep the angular
+                        // window fallback for those classes while supported classes remain fail-closed.
+                        nativeInputUsable = std::isfinite(nativeInput.projectileRadius) &&
+                            nativeInput.projectileRadius >= 0.0f;
+                        if (nativeInputUsable) {
+                            // Use the crosshair direction and preserve range for projectile flight time.
+                            nativeScore = NativeHitWindowScore(entity, boneId, now, fovContext.camera,
+                                fovContext.forward * distance, nativeInput, sampleDisplacement);
+                        }
                     }
-                    if (nativeUsable && !nativeScore)
+                    if (nativeInputUsable && !nativeScore)
                         continue;
                     const float fallbackScore = angularScoreDeg / (std::max)(angularWindowDeg, 0.0001f);
                     if (nativeScore ? *nativeScore > 1.0f : angularScoreDeg > angularWindowDeg + 0.0001f)
@@ -4528,7 +4537,7 @@ namespace OW {
                     // so we BOTH (a) reject shots aimed at the wall-occluded side of a hitbox even when
                     // the bone center is static-clear, AND (b) admit shots on an exposed peeking edge
                     // even when the bone center is behind static cover.
-                    if (embreeStaticReady && trigChordPlan.segmentCount == 1 && nativeUsable) {
+                    if (embreeStaticReady && trigChordPlan.segmentCount == 1 && nativeInputUsable) {
                         trigShapes = BuildBoneWorldShapes(
                             entity, boneId,
                             nativeInput.displacement + sampleDisplacement,

@@ -125,7 +125,8 @@ inline bool InSelectedAimHitWindow(const TargetCandidate& candidate,
         effectiveRay.barrierCheckRequired = false;
     if (!RayDecisionAllowsSelection(effectiveRay, contourExposed, effectiveBackend))
         return false;
-    if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount())) {
+    if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount()) &&
+        candidate.nativeHitWindow.projectileRadius >= 0.0f) {
         const auto score = SelectedAimNativeHitScore(candidate, viewAngle, camera, aimPoint);
         if (!score || *score > 1.0f)
             return false;

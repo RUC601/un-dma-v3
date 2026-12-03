@@ -265,6 +265,56 @@ inline void RecordTacticalTelemetryDecision(const OW::TargetCandidate& candidate
     }
 }
 
+inline OW::Humanizer::HumanizerMacroCommand BuildPostKillGlideMacroCommand(
+    uint64_t commandSeq,
+    uint64_t receiptTimeUs,
+    const Vector3& angularDeltaRad,
+    float yawCountsPerRadian,
+    float pitchCountsPerRadian,
+    float pitchScale) noexcept {
+    OW::Humanizer::HumanizerMacroCommand glideCmd{};
+    glideCmd.commandSeq = commandSeq;
+    glideCmd.receiptTimeUs = receiptTimeUs;
+    glideCmd.hasTarget = false;
+    glideCmd.insideHitboxStop = true;
+    glideCmd.targetDeltaCountsX = 0.0f;
+    glideCmd.targetDeltaCountsY = 0.0f;
+    const float safePitchScale = std::clamp(std::isfinite(pitchScale) ? pitchScale : 1.0f, 0.1f, 3.0f);
+    const float dx = std::isfinite(angularDeltaRad.Y) ? (-angularDeltaRad.Y * yawCountsPerRadian) : 0.0f;
+    const float dy = std::isfinite(angularDeltaRad.X) ? ( angularDeltaRad.X * pitchCountsPerRadian * safePitchScale) : 0.0f;
+    glideCmd.microFollowCountsX = std::isfinite(dx) ? dx : 0.0f;
+    glideCmd.microFollowCountsY = std::isfinite(dy) ? dy : 0.0f;
+    glideCmd.yawCountsPerRadian = yawCountsPerRadian;
+    glideCmd.pitchCountsPerRadian = pitchCountsPerRadian;
+    glideCmd.intentGain = 1.0f;
+    glideCmd.reversalEaseScale = 1.0f;
+    glideCmd.transition = OW::Humanizer::HumanizerTransition::None;
+    return glideCmd;
+}
+
+inline bool DispatchHumanizerPostKillGlide(const Vector3& angularDeltaRad) noexcept {
+    auto& rt = RuntimeTactical();
+    if (!OW::Config::IsHumanizerMotionActive())
+        return false;
+    auto& humRt = OW::Humanizer::ActiveHumanizerRuntime();
+    const float yawCpr = OW::Config::OutputYawCountsPerRadian();
+    const float pitchCpr = OW::Config::OutputPitchCountsPerRadian();
+    const float pitchScale = std::clamp(OW::Config::View_aimbotPitchScale(), 0.1f, 3.0f);
+    const auto glideCmd = BuildPostKillGlideMacroCommand(
+        ++rt.macroCommandSeq,
+        OW::TargetingDetail::MonotonicNowUs(),
+        angularDeltaRad,
+        yawCpr,
+        pitchCpr,
+        pitchScale);
+    humRt.UpdateMacroCommand(glideCmd);
+    OW::RuntimeMicroTickPacer().SetConversionCountsPerRadian(yawCpr, pitchCpr);
+    OW::RuntimeMicroTickPacer().SetArmed(true);
+    rt.humanizerArmedByBehavior = true;
+    rt.softFadeIssued = false;
+    return true;
+}
+
 inline void DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition transition) noexcept {
     auto& rt = RuntimeTactical();
     if (transition == OW::Humanizer::HumanizerTransition::HardReset) {

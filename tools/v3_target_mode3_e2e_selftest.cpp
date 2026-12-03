@@ -832,6 +832,21 @@ int main() {
             if (mockBackend.traceCount.load() != 0u)
                 return Fail("Test 5d: Triggerbot wall-occluded crosshair ray wasted Unicorn traces!");
         }
+
+        // 5e. Shotgun hero (Reaper -> MakeNativeHitWindowInput returns projectileRadius = -1.0f)
+        //     with usable native_hitboxes aiming directly at exposed enemy MUST still trigger
+        //     via angular hit-window fallback instead of being dropped fail-closed!
+        const DWORD t5e = GetTickCount();
+        auto locReaper = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), t5e, sceneGen, connEpoch);
+        locReaper.HeroID = OW::eHero::HERO_REAPER;
+        const auto en5e = MakeEnemyEntity(1017, OW::Vector3(0.0f, 0.0f, 10.0f), OW::Vector3{}, true, t5e, sceneGen, connEpoch, 0.22f);
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(0.0f, 1.65f, 10.0f), locReaper, {en5e}, connEpoch, sceneGen, regSnap);
+        {
+            OW::ScopedConsumptionFrame scope;
+            const auto trigReaper = OW::AcquireTriggerTarget(scope.Get(), OW::kTriggerBoneHead, false, true, false);
+            if (!trigReaper.valid || trigReaper.tier != OW::VisibilityTier::Engageable)
+                return Fail("Test 5e: Shotgun hero (Reaper) Triggerbot failed closed on usable native_hitboxes!");
+        }
     }
 
     // ========================================================================

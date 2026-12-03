@@ -560,6 +560,34 @@ bool TestInSelectedAimHitWindowStaticWallBlock() {
         return false;
     }
 
+    // Supported native weapon aiming off-target MUST stay fail-closed.
+    const Vector3 offAngle(0.0f, 0.25f, 0.0f);
+    if (InSelectedAimHitWindow(cand, offAngle, viewAngle, camera, cand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+
+    // Unsupported native weapon class (Shotgun/Beam/Melee -> projectileRadius = -1.0f)
+    // MUST fall back cleanly to angular hit window instead of failing closed!
+    TargetCandidate shotgunCand = cand;
+    shotgunCand.nativeHitWindow.projectileRadius = -1.0f;
+    if (!InSelectedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    if (!InAllowedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint,
+                               static_cast<SkeletonBoneMask>(1u << 0))) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    // Static wall block MUST still apply on the angular fallback path for Shotgun/Beam/Melee.
+    g_mockStaticBlocked.store(true, std::memory_order_release);
+    if (InSelectedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    g_mockStaticBlocked.store(false, std::memory_order_release);
+
     RegisterHitWindowStaticOccludedHook(nullptr);
 
     // Unified CandidateAutoFireGateAllowed (capability-driven overload)
@@ -863,6 +891,21 @@ bool TestParabolicOverWallLeadGuard() {
         return false;
     }
     if (!straightRes.staticWorldOccluded || straightRes.allowsSelection || straightRes.allowsAutoFire) {
+        return false;
+    }
+
+    // Case 3: Default-initialized chordPlan (segmentCount == 0) MUST normalize to 1-segment
+    // direct ray and stay blocked by behind-cover lead guard!
+    BoneVisibilityRequest defaultPlanReq = paraReq;
+    defaultPlanReq.resolvedAimPoint = Vector3(4.5f, 1.5f, 10.0f);
+    defaultPlanReq.chordPlan = TrajectoryRay::ParabolicChordPlan{};
+    BoneVisibilityResult defaultPlanRes{};
+    if (provider.EvaluateBoneVisibility(fctx, defaultPlanReq, defaultPlanRes)) {
+        return false;
+    }
+    if (!defaultPlanRes.staticWorldOccluded ||
+        defaultPlanRes.resolvedChordPlan.segmentCount != 1 ||
+        defaultPlanRes.allowsSelection || defaultPlanRes.allowsAutoFire) {
         return false;
     }
 

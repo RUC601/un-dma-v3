@@ -334,6 +334,54 @@ int main() {
             return 1;
     }
 
+    // ------------------------------------------------------------------
+    // Test 4B: Dynamic instance buffer geometric growth (>256 -> 512 -> 1024).
+    // Verifies EnsureInstanceBuffer preserves prevCapacity across reallocations
+    // and accurately renders instances past index 256 and index 512.
+    // ------------------------------------------------------------------
+    {
+        const float clearZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const Render::Color offscreenYellow(255, 255, 0, 64);
+        const Render::Color markerRed(255, 64, 32, 128);
+        const auto runGrowthFrame = [&](size_t totalCount, const char* label) -> bool {
+            context->ClearRenderTargetView(rtv, clearZero);
+            renderer.BeginFrame();
+            for (size_t i = 0; i + 1 < totalCount; ++i) {
+                OW::ModelShapes::Shape bg{};
+                const float x = -1.6f + 0.01f * static_cast<float>(i % 100);
+                bg.a = {x, -1.2f, 8.0f};
+                bg.b = {x, -1.0f, 8.0f};
+                bg.radius = 0.05f;
+                Render::Hitbox3DFillRenderer::Instance inst{};
+                if (Render::BuildHitbox3DInstance(bg, identityWorld, offscreenYellow, inst))
+                    renderer.Submit(view, sourceSize, zeroOffset, inst, false);
+            }
+            // Final instance sits past index 256 / 512 at center screen (0, 0, 4.0).
+            OW::ModelShapes::Shape marker{};
+            marker.a = {0.0f, 0.0f, 4.0f};
+            marker.b = marker.a;
+            marker.radius = 0.25f;
+            Render::Hitbox3DFillRenderer::Instance instMarker{};
+            if (!Render::BuildHitbox3DInstance(marker, identityWorld, markerRed, instMarker)) {
+                std::fprintf(stderr, "FAIL [%s]: BuildHitbox3DInstance failed\n", label);
+                return false;
+            }
+            renderer.Submit(view, sourceSize, zeroOffset, instMarker, true);
+            if (!renderer.Flush(rtv)) {
+                std::fprintf(stderr, "FAIL [%s]: Flush failed\n", label);
+                return false;
+            }
+            if (!ReadBackPixels(context, rtTex, staging, kW, kH, pixels))
+                return false;
+            return CheckPixelAt(pixels, kW, kH, view, {0.0f, 0.0f, 4.0f}, label, 128, 32, 16, 128);
+        };
+
+        if (!runGrowthFrame(300u, "Test4B-Growth300"))
+            return 1;
+        if (!runGrowthFrame(600u, "Test4B-Growth600"))
+            return 1;
+    }
+
     rtv->Release();
     rtTex->Release();
     staging->Release();

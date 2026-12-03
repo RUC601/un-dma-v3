@@ -60,6 +60,12 @@ public:
         out.ray = req.baseActorDecision;
         out.resolvedAimPoint = req.resolvedAimPoint;
         out.resolvedChordPlan = req.chordPlan;
+        if (out.resolvedChordPlan.segmentCount == 0) {
+            out.resolvedChordPlan.segmentCount = 1;
+            out.resolvedChordPlan.segmentKind = RaySegmentKind::Direct;
+            out.resolvedChordPlan.impactPoint = out.resolvedAimPoint;
+            out.resolvedChordPlan.segments[0] = {ctx.camera, out.resolvedAimPoint};
+        }
 
         if (!req.entity || out.ray.actor == RayDecisionStatus::Miss) {
             out.hitKind = TraceHitKind::Unknown;

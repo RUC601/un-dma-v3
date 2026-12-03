@@ -8,6 +8,7 @@
 #include "Features/humanizer/HumanizerConfig.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Features/humanizer/RawInputTextureCalibrator.hpp"
+#include "Features/aim/tactical/PostKillInertiaController.hpp"
 #include "config/HumanizerTacticalConfig.hpp"
 #include "Game/AimStartLimiter.hpp"
 #include "Utils/Config.hpp"
@@ -732,6 +733,116 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
     OW::Config::PublishTacticalTelemetryReadout(OW::Config::TacticalTelemetryReadout{});
 }
 
+void TestPostKillInertiaHumanizerGlide()
+{
+    using namespace OW::Humanizer;
+    using namespace OW::Tactical;
+
+    AbCurvesFullBackend backend;
+    backend.SetMockModeForTesting(true);
+    HumanizerSettings settings{};
+    settings.motionMode = static_cast<int>(HumanizerMotionMode::AbCurvesContinuous);
+    CHECK(backend.Initialize(settings));
+
+    PostKillInertiaController inertia(0x12345678ULL);
+    PostKillInertiaConfig cfg{};
+    cfg.enabled = true;
+    cfg.lagMinMs = 110.0f;
+    cfg.lagMaxMs = 130.0f;
+    cfg.decayTauMs = 55.0f;
+
+    // 1. Seed steady rightward tracking velocity (negative yaw rad => positive mouse X counts)
+    //    and spin up the persistent 1kHz mock GRU hidden state.
+    constexpr float yawCpr = 1200.0f;
+    constexpr float pitchCpr = 1200.0f;
+    std::uint64_t seq = 1u;
+    for (int f = 0; f < 10; ++f) {
+        // -0.005 rad yaw per 3.3ms tick => ~+6 counts per 3.3ms (~1.8 counts/ms)
+        inertia.ObserveActiveTrackingStep(OW::Vector3(0.0f, -0.005f, 0.0f), 0.0033f);
+        HumanizerMacroCommand trackCmd{};
+        trackCmd.commandSeq = seq++;
+        trackCmd.hasTarget = true;
+        trackCmd.insideHitboxStop = false;
+        trackCmd.targetDeltaCountsX = 40.0f;
+        trackCmd.targetDeltaCountsY = 0.0f;
+        trackCmd.yawCountsPerRadian = yawCpr;
+        trackCmd.pitchCountsPerRadian = pitchCpr;
+        trackCmd.intentGain = 1.0f;
+        trackCmd.reversalEaseScale = 1.0f;
+        backend.UpdateMacroCommand(trackCmd);
+        for (int ms = 0; ms < 3; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+        }
+    }
+
+    // 2. Target dies -> BeginDropout -> stream inertiaStep through 1kHz micro-follow channel
+    //    (matching HoldTrackingTargetDropout + DispatchHumanizerPostKillGlide).
+    std::uint64_t nowMs = 5000u;
+    CHECK(inertia.BeginDropout(nowMs, cfg));
+    CHECK(inertia.Active());
+
+    int earlyGlideDx = 0;   // [0..30ms]
+    int midGlideDx = 0;     // [30..90ms]
+    int lateGlideDx = 0;    // [90..150ms]
+    for (int frame = 0; frame < 45; ++frame) {
+        nowMs += 3u;
+        const auto step = inertia.Step(nowMs, 0.003f, false);
+        if (step.active && step.angularDeltaRad.Size() > 1e-6f) {
+            HumanizerMacroCommand glideCmd{};
+            glideCmd.commandSeq = seq++;
+            glideCmd.hasTarget = false;
+            glideCmd.insideHitboxStop = true;
+            glideCmd.microFollowCountsX = -step.angularDeltaRad.Y * yawCpr;
+            glideCmd.microFollowCountsY =  step.angularDeltaRad.X * pitchCpr;
+            glideCmd.yawCountsPerRadian = yawCpr;
+            glideCmd.pitchCountsPerRadian = pitchCpr;
+            glideCmd.intentGain = 1.0f;
+            glideCmd.reversalEaseScale = 1.0f;
+            backend.UpdateMacroCommand(glideCmd);
+        } else if (!step.active) {
+            HumanizerMacroCommand fadeCmd{};
+            fadeCmd.commandSeq = seq++;
+            fadeCmd.hasTarget = false;
+            fadeCmd.insideHitboxStop = true;
+            fadeCmd.intentGain = 0.0f;
+            fadeCmd.transition = HumanizerTransition::SoftFade;
+            backend.UpdateMacroCommand(fadeCmd);
+        }
+        for (int ms = 0; ms < 3; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+            const int elapsedMs = frame * 3 + ms;
+            if (elapsedMs < 30) earlyGlideDx += dx;
+            else if (elapsedMs < 90) midGlideDx += dx;
+            else lateGlideDx += dx;
+        }
+    }
+    // Must glide smoothly past the initial 30ms GRU decay window (unlike bare SoftFade!)
+    // and monotonically decelerate toward zero.
+    CHECK(earlyGlideDx > 5);
+    CHECK(midGlideDx > 5);
+    CHECK(midGlideDx <= earlyGlideDx * 2); // bounded, no blowup
+    CHECK(lateGlideDx < midGlideDx);       // exponential decay
+
+    // 3. Reverse player intent during active glide -> MUST immediately HardReset & emit 0.
+    inertia.Reset();
+    for (int f = 0; f < 5; ++f) {
+        inertia.ObserveActiveTrackingStep(OW::Vector3(0.0f, -0.008f, 0.0f), 0.0033f);
+    }
+    CHECK(inertia.BeginDropout(9000u, cfg));
+    const auto yieldStep = inertia.Step(9006u, 0.006f, /*reverseIntentBroken=*/true);
+    CHECK(yieldStep.yieldedToReverseIntent);
+    CHECK(!yieldStep.active);
+    backend.OnTransition(HumanizerTransition::HardReset);
+    int revDx = 99, revDy = 99;
+    bool revEmit = true;
+    CHECK(backend.StepMicroTick(revDx, revDy, revEmit));
+    CHECK(revDx == 0 && revDy == 0 && !revEmit);
+}
+
 } // namespace
 
 int main()
@@ -744,6 +855,7 @@ int main()
     TestAntiFightingBypassGuards();
     TestTacticalPolicyConfigDefaultsAndClamping();
     TestResampleHistoryAndMicroFollowAndIniRoundTrip();
+    TestPostKillInertiaHumanizerGlide();
 
     std::cout << "V3Humanizer1kHzSelfTest: passed=" << g_passCount
               << " failed=" << g_failCount << "\n";
