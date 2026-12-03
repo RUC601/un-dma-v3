@@ -23,6 +23,20 @@ foreach(required
     endif()
 endforeach()
 
+# Intel Embree 4 CPU ray backend (pure CPU SIMD/TBB, zero GPU dependency) for Mode 3 HybridEmbree.
+set(EMBREE_DIR "${CMAKE_SOURCE_DIR}/vendor/embree"
+    CACHE PATH "Intel Embree 4.x Windows x64 CPU SDK")
+foreach(required
+        "${EMBREE_DIR}/include/embree4/rtcore.h"
+        "${EMBREE_DIR}/lib/embree4.lib"
+        "${EMBREE_DIR}/bin/embree4.dll"
+        "${EMBREE_DIR}/bin/tbb12.dll"
+        "${EMBREE_DIR}/bin/tbbmalloc.dll")
+    if(NOT EXISTS "${required}")
+        message(FATAL_ERROR "Embree CPU ray backend dependency missing: ${required}")
+    endif()
+endforeach()
+
 enable_testing()
 # Product modules are shared by the bounded offline checks.
 include_directories("${CMAKE_SOURCE_DIR}/src")
@@ -67,6 +81,8 @@ set(GAME_HEADERS
     include/Game/LeadPrediction.hpp
     include/Game/Offsets.hpp
     include/Game/EngineTrace.hpp
+    include/Game/EmbreeWorldScene.hpp
+    include/Game/HybridRayConfluence.hpp
     include/Game/PreAimState.hpp
     include/Game/TrajectoryRayPlanner.hpp
     include/Game/V3Raycast.hpp
@@ -77,6 +93,7 @@ set(GAME_HEADERS
     include/Game/ProductImageIdentity.hpp
     include/output/OutputOwnership.hpp
     include/output/OutputScheduler.hpp
+    include/output/MicroTickOutputPacer.hpp
     include/Game/RuntimeState.hpp
     include/Game/SDK.hpp
     include/Game/Structs.hpp
@@ -104,6 +121,22 @@ set(GAME_HEADERS
     include/Utils/TestServer.hpp
     include/Utils/Types.hpp
     include/Features/UI.hpp
+    include/Features/humanizer/AbCurvesAbi.hpp
+    include/Features/humanizer/HumanizerConfig.hpp
+    include/Features/humanizer/IHumanizerBackend.hpp
+    include/Features/humanizer/AbCurvesLoader.hpp
+    include/Features/humanizer/RawInputTextureCalibrator.hpp
+    include/Features/humanizer/AbCurvesFullBackend.hpp
+    include/Features/humanizer/HumanizerRuntime.hpp
+    include/Features/aim/tactical/TacticalPrng.hpp
+    include/Features/aim/tactical/InitiationTakeoverGate.hpp
+    include/Features/aim/tactical/EmbreePeekHoldEngine.hpp
+    include/Features/aim/tactical/AirborneTacticalPolicy.hpp
+    include/Features/aim/tactical/PostKillInertiaController.hpp
+    include/Features/aim/tactical/RandomizedReactionGate.hpp
+    include/Features/aim/tactical/TargetPointMicroOffset.hpp
+    include/Features/aim/tactical/SessionTelemetryGuard.hpp
+    include/Features/aim/tactical/TacticalPolicyEngine.hpp
 )
 
 include(cmake/OutputSources.cmake)
@@ -153,6 +186,10 @@ set(UNLEASHED_SOURCES
     src/features/aim/BehaviorController.cpp
     src/features/aim/Smoothing.cpp
     src/features/aim/SessionState.cpp
+    src/Features/humanizer/AbCurvesLoader.cpp
+    src/Features/humanizer/RawInputTextureCalibrator.cpp
+    src/Features/humanizer/AbCurvesFullBackend.cpp
+    src/Features/humanizer/HumanizerRuntime.cpp
     src/features/alerts/Settings.cpp
     src/features/alerts/Speech.cpp
     src/features/alerts/Service.cpp
@@ -172,6 +209,8 @@ set(UNLEASHED_SOURCES
     src/Game/HeroSkills.cpp
     src/Game/Offsets.cpp
     src/Game/EngineTrace.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
     src/Game/EngineTrace/UnicornBackend.cpp
     src/Game/EngineTrace/VisionProbe.cpp
     src/Game/RayQueryBroker.cpp
@@ -185,6 +224,7 @@ set(UNLEASHED_SOURCES
     vendor/stb/stb_image.cpp
     ${UNLEASHED_OUTPUT_BACKEND_SOURCES}
     ${UNLEASHED_OUTPUT_ACTION_SOURCES}
+    src/output/core/MicroTickOutputPacer.cpp
     src/ui/output/OutputPage.cpp
     src/ui/output/DevicePanels.cpp
     src/ui/output/SerialFields.cpp
@@ -231,6 +271,7 @@ target_include_directories(UnleashedV3 PRIVATE
     vendor/rapidjson
     vendor/stb
     "${UNICORN_DIR}/include"
+    "${EMBREE_DIR}/include"
 )
 
 # ============================================================================
@@ -257,6 +298,7 @@ target_link_libraries(UnleashedV3 PRIVATE
     # (built against the debug CRT); linking that into the release product produces a
     # 35 MB exe and an MSVCRTD conflict, so the product uses the shared runtime instead.
     "${UNICORN_DIR}/lib/unicorn-import.lib"
+    "${EMBREE_DIR}/lib/embree4.lib"
 )
 
 # ============================================================================
@@ -277,7 +319,16 @@ function(copy_leechcore_runtime target_name)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${UNICORN_DIR}/bin/unicorn.dll"
             "$<TARGET_FILE_DIR:${target_name}>"
-        COMMENT "${target_name}: stage unicorn.dll next to the product")
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${EMBREE_DIR}/bin/embree4.dll"
+            "$<TARGET_FILE_DIR:${target_name}>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${EMBREE_DIR}/bin/tbb12.dll"
+            "$<TARGET_FILE_DIR:${target_name}>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${EMBREE_DIR}/bin/tbbmalloc.dll"
+            "$<TARGET_FILE_DIR:${target_name}>"
+        COMMENT "${target_name}: stage unicorn.dll and Embree 4 CPU DLLs next to the product")
     add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/vendor/leechcore/info.db"
@@ -421,6 +472,184 @@ if(MSVC)
 endif()
 target_link_libraries(V3HitboxFillSelfTest PRIVATE d3d11 d3dcompiler dxgi)
 add_test(NAME V3HitboxFillSelfTest COMMAND V3HitboxFillSelfTest)
+
+# V3 Mode 3 (HybridEmbree) regression & local simulation stress benchmark:
+# 4-mode visibility contract, static Embree x dynamic collider confluence, OWTR v1 live
+# Practice Range 5-ray parity, hitbox multipoint edges, bilateral corner peek-distance
+# bisection, and real OW2 map stress simulation.
+add_executable(V3EmbreeHybridSelfTest
+    tools/v3_embree_hybrid_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/RayRuntime.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Game/V3Raycast.cpp
+    src/Game/Offsets.cpp
+    src/config/UiPreferences.cpp
+    src/config/FileTransaction.cpp)
+target_include_directories(V3EmbreeHybridSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3EmbreeHybridSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3EmbreeHybridSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(V3EmbreeHybridSelfTest PRIVATE
+    "${EMBREE_DIR}/lib/embree4.lib")
+add_custom_command(TARGET V3EmbreeHybridSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3EmbreeHybridSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3EmbreeHybridSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3EmbreeHybridSelfTest>"
+    COMMENT "V3EmbreeHybridSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3EmbreeHybridSelfTest COMMAND V3EmbreeHybridSelfTest)
+
+# V3 Mode 3 (HybridEmbree) end-to-end Target.hpp orchestration regression:
+# exercises AcquireTargetSolution, AcquireTriggerTarget, multipoint edge targeting,
+# PreAim Embree corner bisection + DynamicWorld EdgeFan fallback, off-guidance warmup
+# static-skip, and 4-mode non-interference directly through production Target.hpp.
+add_executable(V3TargetMode3EndToEndSelfTest
+    tools/v3_target_mode3_e2e_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/RayRuntime.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Game/V3Raycast.cpp
+    src/Game/Offsets.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/UiPreferences.cpp
+    src/config/FileTransaction.cpp)
+target_include_directories(V3TargetMode3EndToEndSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3TargetMode3EndToEndSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3TargetMode3EndToEndSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3TargetMode3EndToEndSelfTest PRIVATE
+    UnContourVision
+    "${EMBREE_DIR}/lib/embree4.lib"
+    ws2_32 winmm)
+add_custom_command(TARGET V3TargetMode3EndToEndSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3TargetMode3EndToEndSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3TargetMode3EndToEndSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3TargetMode3EndToEndSelfTest>"
+    COMMENT "V3TargetMode3EndToEndSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3TargetMode3EndToEndSelfTest COMMAND V3TargetMode3EndToEndSelfTest)
+
+# V3 Wave 1 1kHz transport direct path, QPC micro-tick pacer, and lock-free IntentEngine SPSC regression.
+add_executable(V3Transport1kHzSelfTest
+    tools/v3_transport_1khz_selftest.cpp
+    src/output/core/MicroTickOutputPacer.cpp
+    src/output/core/OutputOwnership.cpp
+    src/output/devices/kmbox_net/Backend.cpp
+    src/output/devices/kmbox_serial/Session.cpp
+    src/output/devices/makcu/Session.cpp
+    src/output/devices/ferrum/Session.cpp
+    src/output/protocols/KmTextSession.cpp
+    src/output/transport/serial/SerialTransport.cpp
+    src/Utils/Diagnostics.cpp)
+target_include_directories(V3Transport1kHzSelfTest PRIVATE
+    include src vendor/imgui vendor/leechcore)
+target_compile_definitions(V3Transport1kHzSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Transport1kHzSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(V3Transport1kHzSelfTest PRIVATE ws2_32 winmm setupapi)
+add_test(NAME V3Transport1kHzSelfTest COMMAND V3Transport1kHzSelfTest)
+
+# V3 Wave 1 1kHz ABCurves humanizer backend, Raw Input calibrator, and anti-fighting guards regression.
+add_executable(V3Humanizer1kHzSelfTest
+    tools/v3_humanizer_1khz_selftest.cpp
+    src/Features/humanizer/AbCurvesLoader.cpp
+    src/Features/humanizer/RawInputTextureCalibrator.cpp
+    src/Features/humanizer/AbCurvesFullBackend.cpp
+    src/Features/humanizer/HumanizerRuntime.cpp)
+target_include_directories(V3Humanizer1kHzSelfTest PRIVATE
+    include src vendor/imgui vendor/rapidjson)
+target_compile_definitions(V3Humanizer1kHzSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Humanizer1kHzSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(V3Humanizer1kHzSelfTest PRIVATE user32)
+add_test(NAME V3Humanizer1kHzSelfTest COMMAND V3Humanizer1kHzSelfTest)
+
+# V3 Wave 1 Stage 2 visibility decoupling, exposure ratio fix, InSelectedAimHitWindow static ray block,
+# zero-alloc Embree peek probing, and empirical 17.5 m/s^2 + 30 m/s actor gravity regression.
+add_executable(V3Stage2RefactorSelfTest
+    tools/v3_stage2_refactor_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/RayRuntime.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Game/V3Raycast.cpp
+    src/Game/Offsets.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/UiPreferences.cpp
+    src/config/FileTransaction.cpp)
+target_include_directories(V3Stage2RefactorSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3Stage2RefactorSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Stage2RefactorSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3Stage2RefactorSelfTest PRIVATE
+    UnContourVision
+    "${EMBREE_DIR}/lib/embree4.lib"
+    ws2_32 winmm)
+add_custom_command(TARGET V3Stage2RefactorSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3Stage2RefactorSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3Stage2RefactorSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3Stage2RefactorSelfTest>"
+    COMMENT "V3Stage2RefactorSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3Stage2RefactorSelfTest COMMAND V3Stage2RefactorSelfTest)
+
+# V3 Wave 2A Embree 6 Tactical Controllers regression (Airborne mixed policy, Shoulder Peek vs Full Swing,
+# Post-Kill Inertia, Randomized Reaction Gate + prepared-hold shift, InitiationTakeoverGate, MicroOffset, TelemetryGuard).
+add_executable(V3TacticalEmbreeSelfTest
+    tools/v3_tactical_embree_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3TacticalEmbreeSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3TacticalEmbreeSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3TacticalEmbreeSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(V3TacticalEmbreeSelfTest PRIVATE
+    "${EMBREE_DIR}/lib/embree4.lib")
+add_custom_command(TARGET V3TacticalEmbreeSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3TacticalEmbreeSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3TacticalEmbreeSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3TacticalEmbreeSelfTest>"
+    COMMENT "V3TacticalEmbreeSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3TacticalEmbreeSelfTest COMMAND V3TacticalEmbreeSelfTest)
 
 # ============================================================================
 # Optional: UniCore trace bench (experimental, not part of the product binary)

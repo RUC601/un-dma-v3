@@ -2894,6 +2894,26 @@ static VisibilityStatusSummary BuildVisibilityStatusSummary(bool zh) {
         }
         return out;
     }
+    if (mode == static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree)) {
+        out.shortLabel = zh ? "混合射线" : "Hybrid";
+        const bool embreeLoaded = OW::RayRuntime::HasLoadedEmbreeMap();
+        const bool serviceBound = OW::RayRuntime::HasAttachedService();
+        const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
+        if (embreeLoaded && serviceBound && sceneEpoch != 0) {
+            out.detail = zh ? "Embree 静态 + UniCore 动态就绪" : "Embree static + UniCore dynamic ready";
+            out.dotColor = IM_COL32(108, 214, 150, 255);
+        } else if (embreeLoaded) {
+            out.detail = zh ? "Embree 静态就绪 · 动态待绑定" : "Embree static ready · dynamic pending";
+            out.dotColor = IM_COL32(108, 214, 150, 255);
+        } else if (serviceBound && sceneEpoch != 0) {
+            out.detail = zh ? "等待地图 .tri · UniCore 回退中" : "Waiting map .tri · UniCore fallback";
+            out.dotColor = IM_COL32(246, 179, 71, 255);
+        } else {
+            out.detail = zh ? "等待进局加载 Embree / UniCore" : "Waiting for Embree map / UniCore";
+            out.dotColor = IM_COL32(246, 179, 71, 255);
+        }
+        return out;
+    }
     out.shortLabel = zh ? "射线" : "Ray";
     const bool serviceBound = OW::RayRuntime::HasAttachedService();
     const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
@@ -3106,7 +3126,7 @@ static void DrawNeverloseAccountPopup(
         }
         const float subW = 168.0f * scale;
         const bool isVision = UI::Preferences::ActiveVisibilityMode() == static_cast<int>(UI::Preferences::VisibilityMode::Vision);
-        placeSubPopup(rowY, subW, (isVision ? 208.0f : 148.0f) * scale);
+        placeSubPopup(rowY, subW, (isVision ? 236.0f : 178.0f) * scale);
         openSubStyle();
         ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
         if (ImGui::BeginPopup("##SubVisMode", ImGuiWindowFlags_NoMove)) {
@@ -3114,9 +3134,10 @@ static void DrawNeverloseAccountPopup(
             const char* labels[] = {
                 zh ? "实体" : "Lite",
                 zh ? "轮廓" : "Vision",
-                zh ? "射线" : "Ray"
+                zh ? "射线" : "Ray",
+                zh ? "混合射线" : "Hybrid"
             };
-            for (int m = 0; m < 3; ++m) {
+            for (int m = 0; m < 4; ++m) {
                 ImGui::PushID(m);
                 const bool sel = (curMode == m);
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);

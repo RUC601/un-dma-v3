@@ -1,5 +1,7 @@
 #include "output/OutputOwnership.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <tuple>
 
 namespace OW
@@ -171,6 +173,220 @@ namespace OW
             return true;
         default:
             return false;
+        }
+    }
+
+    namespace
+    {
+        bool IsExclusiveMouseOwner(MouseMoveOwner owner) noexcept
+        {
+            const auto idx = static_cast<std::size_t>(owner);
+            return idx >= static_cast<std::size_t>(MouseMoveOwner::HeroSkill) &&
+                idx < MouseMoveOwnershipArbiter::kOwnerCount;
+        }
+    }
+
+    std::uint64_t MouseMoveOwnershipArbiter::MonotonicNowUs() noexcept
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+    }
+
+    void MouseMoveOwnershipArbiter::RecomputeActiveExclusiveOwnerLocked() noexcept
+    {
+        MouseMoveOwner highest = MouseMoveOwner::None;
+        for (std::size_t idx = kOwnerCount; idx-- > static_cast<std::size_t>(MouseMoveOwner::HeroSkill);) {
+            if (ownerCounts_[idx].load(std::memory_order_relaxed) > 0) {
+                highest = static_cast<MouseMoveOwner>(idx);
+                break;
+            }
+        }
+        activeExclusiveOwner_.store(
+            static_cast<std::uint8_t>(highest),
+            std::memory_order_release);
+    }
+
+    std::uint64_t MouseMoveOwnershipArbiter::Acquire(
+        MouseMoveOwner owner,
+        std::uint64_t trailingSoftMuteHoldUs) noexcept
+    {
+        if (!IsExclusiveMouseOwner(owner))
+            return 0;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::uint64_t token = nextToken_++;
+        if (nextToken_ == 0)
+            nextToken_ = 1;
+        activeLeases_.push_back(ActiveLease{ token, owner, trailingSoftMuteHoldUs });
+        const auto idx = static_cast<std::size_t>(owner);
+        ownerCounts_[idx].fetch_add(1, std::memory_order_acq_rel);
+        activeExclusiveCount_.fetch_add(1, std::memory_order_acq_rel);
+        RecomputeActiveExclusiveOwnerLocked();
+        if (trailingSoftMuteHoldUs > 0) {
+            const std::uint64_t target = MonotonicNowUs() + trailingSoftMuteHoldUs;
+            std::uint64_t prev = softMuteHoldUntilUs_.load(std::memory_order_relaxed);
+            while (prev < target &&
+                   !softMuteHoldUntilUs_.compare_exchange_weak(
+                       prev, target, std::memory_order_release, std::memory_order_relaxed)) {
+            }
+        }
+        return token;
+    }
+
+    void MouseMoveOwnershipArbiter::Release(std::uint64_t token) noexcept
+    {
+        if (token == 0)
+            return;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = std::find_if(
+            activeLeases_.begin(),
+            activeLeases_.end(),
+            [token](const ActiveLease& lease) { return lease.token == token; });
+        if (it == activeLeases_.end())
+            return;
+
+        const MouseMoveOwner owner = it->owner;
+        const std::uint64_t trailingHoldUs = it->trailingHoldUs;
+        activeLeases_.erase(it);
+
+        const auto idx = static_cast<std::size_t>(owner);
+        if (ownerCounts_[idx].load(std::memory_order_relaxed) > 0)
+            ownerCounts_[idx].fetch_sub(1, std::memory_order_acq_rel);
+        if (activeExclusiveCount_.load(std::memory_order_relaxed) > 0)
+            activeExclusiveCount_.fetch_sub(1, std::memory_order_acq_rel);
+        RecomputeActiveExclusiveOwnerLocked();
+
+        if (trailingHoldUs > 0) {
+            const std::uint64_t target = MonotonicNowUs() + trailingHoldUs;
+            std::uint64_t prev = softMuteHoldUntilUs_.load(std::memory_order_relaxed);
+            while (prev < target &&
+                   !softMuteHoldUntilUs_.compare_exchange_weak(
+                       prev, target, std::memory_order_release, std::memory_order_relaxed)) {
+            }
+        }
+    }
+
+    void MouseMoveOwnershipArbiter::ExtendSoftMuteHoldUs(std::uint64_t holdDurationUs) noexcept
+    {
+        if (holdDurationUs == 0)
+            return;
+        const std::uint64_t target = MonotonicNowUs() + holdDurationUs;
+        std::uint64_t prev = softMuteHoldUntilUs_.load(std::memory_order_relaxed);
+        while (prev < target &&
+               !softMuteHoldUntilUs_.compare_exchange_weak(
+                   prev, target, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
+    void MouseMoveOwnershipArbiter::ClearSoftMuteHold() noexcept
+    {
+        softMuteHoldUntilUs_.store(0, std::memory_order_release);
+    }
+
+    bool MouseMoveOwnershipArbiter::IsPacerSoftMuted() const noexcept
+    {
+        if (activeExclusiveCount_.load(std::memory_order_acquire) > 0)
+            return true;
+        const std::uint64_t holdUntil = softMuteHoldUntilUs_.load(std::memory_order_acquire);
+        if (holdUntil == 0)
+            return false;
+        return MonotonicNowUs() < holdUntil;
+    }
+
+    bool MouseMoveOwnershipArbiter::AllowsMove(MouseMoveOwner owner) const noexcept
+    {
+        if (owner == MouseMoveOwner::None)
+            return false;
+        if (owner == MouseMoveOwner::AimPacer1kHz)
+            return !IsPacerSoftMuted();
+
+        const auto idx = static_cast<std::size_t>(owner);
+        if (idx >= kOwnerCount)
+            return false;
+        const std::uint32_t total = activeExclusiveCount_.load(std::memory_order_acquire);
+        if (total == 0)
+            return true;
+        const std::uint32_t ownCount = ownerCounts_[idx].load(std::memory_order_acquire);
+        if (ownCount == 0)
+            return false;
+        // Allow if this owner is the highest-priority active exclusive owner.
+        return static_cast<std::uint8_t>(owner) >=
+            activeExclusiveOwner_.load(std::memory_order_acquire);
+    }
+
+    MouseMoveOwner MouseMoveOwnershipArbiter::ActiveExclusiveOwner() const noexcept
+    {
+        return static_cast<MouseMoveOwner>(
+            activeExclusiveOwner_.load(std::memory_order_acquire));
+    }
+
+    std::uint32_t MouseMoveOwnershipArbiter::ActiveExclusiveLeaseCount() const noexcept
+    {
+        return activeExclusiveCount_.load(std::memory_order_acquire);
+    }
+
+    void MouseMoveOwnershipArbiter::Reset() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeLeases_.clear();
+        for (auto& count : ownerCounts_)
+            count.store(0, std::memory_order_release);
+        activeExclusiveCount_.store(0, std::memory_order_release);
+        activeExclusiveOwner_.store(
+            static_cast<std::uint8_t>(MouseMoveOwner::None),
+            std::memory_order_release);
+        softMuteHoldUntilUs_.store(0, std::memory_order_release);
+    }
+
+    MouseMoveOwnershipArbiter& RuntimeMouseMoveOwnership() noexcept
+    {
+        static MouseMoveOwnershipArbiter arbiter;
+        return arbiter;
+    }
+
+    ScopedMouseMoveOwnership::ScopedMouseMoveOwnership(
+        MouseMoveOwner owner,
+        std::uint64_t trailingSoftMuteHoldUs,
+        MouseMoveOwnershipArbiter& arbiter) noexcept
+        : arbiter_(&arbiter)
+        , token_(arbiter.Acquire(owner, trailingSoftMuteHoldUs))
+    {
+    }
+
+    ScopedMouseMoveOwnership::~ScopedMouseMoveOwnership() noexcept
+    {
+        Release();
+    }
+
+    ScopedMouseMoveOwnership::ScopedMouseMoveOwnership(
+        ScopedMouseMoveOwnership&& other) noexcept
+        : arbiter_(other.arbiter_)
+        , token_(other.token_)
+    {
+        other.arbiter_ = nullptr;
+        other.token_ = 0;
+    }
+
+    ScopedMouseMoveOwnership& ScopedMouseMoveOwnership::operator=(
+        ScopedMouseMoveOwnership&& other) noexcept
+    {
+        if (this != &other) {
+            Release();
+            arbiter_ = other.arbiter_;
+            token_ = other.token_;
+            other.arbiter_ = nullptr;
+            other.token_ = 0;
+        }
+        return *this;
+    }
+
+    void ScopedMouseMoveOwnership::Release() noexcept
+    {
+        if (arbiter_ && token_ != 0) {
+            arbiter_->Release(token_);
+            token_ = 0;
         }
     }
 }

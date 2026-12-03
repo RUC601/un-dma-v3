@@ -464,10 +464,10 @@ void DrawMiscGeneralPage() {
     {
         SettingRow(zh ? "全局可见性模式" : "Visibility mode");
         PushControlWidth();
-        const char* visModesZh[] = { "实体", "轮廓", "射线" };
-        const char* visModesEn[] = { "Lite", "Vision", "Ray" };
+        const char* visModesZh[] = { "实体", "轮廓", "射线 (UniCore)", "混合射线 (Embree+UniCore)" };
+        const char* visModesEn[] = { "Lite", "Vision", "Ray (UniCore)", "Hybrid (Embree+UniCore)" };
         int visMode = UI::Preferences::ActiveVisibilityMode();
-        if (UISelect("##visibilityMode", &visMode, zh ? visModesZh : visModesEn, 3, false)) {
+        if (UISelect("##visibilityMode", &visMode, zh ? visModesZh : visModesEn, 4, false)) {
             UI::Preferences::SetActiveVisibilityMode(visMode);
             SetPersistenceStatus(UI::Preferences::Save(), T(UiText::SavedAllChanges));
         }
@@ -476,7 +476,27 @@ void DrawMiscGeneralPage() {
             const int activeRayBackend = UI::Preferences::ActiveRayBackend();
             const bool serviceBound = OW::RayRuntime::HasAttachedService();
             const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
-            if (OW::RayPolicyNeedsServiceNotice(activeRayBackend, serviceBound, sceneEpoch)) {
+            const bool embreeLoaded = OW::RayRuntime::HasLoadedEmbreeMap();
+            if (UI::Preferences::ActiveUsesEmbree()) {
+                if (embreeLoaded) {
+                    const auto meta = OW::RayRuntime::EmbreeScene().Metadata();
+                    ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.60f, 1.0f),
+                        zh ? "Embree 静态地图已加载：0x%04X (%s · %u 三角) | 动态碰撞体：%s"
+                           : "Embree map loaded: 0x%04X (%s · %u tris) | Dynamic: %s",
+                        meta.mapIndex, meta.mapName.c_str(), meta.triangleCount,
+                        (serviceBound && sceneEpoch != 0)
+                            ? (zh ? "UniCore 就绪" : "UniCore active")
+                            : (zh ? "仅静态+护盾几何" : "Static + Barrier only"));
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
+                    ImGui::TextWrapped("%s", (serviceBound && sceneEpoch != 0)
+                        ? (zh ? "当前地图未加载离线 .tri，已自动回退到 UniCore 射线。"
+                              : "No offline .tri loaded for current map; automatically falling back to UniCore.")
+                        : (zh ? "等待地图识别加载 Embree .tri，且 UniCore 场景尚未建立。"
+                              : "Waiting for map .tri load and UniCore scene binding."));
+                    ImGui::PopStyleColor();
+                }
+            } else if (OW::RayPolicyNeedsServiceNotice(activeRayBackend, serviceBound, sceneEpoch)) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
                 ImGui::TextWrapped("%s", !serviceBound
                     ? (zh ? "已选射线模式，但当前无活动射线服务。"
@@ -670,10 +690,157 @@ void DrawMiscBehaviorPage() {
     }
     CloseGroupBox();
     UIGroupBox("Output shaping");
-    SettingRow(T(UiText::OvershootCurve));UICheckbox("##miscOvershootCurve",&aimOvershootCurve);
-    if(aimOvershootCurve) {
-        UI::AimPlanEditor::Float("Overshoot Gain","##overshootGain",aimOvershootGain,0,1);
-        UI::AimPlanEditor::Float("Overshoot Reset","##overshootReset",aimOvershootResetPixels,1,250," counts");
+    {
+        const bool humanizerActive = OW::Config::IsHumanizerSelected();
+        ImGui::BeginDisabled(humanizerActive);
+        SettingRow(T(UiText::OvershootCurve));
+        UICheckbox("##miscOvershootCurve",&aimOvershootCurve);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1
+            ? (humanizerActive ? "(仅传统 Method 0-5；1kHz 拟人启用时自动绕过)" : "(仅传统 Method 0-5)")
+            : (humanizerActive ? "(Traditional Method 0-5 only; bypassed by Humanizer)" : "(Traditional Method 0-5 only)"));
+        if(aimOvershootCurve) {
+            UI::AimPlanEditor::Float("Overshoot Gain","##overshootGain",aimOvershootGain,0,1);
+            UI::AimPlanEditor::Float("Overshoot Reset","##overshootReset",aimOvershootResetPixels,1,250," counts");
+        }
+        ImGui::EndDisabled();
+    }
+    CloseGroupBox();
+
+    // ---- Human Timing & Tactical Policies (Wave 2C) ----
+    UIGroupBox(OW::Config::uiLanguage == 1 ? "拟人时序与战术策略" : "Human Timing & Tactical Policies");
+    {
+        const bool zh = OW::Config::uiLanguage == 1;
+        const bool embreeActive = UI::Preferences::ActiveUsesEmbree();
+        bool tacticalChanged = false;
+
+        SettingRow(zh ? "启用战术拟人策略" : "Enable Tactical Policies");
+        tacticalChanged |= UICheckbox("##tacticalEnabled", &tacticalEnabled);
+        ImGui::SameLine();
+        if (UIActionButton(zh ? "恢复默认" : "Reset defaults", 108.0f)) {
+            ApplyTacticalPolicyConfig(TacticalPolicyConfig{});
+            tacticalChanged = true;
+        }
+
+        ImGui::BeginDisabled(!tacticalEnabled);
+
+        SettingRow(zh ? "起手接管门控 (A->B->C)" : "Initiation Takeover (A->B->C)");
+        tacticalChanged |= UICheckbox("##tacticalInitTakeover", &tacticalInitiationTakeover);
+        ImGui::SameLine();
+        ImGui::TextDisabled(zh ? "(联动 ABCurves Static: %.0f deg/s · 对齐 %.2f · %.0f deg)"
+                               : "(Linked to ABCurves Static: %.0f deg/s | align %.2f | %.0f deg)",
+                            humanizerStaticMinSpeedDegPerSec,
+                            humanizerStaticAlignmentThreshold,
+                            humanizerStaticTakeoverFovDeg);
+
+        // Embree-dependent controllers: Mode 3 HybridEmbree only
+        ImGui::Spacing();
+        ImGui::BeginDisabled(!embreeActive);
+        SettingRow(zh ? "Embree 探头抑制与架点" : "Embree Peek Hold");
+        tacticalChanged |= UICheckbox("##tacticalEmbreePeekHold", &tacticalEmbreePeekHold);
+        ImGui::SameLine();
+        if (embreeActive) {
+            ImGui::TextDisabled("%s", zh ? "(仅 Mode 3 Embree)" : "(Mode 3 Embree only)");
+        } else {
+            ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.22f, 1.0f), "%s",
+                zh ? "(仅 Mode 3 Embree；当前可见性模式已禁用)"
+                   : "(Mode 3 Embree only; disabled in current visibility mode)");
+        }
+        if (tacticalEmbreePeekHold && ImGui::TreeNode("##tacticalEmbreePeekParams", "%s",
+                zh ? "探头抑制与动态架点参数 (Mode 3 Embree)" : "Shoulder Peek & Dynamic Park Tuning (Mode 3 Embree)")) {
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "假探头最大暴露度" : "Shoulder Peek Max Exposure",
+                "##tacShoulderExp", tacticalShoulderPeekMaxExposure, 0.05f, 0.90f);
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "假探头最大时长" : "Shoulder Peek Max Duration",
+                "##tacShoulderMs", tacticalShoulderPeekMaxMs, 10.0f, 300.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "动态架点提前量" : "Dynamic Park Margin",
+                "##tacParkMargin", tacticalDynamicParkMarginM, 0.0f, 1.50f, " m");
+            ImGui::TreePop();
+        }
+
+        SettingRow(zh ? "滞空混合策略" : "Airborne Mixed Policy");
+        tacticalChanged |= UICheckbox("##tacticalAirborneMixed", &tacticalAirborneMixedPolicy);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", zh ? "(仅 Mode 3 Embree · 落点架枪/顶点甩枪概率混合)"
+                                     : "(Mode 3 Embree only · probabilistic landing hold vs apex flick)");
+        if (tacticalAirborneMixedPolicy) {
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "落点架枪概率" : "Airborne Landing Hold Prob",
+                "##tacAirHoldProb", tacticalAirborneHoldProb, 0.0f, 1.0f);
+        }
+        ImGui::EndDisabled();
+
+        // Mode-agnostic human timing controllers
+        ImGui::Spacing();
+        SettingRow(zh ? "击杀后惯性滑行" : "Post-Kill Inertia Glide");
+        tacticalChanged |= UICheckbox("##tacticalPostKillInertia", &tacticalPostKillInertia);
+        if (tacticalPostKillInertia && ImGui::TreeNode("##tacticalPostKillParams", "%s",
+                zh ? "击杀惯性参数" : "Post-Kill Inertia Parameters")) {
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "最小识别延迟" : "Min Recognition Lag",
+                "##tacPkLagMin", tacticalPostKillLagMinMs, 20.0f, 300.0f, " ms");
+            if (tacticalPostKillLagMaxMs < tacticalPostKillLagMinMs)
+                tacticalPostKillLagMaxMs = tacticalPostKillLagMinMs;
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "最大识别延迟" : "Max Recognition Lag",
+                "##tacPkLagMax", tacticalPostKillLagMaxMs, tacticalPostKillLagMinMs, 400.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "惯性衰减时间常数" : "Glide Decay Tau",
+                "##tacPkDecayTau", tacticalPostKillDecayTauMs, 10.0f, 250.0f, " ms");
+            ImGui::TreePop();
+        }
+
+        SettingRow(zh ? "随机反应门控" : "Randomized Reaction Gate");
+        tacticalChanged |= UICheckbox("##tacticalRandReaction", &tacticalRandomizedReaction);
+        if (tacticalRandomizedReaction && ImGui::TreeNode("##tacticalReactionParams", "%s",
+                zh ? "反应分布参数" : "Reaction Distribution Parameters")) {
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "常规目标均值" : "Standard Mean",
+                "##tacReactStdMean", tacticalReactionStdMeanMs, 40.0f, 400.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "常规目标标准差" : "Standard Sigma",
+                "##tacReactStdSigma", tacticalReactionStdSigmaMs, 0.0f, 150.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "高机动目标均值" : "High-Mobility Mean",
+                "##tacReactHiMean", tacticalReactionHiMobMeanMs, 60.0f, 500.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "高机动目标标准差" : "High-Mobility Sigma",
+                "##tacReactHiSigma", tacticalReactionHiMobSigmaMs, 0.0f, 180.0f, " ms");
+            tacticalChanged |= UI::AimPlanEditor::Float(zh ? "架点预瞄均值" : "Prepared Hold Mean",
+                "##tacReactPrepMean", tacticalReactionPreparedMeanMs, 10.0f, 200.0f, " ms");
+            ImGui::TreePop();
+        }
+
+        SettingRow(zh ? "锁定微偏移" : "Target Micro-Offset");
+        tacticalChanged |= UICheckbox("##tacticalMicroOffset", &tacticalTargetMicroOffset);
+        SettingTooltip(zh
+            ? "在胶囊安全区内生成低频高斯微偏移，单次目标锁定期间保持固定。"
+            : "Applies a low-frequency Gaussian micro-offset inside the capsule safety zone, held fixed per target lock.");
+
+        SettingRow(zh ? "会话遥测基线守护" : "Session Telemetry Guard");
+        tacticalChanged |= UICheckbox("##tacticalTelemetryGuard", &tacticalTelemetryGuard);
+        ImGui::SameLine();
+        {
+            const TacticalTelemetryReadout tele = ReadTacticalTelemetryReadout();
+            if (tele.sampleCount == 0u) {
+                ImGui::TextDisabled("%s", zh ? "等待实时采样..." : "Waiting for session samples...");
+            } else if (tele.abruptJumpFlagged) {
+                ImGui::TextColored(ImVec4(1.00f, 0.36f, 0.28f, 1.0f),
+                    zh ? "检测到 >5%% 突变 (偏差 %.1f%% · N=%u)" : "Abrupt >5%% Jump Flagged (drift %.1f%% · N=%u)",
+                    tele.maxBaselineDriftPercent, tele.sampleCount);
+            } else {
+                ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f),
+                    zh ? "基线正常 (偏差 %.1f%% · N=%u)" : "Baseline Stable (drift %.1f%% · N=%u)",
+                    tele.maxBaselineDriftPercent, tele.sampleCount);
+            }
+            if (tele.sampleCount > 0u) {
+                ImGui::Indent(kDefaultLabelWidth);
+                ImGui::TextDisabled(
+                    "RT %.0f ms | Lock->Head %.1f%% | HS %.1f%% | PeekSuppr %u | Air H/A %u/%u",
+                    tele.rollingReactionMeanMs,
+                    tele.rollingLockToHeadRatio * 100.0f,
+                    tele.rollingHeadshotRatio * 100.0f,
+                    tele.shoulderPeekSuppressedCount,
+                    tele.airborneHoldCount,
+                    tele.airborneApexFlickCount);
+                ImGui::Unindent(kDefaultLabelWidth);
+            }
+        }
+
+        ImGui::EndDisabled();
+        if (tacticalChanged)
+            ApplyTacticalPolicyConfig(ReadTacticalPolicyConfig());
     }
     CloseGroupBox();
     if(ImGui::CollapsingHeader(OW::Config::uiLanguage==1?"兼容方法库":"Legacy methods"))

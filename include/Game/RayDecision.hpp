@@ -177,7 +177,9 @@ inline const char* RayDecisionPolicyName(int backend) noexcept {
 // non-contour target. The settings page surfaces this state instead of leaving the user with
 // unexplained misses and a Diagnostics::Warn every 5s.
 inline bool RayPolicyNeedsServiceNotice(int backend, bool serviceBound,
-                                        uint64_t sceneEpoch) noexcept {
+                                        uint64_t sceneEpoch,
+                                        bool embreeMapLoaded = false) noexcept {
+    if (embreeMapLoaded) return false;
     return backend == static_cast<int>(RayDecisionPolicy::Hybrid) &&
            (!serviceBound || sceneEpoch == 0);
 }

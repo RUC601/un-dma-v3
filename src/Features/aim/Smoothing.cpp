@@ -161,7 +161,7 @@ namespace OW {
         }
 
         Vector3 ApplyOvershootCurveTarget(const Vector3& local, const Vector3& target) {
-            if (!Config::aimOvershootCurve)
+            if (!Config::aimOvershootCurve || Config::ShouldBypassOvershootCurve())
                 return target;
 
             OvershootState& state = GetOvershootState();
@@ -194,7 +194,7 @@ namespace OW {
         }
 
         void CommitOvershootStep(const Vector3& outputDelta) {
-            if (!Config::aimOvershootCurve) {
+            if (!Config::aimOvershootCurve || Config::ShouldBypassOvershootCurve()) {
                 ResetOvershootState();
                 return;
             }
@@ -525,7 +525,8 @@ namespace OW {
         }
 
         // Hybrid PID owns its braking curve and must converge on the real target.
-        const Vector3 adjustedTarget = (method == 6 || method == 7 || method == 8 || method == 9)
+        // 1kHz Humanizer strictly bypasses OvershootCurve (traditional methods 0-5 only).
+        const Vector3 adjustedTarget = (Config::ShouldBypassOvershootCurve() || method == 6 || method == 7 || method == 8 || method == 9)
             ? target
             : AimSmoothingDetail::ApplyOvershootCurveTarget(local, target);
         const Vector3 error = adjustedTarget - local;
@@ -699,7 +700,7 @@ namespace OW {
         }
 
         const Vector3 outputDelta = result - local;
-        if (commitOvershootStep && method != 6 && method != 7 && method != 8 && method != 9)
+        if (commitOvershootStep && !Config::ShouldBypassOvershootCurve() && method != 6 && method != 7 && method != 8 && method != 9)
             AimSmoothingDetail::CommitOvershootStep(outputDelta);
         Diagnostics::Aim("smooth.result method=%d result=(%.9f,%.9f,%.9f) output_delta=(%.9f,%.9f,%.9f) output_len=%.9f",
             method,

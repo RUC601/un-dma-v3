@@ -12,6 +12,9 @@ class MakcuSession final : public KmTextSession {
     bool makcuTextNeedsSync = false;
     uint64_t makcuBinaryPollStartedMs = 0;
     uint64_t makcuNextButtonPollMs = 0;
+    mutable std::atomic<uint64_t> lastMouseMoveMs{ 0 };
+    uint64_t lastBurstAfterWriteMs = 0;
+    uint64_t burstPollSuppressStartMs = 0;
     std::atomic<MakcuProtocol::ButtonDialect> makcuButtonDialect{MakcuProtocol::ButtonDialect::Side};
 
     bool Identity(std::string_view response) const override;
@@ -28,12 +31,15 @@ public:
     MakcuSession();
     void Reset() override;
     bool OnConnected(SerialChannel& channel) override;
+    bool AfterWrite(SerialChannel& channel) override;
     bool Poll(SerialChannel& channel, bool running) override;
     bool Heartbeat(SerialChannel& channel, bool suppressed) override;
+    bool EncodeMove(int x, int y, int duration, std::string& command) const override;
     std::string EncodeButton(int button, bool down) const override;
     int ButtonDomain(std::string_view command) const override;
     bool IsButtonRelease(std::string_view command) const override;
     std::string EncodeMask(int button, bool enabled) const override;
+    int FlushInterval(OutputCommandType type) const override;
 };
 
 }

@@ -1,4 +1,5 @@
 #include "output/OutputRuntime.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 #include "output/OutputDevice.hpp"
 #include "output/DeviceRegistry.hpp"
 #include "output/DeviceCompatibility.hpp"
@@ -194,7 +195,12 @@ namespace V2::Output {
 
         if (desired.backend == OutputRuntimeBackend::None) {
             active_ = OutputRuntimeDescriptor::Disabled();
-            generation_.fetch_add(1, std::memory_order_acq_rel);
+            const std::uint64_t nextGen =
+                generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            const auto hooks = OW::GetOutputRuntimeLifecycleHooks();
+            if (hooks.onGateOrGenerationChanged) {
+                hooks.onGateOrGenerationChanged(false, nextGen);
+            }
             lastError_ = success;
             return success;
         }
@@ -297,6 +303,15 @@ namespace V2::Output {
     {
         outputGateOpen_.store(open, std::memory_order_release);
         backendOps_.OnOutputGateChanged(open);
+        const auto hooks = OW::GetOutputRuntimeLifecycleHooks();
+        if (!open && hooks.onEmergencyStop) {
+            hooks.onEmergencyStop();
+        }
+        if (hooks.onGateOrGenerationChanged) {
+            hooks.onGateOrGenerationChanged(
+                open,
+                generation_.load(std::memory_order_acquire));
+        }
     }
 
     OutputRuntimeController& RuntimeController()

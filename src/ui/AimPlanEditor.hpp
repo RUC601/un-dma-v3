@@ -1,6 +1,7 @@
 #pragma once
 #include "ui/EditorSupport.hpp"
 #include "ui/ResponseCurveEditor.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include <imgui.h>
 #include <cstdio>
 
@@ -47,8 +48,103 @@ inline bool Shuwu(koi::ShuwuConfig& s) {
     }
     return changed;
 }
-inline bool Motion(AimPlan::Motion& m,bool chooseMethod=true) {
+inline bool HumanizerMotionSection() {
+    bool changed = false;
+    const bool zh = OW::Config::uiLanguage == 1;
+    int engineMode = OW::Humanizer::ClampHumanizerMotionMode(OW::Config::humanizerMotionMode);
+    const char* const kEngineModes[] = {
+        zh ? "传统平滑器 (Method 0-9)" : "Traditional Smoothers (0-9)",
+        zh ? "拟人引擎：ABCurves 1kHz 连续 (Continuous)" : "Humanizer: ABCurves 1kHz Continuous",
+        zh ? "拟人引擎：ABCurves 1kHz 接管 (Static A->B->C)" : "Humanizer: ABCurves 1kHz Static"
+    };
+
+    SettingRow(zh ? "运动引擎分组" : "Motion Engine");
+    PushControlWidth();
+    if (UISelect("##humanizerMotionMode", &engineMode, kEngineModes, IM_ARRAYSIZE(kEngineModes))) {
+        OW::Config::SetHumanizerMotionMode(engineMode);
+        OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(false);
+        changed = true;
+    }
+    ImGui::PopItemWidth();
+    SettingTooltip(zh
+        ? "互斥分组：选择 ABCurves 1kHz 拟人引擎或传统平滑器（0-9）。若未部署 abcurves.dll，运行时会自动回退传统平滑器。"
+        : "Mutually exclusive: choose ABCurves 1kHz Humanizer (Continuous / Static) or Traditional Smoothers (0-9). Missing abcurves.dll automatically falls back to Traditional Smoothers.");
+
+    if (OW::Config::IsHumanizerSelected()) {
+        const auto status = OW::Humanizer::ActiveHumanizerRuntime().Status();
+        SettingRow(zh ? "1kHz 拟人状态" : "Humanizer Status");
+        if (status.dllLoaded) {
+            ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f),
+                zh ? "已就绪 (abcurves.dll ABI v%u.%u · 纹理: %s)"
+                   : "Ready (abcurves.dll ABI v%u.%u · Profile: %s)",
+                status.abiMajor, status.abiMinor, status.textureProfileName.c_str());
+        } else {
+            ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.22f, 1.0f), "%s",
+                zh ? "abcurves.dll 缺失 — 运行时将自动回退传统平滑器"
+                   : "abcurves.dll missing — runtime auto-falls back to Traditional Smoothers");
+        }
+
+        const char* const kCommitLabels[] = { "8 ms", "16 ms", "32 ms" };
+        int commitIdx = OW::Config::humanizerCommitmentMs <= 12u ? 0
+            : (OW::Config::humanizerCommitmentMs <= 24u ? 1 : 2);
+        SettingRow(zh ? "规划周期" : "Planner Interval");
+        PushControlWidth();
+        if (UISelect("##humanizerCommitMs", &commitIdx, kCommitLabels, IM_ARRAYSIZE(kCommitLabels))) {
+            OW::Config::humanizerCommitmentMs = (commitIdx == 0) ? 8u : (commitIdx == 1 ? 16u : 32u);
+            OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(false);
+            changed = true;
+        }
+        ImGui::PopItemWidth();
+
+        SettingRow(zh ? "全局 1kHz GRU 渲染器" : "1kHz GRU Renderer");
+        if (UICheckbox("##humanizerUseRenderer", &OW::Config::humanizerUseGlobalRenderer)) {
+            OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(true);
+            changed = true;
+        }
+
+        if (OW::Config::IsHumanizerStaticSelected()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.52f, 0.80f, 1.00f, 1.0f), "%s",
+                zh ? "ABCurves Static (A->B->C) 接管门控参数" : "ABCurves Static (A->B->C) Initiation-Takeover");
+            changed |= Float(zh ? "最小起手速度" : "Min Initiation Speed",
+                             "##humStaticMinSpeed",
+                             OW::Config::humanizerStaticMinSpeedDegPerSec,
+                             0.0f, 180.0f, " deg/s");
+            changed |= Float(zh ? "方向对齐阈值" : "Alignment Threshold",
+                             "##humStaticAlign",
+                             OW::Config::humanizerStaticAlignmentThreshold,
+                             0.0f, 1.0f);
+            changed |= Float(zh ? "接管视角范围" : "Takeover FOV",
+                             "##humStaticTakeoverFov",
+                             OW::Config::humanizerStaticTakeoverFovDeg,
+                             0.5f, 60.0f, " deg");
+            SettingRow(zh ? "微调不介入" : "Micro-Adjust Hands-Off");
+            changed |= UICheckbox("##humStaticMicroHandsOff",
+                                  &OW::Config::humanizerStaticMicroAdjustHandsOff);
+            if (OW::Config::humanizerStaticMicroAdjustHandsOff) {
+                changed |= Float(zh ? "微调免介入角度" : "Micro-Adjust Threshold",
+                                 "##humStaticMicroDeg",
+                                 OW::Config::humanizerStaticMicroAdjustThresholdDeg,
+                                 0.0f, 5.0f, " deg");
+            }
+        }
+    }
+    return changed;
+}
+
+inline bool Motion(AimPlan::Motion& m,bool chooseMethod=true,bool showEngineGroup=true) {
     bool changed=false;
+    if (showEngineGroup) {
+        changed |= HumanizerMotionSection();
+        ImGui::Spacing();
+    }
+    const bool humanizerSelected = OW::Config::IsHumanizerSelected();
+    if (humanizerSelected) {
+        const bool zh = OW::Config::uiLanguage == 1;
+        if (!ImGui::CollapsingHeader(zh ? "传统平滑器 (0-9，仅在 DLL 缺失时回退)" : "Traditional Smoothers (0-9, fallback only)"))
+            return changed;
+        ImGui::BeginDisabled(OW::Config::IsHumanizerMotionActive());
+    }
     if(chooseMethod) { SettingRow("Motion method"); PushControlWidth();
     changed|=UISelect("##motionMethod",&m.method,kAimMethod,IM_ARRAYSIZE(kAimMethod)); ImGui::PopItemWidth(); }
     changed|=Float("Method speed scale","##methodScale",m.angularSpeedScale,0,200," %");
@@ -89,6 +185,8 @@ inline bool Motion(AimPlan::Motion& m,bool chooseMethod=true) {
     }
     if(m.method==7) changed|=Shuwu(m.shuwu);
     if(m.method==8) changed|=UI::ResponseCurveEditor(m.responseCurve);
+    if (humanizerSelected)
+        ImGui::EndDisabled();
     return changed;
 }
 inline bool HealthLimits(OW::Config::HeroPreset& preset) {

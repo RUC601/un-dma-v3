@@ -1,4 +1,5 @@
 #include "SerialTransport.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 #include "output/OutputServices.hpp"
 #include "output/FerrumLab.hpp"
 #include "Utils/Diagnostics.hpp"
@@ -232,6 +233,8 @@ bool SerialTransport::OpenConfiguredPort(bool AllowDuringStopping)
         return false;
     }
     hSerial = newHandle;
+    lastHeartbeatMs_.store(GetTickCount64(), std::memory_order_release);
+    lastMouseTxMs_.store(0, std::memory_order_release);
     if (lifecycleState.load(std::memory_order_acquire) != LifecycleState::Stopping)
         SetConnectionState(OutputConnectionState::Connected);
     return true;
@@ -490,9 +493,20 @@ void SerialTransport::CompletePendingCommands(int Status)
 void SerialTransport::QueueWorkerLoop()
 {
     queueThreadId.store(GetCurrentThreadId(), std::memory_order_release);
-    auto lastFlush = std::chrono::steady_clock::now();
+    OW::QpcHybridWaiter qpcWaiter;
+    int64_t lastFlushQpc = 0;
+    uint64_t lastBurstPollMs = 0;
+    constexpr uint64_t kBurstPollInputIntervalMs = 16;
     while (workerRunning.load(std::memory_order_acquire)) {
-        PollInput();
+        const uint64_t loopNowMs = GetTickCount64();
+        const uint64_t recentMouseMs = lastMouseTxMs_.load(std::memory_order_acquire);
+        const bool inMouseBurst = recentMouseMs != 0 && loopNowMs >= recentMouseMs &&
+            (loopNowMs - recentMouseMs) < 150;
+        if (!inMouseBurst || lastBurstPollMs == 0 ||
+            (loopNowMs >= lastBurstPollMs && (loopNowMs - lastBurstPollMs) >= kBurstPollInputIntervalMs)) {
+            PollInput();
+            lastBurstPollMs = loopNowMs;
+        }
         OutputQueuedSerialCommand command{};
         {
             std::unique_lock<std::mutex> lock(queueMutex);
@@ -514,16 +528,19 @@ void SerialTransport::QueueWorkerLoop()
         if (command.type == OutputCommandType::SafetyReleaseAll) {
             const int status = ExecuteSafetyReleaseAll();
             CompleteCommand(command.completion, status);
-            lastFlush = std::chrono::steady_clock::now();
+            lastFlushQpc = OW::QpcHybridWaiter::NowTicks();
             continue;
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = now - lastFlush;
-        const auto flushInterval = std::chrono::milliseconds(
-            protocol_.FlushInterval(command.type));
-        if (elapsed < flushInterval)
-            std::this_thread::sleep_for(flushInterval - elapsed);
+        const int flushIntervalMs = protocol_.FlushInterval(command.type);
+        if (lastFlushQpc != 0 && flushIntervalMs > 0) {
+            const int64_t targetQpc = lastFlushQpc + qpcWaiter.UsToTicks(static_cast<int64_t>(flushIntervalMs) * 1000LL);
+            qpcWaiter.WaitUntilTicks(targetQpc, &workerRunning);
+            if (!workerRunning.load(std::memory_order_acquire)) {
+                CompleteCommand(command.completion, err_queue_stopped);
+                break;
+            }
+        }
 
         if (command.priority == OutputCommandPriority::Normal &&
             lifecycleState.load(std::memory_order_acquire) != LifecycleState::Running) {
@@ -551,10 +568,16 @@ void SerialTransport::QueueWorkerLoop()
             }
             CompleteCommand(command.completion,err_queue_stopped);continue;
         }
+        if (IsSerialMouseMoveCommand(command.type)) {
+            lastMouseTxMs_.store(GetTickCount64(), std::memory_order_release);
+        }
         const auto sendStarted = std::chrono::steady_clock::now();
         const int status=command.type==OutputCommandType::Keyboard
             ? ExecuteKeyboardReport(command.keyboardKeys,command.outputIntent==OutputIntent::SafetyRelease)
             : (SendCommandOrFailSession(command.command, traceLeftButton) ? success : err_net_tx);
+        if (status == success && IsSerialMouseMoveCommand(command.type)) {
+            lastMouseTxMs_.store(GetTickCount64(), std::memory_order_release);
+        }
         if (V2::Output::OutputVerboseLog()) {
             Diagnostics::Aim("serial.send type=%s queue_age_us=%lld send_us=%lld status=%d command=%.*s",
                 ToString(command.type),
@@ -568,7 +591,7 @@ void SerialTransport::QueueWorkerLoop()
         }
         CompleteCommand(command.completion,status);
 
-        lastFlush = std::chrono::steady_clock::now();
+        lastFlushQpc = OW::QpcHybridWaiter::NowTicks();
     }
     queueThreadId.store(0, std::memory_order_release);
 }
@@ -576,27 +599,48 @@ void SerialTransport::QueueWorkerLoop()
 void SerialTransport::HeartbeatLoop()
 {
     heartbeatThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    if (lastHeartbeatMs_.load(std::memory_order_acquire) == 0) {
+        lastHeartbeatMs_.store(GetTickCount64(), std::memory_order_release);
+    }
+    uint64_t nextWaitMs = static_cast<uint64_t>(OutputQueueConfig::HeartbeatIntervalMs);
     while (heartbeatRunning.load(std::memory_order_acquire)) {
         {
             std::unique_lock<std::mutex> lock(heartbeatMutex);
             heartbeatCv.wait_for(lock,
-                std::chrono::milliseconds(OutputQueueConfig::HeartbeatIntervalMs),
+                std::chrono::milliseconds(nextWaitMs),
                 [this]() {
                     return !heartbeatRunning.load(std::memory_order_acquire);
                 });
         }
         if (!heartbeatRunning.load(std::memory_order_acquire))
             break;
-        if (lifecycleState.load(std::memory_order_acquire) != LifecycleState::Running)
+        if (lifecycleState.load(std::memory_order_acquire) != LifecycleState::Running) {
+            nextWaitMs = static_cast<uint64_t>(OutputQueueConfig::HeartbeatIntervalMs);
             continue;
+        }
 
-        if (connectionState.load() != OutputConnectionState::Connected) continue;
+        if (connectionState.load() != OutputConnectionState::Connected) {
+            nextWaitMs = static_cast<uint64_t>(OutputQueueConfig::HeartbeatIntervalMs);
+            continue;
+        }
+
+        const uint64_t nowMs = GetTickCount64();
+        const uint64_t lastMouseMs = lastMouseTxMs_.load(std::memory_order_acquire);
+        const uint64_t lastHbMs = lastHeartbeatMs_.load(std::memory_order_acquire);
+        if (ShouldDeferHeartbeat(nowMs, lastMouseMs, lastHbMs)) {
+            heartbeatDeferredCount_.fetch_add(1, std::memory_order_relaxed);
+            nextWaitMs = kHeartbeatDeferPollMs;
+            continue;
+        }
+
         std::lock_guard lock(serialMutex);
         if (!protocol_.Heartbeat(*this, V2::Output::OutputSuppressed())) {
             SetConnectionState(OutputConnectionState::Error);
             protocol_.ClearPhysicalInput();
         }
-
+        lastHeartbeatMs_.store(GetTickCount64(), std::memory_order_release);
+        heartbeatExecutedCount_.fetch_add(1, std::memory_order_relaxed);
+        nextWaitMs = static_cast<uint64_t>(OutputQueueConfig::HeartbeatIntervalMs);
     }
     heartbeatThreadId.store(0, std::memory_order_release);
 }

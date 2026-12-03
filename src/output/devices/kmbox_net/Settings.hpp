@@ -68,3 +68,45 @@ void Save(const Settings& settings, WriteText writeText, WriteInteger writeInteg
 }
 
 }
+
+namespace V2::Output {
+
+inline bool& ThreadKmBoxNetNoCoalesceFlag() noexcept
+{
+    thread_local bool flag = false;
+    return flag;
+}
+
+inline bool SetThreadKmBoxNetNoCoalesce(bool enabled) noexcept
+{
+    bool& flag = ThreadKmBoxNetNoCoalesceFlag();
+    const bool previous = flag;
+    flag = enabled;
+    return previous;
+}
+
+inline bool IsThreadKmBoxNetNoCoalesce() noexcept
+{
+    return ThreadKmBoxNetNoCoalesceFlag();
+}
+
+class ScopedKmBoxNetNoCoalesce {
+public:
+    explicit ScopedKmBoxNetNoCoalesce(bool enabled = true) noexcept
+        : previous_(SetThreadKmBoxNetNoCoalesce(enabled))
+    {
+    }
+
+    ~ScopedKmBoxNetNoCoalesce() noexcept
+    {
+        (void)SetThreadKmBoxNetNoCoalesce(previous_);
+    }
+
+    ScopedKmBoxNetNoCoalesce(const ScopedKmBoxNetNoCoalesce&) = delete;
+    ScopedKmBoxNetNoCoalesce& operator=(const ScopedKmBoxNetNoCoalesce&) = delete;
+
+private:
+    bool previous_ = false;
+};
+
+}

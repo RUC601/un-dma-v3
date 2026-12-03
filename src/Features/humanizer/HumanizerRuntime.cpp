@@ -1,0 +1,118 @@
+#include "Features/humanizer/HumanizerRuntime.hpp"
+#include "Utils/Config.hpp"
+
+namespace OW::Humanizer {
+
+bool HumanizerRuntime::SyncFromConfig(bool forceReloadDll)
+{
+    std::lock_guard<std::mutex> lock(syncMutex_);
+
+    const std::uint32_t targetCommitment = NormalizeCommitmentMs(OW::Config::humanizerCommitmentMs);
+    const std::string targetDllPath = OW::Config::humanizerDllPathOverride;
+    const std::string targetProfile = OW::Config::humanizerTextureProfile;
+
+    // Pick up any freshly completed 3s Raw Input calibration automatically.
+    MouseTextureProfile freshlyCalibrated{};
+    if (calibrator_.ConsumeCompletedProfile(freshlyCalibrated)) {
+        OW::Config::humanizerTextureProfile = freshlyCalibrated.name;
+        backend_.SetTextureProfile(freshlyCalibrated);
+        initializedProfileName_ = freshlyCalibrated.name;
+    }
+
+    const bool needsInit = forceReloadDll ||
+                           !attemptedInit_ ||
+                           initializedCommitmentMs_ != targetCommitment ||
+                           initializedDllPath_ != targetDllPath;
+
+    if (needsInit) {
+        HumanizerSettings settings{};
+        settings.motionMode = OW::Config::humanizerMotionMode;
+        settings.commitmentMs = targetCommitment;
+        settings.useGlobalRenderer = OW::Config::humanizerUseGlobalRenderer;
+        settings.textureProfileName = targetProfile;
+        settings.profilesDirectory = OW::Config::humanizerProfilesDir;
+        settings.dllPathOverride = targetDllPath;
+        settings.rngSeed = OW::Config::humanizerRngSeed;
+        settings.staticTakeover.minSpeedDegPerSec = OW::Config::humanizerStaticMinSpeedDegPerSec;
+        settings.staticTakeover.alignmentThreshold = OW::Config::humanizerStaticAlignmentThreshold;
+        settings.staticTakeover.takeoverFovDeg = OW::Config::humanizerStaticTakeoverFovDeg;
+        settings.staticTakeover.microAdjustHandsOff = OW::Config::humanizerStaticMicroAdjustHandsOff;
+        settings.staticTakeover.microAdjustThresholdDeg = OW::Config::humanizerStaticMicroAdjustThresholdDeg;
+
+        backend_.Initialize(settings);
+        attemptedInit_ = true;
+        initializedCommitmentMs_ = targetCommitment;
+        initializedDllPath_ = targetDllPath;
+        initializedProfileName_ = targetProfile;
+    } else if (initializedProfileName_ != targetProfile) {
+        backend_.ReloadTextureProfile(targetProfile, OW::Config::humanizerProfilesDir);
+        initializedProfileName_ = targetProfile;
+    }
+
+    OW::Config::SetHumanizerRuntimeState(backend_.IsDllLoaded(), backend_.IsFallbackToTraditional());
+    return backend_.IsReadyForExecution();
+}
+
+bool HumanizerRuntime::Step1kHz(int& outDx, int& outDy, bool& outEmit) noexcept
+{
+    if (!OW::Config::IsHumanizerMotionActive()) {
+        outDx = 0;
+        outDy = 0;
+        outEmit = false;
+        return false;
+    }
+    return backend_.StepMicroTick(outDx, outDy, outEmit);
+}
+
+void HumanizerRuntime::UpdateMacroCommand(const HumanizerMacroCommand& cmd) noexcept
+{
+    backend_.UpdateMacroCommand(cmd);
+}
+
+void HumanizerRuntime::OnTransition(HumanizerTransition transition) noexcept
+{
+    backend_.OnTransition(transition);
+}
+
+bool HumanizerRuntime::StartTextureCalibration(const std::string& profileName)
+{
+    return calibrator_.StartCapture(
+        profileName,
+        OW::Config::humanizerProfilesDir,
+        RawInputTextureCalibrator::kDefaultDurationMs);
+}
+
+void HumanizerRuntime::CancelTextureCalibration()
+{
+    calibrator_.CancelCapture();
+}
+
+CalibratorSnapshot HumanizerRuntime::TextureCalibrationSnapshot()
+{
+    std::lock_guard<std::mutex> lock(syncMutex_);
+    MouseTextureProfile completed{};
+    if (calibrator_.ConsumeCompletedProfile(completed)) {
+        OW::Config::humanizerTextureProfile = completed.name;
+        backend_.SetTextureProfile(completed);
+        initializedProfileName_ = completed.name;
+    }
+    return calibrator_.Snapshot();
+}
+
+std::vector<std::string> HumanizerRuntime::EnumerateTextureProfiles() const
+{
+    return RawInputTextureCalibrator::EnumerateProfiles(OW::Config::humanizerProfilesDir);
+}
+
+HumanizerRuntime& ActiveHumanizerRuntime()
+{
+    static HumanizerRuntime instance{};
+    return instance;
+}
+
+bool StepActiveHumanizer1kHz(int& outDx, int& outDy, bool& outEmit) noexcept
+{
+    return ActiveHumanizerRuntime().Step1kHz(outDx, outDy, outEmit);
+}
+
+} // namespace OW::Humanizer

@@ -26,6 +26,8 @@ public:
 public:
     // Move mouse by relative offset
     int Move(int x, int y);
+    // Move mouse on 1kHz raw-count direct path (never coalesced in the UDP queue)
+    int MoveNoCoalesce(int x, int y);
     // Move mouse with automatic trajectory over given runtime
     int Move_Auto(int x, int y, int Runtime);
     // Left mouse button
@@ -108,6 +110,7 @@ private:
     std::atomic<DWORD> queueThreadId{ 0 };
     std::atomic<DWORD> heartbeatThreadId{ 0 };
     std::atomic<unsigned long long> outputSendCount{ 0 };
+    std::atomic<bool> rawCountNoCoalesceMode_{ false };
     std::function<int(unsigned int, const client_data&, int)> safetySendOverride;
     unsigned char desiredKeyboardModifierMask = 0;
     std::array<unsigned char, 10> desiredKeyboardUsages{};
@@ -145,8 +148,11 @@ private:
 public:
     friend class OutputQueueSelfTestAccess;
     friend class OutputLifecycleSelfTestAccess;
+    friend class Transport1kHzSelfTestAccess;
     KmBoxNetBackend();
     ~KmBoxNetBackend();
+    void SetRawCountNoCoalesceMode(bool enabled) noexcept;
+    bool IsRawCountNoCoalesceMode() const noexcept;
     int RecoverMousePassthrough();
     int ForceReleaseMouseButton(int button);
     int ForceReleaseMouseButtons();

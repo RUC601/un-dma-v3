@@ -179,7 +179,10 @@ struct EntityMotionState {
     Vector3 worldVelocity{};
     Vector2 screenVelocity{};
     float verticalVelocity = 0.0f;
+    float verticalAcceleration = 0.0f;    // Real-time dv_y/dt over 30-50ms window (m/s^2)
     float confidence = 0.0f;
+    bool isBallistic = false;             // True when airborne & |a_meas - a_exp(v_y)| <= 4.0 m/s^2
+    bool doubleJumpConsumed = false;      // Genji / double-jump mid-air upward impulse consumed
 };
 
 struct NativeHitWindowInput {
@@ -234,6 +237,7 @@ struct TargetCandidate {
     float intentGain = 1.0f;
     InputStance stance = InputStance::ActiveDrag;
     VisibilityPolicy visibilityPolicy = VisibilityPolicy::Lite;
+    VisibilityCapabilities visibilityCapabilities{};
     BarrierPolicy barrierPolicy = BarrierPolicy::IgnoreBarrier;
     int dynamicFovPresetId = -1;
     bool dynamicFov = false;
@@ -249,6 +253,15 @@ struct TargetCandidate {
     RayDecision ray{};
     TraceHitKind hitKind = TraceHitKind::Unknown;
     uint8_t trajectorySegments = 1;
+    // Mode 3 (HybridEmbree) multipoint & bilateral corner peek-distance telemetry.
+    float peekDistanceMeters = (std::numeric_limits<float>::infinity)();
+    float timeToVisibleSec = (std::numeric_limits<float>::infinity)();
+    PeekSide peekSide = PeekSide::None;
+    Vector3 blockingWallNormal{};
+    bool hasBlockingWallNormal = false;
+    bool usedMultipointEdge = false;
+    bool exposureRatioMeasured = false;
+    float multipointExposureRatio = 0.0f;
 };
 
 // Stage 2 -> Stage 3 authoritative target solution contract (§8.1).
@@ -291,6 +304,7 @@ struct TargetSolution {
     float intentGain = 1.0f;
     InputStance stance = InputStance::ActiveDrag;
     VisibilityPolicy visibilityPolicy = VisibilityPolicy::Lite;
+    VisibilityCapabilities visibilityCapabilities{};
     BarrierPolicy barrierPolicy = BarrierPolicy::IgnoreBarrier;
     float distance = 0.0f;
     float angularErrorDeg = 0.0f;
@@ -302,6 +316,15 @@ struct TargetSolution {
     TraceHitKind hitKind = TraceHitKind::Unknown;
     uint8_t trajectorySegments = 1;
     Contour::Observation contour{};
+    // Mode 3 (HybridEmbree) multipoint & bilateral corner peek-distance telemetry.
+    float peekDistanceMeters = (std::numeric_limits<float>::infinity)();
+    float timeToVisibleSec = (std::numeric_limits<float>::infinity)();
+    PeekSide peekSide = PeekSide::None;
+    Vector3 blockingWallNormal{};
+    bool hasBlockingWallNormal = false;
+    bool usedMultipointEdge = false;
+    bool exposureRatioMeasured = false;
+    float multipointExposureRatio = 0.0f;
 
     // Policy and motion context
     AimPlan::Effective plan{};
@@ -356,6 +379,7 @@ struct TargetSolution {
         c.intentGain = intentGain;
         c.stance = stance;
         c.visibilityPolicy = visibilityPolicy;
+        c.visibilityCapabilities = visibilityCapabilities;
         c.barrierPolicy = barrierPolicy;
         c.dynamicFovPresetId = dynamicFovPresetId;
         c.dynamicFov = dynamicFov;
@@ -371,6 +395,14 @@ struct TargetSolution {
         c.ray = ray;
         c.hitKind = hitKind;
         c.trajectorySegments = trajectorySegments;
+        c.peekDistanceMeters = peekDistanceMeters;
+        c.timeToVisibleSec = timeToVisibleSec;
+        c.peekSide = peekSide;
+        c.blockingWallNormal = blockingWallNormal;
+        c.hasBlockingWallNormal = hasBlockingWallNormal;
+        c.usedMultipointEdge = usedMultipointEdge;
+        c.exposureRatioMeasured = exposureRatioMeasured;
+        c.multipointExposureRatio = multipointExposureRatio;
         return c;
     }
 
@@ -409,6 +441,7 @@ struct TargetSolution {
         s.intentGain = c.intentGain;
         s.stance = c.stance;
         s.visibilityPolicy = c.visibilityPolicy;
+        s.visibilityCapabilities = c.visibilityCapabilities;
         s.barrierPolicy = c.barrierPolicy;
         s.distance = c.distance;
         s.angularErrorDeg = c.fovScore;
@@ -417,6 +450,14 @@ struct TargetSolution {
         s.ray = c.ray;
         s.hitKind = c.hitKind;
         s.trajectorySegments = c.trajectorySegments;
+        s.peekDistanceMeters = c.peekDistanceMeters;
+        s.timeToVisibleSec = c.timeToVisibleSec;
+        s.peekSide = c.peekSide;
+        s.blockingWallNormal = c.blockingWallNormal;
+        s.hasBlockingWallNormal = c.hasBlockingWallNormal;
+        s.usedMultipointEdge = c.usedMultipointEdge;
+        s.exposureRatioMeasured = c.exposureRatioMeasured;
+        s.multipointExposureRatio = c.multipointExposureRatio;
         s.contour = c.contour;
         s.plan = c.plan;
         s.planPreferred = c.planPreferred;

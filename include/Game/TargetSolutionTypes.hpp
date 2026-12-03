@@ -51,6 +51,7 @@ enum class TraceHitKind : uint8_t {
     World,              // Blocked by static world geometry / terrain
     Barrier,            // Blocked by dynamic barrier (shield_blocks_fire)
     Actor,              // Blocked by another actor body
+    DynamicWorld,       // Blocked by runtime dynamic world collider (door / payload / Mei wall)
 };
 
 enum class InputStance : uint8_t {
@@ -58,13 +59,114 @@ enum class InputStance : uint8_t {
     IdleHold,           // Physically stationary 150-250ms with no locked target: FOV shrinks
 };
 
-// Stage 2 consolidated visibility verification policy (§2, §6.3).
+// Stage 2 consolidated visibility verification policy (§2, §6.3, Hybrid Embree).
 enum class VisibilityPolicy : uint8_t {
-    Lite = 0,               // Entity Vis + local native Hitbox only (zero ray, zero capture)
-    Vision,                 // Entity Vis + ContourService exposure-first fallback when Vis==false
-    RayWorld,               // Async TraceCache + 6-engine VisionProbe (world geometry mask)
-    RayWorldAndBarrier,     // Async TraceCache + 6-engine VisionProbe (world + Slot 3 barrier mask)
+    Lite = 0,                       // Entity Vis + local native Hitbox only (zero ray, zero capture)
+    Vision,                         // Entity Vis + ContourService exposure-first fallback when Vis==false
+    RayWorld,                       // Async TraceCache + 6-engine VisionProbe (world geometry mask)
+    RayWorldAndBarrier,             // Async TraceCache + 6-engine VisionProbe (world + Slot 3 barrier mask)
+    HybridEmbreeWorld,              // Embree 4 CPU static world + UniCore dynamic colliders (doors/payloads)
+    HybridEmbreeWorldAndBarrier,    // Embree 4 CPU static world + UniCore dynamic colliders + barrier layer
 };
+
+enum class PeekSide : uint8_t {
+    None = 0,
+    Left,
+    Right,
+    VelocityHeading,
+    VerticalCrest,
+};
+
+// Read-only Stage 2 visibility capability contract attached to TargetSolution / TargetCandidate.
+// Downstream L2/L3/L4 consumers inspect these capabilities instead of switching on ActiveRayBackend().
+struct VisibilityCapabilities {
+    bool perBoneOcclusion = false;      // Per-bone occlusion verification (Ray / HybridEmbree)
+    bool leakShotMode = false;          // Multi-bone / limb leak-shot fallback when core bones occluded
+    bool cornerGeometry = false;        // Wall-edge corner geometry (EdgeFan or Embree bisection)
+    bool dynamicColliderCheck = false;  // Dynamic collider check (doors / payloads / Mei wall via UniCore)
+    bool staticWorldQuery = false;      // Synchronous static world BVH query (Embree 4 CPU)
+    bool multipointExposure = false;    // Capsule multipoint edge sweep & exposure ratio measurement
+    bool contourFallback = false;       // 2D ContourService exposure fallback (Vision mode)
+
+    constexpr bool operator==(const VisibilityCapabilities&) const noexcept = default;
+};
+
+// Intrinsic capabilities advertised by a VisibilityPolicy (mode-level contract).
+inline constexpr VisibilityCapabilities ResolveModeVisibilityCapabilities(VisibilityPolicy policy) noexcept
+{
+    VisibilityCapabilities caps{};
+    switch (policy) {
+    case VisibilityPolicy::Lite:
+        break;
+    case VisibilityPolicy::Vision:
+        caps.contourFallback = true;
+        break;
+    case VisibilityPolicy::RayWorld:
+    case VisibilityPolicy::RayWorldAndBarrier:
+        caps.perBoneOcclusion = true;
+        caps.leakShotMode = true;
+        caps.cornerGeometry = true;
+        caps.dynamicColliderCheck = true;
+        break;
+    case VisibilityPolicy::HybridEmbreeWorld:
+    case VisibilityPolicy::HybridEmbreeWorldAndBarrier:
+        caps.perBoneOcclusion = true;
+        caps.leakShotMode = true;
+        caps.cornerGeometry = true;
+        caps.dynamicColliderCheck = true;
+        caps.staticWorldQuery = true;
+        caps.multipointExposure = true;
+        break;
+    }
+    return caps;
+}
+
+// Runtime-resolved capabilities reflecting live Embree map & UniCore service readiness.
+inline constexpr VisibilityCapabilities ResolveRuntimeVisibilityCapabilities(
+    VisibilityPolicy policy,
+    bool embreeStaticReady,
+    bool unicornServiceReady) noexcept
+{
+    VisibilityCapabilities caps{};
+    switch (policy) {
+    case VisibilityPolicy::Lite:
+        break;
+    case VisibilityPolicy::Vision:
+        caps.contourFallback = true;
+        break;
+    case VisibilityPolicy::RayWorld:
+    case VisibilityPolicy::RayWorldAndBarrier:
+        if (unicornServiceReady) {
+            caps.perBoneOcclusion = true;
+            caps.leakShotMode = true;
+            caps.cornerGeometry = true;
+            caps.dynamicColliderCheck = true;
+        }
+        break;
+    case VisibilityPolicy::HybridEmbreeWorld:
+    case VisibilityPolicy::HybridEmbreeWorldAndBarrier:
+        caps.staticWorldQuery = embreeStaticReady;
+        caps.multipointExposure = embreeStaticReady;
+        caps.dynamicColliderCheck = unicornServiceReady;
+        caps.perBoneOcclusion = embreeStaticReady || unicornServiceReady;
+        caps.leakShotMode = embreeStaticReady || unicornServiceReady;
+        caps.cornerGeometry = embreeStaticReady || unicornServiceReady;
+        break;
+    }
+    return caps;
+}
+
+inline constexpr const char* PeekSideName(PeekSide side) noexcept
+{
+    switch (side) {
+    case PeekSide::None: return "none";
+    case PeekSide::Left: return "left";
+    case PeekSide::Right: return "right";
+    case PeekSide::VelocityHeading: return "velocity_heading";
+    case PeekSide::VerticalCrest: return "vertical_crest";
+    }
+    return "none";
+}
 
 // Pluggable Stage 1/2 role utility mode (§4.2, Phase 3).
 enum class RoleUtilityMode : uint8_t {
@@ -76,7 +178,7 @@ enum class RoleUtilityMode : uint8_t {
 inline constexpr int kAimPriorityCount = 5;
 inline constexpr int kHitAcceptanceCount = 2;
 inline constexpr int kBarrierPolicyCount = 2;
-inline constexpr int kVisibilityPolicyCount = 4;
+inline constexpr int kVisibilityPolicyCount = 6;
 inline constexpr int kRoleUtilityModeCount = 3;
 
 inline constexpr AimPriority ClampAimPriority(int value) noexcept
@@ -104,16 +206,22 @@ inline constexpr RoleUtilityMode ClampRoleUtilityMode(int value) noexcept
     return static_cast<RoleUtilityMode>(std::clamp(value, 0, kRoleUtilityModeCount - 1));
 }
 
-// Consolidates the explicit 3-state global visibility mode (0=Lite, 1=Vision, 2=Ray),
-// per-slot BarrierPolicy, and profile barrier-mask availability into the single
-// authoritative VisibilityPolicy (§2, §6.3). The three modes are strictly mutually exclusive:
-//   0 (Lite):   Entity Vis + local native Hitbox only (no contour, no ray)
-//   1 (Vision): Entity Vis + global Contour exposure fallback (Aim + Trigger, no ray)
-//   2 (Ray):    UniCore 6-engine async ray (+ Slot 3 barrier when WaitBarrierDrop & mask != 0)
+// Consolidates the explicit 4-state global visibility mode (0=Lite, 1=Vision, 2=Ray,
+// 3=HybridEmbree), per-slot BarrierPolicy, and profile barrier-mask availability into the single
+// authoritative VisibilityPolicy (§2, §6.3). The four modes are strictly mutually exclusive:
+//   0 (Lite):         Entity Vis + local native Hitbox only (no contour, no ray, no Embree)
+//   1 (Vision):       Entity Vis + global Contour exposure fallback (Aim + Trigger, no ray)
+//   2 (Ray):          UniCore 6-engine async ray (+ Slot 3 barrier when WaitBarrierDrop & mask != 0)
+//   3 (HybridEmbree): Embree 4 CPU static world + UniCore dynamic colliders (+ barrier layer)
 inline constexpr VisibilityPolicy ResolveVisibilityPolicyFromMode(int visibilityMode,
                                                                   BarrierPolicy barrierPolicy,
                                                                   uint64_t barrierMask) noexcept
 {
+    if (visibilityMode == 3) {
+        if (barrierPolicy == BarrierPolicy::WaitBarrierDrop && barrierMask != 0)
+            return VisibilityPolicy::HybridEmbreeWorldAndBarrier;
+        return VisibilityPolicy::HybridEmbreeWorld;
+    }
     if (visibilityMode == 2) {
         if (barrierPolicy == BarrierPolicy::WaitBarrierDrop && barrierMask != 0)
             return VisibilityPolicy::RayWorldAndBarrier;
@@ -122,6 +230,26 @@ inline constexpr VisibilityPolicy ResolveVisibilityPolicyFromMode(int visibility
     if (visibilityMode == 1)
         return VisibilityPolicy::Vision;
     return VisibilityPolicy::Lite;
+}
+
+inline constexpr bool IsEngineBarrierPolicy(VisibilityPolicy policy) noexcept
+{
+    return policy == VisibilityPolicy::RayWorldAndBarrier ||
+           policy == VisibilityPolicy::HybridEmbreeWorldAndBarrier;
+}
+
+inline constexpr bool IsHybridEmbreePolicy(VisibilityPolicy policy) noexcept
+{
+    return policy == VisibilityPolicy::HybridEmbreeWorld ||
+           policy == VisibilityPolicy::HybridEmbreeWorldAndBarrier;
+}
+
+inline constexpr bool IsRayVisibilityPolicy(VisibilityPolicy policy) noexcept
+{
+    return policy == VisibilityPolicy::RayWorld ||
+           policy == VisibilityPolicy::RayWorldAndBarrier ||
+           policy == VisibilityPolicy::HybridEmbreeWorld ||
+           policy == VisibilityPolicy::HybridEmbreeWorldAndBarrier;
 }
 
 // Legacy 2-state rayDecisionPolicy (0=NativeOnly, 1=Hybrid) + contourEnabled projection.
@@ -185,6 +313,7 @@ inline constexpr const char* TraceHitKindName(TraceHitKind kind) noexcept
     case TraceHitKind::World: return "World";
     case TraceHitKind::Barrier: return "Barrier";
     case TraceHitKind::Actor: return "Actor";
+    case TraceHitKind::DynamicWorld: return "DynamicWorld";
     }
     return "Unknown";
 }
@@ -214,6 +343,8 @@ inline constexpr const char* VisibilityPolicyName(VisibilityPolicy policy) noexc
     case VisibilityPolicy::Vision: return "Vision";
     case VisibilityPolicy::RayWorld: return "Ray[World]";
     case VisibilityPolicy::RayWorldAndBarrier: return "Ray[World+Barrier]";
+    case VisibilityPolicy::HybridEmbreeWorld: return "Hybrid[Embree+UniCore]";
+    case VisibilityPolicy::HybridEmbreeWorldAndBarrier: return "Hybrid[Embree+UniCore+Barrier]";
     }
     return "Lite";
 }

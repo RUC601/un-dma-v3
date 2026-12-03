@@ -2336,6 +2336,11 @@ namespace {
 
         bool hitAfterMove = hitBeforeMove;
         if (!hitBeforeMove && !AimbotDetail::IsZeroVector(aim.smoothed_angle)) {
+            // Acquire exclusive mouse ownership and hold a 25ms trailing soft-mute window
+            // so the 1kHz MicroTickOutputPacer yields cleanly across multi-tick skill aims.
+            ScopedMouseMoveOwnership skillMouseLease(
+                MouseMoveOwner::HeroSkill,
+                /*trailingSoftMuteHoldUs=*/25000ULL);
             const auto output=ScaleSkillAimStep(aim.local_angle,aim.smoothed_angle,settings.tracking);
             const auto now=GetTickCount64();
             const auto delta=motion.Unsent(aim.local_angle,output,now);

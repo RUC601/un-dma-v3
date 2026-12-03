@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <optional>
 
@@ -41,6 +42,38 @@ inline Vector3 HitWindowEulerFromDirection(const Vector3& unitDirection)
         0.0f);
 }
 
+// Optional Mode 3 (HybridEmbree) static-world occlusion hook for straight-line auto-fire rays.
+// Kept decoupled via a function pointer so header-only pipeline tests have zero Embree dependency.
+using StaticRayOccludedHookFn = bool(*)(const Vector3& start, const Vector3& end) noexcept;
+
+inline std::atomic<StaticRayOccludedHookFn>& HitWindowStaticOccludedHook() noexcept
+{
+    static std::atomic<StaticRayOccludedHookFn> hook{nullptr};
+    return hook;
+}
+
+inline void RegisterHitWindowStaticOccludedHook(StaticRayOccludedHookFn fn) noexcept
+{
+    HitWindowStaticOccludedHook().store(fn, std::memory_order_release);
+}
+
+inline bool HitWindowStaticRayBlocked(const TargetCandidate& candidate,
+                                      const Vector3& viewAngle,
+                                      const Vector3& camera,
+                                      float targetDistance) noexcept
+{
+    if (candidate.contour.evidence.exposed ||
+        candidate.nativeHitWindow.gravity ||
+        candidate.trajectorySegments > 1)
+        return false;
+    const auto hook = HitWindowStaticOccludedHook().load(std::memory_order_acquire);
+    if (!hook || !std::isfinite(targetDistance) || targetDistance <= 0.10f)
+        return false;
+    const Vector3 shotDir = HitWindowDirectionFromEuler(viewAngle);
+    const Vector3 shotEnd = camera + shotDir * (std::max)(0.05f, targetDistance - 0.05f);
+    return hook(camera, shotEnd);
+}
+
 inline std::optional<float> SelectedAimNativeHitScore(const TargetCandidate& candidate,
     const Vector3& viewAngle, const Vector3& camera, const Vector3& aimPoint,
     const Vector3& sampleDisplacement = {})
@@ -58,22 +91,38 @@ inline std::optional<float> SelectedAimNativeHitScore(const TargetCandidate& can
         candidate.requireExplicitCritical);
 }
 
+// Derives the effective ray backend decision policy from Stage 2 VisibilityCapabilities /
+// VisibilityPolicy on the candidate, falling back to UI::Preferences::ActiveRayBackend() only
+// for synthetic/legacy candidates that did not populate Stage 2 capabilities.
+inline int ResolveCandidateEffectiveRayBackend(const TargetCandidate& candidate) noexcept
+{
+    if (candidate.visibilityCapabilities.perBoneOcclusion ||
+        IsRayVisibilityPolicy(candidate.visibilityPolicy)) {
+        return static_cast<int>(RayDecisionPolicy::Hybrid);
+    }
+    if (candidate.visibilityCapabilities.contourFallback ||
+        candidate.visibilityPolicy == VisibilityPolicy::Vision) {
+        return static_cast<int>(RayDecisionPolicy::NativeOnly);
+    }
+    return UI::Preferences::ActiveRayBackend();
+}
+
 inline bool InSelectedAimHitWindow(const TargetCandidate& candidate,
     const Vector3& viewAngle, const Vector3& targetAngle, const Vector3& camera,
     const Vector3& aimPoint)
 {
     const bool contourExposed = candidate.contour.evidence.exposed && candidate.contour.evidence.fresh;
+    const int effectiveBackend = ResolveCandidateEffectiveRayBackend(candidate);
     RayDecision effectiveRay = candidate.ray;
     if (candidate.barrierPolicy != BarrierPolicy::WaitBarrierDrop)
         effectiveRay.barrierCheckRequired = false;
-    if (!RayDecisionAllowsSelection(effectiveRay, contourExposed,
-                                    UI::Preferences::ActiveRayBackend()))
+    if (!RayDecisionAllowsSelection(effectiveRay, contourExposed, effectiveBackend))
         return false;
     if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount())) {
         const auto score = SelectedAimNativeHitScore(candidate, viewAngle, camera, aimPoint);
-        if (!score)
+        if (!score || *score > 1.0f)
             return false;
-        return *score <= 1.0f;
+        return !HitWindowStaticRayBlocked(candidate, viewAngle, camera, camera.DistTo(aimPoint));
     }
     // Keep bone fallback contact centered on the true predicted hitbox rather
     // than any reverse-lateral steering bias applied to candidate.aimPoint.
@@ -89,12 +138,16 @@ inline bool InSelectedAimHitWindow(const TargetCandidate& candidate,
         const float dist = delta.Size();
         if (std::isfinite(dist) && dist > 0.0001f) {
             const Vector3 centerAngle = HitWindowEulerFromDirection(delta / dist);
-            return HitWindowAngleInside(viewAngle, centerAngle, camera,
-                candidate.predictedAimPoint, candidate.effectiveHitWindow);
+            if (!HitWindowAngleInside(viewAngle, centerAngle, camera,
+                    candidate.predictedAimPoint, candidate.effectiveHitWindow))
+                return false;
+            return !HitWindowStaticRayBlocked(candidate, viewAngle, camera, dist);
         }
     }
-    return HitWindowAngleInside(viewAngle, targetAngle, camera, aimPoint,
-        candidate.effectiveHitWindow);
+    if (!HitWindowAngleInside(viewAngle, targetAngle, camera, aimPoint,
+            candidate.effectiveHitWindow))
+        return false;
+    return !HitWindowStaticRayBlocked(candidate, viewAngle, camera, camera.DistTo(aimPoint));
 }
 
 inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
@@ -105,11 +158,11 @@ inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
     if (!candidate.valid)
         return false;
     const bool contourExposed = candidate.contour.evidence.exposed && candidate.contour.evidence.fresh;
+    const int effectiveBackend = ResolveCandidateEffectiveRayBackend(candidate);
     RayDecision effectiveRay = candidate.ray;
     if (candidate.barrierPolicy != BarrierPolicy::WaitBarrierDrop)
         effectiveRay.barrierCheckRequired = false;
-    if (!RayDecisionAllowsSelection(effectiveRay, contourExposed,
-                                    UI::Preferences::ActiveRayBackend()))
+    if (!RayDecisionAllowsSelection(effectiveRay, contourExposed, effectiveBackend))
         return false;
     if (allowedBoneMask == 0)
         return InSelectedAimHitWindow(candidate, viewAngle, targetAngle, camera, aimPoint);
@@ -117,7 +170,8 @@ inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
     const uint32_t now = GetTickCount();
     const bool requirePerBoneWorldClear =
         !contourExposed &&
-        UI::Preferences::ActiveRayBackend() == static_cast<int>(RayDecisionPolicy::Hybrid);
+        (candidate.visibilityCapabilities.perBoneOcclusion ||
+         effectiveBackend == static_cast<int>(RayDecisionPolicy::Hybrid));
     const bool requirePerBoneBarrierClear =
         requirePerBoneWorldClear &&
         candidate.barrierPolicy == BarrierPolicy::WaitBarrierDrop &&
@@ -154,14 +208,26 @@ inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
             const auto score = NativeHitWindowScore(candidate.entitySnapshot, boneId,
                 now, camera, direction, candidate.nativeHitWindow, sampleDisplacement,
                 slotCriticalOnly);
-            if (score && *score <= 1.0f)
-                return true;
+            if (score && *score <= 1.0f) {
+                float slotDist = distance;
+                if (boneId != candidate.boneId &&
+                    slot < candidate.entitySnapshot.skeleton_bone_valid.size() &&
+                    candidate.entitySnapshot.skeleton_bone_valid[slot]) {
+                    const float d = camera.DistTo(
+                        candidate.entitySnapshot.skeleton_bones[slot] + sampleDisplacement);
+                    if (std::isfinite(d) && d > 0.10f)
+                        slotDist = d;
+                }
+                if (!HitWindowStaticRayBlocked(candidate, viewAngle, camera, slotDist))
+                    return true;
+            }
         }
         if (!checkedSelectedBone) {
             const auto score = NativeHitWindowScore(candidate.entitySnapshot, candidate.boneId,
                 now, camera, direction, candidate.nativeHitWindow, sampleDisplacement,
                 candidate.requireExplicitCritical && candidate.hitAcceptance == HitAcceptance::SelectedOnly);
-            if (score && *score <= 1.0f)
+            if (score && *score <= 1.0f &&
+                !HitWindowStaticRayBlocked(candidate, viewAngle, camera, distance))
                 return true;
         }
         return false;
@@ -195,6 +261,11 @@ inline bool CandidateAutoFireGateAllowed(const TargetCandidate& candidate,
     return RayDecisionAllowsAutoFire(effectiveRay, contourExposed, activeRayBackend);
 }
 
+inline bool CandidateAutoFireGateAllowed(const TargetCandidate& candidate) noexcept
+{
+    return CandidateAutoFireGateAllowed(candidate, ResolveCandidateEffectiveRayBackend(candidate));
+}
+
 // Shared Stage 3 tracking output & fire-eligibility decision seam (§5.4, §5.5, §8.2, F9):
 // consumed directly by BehaviorController::RunTracking and exercised by offline selftests.
 enum class TrackingStageDecision : uint8_t {
@@ -225,6 +296,11 @@ inline TrackingStageDecision EvaluateTrackingStageDecision(const TargetCandidate
         : TrackingStageDecision::EngagePullOnly;
 }
 
+inline TrackingStageDecision EvaluateTrackingStageDecision(const TargetCandidate& candidate) noexcept
+{
+    return EvaluateTrackingStageDecision(candidate, ResolveCandidateEffectiveRayBackend(candidate));
+}
+
 // Decoupled HitAcceptance consumer for TargetCandidate (§7.2, §8.2).
 // Enforces VisibilityTier::Engageable (hard-forbids PreAim/Ignored fire), expired ReactionDelayGate,
 // and dispatches SelectedOnly vs AnyValidHitbox using candidate.acceptanceMask.
@@ -233,7 +309,8 @@ inline bool InCandidateHitWindow(const TargetCandidate& candidate,
     const Vector3& aimPoint, SkeletonBoneMask fallbackAllowedMask = 0,
     const Vector3& sampleDisplacement = {})
 {
-    if (!CandidateAutoFireGateAllowed(candidate, UI::Preferences::ActiveRayBackend()))
+    const int effectiveBackend = ResolveCandidateEffectiveRayBackend(candidate);
+    if (!CandidateAutoFireGateAllowed(candidate, effectiveBackend))
         return false;
     if (candidate.hitAcceptance == HitAcceptance::SelectedOnly) {
         if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount())) {
@@ -241,14 +318,17 @@ inline bool InCandidateHitWindow(const TargetCandidate& candidate,
             RayDecision effectiveRay = candidate.ray;
             if (candidate.barrierPolicy != BarrierPolicy::WaitBarrierDrop)
                 effectiveRay.barrierCheckRequired = false;
-            if (!RayDecisionAllowsSelection(effectiveRay, contourExposed,
-                                            UI::Preferences::ActiveRayBackend()))
+            if (!RayDecisionAllowsSelection(effectiveRay, contourExposed, effectiveBackend))
                 return false;
             const auto score = SelectedAimNativeHitScore(
                 candidate, viewAngle, camera, aimPoint, sampleDisplacement);
-            return score && *score <= 1.0f;
+            if (!score || *score > 1.0f)
+                return false;
+            return !HitWindowStaticRayBlocked(candidate, viewAngle, camera, camera.DistTo(aimPoint));
         }
-        return InSelectedAimHitWindow(candidate, viewAngle, targetAngle, camera, aimPoint);
+        if (!InSelectedAimHitWindow(candidate, viewAngle, targetAngle, camera, aimPoint))
+            return false;
+        return !HitWindowStaticRayBlocked(candidate, viewAngle, camera, camera.DistTo(aimPoint));
     }
 
     const SkeletonBoneMask mask = candidate.acceptanceMask != 0

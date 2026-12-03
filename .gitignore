@@ -52,3 +52,7 @@ __pycache__/
 launcher/node_modules/
 launcher/src-tauri/target/
 launcher/src-tauri/gen/
+
+# Offline Embree map collision meshes (~1.25 GB, generated locally by users)
+assets/maps/*
+!assets/maps/README.md

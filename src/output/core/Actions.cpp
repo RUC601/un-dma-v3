@@ -1,5 +1,7 @@
 #include "output/Actions.hpp"
 #include "output/DeviceRegistry.hpp"
+#include "output/MicroTickOutputPacer.hpp"
+#include "output/devices/kmbox_net/Settings.hpp"
 #include "Game/HeroSettings.hpp"
 #include "Game/snapshots/SnapshotAccess.hpp"
 #include "Utils/Diagnostics.hpp"
@@ -90,6 +92,138 @@ namespace OW {
             countY,
             automoveRuntimeMs,
             runtime.backendGeneration);
+    }
+
+    RawHumanizedCountMoveResult EnqueueRawHumanizedCountMoveForGeneration(
+        int countX,
+        int countY,
+        std::uint64_t expectedGeneration,
+        std::uint64_t expectedConnectionEpoch,
+        MouseMoveOwner owner) {
+        RawHumanizedCountMoveResult result{};
+        if (countX == 0 && countY == 0) {
+            result.status = success;
+            return result;
+        }
+
+        if (!RuntimeMouseMoveOwnership().AllowsMove(owner)) {
+            result.status = Config::kOutputSuppressedStatus;
+            result.mutedByOwnership = true;
+            return result;
+        }
+
+        if (ShouldSuppressOutput("mouse_move_raw_1khz", OutputIntent::Normal)) {
+            result.status = Config::kOutputSuppressedStatus;
+            return result;
+        }
+
+        const OutputRuntimeState runtime = CurrentOutputRuntimeState();
+        const std::uint64_t targetGeneration =
+            expectedGeneration != 0 ? expectedGeneration : runtime.backendGeneration;
+        if (!runtime.outputGateOpen ||
+            targetGeneration == 0 ||
+            runtime.backendGeneration != targetGeneration ||
+            !V2::Output::RuntimeController().CanDispatch(targetGeneration) ||
+            (expectedConnectionEpoch != 0 &&
+             (!ProcessConnection::IsConnected() ||
+              ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch))) {
+            result.status = err_queue_stopped;
+            return result;
+        }
+
+        const int clampedX = std::clamp(countX, -32767, 32767);
+        const int clampedY = std::clamp(countY, -32767, 32767);
+
+        // Hard-bypass QuantizeMouseMoveCounts, forceNonZero, moveSplit, and Move_Auto
+        // (automoveRuntimeMs is unconditionally forced to 0), and prevent UDP coalescing.
+        V2::Output::ScopedKmBoxNetNoCoalesce noCoalesceGuard(true);
+        const int status = V2::Output::DispatchMouseMoveForGeneration(
+            targetGeneration,
+            clampedX,
+            clampedY,
+            /*runtimeMs=*/0);
+        result.status = status;
+        result.dispatched = (status == success);
+        return result;
+    }
+
+    int EnqueueRawHumanizedCountMove(
+        int countX,
+        int countY,
+        std::uint64_t expectedGeneration,
+        std::uint64_t expectedConnectionEpoch,
+        MouseMoveOwner owner) {
+        return EnqueueRawHumanizedCountMoveForGeneration(
+            countX,
+            countY,
+            expectedGeneration,
+            expectedConnectionEpoch,
+            owner).status;
+    }
+
+    namespace {
+        bool ProductionMicroTickGateOpen(
+            std::uint64_t expectedGeneration,
+            std::uint64_t expectedConnectionEpoch) {
+            if (ShouldSuppressOutput("mouse_move_raw_1khz", OutputIntent::Normal))
+                return false;
+            const OutputRuntimeState runtime = CurrentOutputRuntimeState();
+            const std::uint64_t targetGeneration =
+                expectedGeneration != 0 ? expectedGeneration : runtime.backendGeneration;
+            if (!runtime.outputGateOpen ||
+                targetGeneration == 0 ||
+                runtime.backendGeneration != targetGeneration ||
+                !V2::Output::RuntimeController().CanDispatch(targetGeneration)) {
+                return false;
+            }
+            if (expectedConnectionEpoch != 0 &&
+                (!ProcessConnection::IsConnected() ||
+                 ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch)) {
+                return false;
+            }
+            return true;
+        }
+
+        int ProductionMicroTickDispatchRawCount(
+            int countX,
+            int countY,
+            std::uint64_t expectedGeneration,
+            std::uint64_t expectedConnectionEpoch,
+            MouseMoveOwner owner) {
+            return EnqueueRawHumanizedCountMove(
+                countX,
+                countY,
+                expectedGeneration,
+                expectedConnectionEpoch,
+                owner);
+        }
+
+        bool ProductionMicroTickReadCountsPerRadian(
+            float& outYawCountsPerRad,
+            float& outPitchCountsPerRad) {
+            const auto conversion = Config::ReadOutputConversionSnapshot();
+            if (!std::isfinite(conversion.yawCountsPerRadian) || conversion.yawCountsPerRadian <= 0.0f)
+                return false;
+            const float pitchScale = std::clamp(Config::View_aimbotPitchScale(), 0.1f, 3.0f);
+            outYawCountsPerRad = conversion.yawCountsPerRadian;
+            outPitchCountsPerRad =
+                (std::isfinite(conversion.pitchCountsPerRadian) && conversion.pitchCountsPerRadian > 0.0f
+                    ? conversion.pitchCountsPerRadian
+                    : conversion.yawCountsPerRadian) * pitchScale;
+            return true;
+        }
+
+        struct InstallMicroTickProductionHooks {
+            InstallMicroTickProductionHooks() {
+                SetMicroTickProductionHooks({
+                    &ProductionMicroTickGateOpen,
+                    &ProductionMicroTickDispatchRawCount,
+                    &ProductionMicroTickReadCountsPerRadian
+                });
+            }
+        };
+
+        InstallMicroTickProductionHooks g_installMicroTickProductionHooks;
     }
 
     MouseMoveQuantizationState& DefaultMouseMoveQuantizationState() {

@@ -5,6 +5,7 @@
 #include "output/AutomaticDeviceSelection.hpp"
 #include "Game/Target.hpp"
 #include "features/aim/BehaviorController.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Diagnostics.hpp"
 #include <imgui_internal.h>
 #include <cstdio>
@@ -244,6 +245,16 @@ void DrawMiscOutputPage() {
         UISlider("##InputDelay", &OW::Config::outputInputDelayMs,
                                        0.0f, 20.0f, Number(0, " ms"));
         ImGui::PopItemWidth();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", OW::Config::uiLanguage == 1
+                ? "传统移动路径的设备平滑时长（Move_Auto）。启用 1kHz 原始计数拟人直通路径时会自动绕过 Move_Auto（automoveRuntimeMs = 0）。"
+                : "Device Move_Auto smoothing duration for traditional paths. The 1kHz Raw-Count Humanizer direct path auto-bypasses Move_Auto (automoveRuntimeMs = 0).");
+        }
+        ImGui::Indent(kDefaultLabelWidth);
+        ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1
+            ? "1kHz Raw-Count 直通路径自动绕过 Move_Auto"
+            : "1kHz Raw-Count direct path auto-bypasses Move_Auto");
+        ImGui::Unindent(kDefaultLabelWidth);
 
         SettingRow(T(UiText::BlockOutputWhenMenuOpen));
         bool suppressOutputWhileMenuOpen =
@@ -274,6 +285,138 @@ void DrawMiscOutputPage() {
                 outputConnectionTestMessage.c_str());
             ImGui::PopTextWrapPos();
         }
+
+        // ---- 1kHz Humanizer (ABCurves) status & 3s Local Raw Input Texture Calibrator ----
+        {
+            const bool zh = OW::Config::uiLanguage == 1;
+            auto& humanizerRt = OW::Humanizer::ActiveHumanizerRuntime();
+            static bool humanizerSyncedOnce = false;
+            if (!humanizerSyncedOnce) {
+                humanizerRt.SyncFromConfig(false);
+                humanizerSyncedOnce = true;
+            }
+            const auto humStatus = humanizerRt.Status();
+            const auto calSnap = humanizerRt.TextureCalibrationSnapshot();
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            SettingRow(zh ? "1kHz 拟人引擎" : "1kHz Humanizer");
+            if (humStatus.dllLoaded) {
+                ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f),
+                    zh ? "abcurves.dll 已加载 (ABI v%u.%u · %ums)"
+                       : "abcurves.dll Loaded (ABI v%u.%u · %ums)",
+                    humStatus.abiMajor,
+                    humStatus.abiMinor,
+                    humStatus.commitmentMs);
+            } else {
+                ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.22f, 1.0f), "%s",
+                    zh ? "回退传统平滑（未找到 abcurves.dll）"
+                       : "Fallback to Traditional (abcurves.dll missing)");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\nPath: %s",
+                    humStatus.statusMessage.c_str(),
+                    humStatus.dllPath.c_str());
+            }
+            ImGui::SameLine();
+            if (UIActionButton(zh ? "重载 DLL" : "Reload DLL", 84.0f)) {
+                humanizerRt.SyncFromConfig(true);
+            }
+
+            static char textureNameBuf[48] = {};
+            static std::string lastSyncedTextureName;
+            if (lastSyncedTextureName != OW::Config::humanizerTextureProfile) {
+                std::snprintf(textureNameBuf, sizeof(textureNameBuf), "%s",
+                              OW::Config::humanizerTextureProfile.c_str());
+                lastSyncedTextureName = OW::Config::humanizerTextureProfile;
+            }
+
+            const std::vector<std::string> profiles = humanizerRt.EnumerateTextureProfiles();
+            SettingRow(zh ? "纹理配置" : "Texture Profile");
+            PushControlWidth();
+            const char* previewName = OW::Config::humanizerTextureProfile.empty()
+                ? "default"
+                : OW::Config::humanizerTextureProfile.c_str();
+            if (ImGui::BeginCombo("##HumanizerTextureProfile", previewName)) {
+                if (profiles.empty()) {
+                    ImGui::TextDisabled("%s", zh ? "尚无已校准配置" : "No calibrated profiles yet");
+                } else {
+                    for (const auto& prof : profiles) {
+                        const bool isSelected = (prof == OW::Config::humanizerTextureProfile);
+                        if (ImGui::Selectable(prof.c_str(), isSelected)) {
+                            OW::Config::humanizerTextureProfile = prof;
+                            std::snprintf(textureNameBuf, sizeof(textureNameBuf), "%s", prof.c_str());
+                            lastSyncedTextureName = prof;
+                            humanizerRt.SyncFromConfig(false);
+                        }
+                        if (isSelected)
+                            ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+
+            SettingRow(zh ? "新配置名称" : "Profile Name");
+            PushControlWidth();
+            if (ImGui::InputText("##HumanizerTextureNameInput", textureNameBuf, sizeof(textureNameBuf))) {
+                OW::Config::humanizerTextureProfile =
+                    OW::Humanizer::RawInputTextureCalibrator::SanitizeProfileName(textureNameBuf);
+                lastSyncedTextureName = OW::Config::humanizerTextureProfile;
+            }
+            ImGui::PopItemWidth();
+
+            SettingRow(zh ? "本地纹理校准" : "Texture Calibration");
+            const bool isCapturing = (calSnap.state == OW::Humanizer::CalibratorState::Capturing);
+            if (!isCapturing) {
+                if (UIActionButton(zh ? "3秒本地 Raw Input 纹理校准" : "3s Raw Input Texture Calibration", 220.0f)) {
+                    const std::string targetName = textureNameBuf[0] != '\0'
+                        ? std::string(textureNameBuf)
+                        : std::string("default");
+                    humanizerRt.StartTextureCalibration(targetName);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", zh
+                        ? "通过本地 Win32 WM_INPUT 采集 3 秒真实 1kHz 物理鼠标包，自动提取 0.256s（256 点）有效运动纹理并原子保存至 profiles/mouse_texture_<name>.json。绝不使用 Ferrum 聚合 Axes。"
+                        : "Captures 3 seconds of genuine local 1kHz Win32 WM_INPUT raw mouse packets (never uses Ferrum coalesced Axes), extracts a clean 0.256s (256-sample) texture window, and saves atomically to profiles/mouse_texture_<name>.json.");
+                }
+            } else {
+                if (UIActionButton(zh ? "取消校准" : "Cancel", 80.0f)) {
+                    humanizerRt.CancelTextureCalibration();
+                }
+                ImGui::SameLine();
+                char progLabel[64] = {};
+                std::snprintf(progLabel, sizeof(progLabel), "%.1fs / %.1fs (%u pkts · %.0f Hz)",
+                    static_cast<double>(calSnap.elapsedMs) / 1000.0,
+                    static_cast<double>(calSnap.durationMs) / 1000.0,
+                    calSnap.capturedPackets,
+                    calSnap.liveMeasuredHz);
+                ImGui::ProgressBar(calSnap.progress, ImVec2(220.0f, ControlHeight()), progLabel);
+            }
+
+            const auto activeProfile = humanizerRt.Backend().ActiveTextureProfile();
+            const auto& stats = (calSnap.state == OW::Humanizer::CalibratorState::Completed)
+                ? calSnap.stats
+                : activeProfile.stats;
+            if (stats.valid || calSnap.state == OW::Humanizer::CalibratorState::Failed) {
+                SettingRow(zh ? "纹理统计" : "Texture Stats");
+                if (calSnap.state == OW::Humanizer::CalibratorState::Failed) {
+                    ImGui::TextColored(ImVec4(1.00f, 0.28f, 0.28f, 1.0f), "%s", calSnap.statusMessage.c_str());
+                } else {
+                    ImGui::TextColored(
+                        activeProfile.loaded ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f) : ImVec4(0.75f, 0.75f, 0.80f, 1.0f),
+                        "%.0f Hz | zero %.1f%% | mean %.2f | p95 %.1f | flip %.1f%%",
+                        stats.measuredHz,
+                        stats.zeroPacketRatio * 100.0,
+                        stats.meanStepSize,
+                        stats.p95StepSize,
+                        stats.signFlipRate * 100.0);
+                }
+            }
+        }
+
         ImGui::Spacing();
         ImGui::GetCurrentWindow()->WorkRect.Max.x -= kControlRightPadding;
         const bool advOpen = ImGui::CollapsingHeader(L("Advanced device tools"));

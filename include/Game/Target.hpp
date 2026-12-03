@@ -46,6 +46,8 @@
 #include "Game/TrackingContinuityPolicy.hpp"
 #include "Game/TriggerBoneSelection.hpp"
 #include "Game/RayRuntime.hpp"
+#include "Game/HybridRayConfluence.hpp"
+#include "Game/visibility/VisibilityProviderFactory.hpp"
 #include "Game/V3Raycast.hpp"
 #include "config/UiPreferences.hpp"
 #include "Game/WeaponSpec.hpp"
@@ -1633,11 +1635,25 @@ namespace OW {
             return tracker;
         }
 
+        inline std::mutex& RuntimeActorMotionMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
+
+        inline TrajectoryRay::ActorVerticalMotionTracker& RuntimeActorVerticalMotionTrackerStorage() {
+            static TrajectoryRay::ActorVerticalMotionTracker tracker{};
+            return tracker;
+        }
+
         inline void ResetPhase2RuntimeState() {
-            std::lock_guard<std::mutex> lock(RuntimePreAimMutex());
-            RuntimePreAimTrackerStorage().ResetAll();
-            RuntimeReactionDelayGateStorage().Reset();
-            RuntimeVacuumGraceTrackerStorage().Reset();
+            {
+                std::lock_guard<std::mutex> lock(RuntimePreAimMutex());
+                RuntimePreAimTrackerStorage().ResetAll();
+                RuntimeReactionDelayGateStorage().Reset();
+                RuntimeVacuumGraceTrackerStorage().Reset();
+            }
+            std::lock_guard<std::mutex> motionLock(RuntimeActorMotionMutex());
+            RuntimeActorVerticalMotionTrackerStorage().Reset();
         }
 
         inline void ResetTargetLockRuntime() {
@@ -1674,6 +1690,11 @@ namespace OW {
             vacuum.ClearEntity(address, generation);
             if (rosterKey != 0 && rosterKey != address)
                 vacuum.ClearEntity(rosterKey, generation);
+            std::lock_guard<std::mutex> motionLock(RuntimeActorMotionMutex());
+            auto& actorMotion = RuntimeActorVerticalMotionTrackerStorage();
+            actorMotion.ClearEntity(address, generation);
+            if (rosterKey != 0 && rosterKey != address)
+                actorMotion.ClearEntity(rosterKey, generation);
         }
 
         inline bool TargetLockExpired(const TargetLockRuntime& state,
@@ -1806,12 +1827,41 @@ namespace OW {
                 return state;
             }
 
-            if (verticalSpeed > 1.0f) {
+            const uint64_t entityKey = StableTargetKey(entity);
+            const uint64_t sampleTimeUs = entity.sample_time_us != 0
+                ? entity.sample_time_us
+                : static_cast<uint64_t>(GetTickCount64()) * 1000ULL;
+            const float prevStableHorizSpeed = motion.hasPreviousStableVelocity
+                ? std::hypot(motion.previousStableVelocity.X, motion.previousStableVelocity.Z)
+                : 0.0f;
+            TrajectoryRay::ActorVerticalMotionObservation vertObs{};
+            {
+                std::lock_guard<std::mutex> motionLock(RuntimeActorMotionMutex());
+                vertObs = RuntimeActorVerticalMotionTrackerStorage().Observe(
+                    entityKey,
+                    entity.actor_generation,
+                    sampleTimeUs,
+                    velocity,
+                    motion.reportedAcceleration.Y,
+                    motion.sampleSeconds > 0.0f,
+                    prevStableHorizSpeed);
+            }
+            state.verticalAcceleration = vertObs.hasMeasuredAccel ? vertObs.measuredAccelY : 0.0f;
+            state.isBallistic = vertObs.isBallistic;
+            state.doubleJumpConsumed = vertObs.doubleJumpConsumed;
+
+            if (vertObs.isAirborneApex) {
+                state.kind = EntityMotionState::Kind::AirborneApex;
+                state.confidence = vertObs.isBallistic ? 0.70f : 0.55f;
+            } else if (verticalSpeed > 1.0f) {
                 state.kind = EntityMotionState::Kind::AirborneRising;
-                state.confidence = 0.55f;
+                state.confidence = vertObs.isBallistic ? 0.70f : 0.55f;
             } else if (verticalSpeed < -1.0f) {
                 state.kind = EntityMotionState::Kind::AirborneFalling;
-                state.confidence = 0.55f;
+                state.confidence = vertObs.isBallistic ? 0.70f : 0.55f;
+            } else if (vertObs.isSuddenStop) {
+                state.kind = EntityMotionState::Kind::SuddenStop;
+                state.confidence = 0.60f;
             } else if (horizontalSpeed > 2.0f) {
                 state.kind = EntityMotionState::Kind::Strafing;
                 state.confidence = motion.usedWorldDeltaFallback ? 0.50f : 0.45f;
@@ -2007,6 +2057,59 @@ namespace OW {
         static_cast<AimPlan::Motion&>(Config::selectedAimMethod)=Config::selectedAimPlan.motion;
     }
 
+    // Evaluates local native actor-capsule intersection for a single bone (shared by
+    // MakeNativeRayDecision and Stage 2 visibility providers). Uses zero-alloc BuildBoneWorldShapes.
+    inline RayDecision EvaluateNativeActorDecision(const c_entity& entity,
+                                                   int boneId,
+                                                   const Vector3& origin,
+                                                   const Vector3& rayDirection,
+                                                   const NativeHitWindowInput& input,
+                                                   uint64_t frame,
+                                                   bool requireExplicitCritical = false) {
+        RayDecision decision{};
+        decision.frame = frame;
+        decision.connectionEpoch = entity.connection_epoch;
+        decision.sceneEpoch = RayRuntime::SceneEpoch();
+        decision.entityKey = TargetingDetail::StableTargetKey(entity);
+        decision.actorGeneration = entity.actor_generation;
+        decision.bodyAuthorityRevision = entity.body_authority_revision;
+        decision.sampleTick = entity.native_hitboxes.tick;
+        const uint32_t now = GetTickCount();
+        decision.actor = RayDecisionStatus::Unknown;
+        if (NativeHitboxSampleUsable(entity, now) && input.projectileRadius >= 0.0f) {
+            const BoneWorldShapeBuffer shapes = BuildBoneWorldShapes(
+                entity, boneId, input.displacement, 1.0f, requireExplicitCritical);
+            if (!shapes.Empty()) {
+                const float clampedScale = Config::ClampHitboxScalePercent(input.hitboxScalePercent);
+                if (input.projectileSpeed > 0.0f) {
+                    const auto score = NativeHitWindowScore(
+                        entity, boneId, now, origin, rayDirection, input, {},
+                        requireExplicitCritical);
+                    decision.actor = (score && std::isfinite(*score) && *score <= 1.0f)
+                        ? RayDecisionStatus::Hit
+                        : RayDecisionStatus::Miss;
+                } else {
+                    const Vector3 launchDirection = rayDirection + Vector3(0.0f, input.launchUpBias, 0.0f);
+                    const float distance = launchDirection.Size();
+                    const float safeProjectileRadius = std::isfinite(input.projectileRadius)
+                        ? (std::max)(0.0f, input.projectileRadius)
+                        : 0.0f;
+                    const float maxEffectiveRadius =
+                        (shapes.maxRadius + safeProjectileRadius) * (clampedScale / 100.0f);
+                    const float maxDistance = distance + maxEffectiveRadius + 0.5f;
+                    V3Raycast::Query rayQuery{origin, launchDirection, maxDistance,
+                                              safeProjectileRadius, clampedScale};
+                    const auto hit = V3Raycast::TraceNative(rayQuery, shapes.Span());
+                    decision.actor = hit.status == V3Raycast::Status::Hit
+                        ? RayDecisionStatus::Hit
+                        : hit.status == V3Raycast::Status::Miss ? RayDecisionStatus::Miss
+                                                                : RayDecisionStatus::Unknown;
+                }
+            }
+        }
+        return decision;
+    }
+
     inline RayDecision MakeNativeRayDecision(const c_entity& entity, int boneId,
                                              const Vector3& origin,
                                              const Vector3& rayDirection,
@@ -2016,80 +2119,13 @@ namespace OW {
                                              bool requireExplicitCritical = false,
                                              const TrajectoryRay::ParabolicChordPlan* chordPlan = nullptr,
                                              bool submitBrokerQuery = true,
-                                             uint32_t maxAgeMs = RayDecision::kDefaultMaxAgeMs) {
-        RayDecision decision{};
-        decision.frame = frame;
-        decision.connectionEpoch = entity.connection_epoch;
-        decision.sceneEpoch = RayRuntime::SceneEpoch();
-        decision.entityKey = TargetingDetail::StableTargetKey(entity);
-        decision.actorGeneration = entity.actor_generation;
-        decision.sampleTick = entity.native_hitboxes.tick;
-        const uint32_t now = GetTickCount();
-        decision.actor = RayDecisionStatus::Unknown;
-        if (NativeHitboxSampleUsable(entity, now) && input.projectileRadius >= 0.0f) {
-            const auto& sample = entity.native_hitboxes;
-            const float worldScale = (std::min)({
-                sample.world.record.scale[0],
-                sample.world.record.scale[1],
-                sample.world.record.scale[2]});
-            const Vector3 shapeShift = (entity.pos - sample.world.sampleAnchor) + input.displacement;
-            if (std::isfinite(worldScale) && worldScale > 0.0f &&
-                std::isfinite(shapeShift.X) && std::isfinite(shapeShift.Y) &&
-                std::isfinite(shapeShift.Z)) {
-                std::vector<V3Raycast::WorldShape> shapes;
-                shapes.reserve(sample.shapes.size());
-                float maxShapeRadius = 0.0f;
-                for (size_t index = 0; index < sample.shapes.size() && index < sample.poses.size(); ++index) {
-                    const auto& source = sample.shapes[index];
-                    const auto& pose = sample.poses[index];
-                    if (!NativeShapeMatchesBoneId(source.boneId, boneId, source.critical, requireExplicitCritical) ||
-                        !pose.Valid() ||
-                        !std::isfinite(source.radius) || source.radius <= 0.0f) continue;
-                    const float poseScale = (std::min)({pose.scale[0], pose.scale[1], pose.scale[2]});
-                    if (!std::isfinite(poseScale) || poseScale <= 0.0f) continue;
-                    V3Raycast::WorldShape shape{};
-                    shape.a = sample.world.TransformPoint(ModelShapes::Transform(source.a, pose)) + shapeShift;
-                    shape.b = sample.world.TransformPoint(ModelShapes::Transform(source.b, pose)) + shapeShift;
-                    shape.radius = source.radius * poseScale * worldScale;
-                    shape.mappedBone = source.boneId;
-                    shape.critical = source.critical;
-                    if (!std::isfinite(shape.a.X) || !std::isfinite(shape.a.Y) || !std::isfinite(shape.a.Z) ||
-                        !std::isfinite(shape.b.X) || !std::isfinite(shape.b.Y) || !std::isfinite(shape.b.Z) ||
-                        !std::isfinite(shape.radius) || shape.radius <= 0.0f) continue;
-                    maxShapeRadius = (std::max)(maxShapeRadius, shape.radius);
-                    shapes.push_back(shape);
-                }
-                if (!shapes.empty()) {
-                    const float clampedScale = Config::ClampHitboxScalePercent(input.hitboxScalePercent);
-                    if (input.projectileSpeed > 0.0f) {
-                        // Projectile / gravity weapons require the continuous relative-frame
-                        // trajectory intersection rather than a straight-line segment.
-                        const auto score = NativeHitWindowScore(
-                            entity, boneId, now, origin, rayDirection, input, {},
-                            requireExplicitCritical);
-                        decision.actor = (score && std::isfinite(*score) && *score <= 1.0f)
-                            ? RayDecisionStatus::Hit
-                            : RayDecisionStatus::Miss;
-                    } else {
-                        const Vector3 launchDirection = rayDirection + Vector3(0.0f, input.launchUpBias, 0.0f);
-                        const float distance = launchDirection.Size();
-                        const float safeProjectileRadius = std::isfinite(input.projectileRadius)
-                            ? (std::max)(0.0f, input.projectileRadius)
-                            : 0.0f;
-                        const float maxEffectiveRadius =
-                            (maxShapeRadius + safeProjectileRadius) * (clampedScale / 100.0f);
-                        const float maxDistance = distance + maxEffectiveRadius + 0.5f;
-                        V3Raycast::Query rayQuery{origin, launchDirection, maxDistance,
-                                                  safeProjectileRadius, clampedScale};
-                        const auto hit = V3Raycast::TraceNative(rayQuery, shapes);
-                        decision.actor = hit.status == V3Raycast::Status::Hit
-                            ? RayDecisionStatus::Hit
-                            : hit.status == V3Raycast::Status::Miss ? RayDecisionStatus::Miss
-                                                                    : RayDecisionStatus::Unknown;
-                    }
-                }
-            }
-        }
+                                             uint32_t maxAgeMs = RayDecision::kDefaultMaxAgeMs,
+                                             bool* outStaticWorldOccluded = nullptr,
+                                             TraceHitKind* outHybridHitKind = nullptr) {
+        if (outStaticWorldOccluded) *outStaticWorldOccluded = false;
+        if (outHybridHitKind) *outHybridHitKind = TraceHitKind::Unknown;
+        RayDecision decision = EvaluateNativeActorDecision(
+            entity, boneId, origin, rayDirection, input, frame, requireExplicitCritical);
         // Only skip world occlusion on a definitive actor Miss; Unknown falls back to
         // skeleton geometry for the actor part and still requires UniCore WorldClear in Hybrid.
         if (decision.actor == RayDecisionStatus::Miss)
@@ -2098,11 +2134,109 @@ namespace OW {
             decision.world = RayDecisionStatus::Clear;
             return decision;
         }
+        // Mode 3 (HybridEmbree): synchronous Embree 4 CPU static world trace first, then
+        // confluence with UniCore dynamic world colliders (doors/payloads/Mei walls).
+        // When static map .tri is missing, falls through cleanly to pure UniCore (Mode 2).
+        const uint64_t rayScene = RayRuntime::SceneEpoch();
+        if (UI::Preferences::ActiveUsesEmbree()) {
+            const auto embreeSnap = RayRuntime::SnapshotEmbreeScene();
+            if (embreeSnap && embreeSnap->Valid()) {
+                const uint8_t segCount = (chordPlan != nullptr && chordPlan->segmentCount >= 1)
+                    ? std::clamp<uint8_t>(chordPlan->segmentCount, 1u,
+                                          static_cast<uint8_t>(TrajectoryRay::kMaxParabolicSegments))
+                    : static_cast<uint8_t>(1u);
+                const RaySegmentKind segKind = (segCount > 1)
+                    ? RaySegmentKind::ParabolicChord
+                    : RaySegmentKind::Direct;
+
+                EmbreeWorld::StaticRayHit staticAgg{};
+                staticAgg.valid = true;
+                staticAgg.hit = false;
+                staticAgg.fraction = 1.0f;
+                uint8_t blockedSegIndex = 0;
+                uint32_t totalLatencyUs = 0;
+                for (uint8_t s = 0; s < segCount; ++s) {
+                    const Vector3 segStart = (chordPlan != nullptr) ? chordPlan->segments[s].first : origin;
+                    const Vector3 segEnd = (chordPlan != nullptr) ? chordPlan->segments[s].second : worldTargetPoint;
+                    const auto segHit = embreeSnap->TraceSegment(segStart, segEnd);
+                    totalLatencyUs += segHit.latencyUs;
+                    if (!segHit.valid) {
+                        staticAgg.valid = false;
+                        break;
+                    }
+                    if (segHit.hit) {
+                        staticAgg = segHit;
+                        staticAgg.latencyUs = totalLatencyUs;
+                        blockedSegIndex = s;
+                        break;
+                    }
+                }
+                if (staticAgg.valid) {
+                    staticAgg.latencyUs = totalLatencyUs;
+                    HybridRay::HybridConfluenceInput confIn{};
+                    confIn.embreeMapLoaded = true;
+                    confIn.embreeStaticHit = staticAgg;
+                    confIn.unicornAttached = RayRuntime::HasAttachedService();
+                    confIn.unicornSceneBound = rayScene != 0;
+                    confIn.entityVis = entity.Vis;
+                    confIn.maxAgeMs = maxAgeMs;
+                    confIn.allowEmbreeOnlyWhenUnicornDetached = true;
+
+                    // Only touch Unicorn cache/broker if Embree reports StaticClear (zero Unicorn
+                    // cycles wasted on targets occluded by static map walls).
+                    if (!staticAgg.hit && confIn.unicornAttached && confIn.unicornSceneBound) {
+                        const RayDecision dynVerdict = TrajectoryRay::EvaluateParabolicBrokerDecision(
+                            RayRuntime::Broker(),
+                            chordPlan,
+                            origin,
+                            worldTargetPoint,
+                            frame,
+                            entity.connection_epoch,
+                            rayScene,
+                            decision.entityKey,
+                            decision.actorGeneration,
+                            boneId,
+                            decision.sampleTick,
+                            RayRuntime::WorldRayMask(),
+                            maxAgeMs,
+                            submitBrokerQuery,
+                            entity.body_authority_revision);
+                        confIn.hasUnicornVerdict = true;
+                        confIn.unicornDecision = dynVerdict;
+                    }
+
+                    const auto confOut = HybridRay::ResolveHybridConfluence(confIn);
+                    if (outStaticWorldOccluded) *outStaticWorldOccluded = confOut.staticWorldBlocked;
+                    if (outHybridHitKind) *outHybridHitKind = confOut.hitKind;
+                    decision.sceneEpoch = rayScene != 0 ? rayScene : embreeSnap->Metadata().sceneGeneration;
+                    decision.bodyAuthorityRevision = entity.body_authority_revision;
+                    decision.world = confOut.decision.world;
+                    decision.ageMs = confOut.decision.ageMs;
+                    decision.latencyUs = confOut.decision.latencyUs;
+                    decision.completedAtUs = confOut.decision.completedAtUs;
+                    decision.fraction = confOut.decision.fraction;
+                    decision.hitPosX = confOut.decision.hitPosX;
+                    decision.hitPosY = confOut.decision.hitPosY;
+                    decision.hitPosZ = confOut.decision.hitPosZ;
+                    decision.hasHitPosition = confOut.decision.hasHitPosition;
+                    decision.hitNormalX = confOut.decision.hitNormalX;
+                    decision.hitNormalY = confOut.decision.hitNormalY;
+                    decision.hitNormalZ = confOut.decision.hitNormalZ;
+                    decision.hasHitNormal = confOut.decision.hasHitNormal;
+                    decision.hitFlags = confOut.decision.hitFlags;
+                    decision.hitbox = confOut.decision.hitbox;
+                    decision.hitEntityId = confOut.decision.hitEntityId;
+                    decision.staleReason = confOut.decision.staleReason;
+                    decision.segmentKind = segKind;
+                    decision.segmentIndex = staticAgg.hit ? blockedSegIndex : confOut.decision.segmentIndex;
+                    return decision;
+                }
+            }
+        }
         // The live ray scene is owned by the probe runtime: it advances only when the
         // product-resolved level context changes or dies. The entity pipeline's
         // scene_generation was measured not to change on a map switch and must not be
         // used as the world-query scene key.
-        const uint64_t rayScene = RayRuntime::SceneEpoch();
         if (rayScene == 0) {
             decision.world = RayDecisionStatus::Invalid;
             return decision;
@@ -2148,9 +2282,22 @@ namespace OW {
         return decision;
     }
 
+    inline void EnsureHitWindowEmbreeHookRegistered() noexcept {
+        static std::once_flag once;
+        std::call_once(once, []() {
+            RegisterHitWindowStaticOccludedHook([](const Vector3& start, const Vector3& end) noexcept -> bool {
+                if (!UI::Preferences::ActiveUsesEmbree())
+                    return false;
+                const auto snap = RayRuntime::SnapshotEmbreeScene();
+                return snap && snap->Valid() && snap->IsSegmentOccluded(start, end);
+            });
+        });
+    }
+
     inline void WarnIfHybridServiceUnbound(int activeRayBackend, DWORD now) {
         if (activeRayBackend != static_cast<int>(RayDecisionPolicy::Hybrid) ||
-            RayRuntime::HasAttachedService())
+            RayRuntime::HasAttachedService() ||
+            (UI::Preferences::ActiveUsesEmbree() && RayRuntime::HasLoadedEmbreeMap()))
             return;
         static std::atomic<DWORD> lastWarnTick{0};
         DWORD previous = lastWarnTick.load(std::memory_order_relaxed);
@@ -2180,15 +2327,20 @@ namespace OW {
         bool predit = false,
         bool ignoreInvisible = Config::View_aimbotIgnoreInvisible(),
         DWORD trackingContinuityGraceMs = 0,
-        const TargetPipeline::AcquisitionContext* contextOverride = nullptr) {
+        const TargetPipeline::AcquisitionContext* contextOverride = nullptr,
+        bool secondary = false) {
         TargetSolution best{};
         Config::ScopedConfigRead configRead;
         const int activeVisibilityMode = UI::Preferences::ActiveVisibilityMode();
         const bool globalVisionMode =
-            activeVisibilityMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision);
+            UI::Preferences::IsVisionVisibilityMode(activeVisibilityMode);
         TargetingDetail::ContourEvaluation contour(frame, globalVisionMode);
         TargetSolution lockedSolution{};
-        const float commonFov=TrackingContinuityPolicy::EffectiveFovDeg(AimRankingFovScale(),trackingContinuityGraceMs!=0);
+        const float baseFovDeg = secondary ? Config::View_Fov2() : Config::View_Fov();
+        const float activeHitboxScale = secondary ? Config::hitbox2 : Config::View_hitbox();
+        const float commonFov = TrackingContinuityPolicy::EffectiveFovDeg(
+            secondary ? (std::max)(baseFovDeg, AimRankingFovScale()) : AimRankingFovScale(),
+            trackingContinuityGraceMs != 0);
         float commonDistance=Config::View_aimbotMaxDist();
         if(commonDistance<=0) commonDistance=500;
         if(Config::targetAimPlanEnabled) for(const auto& g:Config::View_aimPlan().groups) if(g.overrideLimits) {
@@ -2212,7 +2364,10 @@ namespace OW {
             // highlighted while the renderer continues showing the scene.
             Config::Targetenemyi = -1;
             Config::health = 0.0f;
-            Config::aimbotEffectiveHitWindow = 0.0f;
+            if (secondary)
+                Config::aimbotEffectiveHitWindow2 = 0.0f;
+            else
+                Config::aimbotEffectiveHitWindow = 0.0f;
             TargetingDetail::ResetTargetLockRuntime();
             TargetingDetail::ResetPhase2RuntimeState();
             TargetingDetail::StoreLastTargetSolution(best);
@@ -2273,14 +2428,52 @@ namespace OW {
             rCtx.candidateBarrierProtected = ent.barrprot;
             return TargetPipeline::RoleUtilityRegistry::Default().Evaluate(slotRoleUtilityMode, rCtx);
         };
-        const bool hybridLiveWorldGate =
-            activeRayBackend == static_cast<int>(RayDecisionPolicy::Hybrid) &&
-            RayRuntime::HasAttachedService() &&
-            RayRuntime::SceneEpoch() != 0;
+        const bool globalHybridEmbreeMode = UI::Preferences::ActiveUsesEmbree();
+        const EmbreeWorld::CompiledScenePtr embreeSnap = globalHybridEmbreeMode
+            ? RayRuntime::SnapshotEmbreeScene()
+            : EmbreeWorld::CompiledScenePtr{};
+        const bool embreeStaticReady = embreeSnap && embreeSnap->Valid();
+        if (embreeStaticReady) {
+            EnsureHitWindowEmbreeHookRegistered();
+        }
+        const uint64_t currentRayScene = RayRuntime::SceneEpoch();
+        const bool unicornAttached = RayRuntime::HasAttachedService();
+        const bool unicornServiceReady = unicornAttached && currentRayScene != 0;
+
+        // Stage 2 decoupled visibility provider & capability contract (4 orthogonal modes).
+        const Visibility::IVisibilityProvider& visProvider =
+            Visibility::SelectVisibilityProvider(activeVisibilityMode);
+        Visibility::FrameContext visCtx{};
+        visCtx.visibilityMode = activeVisibilityMode;
+        visCtx.policy = slotVisibilityPolicy;
+        visCtx.barrierPolicy = slotBarrierPolicy;
+        visCtx.frameSequence = frame.sequence;
+        visCtx.nowMs = now;
+        visCtx.now64Ms = now64;
+        visCtx.liveRayScene = currentRayScene;
+        visCtx.worldRayMask = worldRayMask;
+        visCtx.barrierRayMask = barrierRayMask;
+        visCtx.unicornAttached = unicornAttached;
+        visCtx.unicornSceneBound = unicornServiceReady;
+        visCtx.embreeScene = embreeSnap;
+        visCtx.camera = fovContext.camera;
+        visCtx.cameraForward = fovContext.forward;
+        visCtx.cameraValid = fovContext.valid;
+        visCtx.ignoreInvisible = ignoreInvisible;
+        visCtx.broker = &RayRuntime::Broker();
+        visCtx.analyticBarrierBlockedFn = [&](const Vector3& a, const Vector3& b) {
+            return BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                a, b, frame.local, entities, frame.dynamic,
+                now, EntitySceneGeneration());
+        };
+        const VisibilityCapabilities visCaps = visProvider.Capabilities(visCtx);
+        const bool hybridLiveWorldGate = visCaps.perBoneOcclusion;
         WarnIfHybridServiceUnbound(activeRayBackend, now);
         size_t selectableCandidates = 0;
         size_t rayRejectedCandidates = 0;
-        Diagnostics::Aim("target.primary start prediction=%d predictionMode=%d weapon=%s entities=%zu dynamic=%zu local_addr=0x%llX local_hero=0x%llX fovDeg=%.6f bone=%d autobone=%d boneMask=0x%03X teamMode=%d distance=(%.2f,%.2f) lock=(active=%d key=0x%llX minMs=%.0f maxMs=%.0f hysteresis=%.1f trace=%d unlock=%d) crosshair=(%.3f,%.3f)",
+        Diagnostics::Aim("target.primary start secondary=%d provider=%s prediction=%d predictionMode=%d weapon=%s entities=%zu dynamic=%zu local_addr=0x%llX local_hero=0x%llX fovDeg=%.6f bone=%d autobone=%d boneMask=0x%03X teamMode=%d distance=(%.2f,%.2f) lock=(active=%d key=0x%llX minMs=%.0f maxMs=%.0f hysteresis=%.1f trace=%d unlock=%d) crosshair=(%.3f,%.3f)",
+            secondary ? 1 : 0,
+            visProvider.Name(),
             resolvedPrediction ? 1 : 0,
             Config::View_aimbotPredictionMode(),
             weaponSpec ? weaponSpec->weaponId.data() : "none",
@@ -2288,9 +2481,9 @@ namespace OW {
             hp_dy_entities.size(),
             static_cast<unsigned long long>(local_entity.address),
             static_cast<unsigned long long>(local_entity.HeroID),
-            Config::View_Fov(),
-            Config::View_Bone(),
-            Config::View_autobone() ? 1 : 0,
+            baseFovDeg,
+            secondary ? Config::Bone2 : Config::View_Bone(),
+            (secondary ? Config::autobone2 : Config::View_autobone()) ? 1 : 0,
             static_cast<unsigned int>(Config::View_aimbotBoneMask()),
             Config::View_aimbotTeam(),
             Config::View_aimbotMinDist(),
@@ -2305,7 +2498,7 @@ namespace OW {
             CrossHair.X,
             CrossHair.Y);
         const ProjectileRuntimeSpec projectileSpec =
-            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local_entity, false);
+            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local_entity, secondary);
 
         // =====================================================================
         // Stage 0: Cheap Entity-Level Hard Filter (NEVER eliminates on entity Vis)
@@ -2363,7 +2556,7 @@ namespace OW {
                 hasCoarseAngle = TargetingDetail::ComputeAngularErrorDeg(
                     fovContext, anchor, errYawDeg, errPitchDeg);
                 const float activeFovDeg = TrackingContinuityPolicy::EffectiveFovDeg(
-                    Config::ResolveDynamicAimFovForDistance(Config::View_Fov(), initialDistance),
+                    Config::ResolveDynamicAimFovForDistance(baseFovDeg, initialDistance),
                     applyTrackingExitMargin);
                 const float peekGateCoarseDeg = PreAim::ComputeDynamicPeekAngleDeg(
                     initialDistance,
@@ -2498,7 +2691,7 @@ namespace OW {
 
             AimCandidateConfig candidateConfig(entity.HeroID);
             const float dynamicFovDeg = Config::ResolveDynamicAimFovForDistance(
-                Config::View_Fov(), entry.coarseDistance);
+                baseFovDeg, entry.coarseDistance);
             const float peekGateDeg = PreAim::ComputeDynamicPeekAngleDeg(
                 entry.coarseDistance,
                 dynamicFovDeg,
@@ -2647,8 +2840,8 @@ namespace OW {
                 activePreAimGen = preTracker.ActorGeneration();
             }
         }
-        float bestPreAimFovBaseDeg = Config::View_Fov();
-        float lockedPreAimFovBaseDeg = Config::View_Fov();
+        float bestPreAimFovBaseDeg = baseFovDeg;
+        float lockedPreAimFovBaseDeg = baseFovDeg;
         TrajectoryRay::RayBatchPlanInput batchInput{};
         batchInput.barrierPolicy = slotBarrierPolicy;
         static std::atomic<uint32_t> s_rayBatchRotationCursor{0};
@@ -2768,7 +2961,7 @@ namespace OW {
             const bool applyTrackingExitMargin = trackingContinuityEnabled && currentLockedCandidate;
             AimCandidateConfig candidateConfig(entity.HeroID);
 
-            const bool contourFallback = contour.enabled && !entity.Vis;
+            const bool contourFallback = contour.enabled && visProvider.UsesContourFallback(visCtx, entity);
             const bool nativeBlockedVis = !contourFallback && ignoreInvisible && !hybridLiveWorldGate &&
                 !entity.Vis && !TargetingDetail::CandidateCanBypassTrace(lockPolicy, activeLock, candidateKey);
             if (contourFallback && !contour.Visible(i)) {
@@ -2779,23 +2972,45 @@ namespace OW {
             }
             ++selectableCandidates;
 
-            const SkeletonBoneMask rawCandidateMask = Config::slotTargetRules.active && !entity.Team
+            SkeletonBoneMask rawCandidateMask = Config::slotTargetRules.active && !entity.Team
                 ? Config::slotTargetRules.allyBoneMask
                 : Config::View_aimbotBoneMask();
             const int boneSelectionMode = Config::slotTargetRules.active
                 ? Config::slotTargetRules.boneSelectionMode : Config::aimBoneSelectionMode;
             const int preferredBone = Config::slotTargetRules.active
-                ? Config::slotTargetRules.preferredBone : Config::aimPreferredBone;
-            const AimPriority aimPriority = ClampAimPriority(Config::slotTargetRules.active
+                ? Config::slotTargetRules.preferredBone
+                : (secondary ? Config::Bone2 : Config::aimPreferredBone);
+            AimPriority aimPriority = ClampAimPriority(Config::slotTargetRules.active
                 ? Config::slotTargetRules.aimPriority : Config::aimPriority);
+            if (secondary && !Config::slotTargetRules.active) {
+                if (Config::autobone2) {
+                    aimPriority = AimPriority::NearestHitbox;
+                    if (rawCandidateMask == 0) {
+                        rawCandidateMask = kSkeletonBoneHead | kSkeletonBoneNeck |
+                            kSkeletonBoneChest | kSkeletonBonePelvis;
+                    }
+                } else {
+                    const int secBone = AimBoneToSkeletonBoneId(entity.Team ? Config::Bone2 : Config::View_Bone());
+                    if (secBone == BONE_HEAD) {
+                        aimPriority = AimPriority::HeadOnly;
+                        rawCandidateMask = kSkeletonBoneHead;
+                    } else if (secBone == BONE_NECK) {
+                        aimPriority = AimPriority::NeckSpread;
+                        rawCandidateMask = kSkeletonBoneNeck | kSkeletonBoneChest;
+                    } else {
+                        aimPriority = AimPriority::BodyCenter;
+                        rawCandidateMask = kSkeletonBoneChest | kSkeletonBonePelvis;
+                    }
+                }
+            }
             const HitAcceptance hitAcceptance = ClampHitAcceptance(Config::slotTargetRules.active
                 ? Config::slotTargetRules.hitAcceptance : Config::aimHitAcceptance);
             const bool allowLimbExecute = (aimPriority == AimPriority::HeadThenBody) &&
                 entity.Team && std::isfinite(entity.PlayerHealth) &&
                 entity.PlayerHealth > 0.0f && entity.PlayerHealth <= 45.0f;
-            // In Ray mode, user-enabled non-core bones serve as final leak-shot fallbacks strictly
-            // after torso core / body-center bones are verified occluded behind cover.
-            const bool allowRayLimbLeakFallback = hybridLiveWorldGate && !contourFallback &&
+            // Under leak-shot capable providers (Ray / HybridEmbree), user-enabled non-core bones
+            // serve as final leak-shot fallbacks strictly after torso core bones are occluded.
+            const bool allowRayLimbLeakFallback = visCaps.leakShotMode && !contourFallback &&
                 ((aimPriority == AimPriority::HeadThenBody &&
                   (rawCandidateMask & TargetPipeline::kLimbBoneMask) != 0) ||
                  (aimPriority == AimPriority::BodyCenter &&
@@ -2923,14 +3138,14 @@ namespace OW {
                     !contourFallback && ResolvePredictionEnabled(
                         ClampPredictionOverride(Config::View_aimbotPredictionMode()),
                         weaponSpec, predit),
-                    false);
+                    secondary);
                 const float fovEntryHorizonMs =
                     Config::ClampFovEntryPredictionMs(Config::View_aimbotFovEntryPredictionMs());
 
                 // §6.3 Slot 2 & F5/F6 fix: Closed-loop GroundClip + Ballistic Intercept solver.
                 // Clips airborne pre-fire point and downward velocity against terrain at the ACTUAL
                 // solved flight time BEFORE building chord rays and NativeHitWindowInput.
-                if (hybridLiveWorldGate && liveRayScene != 0 && !contourFallback &&
+                if (hybridLiveWorldGate && (visCaps.staticWorldQuery || liveRayScene != 0) && !contourFallback &&
                     lead.predictionEnabled &&
                     std::fabs(lead.targetVelocity.Y) > TrajectoryRay::kAirborneMinVerticalSpeedMps) {
                     const float gravityAccel = projectileSpec.gravity ? projectileSpec.gravityAcceleration : 0.0f;
@@ -2951,18 +3166,22 @@ namespace OW {
                     Vector3 gcEnd{};
                     if (TrajectoryRay::BuildAirborneGroundClipRay(
                             entity.pos, lead.targetVelocity, airHorizonSec, gcStart, gcEnd)) {
-                        const auto gcQuery = makeBrokerQuery(
-                            entity, candidateKey, candidateBoneId, gcStart, gcEnd,
-                            RaySegmentKind::GroundClip, 0);
-                        const auto gcCached = RayRuntime::Broker().Latest(
-                            gcQuery.request, frame.sequence, entity.connection_epoch, liveRayScene,
-                            candidateKey, entity.actor_generation, candidateBoneId, candidateRayMaxAgeMs,
-                            EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
-                            RaySegmentKind::GroundClip, 0, entity.body_authority_revision);
-                        if (currentRank == 0 && !batchInput.top1GroundClip.has_value()) {
-                            batchInput.top1GroundClip = gcQuery;
-                            batchInput.top1GroundClipUrgent =
-                                !gcCached.has_value() || gcCached->IsObservationVacuum();
+                        std::optional<RayDecision> gcCached{};
+                        if (!visProvider.ResolveGroundClip(visCtx, gcStart, gcEnd, gcCached) &&
+                            liveRayScene != 0) {
+                            const auto gcQuery = makeBrokerQuery(
+                                entity, candidateKey, candidateBoneId, gcStart, gcEnd,
+                                RaySegmentKind::GroundClip, 0);
+                            gcCached = RayRuntime::Broker().Latest(
+                                gcQuery.request, frame.sequence, entity.connection_epoch, liveRayScene,
+                                candidateKey, entity.actor_generation, candidateBoneId, candidateRayMaxAgeMs,
+                                EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
+                                RaySegmentKind::GroundClip, 0, entity.body_authority_revision);
+                            if (currentRank == 0 && !batchInput.top1GroundClip.has_value()) {
+                                batchInput.top1GroundClip = gcQuery;
+                                batchInput.top1GroundClipUrgent =
+                                    !gcCached.has_value() || gcCached->IsObservationVacuum();
+                            }
                         }
                         if (gcCached.has_value()) {
                             BallisticIntercept clippedIntercept{};
@@ -2988,7 +3207,7 @@ namespace OW {
                     }
                 }
 
-                const Vector3 resolvedAimPoint = contourFallback ? rootPosition : lead.finalAimPoint;
+                Vector3 resolvedAimPoint = contourFallback ? rootPosition : lead.finalAimPoint;
 
                 // §6.4: Parabolic arch-height gate (h_max = 1/8 g T^2 > 0.15m -> 2-3 chord segments
                 // along the physical ballistic arc without launchUpBias distortion).
@@ -3010,7 +3229,7 @@ namespace OW {
                     ? fovContext.camera.DistTo(rootPosition)
                     : ranked.s0.coarseDistance;
                 const float rawDynamicFovDeg = Config::ResolveDynamicAimFovForDistance(
-                    Config::View_Fov(), boneDistance);
+                    baseFovDeg, boneDistance);
                 const float bonePeekGateDeg = PreAim::ComputeDynamicPeekAngleDeg(
                     boneDistance, rawDynamicFovDeg, projectileSpec.projectileSpeed,
                     PreAim::DefaultPeekSpeedMps(entity.HeroID));
@@ -3075,8 +3294,10 @@ namespace OW {
 
                 if (!passesEngageFov && !(step == 0 && withinPreAimWindow)) {
                     // Schedule primary/secondary warmup rays for step 0 if still within active dynamic FOV.
+                    // In Mode 3 (HybridEmbree), skip Unicorn warmup if Embree already sees a static wall.
                     if (hybridLiveWorldGate && liveRayScene != 0 && !contourFallback && step == 0 &&
-                        std::isfinite(boneAngleDeg) && boneAngleDeg <= rawDynamicFovDeg) {
+                        std::isfinite(boneAngleDeg) && boneAngleDeg <= rawDynamicFovDeg &&
+                        (!embreeStaticReady || !embreeSnap->IsSegmentOccluded(fovContext.camera, chordPlan.impactPoint))) {
                         if (currentRank == 0 && batchInput.top1Primary.count == 0) {
                             populateChordGroup(batchInput.top1Primary,
                                                entity, candidateKey, candidateBoneId, chordPlan,
@@ -3106,17 +3327,58 @@ namespace OW {
 
                 NativeHitWindowInput nativeHitWindow{};
                 RayDecision rayDecision{};
-                if (!contourFallback) {
-                    if (weaponSpec) {
-                        nativeHitWindow = MakeNativeHitWindowInput(
-                            lead, weaponSpec->aimClass, Config::View_hitbox());
+                const Vector3 centerPredictedAimPoint = resolvedAimPoint;
+                bool stepUsedMultipointEdge = false;
+                bool stepExposureRatioMeasured = false;
+                float stepMultipointExposure = 0.0f;
+                bool stepStaticWorldOccluded = false;
+                TraceHitKind stepHybridHitKind = TraceHitKind::Unknown;
+                Visibility::BoneVisibilityResult boneVisRes{};
+                {
+                    Visibility::BoneVisibilityRequest boneReq{};
+                    boneReq.entity = &entity;
+                    boneReq.entityKey = candidateKey;
+                    boneReq.boneId = candidateBoneId;
+                    boneReq.requireExplicitCritical = usedExplicitCritical;
+                    boneReq.isHeadOrCritical = (candidateBoneId == BONE_HEAD) || usedExplicitCritical;
+                    boneReq.isTop1Candidate = (currentRank == 0);
+                    boneReq.measureFullExposure = (currentRank == 0);
+                    boneReq.submitBrokerQuery = false;
+                    boneReq.bypassNativeVis =
+                        TargetingDetail::CandidateCanBypassTrace(lockPolicy, activeLock, candidateKey);
+                    boneReq.maxAgeMs = candidateRayMaxAgeMs;
+                    boneReq.rootPosition = rootPosition;
+                    boneReq.resolvedAimPoint = resolvedAimPoint;
+                    boneReq.chordPlan = chordPlan;
+                    boneReq.contourFallbackActive = contourFallback;
+                    boneReq.contourObservation = contourObservation;
+                    if (!contourFallback) {
+                        if (weaponSpec) {
+                            nativeHitWindow = MakeNativeHitWindowInput(
+                                lead, weaponSpec->aimClass, activeHitboxScale);
+                        }
+                        boneReq.hitboxScaleFactor = std::clamp(
+                            Config::ClampHitboxScalePercent(nativeHitWindow.hitboxScalePercent) / 100.0f,
+                            0.05f, 1.0f);
+                        boneReq.shapeExtraDisplacement = nativeHitWindow.displacement;
+                        boneReq.baseActorDecision = EvaluateNativeActorDecision(
+                            entity, candidateBoneId, fovContext.camera,
+                            resolvedAimPoint - fovContext.camera,
+                            nativeHitWindow, frame.sequence, usedExplicitCritical);
                     }
-                    rayDecision = MakeNativeRayDecision(
-                        entity, candidateBoneId, fovContext.camera,
-                        resolvedAimPoint - fovContext.camera,
-                        resolvedAimPoint, nativeHitWindow, frame.sequence,
-                        usedExplicitCritical, &chordPlan,
-                        /*submitBrokerQuery=*/false, candidateRayMaxAgeMs);
+                    visProvider.EvaluateBoneVisibility(visCtx, boneReq, boneVisRes);
+                    rayDecision = boneVisRes.ray;
+                    stepStaticWorldOccluded = boneVisRes.staticWorldOccluded;
+                    stepHybridHitKind = boneVisRes.hitKind;
+                    stepUsedMultipointEdge = boneVisRes.usedMultipointEdge;
+                    stepExposureRatioMeasured = boneVisRes.exposureRatioMeasured;
+                    stepMultipointExposure = boneVisRes.multipointExposureRatio;
+                    if (boneVisRes.usedMultipointEdge ||
+                        (boneVisRes.resolvedAimPoint - resolvedAimPoint).Size() > 1e-4f) {
+                        resolvedAimPoint = boneVisRes.resolvedAimPoint;
+                        chordPlan = boneVisRes.resolvedChordPlan;
+                        fovEvaluation.acceptedAimPoint = boneVisRes.resolvedAimPoint;
+                    }
                 }
 
                 // F2/F3 fix: schedule 6-slot batch AFTER reading cached verdicts so:
@@ -3124,7 +3386,10 @@ namespace OW {
                 // - Unresolved fallback bones (e.g. Chest after Neck is fresh Occluded) take priority
                 //   over earlier blocked bones; and if a later fallback wins Engageable below, it
                 //   overrides the fallback refresh slot so the winning bone stays continuously fresh.
-                if (hybridLiveWorldGate && liveRayScene != 0 && !contourFallback) {
+                // - In Mode 3 (HybridEmbree), static-occluded bones NEVER consume Unicorn slots,
+                //   while StaticClear / DynamicWorld-occluded bones keep Unicorn refreshing!
+                const bool skipUnicornForStaticOccluded = visCaps.staticWorldQuery && stepStaticWorldOccluded;
+                if (visProvider.ShouldScheduleUnicornBatch(visCtx) && !contourFallback && !skipUnicornForStaticOccluded) {
                     const bool stepUnresolved = rayDecision.IsObservationVacuum();
                     if (currentRank == 0) {
                         if (step == 0 && batchInput.top1Primary.count == 0) {
@@ -3188,144 +3453,56 @@ namespace OW {
                     preAimSeedPeekGateDeg = PreAim::ComputeDynamicPeekAngleDeg(
                         distance, rawDynamicFovDeg, projectileSpec.projectileSpeed,
                         PreAim::DefaultPeekSpeedMps(entity.HeroID));
+                    if (stepHybridHitKind == TraceHitKind::DynamicWorld ||
+                        stepHybridHitKind == TraceHitKind::World ||
+                        stepHybridHitKind == TraceHitKind::Barrier) {
+                        preAimSeedHitKind = stepHybridHitKind;
+                    }
                 }
 
                 // If step 0 only entered this block via IdleHold PreAim window (failed shrunk Engage FOV),
                 // record verified world occlusion for PreAim and do NOT admit as Engageable.
                 // Never treat a cold-cache Unknown vacuum as occluded before the ray completes.
                 if (!passesEngageFov) {
-                    if (rayDecision.world == RayDecisionStatus::Occluded) {
+                    if (rayDecision.world == RayDecisionStatus::Occluded || boneVisRes.barrierOccluded) {
                         sawOccludedForCandidate = true;
                     }
                     break;
                 }
 
-                bool allowedAsEngageable = RayDecisionAllowsSelection(
-                    rayDecision, contourFallback, activeRayBackend, candidateRayMaxAgeMs);
+                bool allowedAsEngageable = boneVisRes.allowsSelection;
                 bool admittedViaVacuumGrace = false;
-                TraceHitKind stepHitKind = rayDecision.world == RayDecisionStatus::Clear
-                    ? TraceHitKind::None
-                    : (rayDecision.world == RayDecisionStatus::Occluded ? TraceHitKind::World : TraceHitKind::Unknown);
-                if (allowedAsEngageable && hybridLiveWorldGate && !contourFallback) {
+                TraceHitKind stepHitKind = stepHybridHitKind != TraceHitKind::Unknown
+                    ? stepHybridHitKind
+                    : (rayDecision.world == RayDecisionStatus::Clear
+                        ? TraceHitKind::None
+                        : (rayDecision.world == RayDecisionStatus::Occluded ? TraceHitKind::World : TraceHitKind::Unknown));
+
+                if (currentRank == 0 && boneVisRes.slot3BarrierQuery.has_value() &&
+                    (!batchInput.top1BarrierQuery.has_value() || boneVisRes.slot3BarrierUrgent)) {
+                    batchInput.top1BarrierQuery = boneVisRes.slot3BarrierQuery;
+                    batchInput.top1BarrierUrgent = boneVisRes.slot3BarrierUrgent;
+                }
+
+                if (boneVisRes.barrierOccluded) {
+                    allowedAsEngageable = false;
+                    sawOccludedForCandidate = true;
+                    stepHitKind = TraceHitKind::Barrier;
+                    if (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier) {
+                        preAimSeedBoneId = candidateBoneId;
+                        preAimSeedRoot = rootPosition;
+                        preAimSeedAim = resolvedAimPoint;
+                        preAimSeedDistance = distance;
+                        preAimSeedAngleDeg = fovScoreDeg;
+                        preAimSeedRay = rayDecision;
+                        preAimSeedHitKind = TraceHitKind::Barrier;
+                    }
+                } else if (allowedAsEngageable && hybridLiveWorldGate && !contourFallback) {
                     std::lock_guard<std::mutex> preAimLock(TargetingDetail::RuntimePreAimMutex());
                     TargetingDetail::RuntimeVacuumGraceTrackerStorage()
                         .RecordClear(candidateKey, entity.actor_generation, now64);
                     if (currentRank == 0 && rayDecision.WorldClear()) {
                         top1WorldClearForBatch = true;
-                    }
-                    // Phase 3 (§6.3 Slot 3, §8.1, §8.2, Decision #4): when WaitBarrierDrop is active
-                    // and the world path is Clear, evaluate engine Slot 3 barrier ray (if barrierRayMask != 0)
-                    // and Pure-style dynamic barrier geometry (spheres + OBBs from frame.dynamic).
-                    if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop && rayDecision.WorldClear()) {
-                        bool engineBarrierDecidedBlocked = false;
-                        bool engineBarrierActive = false;
-                        if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
-                            liveRayScene != 0) {
-                            const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
-                                RayRuntime::Broker(),
-                                slotVisibilityPolicy,
-                                slotBarrierPolicy,
-                                barrierRayMask,
-                                true,
-                                fovContext.camera,
-                                chordPlan.impactPoint,
-                                frame.sequence,
-                                entity.connection_epoch,
-                                liveRayScene,
-                                candidateKey,
-                                entity.actor_generation,
-                                candidateBoneId,
-                                entity.native_hitboxes.tick,
-                                candidateRayMaxAgeMs,
-                                /*submitImmediately=*/false,
-                                entity.body_authority_revision);
-                            if (barrierEval.barrierActive) {
-                                engineBarrierActive = true;
-                                rayDecision.barrierCheckRequired = true;
-                                rayDecision.barrier = barrierEval.barrierDecision.world;
-                                rayDecision.barrierAgeMs = barrierEval.barrierDecision.ageMs;
-                                if (currentRank == 0 && barrierEval.slot3Query.has_value() &&
-                                    (!batchInput.top1BarrierQuery.has_value() || barrierEval.slot3Urgent)) {
-                                    batchInput.top1BarrierQuery = barrierEval.slot3Query;
-                                    batchInput.top1BarrierUrgent = barrierEval.slot3Urgent;
-                                }
-                                if (barrierEval.barrierBlocked) {
-                                    engineBarrierDecidedBlocked = true;
-                                    allowedAsEngageable = false;
-                                    sawOccludedForCandidate = true;
-                                    stepHitKind = TraceHitKind::Barrier;
-                                } else if (barrierEval.barrierClear) {
-                                    stepHitKind = TraceHitKind::None;
-                                } else {
-                                    stepHitKind = TraceHitKind::Unknown;
-                                }
-                            }
-                        }
-
-                        if (!engineBarrierDecidedBlocked) {
-                            const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
-                                fovContext.camera,
-                                chordPlan.impactPoint,
-                                frame.local,
-                                entities,
-                                frame.dynamic,
-                                now,
-                                EntitySceneGeneration());
-                            if (geoBarrierBlocked) {
-                                rayDecision.barrierCheckRequired = true;
-                                rayDecision.barrier = RayDecisionStatus::Occluded;
-                                rayDecision.barrierAgeMs = 0;
-                                allowedAsEngageable = false;
-                                sawOccludedForCandidate = true;
-                                stepHitKind = TraceHitKind::Barrier;
-                            } else if (!engineBarrierActive) {
-                                rayDecision.barrierCheckRequired = true;
-                                rayDecision.barrier = RayDecisionStatus::Clear;
-                                rayDecision.barrierAgeMs = 0;
-                                stepHitKind = TraceHitKind::None;
-                            }
-                        }
-
-                        if (stepHitKind == TraceHitKind::Barrier &&
-                            (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier)) {
-                            preAimSeedBoneId = candidateBoneId;
-                            preAimSeedRoot = rootPosition;
-                            preAimSeedAim = resolvedAimPoint;
-                            preAimSeedDistance = distance;
-                            preAimSeedAngleDeg = fovScoreDeg;
-                            preAimSeedRay = rayDecision;
-                            preAimSeedHitKind = TraceHitKind::Barrier;
-                        }
-                    }
-                } else if (allowedAsEngageable && !hybridLiveWorldGate && !contourFallback &&
-                           slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
-                    // Lite (native) pipeline: apply dynamic barrier geometry (spheres + OBBs).
-                    const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
-                        fovContext.camera,
-                        chordPlan.impactPoint,
-                        frame.local,
-                        entities,
-                        frame.dynamic,
-                        now,
-                        EntitySceneGeneration());
-                    rayDecision.barrierCheckRequired = true;
-                    rayDecision.barrierAgeMs = 0;
-                    if (geoBarrierBlocked) {
-                        rayDecision.barrier = RayDecisionStatus::Occluded;
-                        allowedAsEngageable = false;
-                        sawOccludedForCandidate = true;
-                        stepHitKind = TraceHitKind::Barrier;
-                        if (step == 0 || preAimSeedHitKind != TraceHitKind::Barrier) {
-                            preAimSeedBoneId = candidateBoneId;
-                            preAimSeedRoot = rootPosition;
-                            preAimSeedAim = resolvedAimPoint;
-                            preAimSeedDistance = distance;
-                            preAimSeedAngleDeg = fovScoreDeg;
-                            preAimSeedRay = rayDecision;
-                            preAimSeedHitKind = TraceHitKind::Barrier;
-                        }
-                    } else {
-                        rayDecision.barrier = RayDecisionStatus::Clear;
                     }
                 } else if (!allowedAsEngageable && hybridLiveWorldGate && !contourFallback &&
                            rayDecision.IsObservationVacuum()) {
@@ -3344,14 +3521,9 @@ namespace OW {
                         allowedAsEngageable = true;
                         admittedViaVacuumGrace = true;
                     }
-                    if (hybridLiveWorldGate && !contourFallback && step > 0 &&
-                        rayDecision.IsObservationVacuum()) {
+                    if (step > 0 && rayDecision.IsObservationVacuum()) {
                         sawUnresolvedFallbackForCandidate = true;
                     }
-                    // Do NOT set sawOccludedForCandidate on a cold-cache observation vacuum
-                    // (Unknown/Stale): let the queued bone ray return a real Clear/Occluded verdict
-                    // instead of prematurely entering PreAim, arming ReactionDelayGate, and
-                    // starving bone rays with EdgeFanBorrow.
                 } else if (!allowedAsEngageable && rayDecision.world == RayDecisionStatus::Occluded) {
                     sawOccludedForCandidate = true;
                 }
@@ -3459,7 +3631,7 @@ namespace OW {
                 next.guidanceBoneId = candidateBoneId;
                 next.requireExplicitCritical = usedExplicitCritical;
                 next.rawGuidancePoint = rootPosition;
-                next.predictedGuidancePoint = resolvedAimPoint;
+                next.predictedGuidancePoint = centerPredictedAimPoint;
                 next.acceptanceMask = TargetPipeline::ResolveAcceptanceMask(
                     hitAcceptance, rawCandidateMask, distance, Config::View_aimbotMaxHead(), candidateBoneId);
                 next.worldClearSlotMask = rayDecision.WorldClear()
@@ -3470,15 +3642,16 @@ namespace OW {
                     : 0u;
                 // Under Hybrid world/barrier occlusion + AnyValidHitbox, populate per-render-slot
                 // fresh WorldClear (and BarrierClear when WaitBarrierDrop is active) bits
-                // non-blocking from TraceCache so off-guidance bones never fire through walls or shields.
-                if (hybridLiveWorldGate && liveRayScene != 0 && !contourFallback &&
+                // non-blocking from Embree (Mode 3) or TraceCache (Mode 2) so off-guidance bones
+                // never fire through walls or shields.
+                if (hybridLiveWorldGate && (embreeStaticReady || liveRayScene != 0) && !contourFallback &&
                     hitAcceptance == HitAcceptance::AnyValidHitbox &&
                     next.acceptanceMask != 0 && fovContext.valid) {
                     const bool checkOffGuidanceBarrier =
                         slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop;
                     const bool checkOffGuidanceEngineBarrier =
-                        slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
-                        barrierRayMask != 0;
+                        IsEngineBarrierPolicy(slotVisibilityPolicy) &&
+                        barrierRayMask != 0 && liveRayScene != 0;
                     for (std::size_t slot = 0; slot < Plexies20260609::kSkeletonSlotCount; ++slot) {
                         const SkeletonBoneMask grpBit = kSkeletonBoneGroupForRenderSlot[slot];
                         const uint32_t slotBit = slot < 32 ? (1u << static_cast<uint32_t>(slot)) : 0u;
@@ -3491,49 +3664,81 @@ namespace OW {
                         if (!TargetingDetail::TryResolveSkeletonBonePoint(entity, slot, slotBoneId, slotPoint))
                             continue;
                         const Vector3 predictedSlotPoint = TargetPipeline::ComputeAcceptanceRayEndpoint(
-                            slotPoint, rootPosition, resolvedAimPoint, nativeHitWindow);
+                            slotPoint, rootPosition, centerPredictedAimPoint, nativeHitWindow);
+                        bool slotWorldClear = false;
                         EngineTrace::Request slotReq{};
                         slotReq.start = {fovContext.camera.X, fovContext.camera.Y, fovContext.camera.Z};
                         slotReq.end = {predictedSlotPoint.X, predictedSlotPoint.Y, predictedSlotPoint.Z};
                         slotReq.mask = worldRayMask;
                         slotReq.sceneEpoch = liveRayScene;
-                        if (const auto slotCached = RayRuntime::Broker().Latest(
-                                slotReq, frame.sequence, entity.connection_epoch, liveRayScene,
-                                candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
-                                EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
-                                RaySegmentKind::Direct, 0, entity.body_authority_revision)) {
-                            if (slotCached->world == RayDecisionStatus::Clear) {
-                                next.worldClearSlotMask |= slotBit;
-                                if (!checkOffGuidanceBarrier) {
-                                    next.barrierClearSlotMask |= slotBit;
-                                } else {
-                                    bool slotBarrierClear = true;
-                                    if (checkOffGuidanceEngineBarrier) {
-                                        slotBarrierClear = false;
-                                        EngineTrace::Request slotBarReq = slotReq;
-                                        slotBarReq.mask = barrierRayMask;
-                                        if (const auto slotBarCached = RayRuntime::Broker().Latest(
-                                                slotBarReq, frame.sequence, entity.connection_epoch, liveRayScene,
-                                                candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
-                                                EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
-                                                RaySegmentKind::Barrier, 0, entity.body_authority_revision)) {
-                                            if (slotBarCached->world == RayDecisionStatus::Clear &&
-                                                slotBarCached->Fresh(candidateRayMaxAgeMs)) {
-                                                slotBarrierClear = true;
+                        if (embreeStaticReady) {
+                            const bool staticBlocked = embreeSnap->IsSegmentOccluded(
+                                fovContext.camera, predictedSlotPoint);
+                            if (!staticBlocked) {
+                                // Respect Unicorn dynamic verdict: fresh Occluded blocks (door/payload/Mei wall),
+                                // fresh Clear confirms even if native entity.Vis lags behind.
+                                bool dynBlocked = false;
+                                bool dynConfirmedClear = false;
+                                if (liveRayScene != 0) {
+                                    if (const auto slotCached = RayRuntime::Broker().Latest(
+                                            slotReq, frame.sequence, entity.connection_epoch, liveRayScene,
+                                            candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
+                                            EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
+                                            RaySegmentKind::Direct, 0, entity.body_authority_revision)) {
+                                        if (slotCached->Fresh(candidateRayMaxAgeMs)) {
+                                            if (slotCached->world == RayDecisionStatus::Occluded) {
+                                                dynBlocked = true;
+                                            } else if (slotCached->world == RayDecisionStatus::Clear) {
+                                                dynConfirmedClear = true;
                                             }
                                         }
                                     }
-                                    if (slotBarrierClear &&
-                                        !BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
-                                            fovContext.camera,
-                                            predictedSlotPoint,
-                                            frame.local,
-                                            entities,
-                                            frame.dynamic,
-                                            now,
-                                            EntitySceneGeneration())) {
-                                        next.barrierClearSlotMask |= slotBit;
+                                }
+                                // Never trust per-entity entity.Vis for off-guidance bones when Unicorn is live:
+                                // a head poking above a payload sets entity.Vis == true while pelvis is behind
+                                // the dynamic payload. Require Unicorn confirmation (warmed in Slot 1) when live.
+                                slotWorldClear = !dynBlocked && (dynConfirmedClear || liveRayScene == 0);
+                            }
+                        } else if (liveRayScene != 0) {
+                            if (const auto slotCached = RayRuntime::Broker().Latest(
+                                    slotReq, frame.sequence, entity.connection_epoch, liveRayScene,
+                                    candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
+                                    EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
+                                    RaySegmentKind::Direct, 0, entity.body_authority_revision)) {
+                                slotWorldClear = (slotCached->world == RayDecisionStatus::Clear);
+                            }
+                        }
+                        if (slotWorldClear) {
+                            next.worldClearSlotMask |= slotBit;
+                            if (!checkOffGuidanceBarrier) {
+                                next.barrierClearSlotMask |= slotBit;
+                            } else {
+                                bool slotBarrierClear = true;
+                                if (checkOffGuidanceEngineBarrier) {
+                                    slotBarrierClear = false;
+                                    EngineTrace::Request slotBarReq = slotReq;
+                                    slotBarReq.mask = barrierRayMask;
+                                    if (const auto slotBarCached = RayRuntime::Broker().Latest(
+                                            slotBarReq, frame.sequence, entity.connection_epoch, liveRayScene,
+                                            candidateKey, entity.actor_generation, slotBoneId, candidateRayMaxAgeMs,
+                                            EngineTrace::RayQueryBroker::kDefaultMaxEndpointDriftMeters,
+                                            RaySegmentKind::Barrier, 0, entity.body_authority_revision)) {
+                                        if (slotBarCached->world == RayDecisionStatus::Clear &&
+                                            slotBarCached->Fresh(candidateRayMaxAgeMs)) {
+                                            slotBarrierClear = true;
+                                        }
                                     }
+                                }
+                                if (slotBarrierClear &&
+                                    !BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                        fovContext.camera,
+                                        predictedSlotPoint,
+                                        frame.local,
+                                        entities,
+                                        frame.dynamic,
+                                        now,
+                                        EntitySceneGeneration())) {
+                                    next.barrierClearSlotMask |= slotBit;
                                 }
                             }
                         }
@@ -3543,11 +3748,12 @@ namespace OW {
                     entity,
                     next.guidanceBoneId,
                     weaponSpec,
-                    Config::View_hitbox(),
+                    activeHitboxScale,
                     Config::kLegacyDefaultHitboxRadius,
                     projectileSpec.projectileRadius);
                 const Vector3 reverseLateralOffset =
-                    (!contourFallback && !fovEvaluation.acceptedByPrediction && lead.predictionEnabled)
+                    (!contourFallback && !stepUsedMultipointEdge &&
+                     !fovEvaluation.acceptedByPrediction && lead.predictionEnabled)
                         ? ComputeReverseLateralAimOffset(
                               fovContext.camera,
                               rootPosition,
@@ -3555,7 +3761,7 @@ namespace OW {
                               lead.targetVelocity,
                               next.effectiveHitWindow,
                               projectileSpec.projectileRadius,
-                              Config::View_hitbox())
+                              activeHitboxScale)
                         : Vector3{};
                 next.guidanceAimPoint = fovEvaluation.acceptedAimPoint + reverseLateralOffset;
                 if (reverseLateralOffset.Size() > 0.00001f)
@@ -3569,6 +3775,7 @@ namespace OW {
                 next.intentGain = acqCtx.useIntentEngine ? intentSnapshot.activeTargetGain : 1.0f;
                 next.stance = acqCtx.useIntentEngine ? intentSnapshot.stance : InputStance::ActiveDrag;
                 next.visibilityPolicy = slotVisibilityPolicy;
+                next.visibilityCapabilities = visCaps;
                 next.barrierPolicy = slotBarrierPolicy;
                 next.distance = distance;
                 next.angularErrorDeg = fovScoreDeg;
@@ -3579,6 +3786,9 @@ namespace OW {
                 next.ray = rayDecision;
                 next.hitKind = stepHitKind;
                 next.trajectorySegments = chordPlan.segmentCount;
+                next.usedMultipointEdge = stepUsedMultipointEdge;
+                next.exposureRatioMeasured = stepExposureRatioMeasured;
+                next.multipointExposureRatio = stepMultipointExposure;
                 next.contour = contourObservation;
                 next.plan = candidateConfig.value;
                 next.planPreferred = preferred;
@@ -3714,6 +3924,7 @@ namespace OW {
                             preSol.intentGain = acqCtx.useIntentEngine ? intentSnapshot.activeTargetGain : 1.0f;
                             preSol.stance = acqCtx.useIntentEngine ? intentSnapshot.stance : InputStance::ActiveDrag;
                             preSol.visibilityPolicy = slotVisibilityPolicy;
+                            preSol.visibilityCapabilities = visCaps;
                             preSol.barrierPolicy = slotBarrierPolicy;
                             preSol.distance = preAimSeedDistance;
                             preSol.angularErrorDeg = preAimSeedAngleDeg;
@@ -3847,10 +4058,19 @@ namespace OW {
                 reverseBrokenEntityKey != 0 &&
                 best.entityKey == reverseBrokenEntityKey &&
                 (reverseBrokenActorGeneration == 0 || best.actorGeneration == reverseBrokenActorGeneration);
+            const bool barrierPreAim = best.hitKind == TraceHitKind::Barrier;
+            const bool dynamicWorldPreAim = best.hitKind == TraceHitKind::DynamicWorld;
+            const bool useEmbreeCorner = visCaps.staticWorldQuery && !barrierPreAim && !dynamicWorldPreAim;
+            bool shouldRefreshEmbreeCorner = true;
+            float cachedPeekDist = (std::numeric_limits<float>::infinity)();
+            float cachedTtvSec = (std::numeric_limits<float>::infinity)();
+            PeekSide cachedPeekSide = PeekSide::None;
+            Vector3 cachedWallNormal{};
+            bool cachedHasWallNormal = false;
             {
                 std::lock_guard<std::mutex> preAimLock(TargetingDetail::RuntimePreAimMutex());
                 auto& tracker = TargetingDetail::RuntimePreAimTrackerStorage();
-                const bool barrierPreAim = best.hitKind == TraceHitKind::Barrier;
+                const bool canProbeCorner = !barrierPreAim && visCaps.cornerGeometry;
                 keepPreAim = tracker.Update(
                     best.entityKey,
                     best.actorGeneration,
@@ -3864,14 +4084,21 @@ namespace OW {
                     fovContext.forward,
                     best.motion.worldVelocity,
                     candidateReverseBroken,
-                    !barrierPreAim && hybridLiveWorldGate && liveRayScene != 0);
+                    canProbeCorner);
                 if (keepPreAim) {
                     if (!barrierPreAim) {
                         TargetingDetail::RuntimeReactionDelayGateStorage()
                             .ObserveOccludedOrPreAim(best.entityKey, best.actorGeneration, now64, true);
                     }
-                    needEdgeFanPass = !barrierPreAim && hybridLiveWorldGate && liveRayScene != 0 &&
+                    needEdgeFanPass = !barrierPreAim && !useEmbreeCorner &&
+                        visProvider.ShouldScheduleUnicornBatch(visCtx) &&
                         tracker.NeedsEdgeFanPass(isRefinePass, fanLo, fanHi);
+                    shouldRefreshEmbreeCorner = tracker.ShouldRefreshDirectCornerEstimate(now64);
+                    cachedPeekDist = tracker.PeekDistanceMeters();
+                    cachedTtvSec = tracker.TimeToVisibleSec();
+                    cachedPeekSide = tracker.CurrentPeekSide();
+                    cachedWallNormal = tracker.BlockingWallNormal();
+                    cachedHasWallNormal = tracker.HasBlockingWallNormal();
                     fanAnchor = tracker.FanAnchorTargetPos();
                     fanLateral = tracker.LateralDir();
                     fanMaxWidth = tracker.MaxFanWidthMeters();
@@ -3887,7 +4114,60 @@ namespace OW {
                 best = bestEngageable.valid ? bestEngageable : TargetSolution{};
                 selectedEngageableViaVacuumGrace = bestEngageable.valid ? bestEngageableViaVacuumGrace : false;
             } else {
-                if (needEdgeFanPass && fovContext.valid) {
+                // Mode 3 (HybridEmbree): synchronous bilateral corner & peek-distance bisection
+                // via visProvider (throttled to ~25ms while PreAimPhase::Parked, zero heap allocs).
+                // DynamicWorld occluders (payloads/Mei walls/doors) fall through cleanly to Unicorn
+                // EdgeFan since offline .tri meshes exclude them.
+                bool ranEmbreeCorner = false;
+                if (useEmbreeCorner && fovContext.valid) {
+                    if (!shouldRefreshEmbreeCorner) {
+                        // Parked throttle hit (<25ms since last Embree corner probe): reuse cached telemetry.
+                        ranEmbreeCorner = true;
+                        best.peekDistanceMeters = cachedPeekDist;
+                        best.timeToVisibleSec = cachedTtvSec;
+                        best.peekSide = cachedPeekSide;
+                        best.blockingWallNormal = cachedWallNormal;
+                        best.hasBlockingWallNormal = cachedHasWallNormal;
+                    } else {
+                        Visibility::PreAimCornerRequest cornerReq{};
+                        cornerReq.entityKey = best.entityKey;
+                        cornerReq.actorGeneration = best.actorGeneration;
+                        cornerReq.targetPos = best.rawGuidancePoint;
+                        cornerReq.targetVelocity = best.motion.worldVelocity;
+                        cornerReq.maxFanWidthMeters = fanMaxWidth;
+                        cornerReq.seedHitKind = best.hitKind;
+                        cornerReq.tracker = nullptr;  // Keep Embree trace outside RuntimePreAimMutex
+                        const auto cornerRes = visProvider.ResolvePreAimCorner(visCtx, cornerReq);
+                        if (cornerRes.handledSynchronously) {
+                            ranEmbreeCorner = true;
+                            best.peekDistanceMeters = cornerRes.peekDistanceMeters;
+                            best.timeToVisibleSec = cornerRes.timeToVisibleSec;
+                            best.peekSide = cornerRes.peekSide;
+                            best.blockingWallNormal = cornerRes.blockingWallNormal;
+                            best.hasBlockingWallNormal = cornerRes.hasBlockingWallNormal;
+                            std::lock_guard<std::mutex> preAimLock(TargetingDetail::RuntimePreAimMutex());
+                            auto& tracker = TargetingDetail::RuntimePreAimTrackerStorage();
+                            tracker.ApplyDirectCornerEstimate(
+                                cornerRes.cornerFound,
+                                cornerRes.parkPoint,
+                                cornerRes.peekDirection,
+                                cornerRes.peekDistanceMeters,
+                                cornerRes.timeToVisibleSec,
+                                now64,
+                                cornerRes.peekSide,
+                                cornerRes.blockingWallNormal,
+                                cornerRes.hasBlockingWallNormal);
+                            hasParkPoint = tracker.HasParkPoint();
+                            parkPoint = tracker.ParkPoint();
+                            phase = tracker.Phase();
+                        } else if (cornerRes.needsEdgeFan) {
+                            std::lock_guard<std::mutex> preAimLock(TargetingDetail::RuntimePreAimMutex());
+                            auto& tracker = TargetingDetail::RuntimePreAimTrackerStorage();
+                            needEdgeFanPass = tracker.NeedsEdgeFanPass(isRefinePass, fanLo, fanHi);
+                        }
+                    }
+                }
+                if (!ranEmbreeCorner && needEdgeFanPass && fovContext.valid) {
                     const auto fanRays = PreAim::BuildEdgeFanRays(
                         fovContext.camera, fanAnchor, fanLateral, fanLo, fanHi, isRefinePass);
                     std::array<std::optional<RayDecision>, PreAim::kEdgeFanRayCount> fanDecisions{};
@@ -3912,6 +4192,10 @@ namespace OW {
                     hasParkPoint = tracker.HasParkPoint();
                     parkPoint = tracker.ParkPoint();
                     phase = tracker.Phase();
+                    if (tracker.HasBlockingWallNormal()) {
+                        best.blockingWallNormal = tracker.BlockingWallNormal();
+                        best.hasBlockingWallNormal = true;
+                    }
                     const bool hasUrgentBoneProbe =
                         batchInput.top1Primary.urgentCount > 0 ||
                         batchInput.top1FallbackOrWarmup.urgentCount > 0;
@@ -3928,6 +4212,10 @@ namespace OW {
                                 RaySegmentKind::EdgeFan, nextFanRays[r].segmentIndex);
                         }
                     }
+                }
+                if (!best.hasBlockingWallNormal && cachedHasWallNormal) {
+                    best.blockingWallNormal = cachedWallNormal;
+                    best.hasBlockingWallNormal = true;
                 }
                 best.preAimParkPointValid = hasParkPoint;
                 if (hasParkPoint) {
@@ -4003,7 +4291,7 @@ namespace OW {
             AimCandidateConfig selectedConfig(best.entitySnapshot.HeroID);
             if (best.effectiveFovDeg <= 0.0f) {
                 best.effectiveFovDeg = Config::ResolveDynamicAimFovForDistance(
-                    Config::View_Fov(), best.distance);
+                    baseFovDeg, best.distance);
             }
             best.dynamicFov = Config::IsDynamicAimFovActive();
             best.dynamicFovPresetId = best.dynamicFov ? Config::View_aimbotDynamicFovPresetId() : -1;
@@ -4013,9 +4301,11 @@ namespace OW {
                 Config::SetRuntimeDrawFov(best.effectiveFovDeg, drawState.slotKind, drawState.slotIndex);
             }
         }
-        Config::aimbotEffectiveHitWindow = best.valid
-            ? best.effectiveHitWindow
-            : 0.0f;
+        if (secondary) {
+            Config::aimbotEffectiveHitWindow2 = best.valid ? best.effectiveHitWindow : 0.0f;
+        } else {
+            Config::aimbotEffectiveHitWindow = best.valid ? best.effectiveHitWindow : 0.0f;
+        }
 
         // Update Stage 2 rotating fallback cursor (R5 fix): reset to 0 when a valid target
         // is acquired so top-ranked candidates always take priority; advance by topK when
@@ -4037,7 +4327,7 @@ namespace OW {
             best.acceptanceMask != 0 && fovContext.valid &&
             batchInput.top1FallbackOrWarmup.count == 0) {
             const bool warmOffGuidanceBarrier =
-                slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
+                IsEngineBarrierPolicy(slotVisibilityPolicy) &&
                 barrierRayMask != 0;
             const uint32_t warmupRayMaxAgeMs =
                 TargetPipeline::ResolveCandidateRayMaxAgeMs(best.entitySnapshot.velocity.Size());
@@ -4064,6 +4354,11 @@ namespace OW {
                     continue;
                 const Vector3 predictedSlotPoint = TargetPipeline::ComputeAcceptanceRayEndpoint(
                     slotPoint, best.rawGuidancePoint, best.predictedGuidancePoint, best.nativeHitWindow);
+                // In Mode 3 (HybridEmbree), never waste Slot 1 Unicorn warmup on a static-occluded bone.
+                if (embreeStaticReady && needWorldWarmup &&
+                    embreeSnap->IsSegmentOccluded(fovContext.camera, predictedSlotPoint)) {
+                    continue;
+                }
                 const RaySegmentKind slotSegKind = needBarrierWarmup
                     ? RaySegmentKind::Barrier : RaySegmentKind::Direct;
                 const uint64_t slotMask = needBarrierWarmup ? barrierRayMask : worldRayMask;
@@ -4232,10 +4527,20 @@ namespace OW {
             ? Config::slotTargetRules.barrierPolicy : Config::aimBarrierPolicy);
         const VisibilityPolicy slotVisibilityPolicy = ResolveVisibilityPolicyFromMode(
             activeVisibilityMode, slotBarrierPolicy, barrierRayMask);
-        const bool hybridLiveWorldGate =
-            activeRayBackend == static_cast<int>(RayDecisionPolicy::Hybrid) &&
+        const bool globalHybridEmbreeMode = UI::Preferences::ActiveUsesEmbree();
+        const EmbreeWorld::CompiledScenePtr embreeSnap = globalHybridEmbreeMode
+            ? RayRuntime::SnapshotEmbreeScene()
+            : EmbreeWorld::CompiledScenePtr{};
+        const bool embreeStaticReady = embreeSnap && embreeSnap->Valid();
+        if (embreeStaticReady) {
+            EnsureHitWindowEmbreeHookRegistered();
+        }
+        const bool unicornServiceReady =
             RayRuntime::HasAttachedService() &&
             RayRuntime::SceneEpoch() != 0;
+        const VisibilityCapabilities trigVisCaps = ResolveRuntimeVisibilityCapabilities(
+            slotVisibilityPolicy, embreeStaticReady, unicornServiceReady);
+        const bool hybridLiveWorldGate = trigVisCaps.perBoneOcclusion;
         const uint64_t liveTriggerRayScene = hybridLiveWorldGate ? RayRuntime::SceneEpoch() : 0;
         WarnIfHybridServiceUnbound(activeRayBackend, now);
         float bestNormalizedScore = (std::numeric_limits<float>::max)();
@@ -4383,19 +4688,62 @@ namespace OW {
                         trigChordPlan.segments[0] = {fovContext.camera, aimPoint};
                     }
 
+                    bool triggerStaticOccluded = false;
+                    bool triggerUsedEdge = false;
+                    bool triggerExposureRatioMeasured = false;
+                    float triggerMultipointExposure = 0.0f;
+                    TraceHitKind triggerHybridHitKind = TraceHitKind::Unknown;
+                    bool resolvedExactCrosshairImpact = false;
+                    BoneWorldShapeBuffer trigShapes{};
+                    // Mode 3 (HybridEmbree) Triggerbot Exact Crosshair-Impact Verification:
+                    // Always resolve the exact crosshair-to-capsule impact point along fovContext.forward
+                    // so we BOTH (a) reject shots aimed at the wall-occluded side of a hitbox even when
+                    // the bone center is static-clear, AND (b) admit shots on an exposed peeking edge
+                    // even when the bone center is behind static cover.
+                    if (embreeStaticReady && trigChordPlan.segmentCount == 1 && nativeUsable) {
+                        trigShapes = BuildBoneWorldShapes(
+                            entity, boneId,
+                            nativeInput.displacement + sampleDisplacement,
+                            1.0f, false);
+                        if (!trigShapes.Empty()) {
+                            const float clampedScale = Config::ClampHitboxScalePercent(nativeInput.hitboxScalePercent);
+                            const float safeProjR = std::isfinite(nativeInput.projectileRadius)
+                                ? (std::max)(0.0f, nativeInput.projectileRadius) : 0.0f;
+                            V3Raycast::Query q{fovContext.camera, fovContext.forward,
+                                               distance + trigShapes.maxRadius + safeProjR + 0.5f,
+                                               safeProjR, clampedScale};
+                            const auto xhairHit = V3Raycast::TraceNative(q, trigShapes.Span());
+                            if (xhairHit.status == V3Raycast::Status::Hit &&
+                                TargetingDetail::IsFiniteVector(xhairHit.point) &&
+                                std::isfinite(xhairHit.distance) && xhairHit.distance > 0.05f) {
+                                const Vector3 xhairPoint = xhairHit.point;
+                                trigChordPlan.impactPoint = xhairPoint;
+                                trigChordPlan.segments[0] = {fovContext.camera, xhairPoint};
+                                resolvedExactCrosshairImpact = true;
+                            }
+                        }
+                    }
                     RayDecision candidateRay = MakeNativeRayDecision(
                         entity, boneId, fovContext.camera,
-                        fovContext.forward * distance, aimPoint,
-                        nativeInput, frame.sequence, false, &trigChordPlan);
-                    TraceHitKind triggerHitKind = candidateRay.world == RayDecisionStatus::Clear
-                        ? TraceHitKind::None
-                        : (candidateRay.world == RayDecisionStatus::Occluded ? TraceHitKind::World : TraceHitKind::Unknown);
+                        fovContext.forward * distance,
+                        resolvedExactCrosshairImpact ? trigChordPlan.impactPoint : aimPoint,
+                        nativeInput, frame.sequence, false, &trigChordPlan,
+                        /*submitBrokerQuery=*/true, RayDecision::kDefaultMaxAgeMs,
+                        &triggerStaticOccluded, &triggerHybridHitKind);
+                    if (embreeStaticReady && resolvedExactCrosshairImpact && !triggerStaticOccluded) {
+                        triggerUsedEdge = embreeSnap->IsSegmentOccluded(fovContext.camera, aimPoint);
+                    }
+                    TraceHitKind triggerHitKind = (embreeStaticReady && triggerHybridHitKind != TraceHitKind::Unknown)
+                        ? triggerHybridHitKind
+                        : (candidateRay.world == RayDecisionStatus::Clear
+                            ? TraceHitKind::None
+                            : (candidateRay.world == RayDecisionStatus::Occluded ? TraceHitKind::World : TraceHitKind::Unknown));
                     // Phase 3 (§8.2, Decision #4): WaitBarrierDrop Trigger strictly checks engine
                     // barrier layer (when available) + dynamic barrier geometry (Lite & Ray; skipped in Vision/Contour)
                     // so shots are never wasted into shields.
                     if (!contourFallback && slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
                         bool engineBarrierActive = false;
-                        if (slotVisibilityPolicy == VisibilityPolicy::RayWorldAndBarrier &&
+                        if (IsEngineBarrierPolicy(slotVisibilityPolicy) &&
                             hybridLiveWorldGate && liveTriggerRayScene != 0 &&
                             candidateRay.WorldClear()) {
                             const auto barrierEval = TrajectoryRay::EvaluateBarrierLayerDecision(
@@ -4476,6 +4824,42 @@ namespace OW {
                     if (!candidateConfig.Passes(entity, distance, angularScoreDeg, stage2Vis))
                         continue;
 
+                    // Compute true multipoint exposure ratio in Mode 3 (HybridEmbree) for the
+                    // passing trigger bone slot (single 8-wide SIMD batch, zero heap allocs).
+                    if (embreeStaticReady && !contourFallback) {
+                        if (!trigShapes.Empty() && trigChordPlan.segmentCount == 1) {
+                            const float trigScaleFactor = std::clamp(
+                                Config::ClampHitboxScalePercent(nativeInput.hitboxScalePercent) / 100.0f,
+                                0.05f, 1.0f);
+                            const BoneWorldShapeBuffer scaledTrigShapes =
+                                ScaleBoneWorldShapes(trigShapes, trigScaleFactor);
+                            if (!scaledTrigShapes.Empty()) {
+                                HybridRay::DynamicBarrierCheckFn trigBarrierFn{};
+                                if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
+                                    trigBarrierFn = [&](const Vector3& a, const Vector3& b) {
+                                        return BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                            a, b, localEntity, entities, frame.dynamic,
+                                            now, EntitySceneGeneration());
+                                    };
+                                }
+                                const auto trigMp = HybridRay::ProbeBoneMultipoints(
+                                    *embreeSnap, fovContext.camera, scaledTrigShapes.Span(),
+                                    aimPoint, (boneId == BONE_HEAD), trigBarrierFn, 0.78f,
+                                    /*scanAllForExposureRatio=*/true);
+                                triggerExposureRatioMeasured = trigMp.testedPoints > 0;
+                                triggerMultipointExposure = trigMp.testedPoints > 0
+                                    ? trigMp.ExposureRatio()
+                                    : 1.0f;
+                            } else {
+                                triggerExposureRatioMeasured = true;
+                                triggerMultipointExposure = 1.0f;
+                            }
+                        } else {
+                            triggerExposureRatioMeasured = true;
+                            triggerMultipointExposure = 1.0f;
+                        }
+                    }
+
                     entityHadClearBone = true;
                     entityBestNormalizedScore = normalizedScore;
                     entityBestVelY = lead.targetVelocity.Y;
@@ -4522,8 +4906,12 @@ namespace OW {
                     entityBest.nativeHitWindow = nativeInput;
                     entityBest.ray = candidateRay;
                     entityBest.visibilityPolicy = slotVisibilityPolicy;
+                    entityBest.visibilityCapabilities = trigVisCaps;
                     entityBest.barrierPolicy = slotBarrierPolicy;
                     entityBest.hitKind = triggerHitKind;
+                    entityBest.usedMultipointEdge = triggerUsedEdge;
+                    entityBest.exposureRatioMeasured = triggerExposureRatioMeasured;
+                    entityBest.multipointExposureRatio = triggerMultipointExposure;
                     entityBest.contour = slotContour;
                 }
 
@@ -4595,6 +4983,15 @@ namespace OW {
     inline TargetCandidate AcquireCurrentAimTarget(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
         const auto frame=consumerFrame?consumerFrame:SnapshotFrame();
         return AcquireTarget(*frame, predit, ignoreInvisible);
+    }
+
+    inline TargetSolution AcquireCurrentSecondaryAimSolution(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
+        const auto frame = consumerFrame ? consumerFrame : SnapshotFrame();
+        return AcquireTargetSolution(*frame, predit, ignoreInvisible, 0, nullptr, /*secondary=*/true);
+    }
+
+    inline TargetCandidate AcquireCurrentSecondaryAimTarget(bool predit, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
+        return AcquireCurrentSecondaryAimSolution(predit, ignoreInvisible).ToCandidate();
     }
 
     inline Vector3 GetVector3(bool predit = false, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
@@ -4766,126 +5163,8 @@ namespace OW {
     // =========================================================================
 
     inline Vector3 GetVector3aim2(bool predit = false, bool ignoreInvisible = Config::View_aimbotIgnoreInvisible()) {
-        int TarGetIndex = -1;
-        Vector3 target{};
-        Vector2 CrossHair = TargetingDetail::CrosshairCenter();
-        const Matrix aimViewMatrix = OW::SnapshotViewMatrix();
-        Config::ScopedConfigRead configRead;
-        const TargetingDetail::FovRuntimeContext fovContext = TargetingDetail::SnapshotFovRuntimeContext();
-        const Vector3 camera = TargetingDetail::CameraPosition();
-        auto entities = TargetingDetail::SnapshotEntities();
-        auto local_entity = TargetingDetail::SnapshotLocalEntity();
-        const WeaponSpec* weaponSpec = ResolveWeaponSpec(local_entity.HeroID, Config::View_aimbotAttack());
-        const bool resolvedPrediction = ResolvePredictionEnabled(
-            ClampPredictionOverride(Config::View_aimbotPredictionMode()),
-            weaponSpec,
-            predit);
-        const ProjectileRuntimeSpec projectileSpec =
-            TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local_entity, true);
-        float origin = 100000.f;
-        int selectedBoneId = AimBoneToSkeletonBoneId(Config::Bone2);
-        bool selectedPredictedEntry = false;
-        if (entities.size() > 0) {
-            for (size_t i = 0; i < entities.size(); i++) {
-                const bool teamPass = TargetingDetail::TargetTeamMatches(
-                    entities[i], Config::View_aimbotTeam(), local_entity);
-                if (TargetingDetail::IsRuntimeTargetValid(entities[i], false) && teamPass) {
-                    if (ignoreInvisible && !entities[i].Vis)
-                        continue;
-                    const float initialDistance = camera.DistTo(entities[i].chest_pos);
-                    if (!TargetingDetail::DistancePassesAimFilter(initialDistance))
-                        continue;
-                    int candidateBoneId = AimBoneToSkeletonBoneId(
-                        entities[i].Team ? Config::Bone2 : Config::View_Bone());
-                    Vector3 rootPosition = TargetingDetail::CoreBoneRawPosition(entities[i], candidateBoneId);
-                    if (Config::autobone2 &&
-                        entities[i].HeroID != 0x16dd &&
-                        entities[i].HeroID != 0x16ee) {
-                        int closestBoneId = BONE_CHEST;
-                        Vector3 closestRoot{};
-                        if (TargetingDetail::TrySelectClosestCoreAimPoint(
-                                entities[i],
-                                fovContext,
-                                aimViewMatrix,
-                                CrossHair,
-                                closestBoneId,
-                                closestRoot)) {
-                            candidateBoneId = closestBoneId;
-                            rootPosition = closestRoot;
-                        }
-                    }
-                    if (TargetingDetail::IsZeroVector(rootPosition))
-                        continue;
-
-                    const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
-                        entities[i],
-                        rootPosition,
-                        projectileSpec,
-                        resolvedPrediction,
-                        true);
-                    const float fovEntryHorizonMs =
-                        Config::ClampFovEntryPredictionMs(Config::View_aimbotFovEntryPredictionMs());
-                    const Vector3 fovEntryAimPoint = lead.finalAimPoint +
-                        lead.targetVelocity * (fovEntryHorizonMs / 1000.0f);
-                    FovGeometry::PredictedEntryEvaluation fovEvaluation{};
-                    if (FovGeometry::EvaluateCandidateFovWithPredictedEntry(
-                             fovContext,
-                             rootPosition,
-                             lead.finalAimPoint,
-                             fovEntryAimPoint,
-                             Config::View_Fov2(),
-                             &Config::ResolveDynamicAimFovForDistance,
-                             Config::View_aimbotPredictFovEntry(),
-                             Config::ClampFovEntryMaxOutsideDeg(Config::View_aimbotFovEntryMaxOutsideDeg()),
-                             fovEvaluation)) {
-                        const float distance = fovEvaluation.distance;
-                        const float fovScoreDeg = fovEvaluation.acceptedByPrediction
-                            ? fovEvaluation.projectedScoreDeg
-                            : fovEvaluation.currentScoreDeg;
-                        if (!TargetingDetail::DistancePassesAimFilter(distance))
-                            continue;
-                        float score;
-                        if (Config::View_aimbotPriority() == 0) {
-                            score = fovScoreDeg;
-                        } else if (Config::View_aimbotPriority() == 1) {
-                            score = entities[i].PlayerHealth;
-                        } else {
-                            score = distance;
-                        }
-                        const bool preferCurrentInside = TarGetIndex != -1 &&
-                            selectedPredictedEntry &&
-                            !fovEvaluation.acceptedByPrediction;
-                        const bool predictedEntryLosesToCurrentInside = TarGetIndex != -1 &&
-                            !selectedPredictedEntry &&
-                            fovEvaluation.acceptedByPrediction;
-                        if (!predictedEntryLosesToCurrentInside &&
-                            (preferCurrentInside || score < origin)) {
-                            target = fovEvaluation.acceptedAimPoint;
-                            origin = score;
-                            TarGetIndex = i;
-                            selectedBoneId = candidateBoneId;
-                            selectedPredictedEntry = fovEvaluation.acceptedByPrediction;
-                        }
-                    }
-                }
-            }
-            if (TarGetIndex != -1) {
-                Config::health = entities[TarGetIndex].PlayerHealth;
-                Config::Targetenemyi = TarGetIndex;
-                Config::aimbotEffectiveHitWindow2 = ResolveEffectiveHitWindow(
-                    entities[TarGetIndex],
-                    selectedBoneId,
-                    weaponSpec,
-                    Config::hitbox2,
-                    Config::kLegacyDefaultHitboxRadius,
-                    projectileSpec.projectileRadius);
-            }
-        } else {
-            Config::aimbotEffectiveHitWindow2 = 0.0f;
-        }
-        if (TarGetIndex == -1)
-            Config::aimbotEffectiveHitWindow2 = 0.0f;
-        return target;
+        const TargetCandidate candidate = AcquireCurrentSecondaryAimTarget(predit, ignoreInvisible);
+        return candidate.valid ? candidate.aimPoint : Vector3{};
     }
 
     // =========================================================================

@@ -45,6 +45,10 @@ private:
     std::thread heartbeatThread;
     std::atomic<DWORD> queueThreadId{ 0 };
     std::atomic<DWORD> heartbeatThreadId{ 0 };
+    std::atomic<uint64_t> lastMouseTxMs_{ 0 };
+    std::atomic<uint64_t> lastHeartbeatMs_{ 0 };
+    std::atomic<uint64_t> heartbeatDeferredCount_{ 0 };
+    std::atomic<uint64_t> heartbeatExecutedCount_{ 0 };
     std::function<bool(const std::string&)> writeOverride;
     std::function<bool(std::string_view, DWORD&)> writeChunkOverride;
     std::function<std::string()> readOverride;
@@ -80,6 +84,32 @@ public:
     friend class OutputProtocolSelfTestAccess;
     friend class OutputQueueSelfTestAccess;
     friend class OutputLifecycleSelfTestAccess;
+    friend class Transport1kHzSelfTestAccess;
+    static constexpr uint64_t kHeartbeatQuietWindowMs = 500;
+    static constexpr uint64_t kHeartbeatHardCeilingMs = 3000;
+    static constexpr uint64_t kHeartbeatDeferPollMs = 100;
+
+    static constexpr bool ShouldDeferHeartbeat(
+        uint64_t nowMs,
+        uint64_t lastMouseTxMs,
+        uint64_t lastHeartbeatMs) noexcept
+    {
+        if (lastMouseTxMs == 0 || nowMs < lastMouseTxMs)
+            return false;
+        if ((nowMs - lastMouseTxMs) >= kHeartbeatQuietWindowMs)
+            return false;
+        if (lastHeartbeatMs == 0 || nowMs < lastHeartbeatMs)
+            return true;
+        return (nowMs - lastHeartbeatMs) < kHeartbeatHardCeilingMs;
+    }
+
+    uint64_t HeartbeatDeferredCount() const noexcept {
+        return heartbeatDeferredCount_.load(std::memory_order_relaxed);
+    }
+    uint64_t HeartbeatExecutedCount() const noexcept {
+        return heartbeatExecutedCount_.load(std::memory_order_relaxed);
+    }
+
     explicit SerialTransport(V2::Output::SerialDeviceProtocol& protocol) : protocol_(protocol) {}
     ~SerialTransport();
 

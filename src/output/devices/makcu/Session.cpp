@@ -9,6 +9,9 @@ namespace {
 constexpr uint64_t kPhysicalSnapshotMaxAgeMs = 100;
 constexpr uint64_t kMakcuButtonPollIntervalMs = 60;
 constexpr uint64_t kMakcuTextPollTimeoutMs = 30;
+constexpr uint64_t kMakcuBurstSuppressWindowMs = 200;
+constexpr uint64_t kMakcuBurstPollHardCapMs = 1000;
+constexpr uint64_t kMakcuBurstAfterWriteMinIntervalMs = 8;
 constexpr unsigned kPhysicalButtonsFrame = 1;
 constexpr unsigned kFirmwareVersionFrame = 2;
 constexpr unsigned kFirmwareRejectedFrame = 3;
@@ -28,6 +31,9 @@ void MakcuSession::Reset() {
     makcuTextNeedsSync = false;
     makcuBinaryPollStartedMs = 0;
     makcuNextButtonPollMs = 0;
+    lastMouseMoveMs.store(0, std::memory_order_release);
+    lastBurstAfterWriteMs = 0;
+    burstPollSuppressStartMs = 0;
     makcuButtonDialect.store(MakcuProtocol::ButtonDialect::Side);
 }
 
@@ -70,6 +76,20 @@ void MakcuSession::OnBinaryFrame(const SerialEvent& event) {
     }
 }
 
+bool MakcuSession::AfterWrite(SerialChannel& channel) {
+    const uint64_t now = GetTickCount64();
+    const uint64_t lastMove = lastMouseMoveMs.load(std::memory_order_acquire);
+    const bool activeBurst = lastMove != 0 && now >= lastMove &&
+        (now - lastMove) < kMakcuBurstSuppressWindowMs;
+    if (activeBurst && makcuBinaryPollStartedMs == 0 && !makcuTextNeedsSync &&
+        lastBurstAfterWriteMs != 0 && now >= lastBurstAfterWriteMs &&
+        (now - lastBurstAfterWriteMs) < kMakcuBurstAfterWriteMinIntervalMs) {
+        return true;
+    }
+    lastBurstAfterWriteMs = now;
+    return ReadInputLocked(channel);
+}
+
 bool MakcuSession::Poll(SerialChannel& channel, bool running) {
     return ReadInputLocked(channel) && (!running || RefreshMakcuButtonsLocked(channel));
 }
@@ -86,6 +106,20 @@ bool MakcuSession::Heartbeat(SerialChannel& channel, bool suppressed) {
 
 std::string MakcuSession::EncodeMask(int button, bool enabled) const {
     return MakcuProtocol::Mask(button, enabled);
+}
+
+bool MakcuSession::EncodeMove(int x, int y, int duration, std::string& command) const {
+    const bool ok = KmTextSession::EncodeMove(x, y, duration, command);
+    if (ok) {
+        lastMouseMoveMs.store(GetTickCount64(), std::memory_order_release);
+    }
+    return ok;
+}
+
+int MakcuSession::FlushInterval(OutputCommandType type) const {
+    if (type == OutputCommandType::MouseMove || type == OutputCommandType::MouseAutoMove)
+        return OutputQueueConfig::MouseMoveFlushIntervalMs;
+    return KmTextCommands::FlushInterval(type);
 }
 
 std::string MakcuSession::EncodeButton(int button, bool down) const {
@@ -204,11 +238,28 @@ bool MakcuSession::RefreshMakcuButtonsLocked(SerialChannel& channel)
     const auto now = GetTickCount64();
     if (makcuTextNeedsSync || makcuBinaryPollStartedMs != 0 || now < makcuNextButtonPollMs)
         return true;
+    const uint64_t lastMove = lastMouseMoveMs.load(std::memory_order_acquire);
+    const bool activeBurst = lastMove != 0 && now >= lastMove &&
+        (now - lastMove) < kMakcuBurstSuppressWindowMs;
+    const bool hasAsyncButtonStream = makcuBinaryMonitor ||
+        MakcuProtocol::HasLegacyPrefixedButtonStream(makcuFirmwareVersion.value_or(0));
     {
         std::lock_guard lock(snapshotMutex);
         if (physical.available && now - physical.sampledAtMs < kMakcuButtonPollIntervalMs)
             return true;
+        if (activeBurst && hasAsyncButtonStream && physical.available) {
+            if (burstPollSuppressStartMs == 0)
+                burstPollSuppressStartMs = now;
+            if (now - burstPollSuppressStartMs < kMakcuBurstPollHardCapMs) {
+                // Async km.buttons(1) callbacks are already drained; keep cached state fresh
+                // instead of injecting a blocking 60ms poll mid-burst.
+                physical.sampledAtMs = now;
+                makcuNextButtonPollMs = now + kMakcuButtonPollIntervalMs;
+                return true;
+            }
+        }
     }
+    burstPollSuppressStartMs = 0;
     makcuNextButtonPollMs = now + kMakcuButtonPollIntervalMs;
     if (!makcuBinaryMonitor) {
         bool complete = false;

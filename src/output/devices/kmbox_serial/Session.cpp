@@ -61,6 +61,8 @@ bool KmBoxSerialSession::IsButtonRelease(std::string_view command) const {
 }
 
 int KmBoxSerialSession::FlushInterval(OutputCommandType type) const {
+    if (type == OutputCommandType::MouseMove || type == OutputCommandType::MouseAutoMove)
+        return OutputQueueConfig::MouseMoveFlushIntervalMs;
     return KmTextCommands::FlushInterval(type);
 }
 

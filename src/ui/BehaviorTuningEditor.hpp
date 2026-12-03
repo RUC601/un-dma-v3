@@ -96,14 +96,23 @@ inline bool BehaviorTuningEditor(OW::Config::AimBehaviorTuning& t,int behavior,
             changed|=Float("Apex Window","##apex",t.flickTrajectoryApexWindowMs,0,1000," ms");
         }
     }
+    const bool humanizerActive = OW::Config::IsHumanizerSelected();
     if(behavior==0||behavior==3) {
         changed|=Float("Deadzone","##deadzone",t.trackingDeadzone,0,250," px");
+        ImGui::BeginDisabled(humanizerActive);
         SettingRow("Start Speed Limit");changed|=UICheckbox("##startLimit",&t.startLimiter.enabled);
+        if(humanizerActive) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1
+                ? "(1kHz 拟人启用时自动禁用)"
+                : "(Disabled when Humanizer active)");
+        }
         if(t.startLimiter.enabled) {
             changed|=Float("Initial Speed Cap","##startCap",t.startLimiter.initialCapDegPerSec,0,3600," deg/s");
             changed|=Float("Cap Rise","##capRise",t.startLimiter.capRiseDegPerSec2,0,100000," deg/s2");
             SettingRow("Restart On Target Change");changed|=UICheckbox("##restart",&t.startLimiter.restartOnTargetChange);
         }
+        ImGui::EndDisabled();
     }
     if(behavior==2) {
         const char* methods[]={"Inherit","Linear","PID","Bezier","Piecewise","Accel Limited","Constant","Hybrid PID","Shuwu","Error response curve","Koi proportional"};
@@ -128,11 +137,19 @@ inline bool BehaviorTuningEditor(OW::Config::AimBehaviorTuning& t,int behavior,
     SettingRow("Max Aim Time");PushControlWidth();
     changed|=UISlider("##maxAimTime",&t.maxAimTime,0,100,AtOrAbove("Endless",100,AtOrBelow("Endless",0,Number(0," ms",20))));
     ImGui::PopItemWidth();
+    ImGui::BeginDisabled(humanizerActive);
     SettingRow("Move Split");changed|=UICheckbox("##split",&t.moveSplitEnabled);
+    if(humanizerActive) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1
+            ? "(1kHz 原始计数直通时自动禁用)"
+            : "(Disabled when Humanizer active)");
+    }
     if(t.moveSplitEnabled) {
         SettingRow("Split Chunk");PushControlWidth();changed|=UISlider("##chunk",&t.moveSplitMaxPixels,1,50,Number(0," counts"));ImGui::PopItemWidth();
         SettingRow("Split Delay");PushControlWidth();changed|=UISlider("##delay",&t.moveSplitDelayUs,0,10000,Number(0," us"));ImGui::PopItemWidth();
     }
+    ImGui::EndDisabled();
     OW::Config::NormalizeBehaviorTuning(t);return changed;
 }
 }

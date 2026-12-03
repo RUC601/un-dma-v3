@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,7 +42,24 @@ enum class AimStartLimiterResetReason : std::uint8_t {
     ConnectionChanged,
     TargetChanged,
     Disabled,
+    HumanizerBypass,
 };
+
+inline std::atomic<bool>& AimStartLimiterHumanizerBypassStorage() noexcept
+{
+    static std::atomic<bool> flag{ false };
+    return flag;
+}
+
+inline void SetAimStartLimiterBypassedForHumanizer(bool bypassed) noexcept
+{
+    AimStartLimiterHumanizerBypassStorage().store(bypassed, std::memory_order_release);
+}
+
+inline bool IsAimStartLimiterBypassedForHumanizer() noexcept
+{
+    return AimStartLimiterHumanizerBypassStorage().load(std::memory_order_acquire);
+}
 
 struct AimStartLimiterResult {
     Vector3 outputAngle{};
@@ -99,6 +117,7 @@ inline const char* AimStartLimiterResetReasonName(AimStartLimiterResetReason rea
     case AimStartLimiterResetReason::ConnectionChanged: return "connection_changed";
     case AimStartLimiterResetReason::TargetChanged: return "target_changed";
     case AimStartLimiterResetReason::Disabled: return "disabled";
+    case AimStartLimiterResetReason::HumanizerBypass: return "humanizer_bypass";
     case AimStartLimiterResetReason::None:
     default:
         return "none";
@@ -113,7 +132,8 @@ inline AimStartLimiterResult ApplyAimStartLimiter(
     std::uint64_t targetKey,
     const Vector3& currentAngle,
     const Vector3& requestedAngle,
-    float deltaTimeSeconds)
+    float deltaTimeSeconds,
+    bool bypassForHumanizer = false)
 {
     const AimStartLimiterProfile profile = ValidateAimStartLimiterProfile(rawProfile);
     AimStartLimiterResult result{};
@@ -129,6 +149,17 @@ inline AimStartLimiterResult ApplyAimStartLimiter(
     const float requestedRadians = finiteAngles
         ? std::sqrt(pitchDelta * pitchDelta + yawDelta * yawDelta)
         : 0.0f;
+
+    // Anti-fighting guard: strictly bypass Start Speed Limit whenever Humanizer is active.
+    if (bypassForHumanizer || IsAimStartLimiterBypassedForHumanizer()) {
+        ResetAimStartLimiter(state);
+        result.resetReason = AimStartLimiterResetReason::HumanizerBypass;
+        if (std::isfinite(requestedRadians) && requestedRadians > 0.000001f) {
+            result.requestedSpeedDegPerSec = RAD2DEG(requestedRadians) / deltaTime;
+            result.appliedSpeedDegPerSec = result.requestedSpeedDegPerSec;
+        }
+        return result;
+    }
 
     if (!profile.enabled) {
         const bool wasStarted = state.started;

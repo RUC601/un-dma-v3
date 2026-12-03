@@ -78,6 +78,7 @@ struct OutputQueuedNetCommand {
     std::shared_ptr<OutputCommandCompletion> completion;
     int mouseButtonStateMask = -1;
     std::chrono::steady_clock::time_point enqueuedAt{};
+    bool noCoalesce = false;
 };
 
 

@@ -9,6 +9,7 @@
 #include "output/InputOrchestrator.hpp"
 #include "Game/CalibrationPolicy.hpp"
 #include "output/OutputRuntime.hpp"
+#include "output/OutputOwnership.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/ProcessConnection.hpp"
 #include "output/Quantization.hpp"
@@ -38,6 +39,32 @@ namespace OW {
         int countX,
         int countY,
         int automoveRuntimeMs);
+
+    struct RawHumanizedCountMoveResult {
+        int status = err_queue_stopped;
+        bool dispatched = false;
+        bool mutedByOwnership = false;
+    };
+
+    // 1kHz raw-count direct dispatch entry point:
+    // - Enforces MouseMoveOwnershipArbiter (soft-mutes during HeroSkills macros),
+    //   ShouldSuppressOutput, outputGateOpen, backendGeneration, and connectionEpoch.
+    // - Hard-bypasses QuantizeMouseMoveCounts, forceNonZero, moveSplit (even on
+    //   CatBox/DhzBox/Serial), and forces automoveRuntimeMs = 0 (bypassing Move_Auto).
+    // - Activates KMBox Net noCoalesce for this packet so 1kHz humanized packets are never merged.
+    RawHumanizedCountMoveResult EnqueueRawHumanizedCountMoveForGeneration(
+        int countX,
+        int countY,
+        std::uint64_t expectedGeneration,
+        std::uint64_t expectedConnectionEpoch = 0,
+        MouseMoveOwner owner = MouseMoveOwner::AimPacer1kHz);
+
+    int EnqueueRawHumanizedCountMove(
+        int countX,
+        int countY,
+        std::uint64_t expectedGeneration = 0,
+        std::uint64_t expectedConnectionEpoch = 0,
+        MouseMoveOwner owner = MouseMoveOwner::AimPacer1kHz);
 
     MouseMoveQuantizationState& DefaultMouseMoveQuantizationState();
 

@@ -5,7 +5,10 @@
 #include "Game/WeaponCharge.hpp"
 #include <optional>
 #include "BehaviorController.hpp"
+#include "Features/aim/tactical/TacticalPolicyEngine.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Game/Overwatch.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 
 // =========================================================================
 // Main aimbot thread
@@ -286,8 +289,8 @@ namespace AimbotDetail {
         if (!fovContext.valid)
             return false;
 
-        const bool globalRayMode = UI::Preferences::ActiveVisibilityMode() ==
-            static_cast<int>(UI::Preferences::VisibilityMode::Ray);
+        const bool globalRayMode = UI::Preferences::IsRayVisibilityMode(
+            UI::Preferences::ActiveVisibilityMode());
         for (std::size_t entityIndex=0;entityIndex<entities.size();++entityIndex) {
             const auto& entity=entities[entityIndex];
             const bool contourFallback = contour.enabled && !entity.Vis;
@@ -371,8 +374,8 @@ namespace AimbotDetail {
             OW::TargetingDetail::IsZeroVector(camera))
             return false;
 
-        const bool globalRayMode = UI::Preferences::ActiveVisibilityMode() ==
-            static_cast<int>(UI::Preferences::VisibilityMode::Ray);
+        const bool globalRayMode = UI::Preferences::IsRayVisibilityMode(
+            UI::Preferences::ActiveVisibilityMode());
         for (std::size_t entityIndex=0;entityIndex<entities.size();++entityIndex) {
             const auto& entity=entities[entityIndex];
             const bool contourFallback = contour.enabled && !entity.Vis;
@@ -1920,6 +1923,300 @@ namespace AimbotDetail {
         return true;
     }
 
+    struct TacticalRuntimeStorage {
+        OW::Tactical::TacticalPolicyEngine engine{};
+        uint64_t macroCommandSeq = 0;
+        uint64_t lastTelemetryPublishMs = 0;
+        uint32_t shoulderPeekSuppressedCount = 0;
+        uint32_t airborneHoldCount = 0;
+        uint32_t airborneApexFlickCount = 0;
+        uint64_t lastCountedAirborneKey = 0;
+        OW::Tactical::AirborneTacticalMode lastCountedAirborneMode = OW::Tactical::AirborneTacticalMode::None;
+        bool humanizerArmedByBehavior = false;
+        bool reactionConfigSynced = false;
+        OW::Config::TacticalPolicyConfig lastSyncedConfig{};
+        DWORD lastPostKillStepTick = 0;
+    };
+
+    inline TacticalRuntimeStorage& RuntimeTactical() noexcept {
+        static TacticalRuntimeStorage storage{};
+        return storage;
+    }
+
+    inline OW::Tactical::TacticalPolicyConfig ReadActiveTacticalConfig() noexcept {
+        const auto cfg = OW::Config::ReadTacticalPolicyConfig();
+        OW::Tactical::TacticalPolicyConfig out{};
+        out.masterEnabled = cfg.tacticalEnabled;
+        out.initiation.enabled = cfg.tacticalInitiationTakeover;
+        out.initiation.minSpeedDegPerSec = cfg.staticMinSpeedDegPerSec;
+        out.initiation.alignmentThreshold = cfg.staticAlignmentThreshold;
+        out.initiation.takeoverFovDeg = cfg.staticTakeoverFovDeg;
+        out.initiation.microAdjustHandsOff = cfg.staticMicroAdjustHandsOff;
+        out.initiation.microAdjustThresholdDeg = cfg.staticMicroAdjustThresholdDeg;
+
+        out.peekHold.enabled = cfg.tacticalEmbreePeekHold;
+        out.peekHold.shoulderPeekMaxExposure = cfg.tacticalShoulderPeekMaxExposure;
+        out.peekHold.shoulderPeekMaxMs = cfg.tacticalShoulderPeekMaxMs;
+        out.peekHold.dynamicParkMarginMinM = cfg.tacticalDynamicParkMarginM;
+
+        out.airborne.enabled = cfg.tacticalAirborneMixedPolicy;
+        out.airborne.hitscanSingleHoldLandingProb = cfg.tacticalAirborneHoldProb;
+
+        out.postKillInertia.enabled = cfg.tacticalPostKillInertia;
+        out.postKillInertia.lagMinMs = cfg.tacticalPostKillLagMinMs;
+        out.postKillInertia.lagMaxMs = cfg.tacticalPostKillLagMaxMs;
+        out.postKillInertia.decayTauMs = cfg.tacticalPostKillDecayTauMs;
+
+        out.reaction.enabled = cfg.tacticalRandomizedReaction;
+        out.reaction.standardMeanMs = cfg.tacticalReactionStdMeanMs;
+        out.reaction.standardSigmaMs = cfg.tacticalReactionStdSigmaMs;
+        out.reaction.highMobilityMeanMs = cfg.tacticalReactionHiMobMeanMs;
+        out.reaction.highMobilitySigmaMs = cfg.tacticalReactionHiMobSigmaMs;
+        out.reaction.preparedHoldMeanMs = cfg.tacticalReactionPreparedMeanMs;
+
+        out.microOffset.enabled = cfg.tacticalTargetMicroOffset;
+        out.telemetryGuardEnabled = cfg.tacticalTelemetryGuard;
+        return out;
+    }
+
+    inline void SyncTacticalRuntimeConfig(const OW::Tactical::TacticalPolicyConfig& tCfg,
+                                          uint64_t nowMs) noexcept {
+        auto& rt = RuntimeTactical();
+        const auto rawCfg = OW::Config::ReadTacticalPolicyConfig();
+        if (!rt.reactionConfigSynced || !(rawCfg == rt.lastSyncedConfig)) {
+            rt.lastSyncedConfig = rawCfg;
+            rt.reactionConfigSynced = true;
+            OW::PreAim::ReactionDelayConfig rCfg{};
+            if (tCfg.masterEnabled && tCfg.reaction.enabled) {
+                rCfg = OW::Tactical::RandomizedReactionGate::ToPreAimConfig(tCfg.reaction);
+            }
+            std::lock_guard<std::mutex> lock(OW::TargetingDetail::RuntimePreAimMutex());
+            OW::TargetingDetail::RuntimeReactionDelayGateStorage().SetConfig(rCfg);
+        }
+
+        if (rt.lastTelemetryPublishMs == 0 ||
+            (nowMs >= rt.lastTelemetryPublishMs && (nowMs - rt.lastTelemetryPublishMs) >= 250ULL)) {
+            rt.lastTelemetryPublishMs = nowMs;
+            OW::Tactical::SessionTuningSnapshot tune{};
+            tune.smooth = OW::Config::View_Tracking_smooth();
+            tune.fovDeg = OW::Config::View_Fov();
+            tune.hitboxScale = OW::Config::View_hitbox();
+            tune.reactionMeanMs = tCfg.reaction.standardMeanMs;
+            rt.engine.TelemetryGuard().SetEnabled(tCfg.masterEnabled && tCfg.telemetryGuardEnabled);
+            rt.engine.TelemetryGuard().ObserveTuning(tune);
+            const auto st = rt.engine.TelemetryGuard().Status();
+            OW::Tactical::PublishTacticalTelemetryStatus(st);
+            OW::Config::TacticalTelemetryReadout uiReadout{};
+            uiReadout.sampleCount = st.shotSamples + st.reactionSamples;
+            uiReadout.rollingReactionMeanMs = st.rollingReactionMeanMs;
+            uiReadout.rollingLockToHeadRatio = st.rollingLockToHeadMs;
+            uiReadout.rollingHeadshotRatio = st.rollingHeadshotRatio;
+            uiReadout.maxBaselineDriftPercent = st.maxObservedTuningJumpFraction * 100.0f;
+            uiReadout.abruptJumpFlagged = st.abruptTuningJumpFlagged;
+            uiReadout.shoulderPeekSuppressedCount = rt.shoulderPeekSuppressedCount;
+            uiReadout.airborneHoldCount = rt.airborneHoldCount;
+            uiReadout.airborneApexFlickCount = rt.airborneApexFlickCount;
+            OW::Config::PublishTacticalTelemetryReadout(uiReadout);
+        }
+    }
+
+    inline void RecordTacticalTelemetryDecision(const OW::TargetCandidate& candidate,
+                                                const OW::Tactical::TacticalTickDecision& tDec) noexcept {
+        auto& rt = RuntimeTactical();
+        if (tDec.peekHold.classification == OW::Tactical::PeekBehaviorClass::ShoulderPeekHold) {
+            ++rt.shoulderPeekSuppressedCount;
+        }
+        if (tDec.airborne.active &&
+            (tDec.airborne.mode == OW::Tactical::AirborneTacticalMode::PreHoldLanding ||
+             tDec.airborne.mode == OW::Tactical::AirborneTacticalMode::ApexFlick)) {
+            if (rt.lastCountedAirborneKey != candidate.entityKey ||
+                rt.lastCountedAirborneMode != tDec.airborne.mode) {
+                rt.lastCountedAirborneKey = candidate.entityKey;
+                rt.lastCountedAirborneMode = tDec.airborne.mode;
+                if (tDec.airborne.mode == OW::Tactical::AirborneTacticalMode::PreHoldLanding) {
+                    ++rt.airborneHoldCount;
+                } else {
+                    ++rt.airborneApexFlickCount;
+                }
+            }
+        } else if (!tDec.airborne.active) {
+            rt.lastCountedAirborneKey = 0;
+            rt.lastCountedAirborneMode = OW::Tactical::AirborneTacticalMode::None;
+        }
+    }
+
+    inline void DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition transition) noexcept {
+        auto& rt = RuntimeTactical();
+        if (transition == OW::Humanizer::HumanizerTransition::HardReset) {
+            if (rt.humanizerArmedByBehavior || OW::RuntimeMicroTickPacer().IsArmed()) {
+                OW::RuntimeMicroTickPacer().SetArmed(false);
+                OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+                    OW::Humanizer::HumanizerTransition::HardReset);
+                rt.humanizerArmedByBehavior = false;
+            }
+        } else if (transition == OW::Humanizer::HumanizerTransition::SoftFade) {
+            if (rt.humanizerArmedByBehavior) {
+                OW::Humanizer::HumanizerMacroCommand fadeCmd{};
+                fadeCmd.commandSeq = ++rt.macroCommandSeq;
+                fadeCmd.receiptTimeUs = OW::TargetingDetail::MonotonicNowUs();
+                fadeCmd.hasTarget = false;
+                fadeCmd.insideHitboxStop = true;
+                fadeCmd.targetDeltaCountsX = 0.0f;
+                fadeCmd.targetDeltaCountsY = 0.0f;
+                fadeCmd.microFollowCountsX = 0.0f;
+                fadeCmd.microFollowCountsY = 0.0f;
+                fadeCmd.yawCountsPerRadian = OW::Config::OutputYawCountsPerRadian();
+                fadeCmd.pitchCountsPerRadian = OW::Config::OutputPitchCountsPerRadian();
+                fadeCmd.intentGain = 0.0f;
+                fadeCmd.reversalEaseScale = 1.0f;
+                fadeCmd.transition = OW::Humanizer::HumanizerTransition::SoftFade;
+                OW::Humanizer::ActiveHumanizerRuntime().UpdateMacroCommand(fadeCmd);
+                OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+                    OW::Humanizer::HumanizerTransition::SoftFade);
+            }
+        }
+    }
+
+    inline OW::Tactical::TacticalTickDecision EvaluateBehaviorTacticalTick(
+        const OW::TargetCandidate& candidate,
+        const Vector3& cameraPos,
+        const Vector3& baseAimPoint,
+        uint64_t nowMs,
+        uint64_t nowUs,
+        bool localWeaponSupportsCharge,
+        float targetErrYawDeg,
+        float targetErrPitchDeg,
+        const OW::Tactical::TacticalPolicyConfig& tCfg,
+        OW::Humanizer::HumanizerMacroCommand* outHumCmd = nullptr) noexcept {
+        auto& rt = RuntimeTactical();
+        const auto embreeSnap = candidate.visibilityCapabilities.staticWorldQuery
+            ? OW::RayRuntime::SnapshotEmbreeScene()
+            : OW::EmbreeWorld::CompiledScenePtr{};
+
+        OW::Tactical::TacticalTickInput tIn{};
+        tIn.candidate = &candidate;
+        tIn.cameraPos = cameraPos;
+        tIn.baseAimPoint = baseAimPoint;
+        tIn.nowMs = nowMs;
+        tIn.nowUs = nowUs;
+        tIn.localWeaponSupportsCharge = localWeaponSupportsCharge;
+        tIn.embreeScene = (embreeSnap && embreeSnap->Valid()) ? embreeSnap.get() : nullptr;
+        tIn.targetErrYawDeg = targetErrYawDeg;
+        tIn.targetErrPitchDeg = targetErrPitchDeg;
+        tIn.yawCountsPerRad = OW::Config::OutputYawCountsPerRadian();
+        tIn.pitchCountsPerRad = OW::Config::OutputPitchCountsPerRadian();
+        tIn.staticTakeoverMode = OW::Config::IsHumanizerStaticSelected();
+
+        OW::Tactical::TacticalTickDecision tDec{};
+        if (tIn.staticTakeoverMode) {
+            std::lock_guard<std::mutex> lock(OW::TargetingDetail::RuntimeIntentEngineMutex());
+            tIn.intentEngine = &OW::TargetingDetail::RuntimeIntentEngineStorage();
+            tDec = rt.engine.Evaluate(tIn, tCfg, outHumCmd);
+        } else {
+            tDec = rt.engine.Evaluate(tIn, tCfg, outHumCmd);
+        }
+
+        RecordTacticalTelemetryDecision(candidate, tDec);
+        return tDec;
+    }
+
+    // Drives 1kHz ABCurves Humanizer + MicroTickOutputPacer when Humanizer is active and loaded.
+    // Returns true if Humanizer owns mouse motion this tick (caller skips traditional smoothing/SendMouseMove).
+    // Returns false if Humanizer is disabled or fell back to traditional smoothers (missing abcurves.dll).
+    inline bool TryDispatchHumanizerMotion(
+        uint64_t connectionEpoch,
+        uint64_t targetKey,
+        const AimData& aim,
+        const OW::TargetCandidate& candidate,
+        bool insideHitboxStop,
+        const Vector3& inHitboxTargetAngle,
+        bool hasMicroFollow,
+        float intentGain,
+        float reversalEaseScale,
+        const OW::Humanizer::HumanizerMacroCommand* preFilledTakeoverCmd = nullptr) noexcept {
+        auto& rt = RuntimeTactical();
+        if (!OW::Config::IsHumanizerSelected()) {
+            if (rt.humanizerArmedByBehavior) {
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+            }
+            return false;
+        }
+        auto& humRt = OW::Humanizer::ActiveHumanizerRuntime();
+        if (!humRt.SyncFromConfig(false) || !OW::Config::IsHumanizerMotionActive()) {
+            if (rt.humanizerArmedByBehavior) {
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+            }
+            return false;
+        }
+
+        const auto runtimeSnap = V2::Output::ActiveRuntimeSnapshot();
+        const float yawCpr = OW::Config::OutputYawCountsPerRadian();
+        const float pitchCpr = OW::Config::OutputPitchCountsPerRadian();
+        const float pitchScale = std::clamp(OW::Config::View_aimbotPitchScale(), 0.1f, 3.0f);
+
+        auto& pacer = OW::RuntimeMicroTickPacer();
+        pacer.SetExpectedSession(runtimeSnap.generation, connectionEpoch);
+        pacer.SetConversionCountsPerRadian(yawCpr, pitchCpr);
+
+        OW::Humanizer::HumanizerMacroCommand cmd{};
+        if (preFilledTakeoverCmd != nullptr) {
+            cmd = *preFilledTakeoverCmd;
+        }
+        cmd.commandSeq = ++rt.macroCommandSeq;
+        cmd.targetKey = targetKey;
+        cmd.captureTimeUs = candidate.entitySnapshot.sample_time_us;
+        cmd.receiptTimeUs = OW::TargetingDetail::MonotonicNowUs();
+        cmd.hasTarget = aim.valid;
+        cmd.insideHitboxStop = insideHitboxStop;  // SoftFade inside hitbox: NEVER calls HardReset!
+        const Vector3 angleErr = aim.target_angle - aim.local_angle;
+        cmd.targetDeltaCountsX = -angleErr.Y * yawCpr;
+        cmd.targetDeltaCountsY =  angleErr.X * pitchCpr * pitchScale;
+        if (insideHitboxStop && hasMicroFollow) {
+            const Vector3 followErr = inHitboxTargetAngle - aim.local_angle;
+            cmd.microFollowCountsX = -followErr.Y * yawCpr;
+            cmd.microFollowCountsY =  followErr.X * pitchCpr * pitchScale;
+        } else {
+            cmd.microFollowCountsX = 0.0f;
+            cmd.microFollowCountsY = 0.0f;
+        }
+        cmd.yawCountsPerRadian = yawCpr;
+        cmd.pitchCountsPerRadian = pitchCpr;
+        cmd.intentGain = std::clamp(intentGain, 0.0f, 1.0f);
+        cmd.reversalEaseScale = std::clamp(reversalEaseScale, 0.0f, 1.0f);
+        cmd.taskMode = OW::Config::IsHumanizerStaticSelected()
+            ? OW::Humanizer::HumanizerTaskMode::StaticTakeover
+            : OW::Humanizer::HumanizerTaskMode::Continuous;
+        cmd.staticTakeover = {
+            OW::Config::humanizerStaticMinSpeedDegPerSec,
+            OW::Config::humanizerStaticAlignmentThreshold,
+            OW::Config::humanizerStaticTakeoverFovDeg,
+            OW::Config::humanizerStaticMicroAdjustHandsOff,
+            OW::Config::humanizerStaticMicroAdjustThresholdDeg
+        };
+        if (cmd.taskMode == OW::Humanizer::HumanizerTaskMode::StaticTakeover &&
+            cmd.initiationSampleCount == 0) {
+            std::array<OW::IntentEngine::HumanResidualSample, OW::Humanizer::Abi::kRawHistorySampleCount> hist{};
+            size_t n = 0;
+            {
+                std::lock_guard<std::mutex> lock(OW::TargetingDetail::RuntimeIntentEngineMutex());
+                n = OW::TargetingDetail::RuntimeIntentEngineStorage().CopyRecentHumanResiduals(
+                    hist.data(), hist.size(), 150000ULL, 0ULL, yawCpr, pitchCpr);
+            }
+            cmd.initiationSampleCount = static_cast<std::uint16_t>(n);
+            for (size_t i = 0; i < n; ++i) {
+                cmd.initiationSamples[i] = {
+                    hist[i].residualCountX, hist[i].residualCountY,
+                    static_cast<std::uint32_t>(std::clamp<uint64_t>(hist[i].dtUs, 1ULL, 100000ULL)),
+                    hist[i].timestampUs
+                };
+            }
+        }
+        humRt.UpdateMacroCommand(cmd);
+        pacer.SetArmed(true);
+        rt.humanizerArmedByBehavior = true;
+        return true;
+    }
+
     inline void ResetTrackingTargetContinuity(RuntimeState& state,
                                               const char* reason) {
         const uint64_t previousTargetKey = state.trackingTargetKey;
@@ -1929,6 +2226,10 @@ namespace AimbotDetail {
         state.trackingTargetMissingSinceTick = 0;
         state.trackingInDeadzone = false;
         state.hitboxMotionAssist.Reset();
+        RuntimeTactical().engine.PostKillInertia().Reset();
+        RuntimeTactical().engine.MicroOffset().Reset();
+        RuntimeTactical().lastPostKillStepTick = 0;
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         OW::ResetAimSmoothingState();
         OW::ResetMouseMoveQuantizationState(
             OW::DefaultMouseMoveQuantizationState());
@@ -1973,16 +2274,62 @@ namespace AimbotDetail {
                                           DWORD nowTick) {
         if (state.trackingTargetKey == 0)
             return false;
+        auto& rt = RuntimeTactical();
+        const auto tCfg = ReadActiveTacticalConfig();
+        const uint64_t now64 = GetTickCount64();
         if (state.trackingTargetMissingSinceTick == 0) {
             state.trackingTargetMissingSinceTick = nowTick;
+            rt.lastPostKillStepTick = nowTick;
             OW::HoldAimSmoothingState();
             OW::ResetMouseMoveQuantizationState(
                 OW::DefaultMouseMoveQuantizationState());
+            if (tCfg.masterEnabled && tCfg.postKillInertia.enabled) {
+                rt.engine.PostKillInertia().BeginDropout(now64, tCfg.postKillInertia);
+            }
+            if (OW::Config::IsHumanizerMotionActive()) {
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+            }
         } else {
             OW::PrimeAimSmoothingClock();
         }
-        if (nowTick - state.trackingTargetMissingSinceTick <=
-            OW::TrackingContinuityPolicy::kTargetDropoutGraceMs) {
+
+        // Smooth human post-kill inertia glide (90-160ms perception lag, exponential tau=45-70ms),
+        // yielding immediately on player reverse intent pull.
+        if (tCfg.masterEnabled && tCfg.postKillInertia.enabled &&
+            rt.engine.PostKillInertia().Active()) {
+            bool reverseBroken = false;
+            {
+                std::lock_guard<std::mutex> lock(OW::TargetingDetail::RuntimeIntentEngineMutex());
+                reverseBroken = OW::TargetingDetail::RuntimeIntentEngineStorage()
+                    .Snapshot().reverseBreakTriggered;
+            }
+            const float dtSec = (nowTick > rt.lastPostKillStepTick)
+                ? std::clamp(static_cast<float>(nowTick - rt.lastPostKillStepTick) / 1000.0f, 0.0005f, 0.050f)
+                : 0.0033f;
+            rt.lastPostKillStepTick = nowTick;
+            const auto inertiaStep = rt.engine.PostKillInertia().Step(now64, dtSec, reverseBroken);
+            if (inertiaStep.yieldedToReverseIntent) {
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+                ResetTrackingTargetContinuity(state, "post_kill_reverse_yield");
+                return false;
+            }
+            if (inertiaStep.active && !OW::Config::IsHumanizerMotionActive() &&
+                inertiaStep.angularDeltaRad.Size() > 1e-6f) {
+                const Vector3 localAngle = OW::DirectionToAimEuler(
+                    OW::ReadPlayerControllerViewDirection(SDK->g_player_controller));
+                if (!IsZeroVector(localAngle)) {
+                    MoveAimDelta(localAngle, localAngle + inertiaStep.angularDeltaRad);
+                    g_trackingMoves++;
+                }
+            }
+        }
+
+        const DWORD holdLimitMs = (tCfg.masterEnabled && tCfg.postKillInertia.enabled)
+            ? (std::max)(
+                static_cast<DWORD>(OW::TrackingContinuityPolicy::kTargetDropoutGraceMs),
+                static_cast<DWORD>(rt.engine.PostKillInertia().SampledLagMs()))
+            : static_cast<DWORD>(OW::TrackingContinuityPolicy::kTargetDropoutGraceMs);
+        if (nowTick - state.trackingTargetMissingSinceTick <= holdLimitMs) {
             return true;
         }
         ResetTrackingTargetContinuity(state, "target_dropout_timeout");
@@ -2526,7 +2873,7 @@ namespace AimbotDetail {
     }
 
     inline void ApplyAiAimNoise(Vector3& target, float divisor, bool clampSecondaryFov) {
-        if (!OW::Config::aiaim) return;
+        if (!OW::Config::aiaim || OW::Config::ShouldBypassAiAimNoise()) return;
         target.X += AimNoise(divisor);
         target.Y += AimNoise(divisor);
         target.Z += AimNoise(divisor);
@@ -2816,7 +3163,7 @@ namespace AimbotDetail {
         if (motion.kind != OW::EntityMotionState::Kind::AirborneRising)
             return true;
 
-        constexpr float kGravityMetersPerSecond = 9.8f;
+        constexpr float kGravityMetersPerSecond = OW::TrajectoryRay::kDefaultActorGravityMps2; // 17.5f m/s^2 empirical OW2 actor gravity
         const float verticalSpeed = (std::max)(0.0f, motion.verticalVelocity);
         const float timeToApexMs = (verticalSpeed / kGravityMetersPerSecond) * 1000.0f;
         const float apexWindowMs = OW::Config::ClampTrajectoryApexWindowMs(
@@ -2856,7 +3203,7 @@ namespace AimbotDetail {
         // Finding #3 fix: never release a program-owned auto-charge shot during PreAim,
         // PeekEmerge ReactionDelayGate, or Hybrid ray observation vacuum.
         if (noTarget || !candidate || !candidate->valid ||
-            !OW::CandidateAutoFireGateAllowed(*candidate, UI::Preferences::ActiveRayBackend())) {
+            !OW::CandidateAutoFireGateAllowed(*candidate)) {
             return false;
         }
         // In global Vision mode, Vis=false targets remain eligible for release when
@@ -3274,6 +3621,7 @@ namespace AimbotDetail {
             return;
         }
         if (!IsAimKeyPressed()) {
+            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
             ResetTrackingSession(state);
             return;
         }
@@ -3460,6 +3808,14 @@ namespace AimbotDetail {
                     ? candidate.aimPoint
                     : TrackingSampleAgeCompensatedAimPoint(candidate, GetTickCount()))
                 : Vector3{};
+            const OW::Tactical::TacticalPolicyConfig activeTacticalCfg = ReadActiveTacticalConfig();
+            const uint64_t trackNowMs = GetTickCount64();
+            const uint64_t trackNowUs = OW::TargetingDetail::MonotonicNowUs();
+            SyncTacticalRuntimeConfig(activeTacticalCfg, trackNowMs);
+            if (candidate.valid && candidate.transition == OW::TransitionKind::PeekEmerge &&
+                candidate.reactionRemainingMs > 0.0f) {
+                RuntimeTactical().engine.TelemetryGuard().RecordReactionMs(candidate.reactionRemainingMs);
+            }
             if (!candidate.valid || IsZeroVector(vec)) {
                 HoldTrackingTargetDropout(state, GetTickCount());
                 Diagnostics::Aim("tracking no_move reason=no_target_vector targetIndex=%d entities=%zu",
@@ -3485,33 +3841,59 @@ namespace AimbotDetail {
                 const uint64_t trackingTargetActorKey = TwoStageEntityKey(target);
                 PrepareTrackingTargetContinuity(state, trackingTargetKey, trackingTargetActorKey);
                 state.trackingTargetMissingSinceTick = 0;
-                const OW::TrackingStageDecision stageDecision = OW::EvaluateTrackingStageDecision(
-                    candidate, UI::Preferences::ActiveRayBackend());
-                if (stageDecision == OW::TrackingStageDecision::PreAimParkMove) {
+                if (candidate.preAimPhase == OW::PreAimPhase::Parked) {
+                    std::lock_guard<std::mutex> preAimLock(OW::TargetingDetail::RuntimePreAimMutex());
+                    const auto& tracker = OW::TargetingDetail::RuntimePreAimTrackerStorage();
+                    OW::TargetingDetail::RuntimeReactionDelayGateStorage().ObserveOccludedOrPreAim(
+                        candidate.entityKey, candidate.actorGeneration, trackNowMs,
+                        true, /*wasParkedPreAim=*/true, tracker.LateralDir());
+                }
+                const bool localSupportsCharge = OW::HeroSupportsWeaponCharge(
+                    LocalEntity().HeroID, OW::Config::View_aimbotAttack());
+                const auto preTactical = EvaluateBehaviorTacticalTick(
+                    candidate, CameraPosition(), vec, trackNowMs, trackNowUs,
+                    localSupportsCharge, 0.0f, 0.0f, activeTacticalCfg);
+                if (preTactical.preChargeHint) {
+                    PrepareAimCharge(state);
+                }
+                const OW::TrackingStageDecision stageDecision =
+                    OW::EvaluateTrackingStageDecision(candidate);
+                const bool allowParkOrDynMove =
+                    (stageDecision == OW::TrackingStageDecision::PreAimParkMove) ||
+                    (preTactical.peekHold.classification == OW::Tactical::PeekBehaviorClass::DynamicCoverFollow &&
+                     candidate.preAimParkPointValid);
+                if (allowParkOrDynMove && !preTactical.suppressPull) {
+                    const Vector3 parkAimTarget = preTactical.effectiveAimPoint;
                     const float smoothInput = OW::Config::AimBehaviorSmoothInput(
                         behavior, OW::Config::View_Tracking_smooth(), 1.0f);
                     AimData parkAim = BuildAimData(
-                        vec, false, smoothInput, OW::Config::AimBehaviorAcceleration(behavior),
+                        parkAimTarget, false, smoothInput, OW::Config::AimBehaviorAcceleration(behavior),
                         -1, -1.0f, false);
-                    const float intentGain = std::clamp(candidate.intentGain, 0.0f, 1.0f);
+                    const float intentGain = std::clamp(candidate.intentGain * preTactical.gainScale, 0.0f, 1.0f);
                     if (parkAim.valid && !IsZeroVector(parkAim.smoothed_angle) && intentGain > 0.001f) {
-                        Vector3 parkDelta = (parkAim.smoothed_angle - parkAim.local_angle) * intentGain;
-                        OW::CommitAimSmoothingOutput(parkDelta);
-                        if (parkDelta.Size() > 0.000001f) {
-                            MoveAimDelta(parkAim.local_angle, parkAim.local_angle + parkDelta);
-                            g_trackingMoves++;
+                        if (!TryDispatchHumanizerMotion(
+                                connectionEpoch, trackingTargetKey, parkAim, candidate,
+                                false, parkAim.local_angle, false, intentGain, 1.0f)) {
+                            Vector3 parkDelta = (parkAim.smoothed_angle - parkAim.local_angle) * intentGain;
+                            OW::CommitAimSmoothingOutput(parkDelta);
+                            if (parkDelta.Size() > 0.000001f) {
+                                MoveAimDelta(parkAim.local_angle, parkAim.local_angle + parkDelta);
+                                g_trackingMoves++;
+                            }
                         }
                     } else {
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                         OW::HoldAimSmoothingState();
                     }
                 } else {
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     OW::HoldAimSmoothingState();
                 }
-            } else if (OW::EvaluateTrackingStageDecision(
-                           candidate, UI::Preferences::ActiveRayBackend()) ==
+            } else if (OW::EvaluateTrackingStageDecision(candidate) ==
                        OW::TrackingStageDecision::NoOutput) {
                 // §5.5 & §8.2: Unified PeekEmerge ReactionDelayGate / Ignored defers pull & fire.
                 releaseHeldFire();
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                 OW::HoldAimSmoothingState();
             } else {
                 const uint64_t trackingTargetKey = candidate.entityKey != 0
@@ -3527,15 +3909,36 @@ namespace AimbotDetail {
                     trackingTargetKey,
                     trackingTargetActorKey);
                 state.trackingTargetMissingSinceTick = 0;
-                const Vector3 aimTarget = vec;
+
+                OW::Humanizer::HumanizerMacroCommand preTakeoverCmd{};
+                const auto fovSnap = OW::TargetingDetail::SnapshotFovRuntimeContext();
+                float errYawDeg = 0.0f, errPitchDeg = 0.0f;
+                if (fovSnap.valid) {
+                    OW::TargetingDetail::ComputeAngularErrorDeg(fovSnap, vec, errYawDeg, errPitchDeg);
+                }
+                const bool localSupportsCharge = OW::HeroSupportsWeaponCharge(
+                    LocalEntity().HeroID, OW::Config::View_aimbotAttack());
+                const auto tacticalDec = EvaluateBehaviorTacticalTick(
+                    candidate, fovSnap.valid ? fovSnap.camera : CameraPosition(),
+                    vec, trackNowMs, trackNowUs, localSupportsCharge,
+                    errYawDeg, errPitchDeg, activeTacticalCfg, &preTakeoverCmd);
+                if (tacticalDec.suppressPull) {
+                    releaseHeldFire();
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                    OW::HoldAimSmoothingState();
+                    if (!WaitForAimbotFrameOrTimeout(trackingFrameSeq, 1)) break;
+                    RunAutoScaleFov();
+                    if (ShouldYieldToSecondaryAim()) break;
+                    continue;
+                }
+
+                const Vector3 aimTarget = tacticalDec.effectiveAimPoint;
                 const OW::HitboxMotionAssist::Response motionAssist =
                     AdvanceHitboxMotionAssist(state, candidate, target);
                 float deadzoneDistance = 0.0f;
                 const float deadzoneDampingScale = TrackingDeadzoneDampingScale(aimTarget, &deadzoneDistance);
-                const bool contourFreshExposed =
-                    candidate.contour.evidence.exposed && candidate.contour.evidence.fresh;
-                const bool autoFireRayAllowed = OW::RayDecisionAllowsAutoFire(
-                    candidate.ray, contourFreshExposed, UI::Preferences::ActiveRayBackend());
+                const bool autoFireRayAllowed = !tacticalDec.suppressFire &&
+                    OW::CandidateAutoFireGateAllowed(candidate);
                 if (deadzoneDampingScale <= 0.0f && !motionAssist.HasFollowDisplacement()) {
                     OW::HoldAimSmoothingState();
                     state.trackingInDeadzone = true;
@@ -3675,22 +4078,43 @@ namespace AimbotDetail {
                     const float reversalEaseScale = OW::TargetPipeline::ComputeReversalEaseScale(
                         candidate.targetReversalActive,
                         candidate.targetReversalElapsedMs);
-                    const float intentGain = std::clamp(candidate.intentGain, 0.0f, 1.0f);
+                    const float intentGain = std::clamp(candidate.intentGain * tacticalDec.gainScale, 0.0f, 1.0f);
                     const float combinedGain = intentGain * reversalEaseScale;
-                    if (combinedGain < 0.999f) {
-                        outputDelta = outputDelta * combinedGain;
-                        outputAngle = aim.local_angle + outputDelta;
-                    }
-                    if (!insideEffectiveHitbox) {
-                        OW::CommitAimSmoothingOutput(outputDelta);
-                    }
-                    const bool moved = !zeroAssistInsideHitbox &&
-                        combinedGain > 0.001f &&
-                        ((!startLimiterProfile.enabled && !insideEffectiveHitbox) ||
-                         outputDelta.Size() > 0.000001f);
-                    if (moved) {
-                        MoveAimDelta(aim.local_angle, outputAngle);
-                        g_trackingMoves++;
+                    const bool dispatchedViaHumanizer = TryDispatchHumanizerMotion(
+                        connectionEpoch,
+                        trackingControlTargetKey,
+                        aim,
+                        candidate,
+                        applyInHitboxStop,
+                        inHitboxTargetAngle,
+                        motionAssist.HasFollowDisplacement(),
+                        intentGain,
+                        reversalEaseScale,
+                        &preTakeoverCmd);
+                    bool moved = false;
+                    if (dispatchedViaHumanizer) {
+                        moved = !zeroAssistInsideHitbox && combinedGain > 0.001f;
+                        if (moved) {
+                            g_trackingMoves++;
+                        }
+                    } else {
+                        if (combinedGain < 0.999f) {
+                            outputDelta = outputDelta * combinedGain;
+                            outputAngle = aim.local_angle + outputDelta;
+                        }
+                        if (!insideEffectiveHitbox) {
+                            OW::CommitAimSmoothingOutput(outputDelta);
+                        }
+                        moved = !zeroAssistInsideHitbox &&
+                            combinedGain > 0.001f &&
+                            ((!startLimiterProfile.enabled && !insideEffectiveHitbox) ||
+                             outputDelta.Size() > 0.000001f);
+                        if (moved) {
+                            MoveAimDelta(aim.local_angle, outputAngle);
+                            RuntimeTactical().engine.PostKillInertia().ObserveActiveTrackingStep(
+                                outputDelta, startLimiterDeltaTime);
+                            g_trackingMoves++;
+                        }
                     }
                     if (OW::Config::aimVerboseLog) {
                         Diagnostics::Aim("tracking.tick moved=%d delta_counts_est=(x_from_yaw=%.1f,y_from_pitch=%.1f) target_dist=%.1f",
@@ -3710,11 +4134,12 @@ namespace AimbotDetail {
                     // fresh sample that is already inside the effective
                     // native hit window, submit once, then leave the held
                     // activation cycle through the guard at function entry.
-                    if (IsSingleShotFirePolicy() && insideEffectiveHitbox) {
+                    if (IsSingleShotFirePolicy() && insideEffectiveHitbox && autoFireRayAllowed) {
                         const bool submitted = FirePrimaryNormal(
                             OW::OutputOwnerSource::GlobalAim,
                             kGlobalAimGeneratedFireOwnerKey);
                         if (submitted) {
+                            RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
                             MarkAimShot(state);
                             ++g_flickFires;
                             Diagnostics::Aim("tracking.single_shot fired hitbox_check=passed");
@@ -3742,6 +4167,7 @@ namespace AimbotDetail {
             if (ShouldYieldToSecondaryAim()) break;
         }
         releaseHeldFire();
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         if (state.trackingTargetKey != 0)
             ResetTrackingTargetContinuity(state, "tracking_loop_exit");
     }
@@ -3762,6 +4188,7 @@ namespace AimbotDetail {
         ObserveReleaseFireInput(state);
         UpdateFlickShotCooldown(state);
         if (!IsAimKeyPressed()) {
+            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
             ResetTrackingSession(state);
             return;
         }
@@ -3965,6 +4392,11 @@ namespace AimbotDetail {
                 connectionEpoch,
                 TwoStageEntityKey(target));
 
+            const OW::Tactical::TacticalPolicyConfig magTacticalCfg = ReadActiveTacticalConfig();
+            const uint64_t magNowMs = GetTickCount64();
+            const uint64_t magNowUs = OW::TargetingDetail::MonotonicNowUs();
+            SyncTacticalRuntimeConfig(magTacticalCfg, magNowMs);
+
             if (!TargetDelayReady(&state, true, true))
                 continue;
             if (!FlickTrajectoryWaitReady(state, target)) {
@@ -3974,7 +4406,29 @@ namespace AimbotDetail {
             if (!FireCycleShotIssued(state) && GlobalAimFirePolicyAllowsGeneratedFire())
                 PrimeDelayedShot(state);
 
-            const Vector3 aimTarget = vec;
+            OW::Humanizer::HumanizerMacroCommand magTakeoverCmd{};
+            const auto magFovSnap = OW::TargetingDetail::SnapshotFovRuntimeContext();
+            float magErrYawDeg = 0.0f, magErrPitchDeg = 0.0f;
+            if (magFovSnap.valid) {
+                OW::TargetingDetail::ComputeAngularErrorDeg(magFovSnap, vec, magErrYawDeg, magErrPitchDeg);
+            }
+            const bool magSupportsCharge = OW::HeroSupportsWeaponCharge(
+                LocalEntity().HeroID, OW::Config::View_aimbotAttack());
+            const auto magTactical = EvaluateBehaviorTacticalTick(
+                candidate, magFovSnap.valid ? magFovSnap.camera : CameraPosition(),
+                vec, magNowMs, magNowUs, magSupportsCharge,
+                magErrYawDeg, magErrPitchDeg, magTacticalCfg, &magTakeoverCmd);
+            if (magTactical.suppressPull || magTactical.deferFlickUntilReady) {
+                ResetMagneticTriggerQuantization(state, "tactical_hold");
+                DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                OW::HoldAimSmoothingState();
+                if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break;
+                RunAutoScaleFov();
+                if (ShouldYieldToSecondaryAim()) break;
+                continue;
+            }
+
+            const Vector3 aimTarget = magTactical.effectiveAimPoint;
             const OW::HitboxMotionAssist::Response motionAssist =
                 AdvanceHitboxMotionAssist(state, candidate, target);
             float deadzoneDistance = 0.0f;
@@ -4008,8 +4462,8 @@ namespace AimbotDetail {
             ReportReleasedAimProgress(state,aim,aimTarget,hitWindow,hitBeforeMove);
             bool hitAfterMove = hitBeforeMove;
 
-            const bool magneticAutoFireRayAllowed = OW::RayDecisionAllowsAutoFire(
-                candidate.ray, contourActive, UI::Preferences::ActiveRayBackend());
+            const bool magneticAutoFireRayAllowed = !magTactical.suppressFire &&
+                OW::CandidateAutoFireGateAllowed(candidate);
 
             if (!FireCycleShotIssued(state) &&
                 GlobalAimFirePolicyAllowsGeneratedFire() &&
@@ -4026,14 +4480,37 @@ namespace AimbotDetail {
                 continue;
             }
 
-            const float magneticIntentGain = std::clamp(candidate.intentGain, 0.0f, 1.0f);
+            const float magneticIntentGain = std::clamp(candidate.intentGain * magTactical.gainScale, 0.0f, 1.0f);
             const bool stopAssistInsideHitbox = OW::Config::AimBehaviorStopAssistInsideHitbox(
                 OW::Config::kAimBehaviorMagneticTrigger);
             const bool willFireNow = hitBeforeMove &&
+                !magTactical.suppressFire &&
                 !FireCycleShotIssued(state) &&
                 GlobalAimFirePolicyAllowsGeneratedFire() &&
                 firePhase.readyToFire;
-            if (hitBeforeMove && (stopAssistInsideHitbox || willFireNow)) {
+            const Vector3 magInHitboxAngle = (hitBeforeMove && motionAssist.HasFollowDisplacement())
+                ? OW::HitboxMotionAssist::ComputeInHitboxTargetAngle(
+                    aim.local_angle, contactDistance, motionAssist)
+                : aim.local_angle;
+            const bool magUsedHumanizer = TryDispatchHumanizerMotion(
+                connectionEpoch,
+                TwoStageEntityKey(target),
+                aim,
+                candidate,
+                hitBeforeMove && (stopAssistInsideHitbox || willFireNow),
+                magInHitboxAngle,
+                !willFireNow && !firePhase.paused && motionAssist.HasFollowDisplacement(),
+                magneticIntentGain,
+                1.0f,
+                &magTakeoverCmd);
+            if (magUsedHumanizer) {
+                if (hitBeforeMove && (stopAssistInsideHitbox || willFireNow)) {
+                    ResetMagneticTriggerQuantization(state, "inside_hit_window_humanizer");
+                } else if (magneticIntentGain > 0.001f) {
+                    g_trackingMoves++;
+                    RunCloseRangeActions(aimTarget, OW::OutputOwnerSource::GlobalAim);
+                }
+            } else if (hitBeforeMove && (stopAssistInsideHitbox || willFireNow)) {
                 ResetMagneticTriggerQuantization(state, "inside_hit_window");
                 if (!willFireNow && !firePhase.paused && motionAssist.HasFollowDisplacement() &&
                     magneticIntentGain > 0.001f) {
@@ -4168,6 +4645,7 @@ namespace AimbotDetail {
             }
 
             if (!FireCycleShotIssued(state) &&
+                !magTactical.suppressFire &&
                 GlobalAimFirePolicyAllowsGeneratedFire() &&
                 firePhase.readyToFire && hitBeforeMove) {
                 ResetMagneticTriggerQuantization(state, "inside_hit_window_fire");
@@ -4180,6 +4658,7 @@ namespace AimbotDetail {
                 const bool submitted=FirePrimaryNormal();
                 SetSensitivityLocked(false, origin_sens);
                 if(!submitted) { if (!WaitForAimbotFrameOrTimeout(magneticFrameSeq, 1)) break; continue; }
+                RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
                 StampFlickFire(state);
                 ++g_flickFires;
                 SetSensitivityLocked(false, origin_sens);
@@ -4217,6 +4696,7 @@ namespace AimbotDetail {
             if (ShouldYieldToSecondaryAim()) break;
         }
 
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         if (!IsAimKeyPressed()) {
             ResetTrackingSession(state);
         } else {
@@ -4469,11 +4949,12 @@ namespace AimbotDetail {
                     deltaLen);
             };
 
-            // §5.4 & §8.2: Flick / Flick2nd / Reacquire hard-forbid flick movement and fire
-            // while occluded in PreAim. Once the target is verified Engageable, allow explicit
-            // Flick movement immediately (auto-fire remains gated by CandidateAutoFireGateAllowed).
-            if (candidate.tier != OW::VisibilityTier::Engageable) {
-                logFlickStall("not_engageable");
+            // §5.4, §5.5 & §8.2: Flick / Flick2nd / Reacquire hard-forbid flick movement and fire
+            // while occluded in PreAim or while PeekEmerge ReactionDelayGate is active.
+            if (candidate.tier != OW::VisibilityTier::Engageable ||
+                candidate.reactionRemainingMs > 0.0f) {
+                logFlickStall(candidate.tier != OW::VisibilityTier::Engageable
+                    ? "not_engageable" : "reaction_delay_gate");
                 if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
                 OW::HoldAimSmoothingState();
                 if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
@@ -4484,22 +4965,51 @@ namespace AimbotDetail {
 
             c_entity target{};
             if (IsPrimaryTargetActionable(target)) {
+                const OW::Tactical::TacticalPolicyConfig flickTacticalCfg = ReadActiveTacticalConfig();
+                const uint64_t flickNowMs = GetTickCount64();
+                const uint64_t flickNowUs = OW::TargetingDetail::MonotonicNowUs();
+                SyncTacticalRuntimeConfig(flickTacticalCfg, flickNowMs);
+
                 if (!TargetDelayReady(&state, true, true)) {
                     if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
                     continue;
                 }
                 if (!FlickTrajectoryWaitReady(state, target)) {
                     if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                     if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
                     continue;
                 }
                 if (GlobalAimFirePolicyAllowsGeneratedFire())
                     PrimeDelayedShot(state);
 
+                OW::Humanizer::HumanizerMacroCommand flickTakeoverCmd{};
+                const auto flickFovSnap = OW::TargetingDetail::SnapshotFovRuntimeContext();
+                float flickErrYawDeg = 0.0f, flickErrPitchDeg = 0.0f;
+                if (flickFovSnap.valid) {
+                    OW::TargetingDetail::ComputeAngularErrorDeg(flickFovSnap, vec, flickErrYawDeg, flickErrPitchDeg);
+                }
+                const bool flickSupportsCharge = OW::HeroSupportsWeaponCharge(
+                    LocalEntity().HeroID, OW::Config::View_aimbotAttack());
+                const auto flickTactical = EvaluateBehaviorTacticalTick(
+                    candidate, flickFovSnap.valid ? flickFovSnap.camera : CameraPosition(),
+                    vec, flickNowMs, flickNowUs, flickSupportsCharge,
+                    flickErrYawDeg, flickErrPitchDeg, flickTacticalCfg, &flickTakeoverCmd);
+                if (flickTactical.suppressPull || flickTactical.deferFlickUntilReady) {
+                    if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                    OW::HoldAimSmoothingState();
+                    if (!WaitForAimbotFrameOrTimeout(flickFrameSeq, 1)) break;
+                    RunAutoScaleFov();
+                    if (ShouldYieldToSecondaryAim()) break;
+                    continue;
+                }
+
                 const TwoStageAimPlan twoStagePlan =
-                    ResolveTwoStageAimPlan(vec, target, OW::Config::View_Prediction());
-                const Vector3 aimTarget = twoStagePlan.active ? twoStagePlan.target : vec;
+                    ResolveTwoStageAimPlan(flickTactical.effectiveAimPoint, target, OW::Config::View_Prediction());
+                const Vector3 aimTarget = twoStagePlan.active ? twoStagePlan.target : flickTactical.effectiveAimPoint;
                 const OW::HitboxMotionAssist::Response motionAssist =
                     AdvanceHitboxMotionAssist(state, candidate, target);
                 const float smoothInput = OW::Config::AimBehaviorSmoothInput(
@@ -4567,8 +5077,8 @@ namespace AimbotDetail {
                 const float hitWindow = OW::Config::aimbotEffectiveHitWindow;
 
                 if (ordinaryFlick || !IsZeroVector(aim.smoothed_angle)) {
-                    const bool flickAutoFireRayAllowed = OW::RayDecisionAllowsAutoFire(
-                        candidate.ray, contourActive, UI::Preferences::ActiveRayBackend());
+                    const bool flickAutoFireRayAllowed = !flickTactical.suppressFire &&
+                        OW::CandidateAutoFireGateAllowed(candidate);
                     if (FlickRepeat::AllowsFirePath(ordinaryFlick, FlickRepeat::FirePath::DelayedTimeout) &&
                         GlobalAimFirePolicyAllowsGeneratedFire() &&
                         flickAutoFireRayAllowed &&
@@ -4585,17 +5095,33 @@ namespace AimbotDetail {
 
                     if (ordinaryFlick && CurrentOrdinaryFlickIdentity() != state.ordinaryFlick.identity)
                         break;
-                    const float flickIntentGain = std::clamp(candidate.intentGain, 0.0f, 1.0f);
+                    const float flickIntentGain = std::clamp(candidate.intentGain * flickTactical.gainScale, 0.0f, 1.0f);
                     Vector3 flickOutputAngle = aim.smoothed_angle;
                     if (flickIntentGain < 0.999f) {
                         flickOutputAngle = aim.local_angle +
                             (aim.smoothed_angle - aim.local_angle) * flickIntentGain;
                     }
                     static int consecutiveFlickZeroSteps = 0;
-                    if (flickIntentGain <= 0.001f) {
+                    const bool flickUsedHumanizer = !repeatPhase.repeat &&
+                        flickIntentGain > 0.001f &&
+                        TryDispatchHumanizerMotion(
+                            connectionEpoch,
+                            TwoStageEntityKey(target),
+                            aim,
+                            candidate,
+                            applyInHitboxStop,
+                            aim.smoothed_angle,
+                            applyInHitboxStop && !willFireFromContact && motionAssist.HasFollowDisplacement(),
+                            flickIntentGain,
+                            1.0f,
+                            &flickTakeoverCmd);
+                    if (flickUsedHumanizer) {
+                        consecutiveFlickZeroSteps = 0;
+                    } else if (flickIntentGain <= 0.001f) {
                         consecutiveFlickZeroSteps = 0;
                         logFlickStall("intent_gain_zero", flickIntentGain, hitBeforeMove,
                                       (aim.target_angle - aim.local_angle).Size());
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
                         OW::HoldAimSmoothingState();
                     } else if (ordinaryFlick && flickOutputAngle == aim.local_angle) {
                         // Only reset smoothing when intentionally parked inside hitbox or repeat phase.
@@ -4662,7 +5188,8 @@ namespace AimbotDetail {
                                 chargeAndAmmoAllows = false;
                         }
                     }
-                    const bool fireEligible = firePolicyAllows && hitBeforeMove && stageAllows && cadenceAllows && chargeAndAmmoAllows;
+                    const bool fireEligible = firePolicyAllows && !flickTactical.suppressFire &&
+                        hitBeforeMove && stageAllows && cadenceAllows && chargeAndAmmoAllows;
                     if (!hitBeforeMove) {
                         const float errDeg = RAD2DEG((aim.target_angle - aim.local_angle).Size());
                         if (std::isfinite(errDeg) && errDeg <= 0.8f) {
@@ -4769,6 +5296,7 @@ namespace AimbotDetail {
                         } else {
                             StampFlickFire(state);
                         }
+                        RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
                         g_flickFires++;
                         MarkAimShot(state);
                         if (!ordinaryFlick && OW::Config::dontshot) OW::Config::shotcount++;
@@ -4817,6 +5345,7 @@ namespace AimbotDetail {
             RunAutoScaleFov();
             if (ShouldYieldToSecondaryAim()) break;
         }
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         if (ordinaryFlick) PauseOrdinaryFlickMovement(state);
     }
 
@@ -4851,6 +5380,7 @@ namespace AimbotDetail {
         }
         OW::Config::Targetenemyi = -1;
         OW::TargetingDetail::ResetTargetLockRuntime();
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         ResetTwoStageState();
         ResetTrackingSession(state);
     }
@@ -4900,51 +5430,140 @@ namespace AimbotDetail {
             if (AimSessionTimedOut(sessionStartedTick, "secondaim")) {
                 break;
             }
-            const Vector3 vec = OW::GetVector3aim2(ResolveCurrentAimSlotPredictionEnabled());
+            OW::TargetingDetail::ObserveIntentCamera(
+                OW::TargetingDetail::SnapshotFovRuntimeContext(),
+                connectionEpoch,
+                OW::TargetingDetail::SnapshotTargetLockRuntime().active);
+            const OW::TargetSolution solution = OW::AcquireCurrentSecondaryAimSolution(
+                ResolveCurrentAimSlotPredictionEnabled());
+            const OW::TargetCandidate candidate = solution.ToCandidate();
+            const Vector3 vec = candidate.valid ? candidate.aimPoint : Vector3{};
+            const OW::Tactical::TacticalPolicyConfig secTacticalCfg = ReadActiveTacticalConfig();
+            const uint64_t secNowMs = GetTickCount64();
+            const uint64_t secNowUs = OW::TargetingDetail::MonotonicNowUs();
+            SyncTacticalRuntimeConfig(secTacticalCfg, secNowMs);
             c_entity target{};
             if (!IsZeroVector(vec) && CurrentTarget(target) &&
                 !(target.skill2act && target.HeroID == OW::eHero::HERO_GENJI)) {
-                AimData aim{};
+                OW::Humanizer::HumanizerMacroCommand secTakeoverCmd{};
+                const auto secFovSnap = OW::TargetingDetail::SnapshotFovRuntimeContext();
+                float secErrYawDeg = 0.0f, secErrPitchDeg = 0.0f;
+                if (secFovSnap.valid) {
+                    OW::TargetingDetail::ComputeAngularErrorDeg(secFovSnap, vec, secErrYawDeg, secErrPitchDeg);
+                }
+                const auto secTactical = EvaluateBehaviorTacticalTick(
+                    candidate, secFovSnap.valid ? secFovSnap.camera : CameraPosition(),
+                    vec, secNowMs, secNowUs,
+                    OW::HeroSupportsWeaponCharge(LocalEntity().HeroID, OW::Config::View_aimbotAttack()),
+                    secErrYawDeg, secErrPitchDeg, secTacticalCfg, &secTakeoverCmd);
+                if (secTactical.suppressPull || secTactical.deferFlickUntilReady) {
+                    DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                    OW::HoldAimSmoothingState();
+                    if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
+                    continue;
+                }
+                const Vector3 secAimTarget = secTactical.effectiveAimPoint;
+                const float intentGain = std::clamp(candidate.intentGain * secTactical.gainScale, 0.0f, 1.0f);
                 if (OW::Config::Tracking2) {
+                    const OW::TrackingStageDecision stageDecision =
+                        OW::EvaluateTrackingStageDecision(candidate);
+                    if (stageDecision == OW::TrackingStageDecision::NoOutput) {
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                        OW::HoldAimSmoothingState();
+                        if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
+                        continue;
+                    }
                     const int method = OW::Config::SecondaryAimMethod(0);
-                    aim = BuildAimData(
-                        vec,
+                    AimData aim = BuildAimData(
+                        secAimTarget,
                         false,
                         OW::Config::AimBehaviorSmoothInput(0, OW::Config::Tracking_smooth2),
                         OW::Config::RuntimeAimMethodAcceleration(method),
-                        method);
-                } else if (OW::Config::Flick2) {
-                    const int method = OW::Config::SecondaryAimMethod(1);
-                    aim = BuildAimData(
-                        vec,
-                        true,
-                        OW::Config::AimBehaviorSmoothInput(1, OW::Config::Flick_smooth2),
-                        OW::Config::RuntimeAimMethodAcceleration(method),
-                        method);
-                } else
-                    aim = BuildAimData(vec, false, 1.0f, 0.0f);
-
-                ApplyAiAimNoise(aim.smoothed_angle, 300.f, false);
-
-                if (!IsZeroVector(aim.smoothed_angle)) {
-                    RunCloseRangeActions(
-                        vec,
-                        OW::OutputOwnerSource::GlobalAim);
-                    MoveAimDelta(aim.local_angle, aim.smoothed_angle);
-                    if (OW::Config::Flick2 &&
-                        GlobalAimFirePolicyAllowsGeneratedFire() &&
-                        OW::in_range(aim.local_angle, aim.target_angle, aim.local_pos, vec, OW::Config::aimbotEffectiveHitWindow2)) {
-                        if (OW::Config::aimVerboseLog) {
-                            const OW::c_entity local = LocalEntity();
-                            const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(local.HeroID, OW::Config::View_aimbotAttack());
-                            Diagnostics::Aim("secondaim.fire action=%d keyMask=0x%X",
-                                OW::Config::View_aimbotAttack(),
-                                OW::ResolveGeneratedFireKeyMask(weapon, OW::Config::View_aimbotAttack()));
+                        method,
+                        -1.0f,
+                        false);
+                    if (aim.valid && !IsZeroVector(aim.smoothed_angle) && intentGain > 0.001f) {
+                        if (!TryDispatchHumanizerMotion(
+                                connectionEpoch, TwoStageEntityKey(target), aim, candidate,
+                                false, aim.local_angle, false, intentGain, 1.0f, &secTakeoverCmd)) {
+                            const Vector3 outDelta = (aim.smoothed_angle - aim.local_angle) * intentGain;
+                            OW::CommitAimSmoothingOutput(outDelta);
+                            if (outDelta.Size() > 0.000001f) {
+                                if (stageDecision != OW::TrackingStageDecision::PreAimParkMove) {
+                                    RunCloseRangeActions(secAimTarget, OW::OutputOwnerSource::GlobalAim);
+                                }
+                                MoveAimDelta(aim.local_angle, aim.local_angle + outDelta);
+                            }
                         }
-                        const bool fireAccepted = ClickConfiguredFire();
-                        OW::RuntimeWorkerSleep(1);
-                        if (fireAccepted)
-                            OW::Config::shooted2 = true;
+                    } else {
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                        OW::HoldAimSmoothingState();
+                    }
+                } else {
+                    if (candidate.tier != OW::VisibilityTier::Engageable ||
+                        candidate.reactionRemainingMs > 0.0f) {
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                        OW::HoldAimSmoothingState();
+                        if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
+                        continue;
+                    }
+                    AimData aim{};
+                    if (OW::Config::Flick2) {
+                        const int method = OW::Config::SecondaryAimMethod(1);
+                        aim = BuildAimData(
+                            secAimTarget,
+                            true,
+                            OW::Config::AimBehaviorSmoothInput(1, OW::Config::Flick_smooth2),
+                            OW::Config::RuntimeAimMethodAcceleration(method),
+                            method,
+                            -1.0f,
+                            false);
+                    } else {
+                        aim = BuildAimData(secAimTarget, false, 1.0f, 0.0f, -1, -1.0f, false);
+                    }
+
+                    if (aim.valid && !IsZeroVector(aim.smoothed_angle)) {
+                        const float contactDistance = aim.local_pos.DistTo(secAimTarget);
+                        const OW::SkeletonBoneMask allowedMask =
+                            ResolveAllowedBoneMaskForCandidate(target, contactDistance);
+                        const Vector3 outDelta = (aim.smoothed_angle - aim.local_angle) * intentGain;
+                        if (intentGain > 0.001f) {
+                            if (!TryDispatchHumanizerMotion(
+                                    connectionEpoch, TwoStageEntityKey(target), aim, candidate,
+                                    false, aim.local_angle, false, intentGain, 1.0f, &secTakeoverCmd)) {
+                                OW::CommitAimSmoothingOutput(outDelta);
+                                RunCloseRangeActions(secAimTarget, OW::OutputOwnerSource::GlobalAim);
+                                MoveAimDelta(aim.local_angle, aim.local_angle + outDelta);
+                            }
+                        } else {
+                            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                            OW::HoldAimSmoothingState();
+                        }
+                        if (OW::Config::Flick2 &&
+                            !secTactical.suppressFire &&
+                            GlobalAimFirePolicyAllowsGeneratedFire() &&
+                            OW::CandidateAutoFireGateAllowed(candidate) &&
+                            OW::InCandidateHitWindow(
+                                candidate, aim.local_angle, aim.target_angle,
+                                aim.local_pos, secAimTarget, allowedMask)) {
+                            if (OW::Config::aimVerboseLog) {
+                                const OW::c_entity local = LocalEntity();
+                                const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(
+                                    local.HeroID, OW::Config::View_aimbotAttack());
+                                Diagnostics::Aim("secondaim.fire action=%d keyMask=0x%X",
+                                    OW::Config::View_aimbotAttack(),
+                                    OW::ResolveGeneratedFireKeyMask(weapon, OW::Config::View_aimbotAttack()));
+                            }
+                            const bool fireAccepted = ClickConfiguredFire();
+                            OW::RuntimeWorkerSleep(1);
+                            if (fireAccepted) {
+                                RuntimeTactical().engine.TelemetryGuard().RecordShot(candidate.boneId == OW::BONE_HEAD);
+                                OW::Config::shooted2 = true;
+                            }
+                        }
+                    } else {
+                        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::SoftFade);
+                        OW::HoldAimSmoothingState();
                     }
                 }
 
@@ -4953,6 +5572,7 @@ namespace AimbotDetail {
             if (!WaitForAimbotFrameOrTimeout(secondAimFrameSeq, 1)) break;
         }
 
+        DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
         if (!IsSecondAimKeyPressed())
             OW::TargetingDetail::ResetTargetLockRuntime();
 
@@ -4964,6 +5584,8 @@ namespace AimbotDetail {
         const auto scene=OW::EntitySceneGeneration();
         if(state.entityScene!=scene) {
             ReleaseKeepFiringOutput(state, "scene_generation_changed");
+            DisarmHumanizerPacer(OW::Humanizer::HumanizerTransition::HardReset);
+            RuntimeTactical().engine.Reset();
             OW::TargetingDetail::ResetPhase2RuntimeState();
             const bool requireNewActivation=state.releaseActivationDown||state.releaseOwnedDown||state.releasePending;
             ResetTrackingSession(state);EndOrdinaryFlickActivation(state);

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Game/EmbreeWorldScene.hpp"
 #include "Game/RayQueryBroker.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace OW::RayRuntime {
 
@@ -54,5 +56,37 @@ uint64_t BarrierRayMask() noexcept;
 // Explicit test-only seam to exercise the full Slot 3 barrier pipeline offline without
 // fabricating unverified profile offsets. Passing 0 restores the active profile value.
 void SetBarrierRayMaskOverrideForTest(uint64_t mask) noexcept;
+
+// ---------------------------------------------------------------------------
+// Embree 4 CPU static map geometry (Mode 3: HybridEmbree)
+// ---------------------------------------------------------------------------
+
+enum class EmbreeSyncAction : uint8_t {
+    NoOp = 0,
+    Loaded,
+    UnloadedDisconnected,
+    UnloadedModeOff,
+    UnloadedNoActiveMap,
+    LoadFailed,
+    LoadCancelled,
+};
+
+EmbreeWorld::EmbreeWorldScene& EmbreeScene();
+EmbreeWorld::CompiledScenePtr SnapshotEmbreeScene() noexcept;
+bool HasLoadedEmbreeMap() noexcept;
+uint32_t LoadedEmbreeMapIndex() noexcept;
+// Ensures the OWTR v1 `.tri` map corresponding to `mapResourceId & 0xFFFFFF` is compiled
+// into EmbreeScene(). No-op if already loaded for that map index. Never blocks UnloadEmbreeMap().
+bool EnsureEmbreeMapLoaded(uint64_t mapResourceId,
+                           const std::string& mapGeometryRoot = {},
+                           std::string* outError = nullptr);
+// Non-blocking unload: immediately clears the active Embree BVH and cancels any in-flight load.
+void UnloadEmbreeMap();
+// Testable lifecycle sync helper used by RayProbeRuntime::WatchThread (runs off probeMutex).
+EmbreeSyncAction SyncEmbreeMapState(bool connected,
+                                    bool useEmbree,
+                                    uint64_t mapResourceId,
+                                    const std::string& mapGeometryRoot = {},
+                                    std::string* outError = nullptr);
 
 }  // namespace OW::RayRuntime

@@ -182,19 +182,27 @@ int ActiveVisibilityMode() noexcept {
 void SetActiveVisibilityMode(int value) noexcept {
     const int clamped = std::clamp(value, 0, kVisibilityModeCount - 1);
     values.visibilityMode = clamped;
-    values.rayBackend = (clamped == static_cast<int>(VisibilityMode::Ray)) ? 1 : 0;
+    values.rayBackend = IsRayVisibilityMode(clamped) ? 1 : 0;
     activeVisibilityMode.store(clamped, std::memory_order_release);
 }
 
 int ActiveRayBackend() noexcept {
-    return ActiveVisibilityMode() == static_cast<int>(VisibilityMode::Ray) ? 1 : 0;
+    return IsRayVisibilityMode(ActiveVisibilityMode()) ? 1 : 0;
+}
+
+bool ActiveUsesEmbree() noexcept {
+    return IsHybridEmbreeVisibilityMode(ActiveVisibilityMode());
 }
 
 void SetActiveRayBackend(int value) noexcept {
     const int clamped = std::clamp(value, 0, kRayBackendCount - 1);
     if (clamped == 1) {
-        SetActiveVisibilityMode(static_cast<int>(VisibilityMode::Ray));
-    } else if (ActiveVisibilityMode() == static_cast<int>(VisibilityMode::Ray)) {
+        if (!IsRayVisibilityMode(ActiveVisibilityMode())) {
+            SetActiveVisibilityMode(static_cast<int>(VisibilityMode::Ray));
+        } else {
+            values.rayBackend = 1;
+        }
+    } else if (IsRayVisibilityMode(ActiveVisibilityMode())) {
         SetActiveVisibilityMode(static_cast<int>(VisibilityMode::Lite));
     } else {
         values.rayBackend = 0;
@@ -290,7 +298,7 @@ bool Load(int legacyLanguage) {
     }
     const bool readBaseDark = ReadColorArray(doc, "baseDark", values.baseDark, false);
     const bool readAccent = ReadColorArray(doc, "accent", values.accent, true);
-    if (fileVersion < kCurrentVersion) {
+    if (fileVersion < kVisibilityV3Version) {
         if (storedCustomAccent && readAccent) {
             values.customAccent = true;
             values.activeThemeId.clear();
@@ -319,7 +327,7 @@ bool Save() {
     w.Key("language"); w.Int(std::clamp(values.language, 0, 1));
     const int mode = std::clamp(values.visibilityMode, 0, kVisibilityModeCount - 1);
     w.Key("visibilityMode"); w.Int(mode);
-    w.Key("rayBackend"); w.Int(mode == static_cast<int>(VisibilityMode::Ray) ? 1 : 0);
+    w.Key("rayBackend"); w.Int(IsRayVisibilityMode(mode) ? 1 : 0);
     w.Key("skin"); w.Int(std::clamp(values.skin, 0, 2));
     w.Key("activeThemeId"); w.String(values.activeThemeId.c_str(), static_cast<rapidjson::SizeType>(values.activeThemeId.size()));
     w.Key("reducedMotion"); w.Bool(values.reducedMotion);

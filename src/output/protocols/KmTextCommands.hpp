@@ -37,6 +37,8 @@ inline bool IsButtonRelease(std::string_view command) {
 }
 
 inline int FlushInterval(OutputCommandType type) {
+    if (type == OutputCommandType::MouseMove || type == OutputCommandType::MouseAutoMove)
+        return OutputQueueConfig::MouseMoveFlushIntervalMs;
     return type == OutputCommandType::MouseButton
         ? OutputQueueConfig::MouseButtonFlushIntervalMs
         : OutputQueueConfig::CommandFlushIntervalMs;

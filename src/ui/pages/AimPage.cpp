@@ -147,8 +147,10 @@ void UI::AimbotPage() {
             const bool zh = OW::Config::uiLanguage == 1;
             const int visMode = UI::Preferences::ActiveVisibilityMode();
             const char* modeDesc =
-                visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
-                    ? (zh ? "射线" : "Ray")
+                visMode == static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree)
+                    ? (zh ? "混合射线 (Embree+UniCore)" : "Hybrid (Embree+UniCore)")
+                : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
+                    ? (zh ? "射线 (UniCore)" : "Ray (UniCore)")
                 : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)
                     ? (zh ? "轮廓" : "Vision")
                     : (zh ? "实体" : "Lite");
@@ -156,8 +158,8 @@ void UI::AimbotPage() {
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("%s", modeDesc);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", zh ? "可在左下角名片菜单或设置中统一切换（实体 / 轮廓 / 射线）。"
-                                           : "Switch globally (Lite / Vision / Ray) from the bottom-left account menu or Settings.");
+                ImGui::SetTooltip("%s", zh ? "可在左下角名片菜单或设置中统一切换（实体 / 轮廓 / 射线 / 混合射线）。"
+                                           : "Switch globally (Lite / Vision / Ray / Hybrid) from the bottom-left account menu or Settings.");
 
             if (visMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)) {
                 V2::Vision::Settings captureSettings;
@@ -474,6 +476,17 @@ void UI::AimbotPage() {
                                       OW::Config::kMinHitboxScalePercent,
                                       OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
             ImGui::PopItemWidth();
+            SettingRow(OW::Config::uiLanguage == 1 ? "运动引擎" : "Motion Engine");
+            ImGui::AlignTextToFramePadding();
+            if (OW::Config::IsHumanizerSelected()) {
+                ImGui::TextColored(
+                    OW::Config::IsHumanizerMotionActive() ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f)
+                                                          : ImVec4(0.96f, 0.68f, 0.22f, 1.0f),
+                    "%s",
+                    OW::Humanizer::HumanizerMotionModeName(OW::Config::humanizerMotionMode));
+            } else {
+                ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1 ? "传统平滑器 (0-9)" : "Traditional Smoothers (0-9)");
+            }
             SettingRow(OW::Config::uiLanguage == 1 ? "精细调校" : "Detailed tuning");
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float avail = MaxFloat(120.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
@@ -488,12 +501,15 @@ void UI::AimbotPage() {
         ImGui::SetNextWindowSize(ImVec2(650,650),ImGuiCond_FirstUseEver);
         if(ImGui::BeginPopup("##MotionEditor",ImGuiWindowFlags_NoSavedSettings)) {
             if(ImGui::Button(L("Restore mode defaults"))) {OW::Config::ResolveHeroBehaviorMode(activePreset,true);presetChanged=true;}
+            ImGui::Spacing();
+            presetChanged|=UI::AimPlanEditor::HumanizerMotionSection();
+            ImGui::Separator();
             presetChanged|=UI::BehaviorTuningEditor(activePreset,activePreset.aimBehavior,true);
-            presetChanged|=UI::AimPlanEditor::Motion(activePreset.aimPlan.motion,false);
+            presetChanged|=UI::AimPlanEditor::Motion(activePreset.aimPlan.motion,false,false);
             if(activePreset.aimBehavior==OW::Config::kAimBehaviorFlick2nd && activePreset.flick2ndInnerMethod>=0 &&
                 activePreset.flick2ndInnerMethod!=activePreset.aimMethod) {
                 auto& motion=OW::Config::EnsureSlotMotion(activePreset,activePreset.flick2ndInnerMethod);
-                if(ImGui::CollapsingHeader(L("Second stage motion parameters")))presetChanged|=UI::AimPlanEditor::Motion(motion,false);
+                if(ImGui::CollapsingHeader(L("Second stage motion parameters")))presetChanged|=UI::AimPlanEditor::Motion(motion,false,false);
             }
             ImGui::EndPopup();
         }

@@ -3,16 +3,19 @@
 namespace UI::Preferences {
 
 // ui-preferences.json schema versions.
-//   1: rayBackend 0=Native, 1=Embree, 2=UniCore (Embree has since been removed).
+//   1: rayBackend 0=Native, 1=Embree, 2=UniCore (legacy).
 //   2: rayBackend 0=Native-only, 1=Hybrid.
 //   3: visibilityMode 0=Lite (entity Vis only), 1=Vision (global contour), 2=Ray (UniCore),
 //      plus dual-color theme presets (baseDark + accent + customThemes).
+//   4: visibilityMode 0=Lite, 1=Vision, 2=Ray (UniCore), 3=HybridEmbree (Embree static + UniCore dynamic).
 // A missing version field is treated as the legacy schema.
 constexpr int kLegacyVersion = 1;
 constexpr int kRayBackendV2Version = 2;
-constexpr int kCurrentVersion = 3;
+constexpr int kVisibilityV3Version = 3;
+constexpr int kCurrentVersion = 4;
 constexpr int kRayBackendCount = 2;
-constexpr int kVisibilityModeCount = 3;
+constexpr int kVisibilityModeV3Count = 3;
+constexpr int kVisibilityModeCount = 4;
 
 // Maps a stored rayBackend value to the v2 2-state policy. Legacy Embree falls back to Native-only.
 // Returns false (leaving `out` untouched) for values outside the schema's range.
@@ -26,16 +29,19 @@ inline bool MigrateRayBackend(int version, unsigned saved, int& out) {
     return false;
 }
 
-// Maps stored preferences (v1/v2 rayBackend or v3 visibilityMode) to the unified 3-state
-// visibility mode: 0 = Lite, 1 = Vision, 2 = Ray.
+// Maps stored preferences (v1/v2 rayBackend or v3/v4 visibilityMode) to the unified 4-state
+// visibility mode: 0 = Lite, 1 = Vision, 2 = Ray, 3 = HybridEmbree.
 inline bool MigrateVisibilityMode(int version,
                                   bool hasVisibilityMode,
                                   unsigned savedVisibilityMode,
                                   bool hasRayBackend,
                                   unsigned savedRayBackend,
                                   int& outMode) {
-    if (version >= kCurrentVersion && hasVisibilityMode) {
-        if (savedVisibilityMode < static_cast<unsigned>(kVisibilityModeCount)) {
+    if (version >= kVisibilityV3Version && hasVisibilityMode) {
+        const unsigned maxAllowed = (version >= kCurrentVersion)
+            ? static_cast<unsigned>(kVisibilityModeCount)
+            : static_cast<unsigned>(kVisibilityModeV3Count);
+        if (savedVisibilityMode < maxAllowed) {
             outMode = static_cast<int>(savedVisibilityMode);
             return true;
         }

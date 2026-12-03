@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -80,15 +81,60 @@ struct IntentFrameSnapshot {
     bool sampleUpdated = false;
 };
 
+struct MicroTickSentPacket {
+    int32_t dx = 0;
+    int32_t dy = 0;
+    uint64_t timestampUs = 0;
+    float yawCountsPerRad = 0.0f;
+    float pitchCountsPerRad = 0.0f;
+};
+
+struct HumanResidualSample {
+    uint64_t timestampUs = 0;
+    uint64_t dtUs = 0;
+    float dtSec = 0.0f;
+    float residualYawDeg = 0.0f;
+    float residualPitchDeg = 0.0f;
+    float residualCountX = 0.0f;
+    float residualCountY = 0.0f;
+};
+
+struct HumanInitiationSummary {
+    std::size_t sampleCount = 0;
+    float spanMs = 0.0f;
+    float totalYawDeg = 0.0f;
+    float totalPitchDeg = 0.0f;
+    float totalCountX = 0.0f;
+    float totalCountY = 0.0f;
+    float netNormDeg = 0.0f;
+    float pathLengthDeg = 0.0f;
+    float meanSpeedDegPerSec = 0.0f;
+    uint64_t latestSampleUs = 0;
+};
+
 // Camera-residual human intent estimator + IdleHold FOV state machine.
-// Pure deterministic math with fixed-size ring buffer (zero heap allocations).
+// Pure deterministic math with fixed-size ring buffers (zero heap allocations)
+// and lock-free SPSC micro-tick producer queue for 1kHz closed-loop feedback.
 class IntentEngine {
 public:
-    static constexpr std::size_t kCommandRingCapacity = 64;
+    using MicroTickSentPacket = OW::MicroTickSentPacket;
+    using HumanResidualSample = OW::HumanResidualSample;
+    using HumanInitiationSummary = OW::HumanInitiationSummary;
+
+    static constexpr std::size_t kCommandRingCapacity = 512;
+    static constexpr std::size_t kMicroTickSpscCapacity = 1024;
+    static constexpr std::size_t kResidualHistoryCapacity = 256;
+    static constexpr float kRadToDeg = 57.2957795130823208768f;
+    static constexpr float kDegToRad = 0.01745329251994329577f;
+    static_assert((kMicroTickSpscCapacity & (kMicroTickSpscCapacity - 1)) == 0,
+                  "kMicroTickSpscCapacity must be a power of two");
 
     explicit IntentEngine(const IntentEngineConfig& config = {}) noexcept
         : config_(config)
     {}
+
+    IntentEngine(const IntentEngine&) = delete;
+    IntentEngine& operator=(const IntentEngine&) = delete;
 
     void SetConfig(const IntentEngineConfig& config) noexcept
     {
@@ -98,6 +144,122 @@ public:
     const IntentEngineConfig& Config() const noexcept
     {
         return config_;
+    }
+
+    void SetCountsPerRadian(float yawCountsPerRad, float pitchCountsPerRad) noexcept
+    {
+        if (std::isfinite(yawCountsPerRad) && yawCountsPerRad > 0.0f)
+            lastYawCountsPerRad_.store(yawCountsPerRad, std::memory_order_release);
+        if (std::isfinite(pitchCountsPerRad) && pitchCountsPerRad > 0.0f)
+            lastPitchCountsPerRad_.store(pitchCountsPerRad, std::memory_order_release);
+    }
+
+    // Lock-free SPSC producer entry point: safe to invoke directly from the 1kHz
+    // MicroTickOutputPacer worker thread without acquiring RuntimeIntentEngineMutex.
+    bool PushMicroTickSent(const MicroTickSentPacket& packet) noexcept
+    {
+        if (packet.dx == 0 && packet.dy == 0)
+            return true;
+        if (!std::isfinite(packet.yawCountsPerRad) || packet.yawCountsPerRad <= 0.0f ||
+            !std::isfinite(packet.pitchCountsPerRad) || packet.pitchCountsPerRad <= 0.0f) {
+            return false;
+        }
+        const std::size_t head = spscHead_.load(std::memory_order_relaxed);
+        const std::size_t next = (head + 1) & (kMicroTickSpscCapacity - 1);
+        if (next == spscTail_.load(std::memory_order_acquire)) {
+            spscDroppedCount_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        spscRing_[head] = packet;
+        spscHead_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    bool PushMicroTickSent(int32_t dx,
+                           int32_t dy,
+                           uint64_t timestampUs,
+                           float yawCountsPerRad,
+                           float pitchCountsPerRad) noexcept
+    {
+        return PushMicroTickSent(MicroTickSentPacket{
+            dx, dy, timestampUs, yawCountsPerRad, pitchCountsPerRad
+        });
+    }
+
+    uint64_t MicroTickDroppedCount() const noexcept
+    {
+        return spscDroppedCount_.load(std::memory_order_relaxed);
+    }
+
+    // Consumer-side drain (called on 300Hz thread inside ObserveCamera).
+    // Aggregates 1kHz packets into 1ms buckets and feeds them into commandRing_.
+    std::size_t DrainMicroTickPackets() noexcept
+    {
+        std::size_t tail = spscTail_.load(std::memory_order_relaxed);
+        const std::size_t head = spscHead_.load(std::memory_order_acquire);
+        if (tail == head)
+            return 0;
+
+        std::size_t drained = 0;
+        bool hasBucket = false;
+        uint64_t bucketMs = 0;
+        uint64_t bucketTimestampUs = 0;
+        float bucketYawDeg = 0.0f;
+        float bucketPitchDeg = 0.0f;
+
+        const auto flushBucket = [&]() noexcept {
+            if (!hasBucket)
+                return;
+            RecordProgramSent(bucketTimestampUs, bucketYawDeg, bucketPitchDeg);
+            hasBucket = false;
+            bucketYawDeg = 0.0f;
+            bucketPitchDeg = 0.0f;
+        };
+
+        while (tail != head) {
+            const MicroTickSentPacket pkt = spscRing_[tail];
+            tail = (tail + 1) & (kMicroTickSpscCapacity - 1);
+            ++drained;
+
+            if ((pkt.dx == 0 && pkt.dy == 0) ||
+                !std::isfinite(pkt.yawCountsPerRad) || pkt.yawCountsPerRad <= 0.0f ||
+                !std::isfinite(pkt.pitchCountsPerRad) || pkt.pitchCountsPerRad <= 0.0f) {
+                continue;
+            }
+
+            lastYawCountsPerRad_.store(pkt.yawCountsPerRad, std::memory_order_relaxed);
+            lastPitchCountsPerRad_.store(pkt.pitchCountsPerRad, std::memory_order_relaxed);
+
+            // Match V3 sign convention (Actions.cpp / HeroSkills.cpp / BehaviorController.cpp):
+            // positive countX drives camera yaw negative; positive countY drives camera pitch positive.
+            const float deltaYawDeg = (-static_cast<float>(pkt.dx) / pkt.yawCountsPerRad) * kRadToDeg;
+            const float deltaPitchDeg = (static_cast<float>(pkt.dy) / pkt.pitchCountsPerRad) * kRadToDeg;
+            const uint64_t pktBucketMs = pkt.timestampUs / 1000ULL;
+
+            if (!hasBucket) {
+                hasBucket = true;
+                bucketMs = pktBucketMs;
+                bucketTimestampUs = pkt.timestampUs;
+                bucketYawDeg = deltaYawDeg;
+                bucketPitchDeg = deltaPitchDeg;
+            } else if (pktBucketMs == bucketMs) {
+                bucketYawDeg += deltaYawDeg;
+                bucketPitchDeg += deltaPitchDeg;
+                if (pkt.timestampUs > bucketTimestampUs)
+                    bucketTimestampUs = pkt.timestampUs;
+            } else {
+                flushBucket();
+                hasBucket = true;
+                bucketMs = pktBucketMs;
+                bucketTimestampUs = pkt.timestampUs;
+                bucketYawDeg = deltaYawDeg;
+                bucketPitchDeg = deltaPitchDeg;
+            }
+        }
+
+        flushBucket();
+        spscTail_.store(tail, std::memory_order_release);
+        return drained;
     }
 
     void Reset() noexcept
@@ -112,6 +274,12 @@ public:
         commandCount_ = 0;
         for (auto& entry : commandRing_)
             entry = CommandEntry{};
+        // Consumer-side discard of any pending SPSC micro-tick packets without touching spscHead_.
+        spscTail_.store(spscHead_.load(std::memory_order_acquire), std::memory_order_release);
+        residualHistoryHead_ = 0;
+        residualHistoryCount_ = 0;
+        for (auto& sample : residualHistory_)
+            sample = HumanResidualSample{};
         snapshot_ = IntentFrameSnapshot{};
         reverseQuietMs_ = 0.0f;
         feedbackPendingForCurrentSample_ = false;
@@ -187,12 +355,16 @@ public:
         }
 
         if ((cameraSequence != 0 && cameraSequence == lastCameraSequence_) || nowUs == lastSampleTimeUs_) {
+            // Drain 1kHz SPSC packets into commandRing_ even on duplicate camera polls
+            // so the lock-free SPSC ring never overflows while waiting for the next camera frame.
+            (void)DrainMicroTickPackets();
             // Duplicate consumer iteration over the same camera sample: preserve latest state
             // and any pending target-feedback flag without injecting zero motion or consuming commands.
             return snapshot_;
         }
 
-        const float dtSec = static_cast<float>(nowUs - lastSampleTimeUs_) * 1e-6f;
+        const uint64_t dtUs = nowUs - lastSampleTimeUs_;
+        const float dtSec = static_cast<float>(dtUs) * 1e-6f;
         const float dtMs = dtSec * 1000.0f;
         const float maxDt = (std::max)(0.02f, config_.maxSampleDtSec);
         if (!std::isfinite(dtSec) || dtSec <= 0.0f || dtSec > maxDt) {
@@ -216,6 +388,9 @@ public:
             feedbackPendingForCurrentSample_ = true;
             return snapshot_;
         }
+
+        // Drain all lock-free 1kHz SPSC packets and aggregate into 1ms buckets before subtracting program output.
+        (void)DrainMicroTickPackets();
 
         const float camDeltaYaw = WrapDegrees180(cameraYawDeg - lastCameraYawDeg_);
         const float camDeltaPitch = cameraPitchDeg - lastCameraPitchDeg_;
@@ -246,6 +421,7 @@ public:
             snapshot_.residualYawDeg = resYaw;
             snapshot_.residualPitchDeg = resPitch;
             snapshot_.residualNormDeg = resNorm;
+            AppendHumanResidualSample(nowUs, dtUs, dtSec, resYaw, resPitch);
         } else {
             // Large camera discontinuity (teleport/respawn/charge): reject frame without polluting intent.
             snapshot_.residualYawDeg = 0.0f;
@@ -456,6 +632,143 @@ public:
         return snapshot_;
     }
 
+    // Copies chronological (oldest -> newest) physical human residual samples within
+    // [nowUs - windowUs, nowUs] for ABCurves Static Planner A->B initiation & Takeover Gate.
+    // Pass windowUs in [50000, 150000] (default 150ms). If nowUs == 0, uses latest camera sample time.
+    // Optional override counts/rad compute residualCountX/Y when > 0; otherwise uses cached counts/rad.
+    std::size_t CopyRecentHumanResiduals(HumanResidualSample* outBuffer,
+                                         std::size_t maxSamples,
+                                         uint64_t windowUs = 150000,
+                                         uint64_t nowUs = 0,
+                                         float overrideYawCountsPerRad = 0.0f,
+                                         float overridePitchCountsPerRad = 0.0f) const noexcept
+    {
+        if (!outBuffer || maxSamples == 0 || residualHistoryCount_ == 0)
+            return 0;
+
+        const uint64_t refNowUs = nowUs != 0 ? nowUs : lastSampleTimeUs_;
+        const uint64_t cutoffUs = (windowUs != 0 && refNowUs > windowUs)
+            ? (refNowUs - windowUs)
+            : 0;
+
+        const bool useOverrideYaw = std::isfinite(overrideYawCountsPerRad) && overrideYawCountsPerRad > 0.0f;
+        const bool useOverridePitch = std::isfinite(overridePitchCountsPerRad) && overridePitchCountsPerRad > 0.0f;
+        const float cachedYaw = lastYawCountsPerRad_.load(std::memory_order_acquire);
+        const float cachedPitch = lastPitchCountsPerRad_.load(std::memory_order_acquire);
+        const float yawCpr = useOverrideYaw ? overrideYawCountsPerRad : cachedYaw;
+        const float pitchCpr = useOverridePitch ? overridePitchCountsPerRad : cachedPitch;
+
+        // First count matching samples so if more than maxSamples match, we return the most recent maxSamples.
+        std::size_t firstValidOffset = residualHistoryCount_;
+        std::size_t matchingCount = 0;
+        for (std::size_t i = 0; i < residualHistoryCount_; ++i) {
+            const std::size_t idx = (residualHistoryHead_ + i) % kResidualHistoryCapacity;
+            const HumanResidualSample& s = residualHistory_[idx];
+            if (s.timestampUs < cutoffUs)
+                continue;
+            if (refNowUs != 0 && s.timestampUs > refNowUs)
+                continue;
+            if (firstValidOffset == residualHistoryCount_)
+                firstValidOffset = i;
+            ++matchingCount;
+        }
+        if (matchingCount == 0)
+            return 0;
+
+        const std::size_t skip = matchingCount > maxSamples ? (matchingCount - maxSamples) : 0;
+        std::size_t written = 0;
+        std::size_t seen = 0;
+        for (std::size_t i = firstValidOffset; i < residualHistoryCount_ && written < maxSamples; ++i) {
+            const std::size_t idx = (residualHistoryHead_ + i) % kResidualHistoryCapacity;
+            HumanResidualSample s = residualHistory_[idx];
+            if (s.timestampUs < cutoffUs)
+                continue;
+            if (refNowUs != 0 && s.timestampUs > refNowUs)
+                continue;
+            if (seen++ < skip)
+                continue;
+            if (useOverrideYaw || (s.residualCountX == 0.0f && yawCpr > 0.0f)) {
+                s.residualCountX = -s.residualYawDeg * kDegToRad * yawCpr;
+            }
+            if (useOverridePitch || (s.residualCountY == 0.0f && pitchCpr > 0.0f)) {
+                s.residualCountY = s.residualPitchDeg * kDegToRad * pitchCpr;
+            }
+            outBuffer[written++] = s;
+        }
+        return written;
+    }
+
+    // Aggregates recent human residual history over windowUs (e.g. 50-150ms) for Initiation-Takeover Gate.
+    HumanInitiationSummary SummarizeRecentHumanResiduals(uint64_t windowUs = 100000,
+                                                         uint64_t nowUs = 0,
+                                                         float overrideYawCountsPerRad = 0.0f,
+                                                         float overridePitchCountsPerRad = 0.0f) const noexcept
+    {
+        HumanInitiationSummary summary{};
+        if (residualHistoryCount_ == 0)
+            return summary;
+
+        const uint64_t refNowUs = nowUs != 0 ? nowUs : lastSampleTimeUs_;
+        const uint64_t cutoffUs = (windowUs != 0 && refNowUs > windowUs)
+            ? (refNowUs - windowUs)
+            : 0;
+
+        const bool useOverrideYaw = std::isfinite(overrideYawCountsPerRad) && overrideYawCountsPerRad > 0.0f;
+        const bool useOverridePitch = std::isfinite(overridePitchCountsPerRad) && overridePitchCountsPerRad > 0.0f;
+        const float cachedYaw = lastYawCountsPerRad_.load(std::memory_order_acquire);
+        const float cachedPitch = lastPitchCountsPerRad_.load(std::memory_order_acquire);
+        const float yawCpr = useOverrideYaw ? overrideYawCountsPerRad : cachedYaw;
+        const float pitchCpr = useOverridePitch ? overridePitchCountsPerRad : cachedPitch;
+
+        uint64_t firstUs = 0;
+        uint64_t lastUs = 0;
+        float totalDtSec = 0.0f;
+
+        for (std::size_t i = 0; i < residualHistoryCount_; ++i) {
+            const std::size_t idx = (residualHistoryHead_ + i) % kResidualHistoryCapacity;
+            const HumanResidualSample& s = residualHistory_[idx];
+            if (s.timestampUs < cutoffUs)
+                continue;
+            if (refNowUs != 0 && s.timestampUs > refNowUs)
+                continue;
+            if (summary.sampleCount == 0)
+                firstUs = s.timestampUs;
+            lastUs = s.timestampUs;
+            ++summary.sampleCount;
+            totalDtSec += s.dtSec;
+            summary.totalYawDeg += s.residualYawDeg;
+            summary.totalPitchDeg += s.residualPitchDeg;
+            summary.pathLengthDeg += std::hypot(s.residualYawDeg, s.residualPitchDeg);
+            const float cx = (useOverrideYaw || (s.residualCountX == 0.0f && yawCpr > 0.0f))
+                ? (-s.residualYawDeg * kDegToRad * yawCpr)
+                : s.residualCountX;
+            const float cy = (useOverridePitch || (s.residualCountY == 0.0f && pitchCpr > 0.0f))
+                ? (s.residualPitchDeg * kDegToRad * pitchCpr)
+                : s.residualCountY;
+            summary.totalCountX += cx;
+            summary.totalCountY += cy;
+        }
+
+        if (summary.sampleCount > 0) {
+            summary.latestSampleUs = lastUs;
+            summary.netNormDeg = std::hypot(summary.totalYawDeg, summary.totalPitchDeg);
+            const float wallSpanSec = lastUs > firstUs
+                ? static_cast<float>(lastUs - firstUs) * 1e-6f
+                : 0.0f;
+            const float effectiveSpanSec = (std::max)(wallSpanSec, totalDtSec);
+            summary.spanMs = effectiveSpanSec * 1000.0f;
+            if (effectiveSpanSec > 1e-5f) {
+                summary.meanSpeedDegPerSec = summary.pathLengthDeg / effectiveSpanSec;
+            }
+        }
+        return summary;
+    }
+
+    std::size_t PendingCommandCount() const noexcept
+    {
+        return commandCount_;
+    }
+
 private:
     struct CommandEntry {
         uint64_t sentAtUs = 0;
@@ -464,6 +777,34 @@ private:
         float deltaPitchDeg = 0.0f;
         bool active = false;
     };
+
+    void AppendHumanResidualSample(uint64_t timestampUs,
+                                   uint64_t dtUs,
+                                   float dtSec,
+                                   float resYawDeg,
+                                   float resPitchDeg) noexcept
+    {
+        const float yawCpr = lastYawCountsPerRad_.load(std::memory_order_relaxed);
+        const float pitchCpr = lastPitchCountsPerRad_.load(std::memory_order_relaxed);
+        const float countX = (yawCpr > 0.0f) ? (-resYawDeg * kDegToRad * yawCpr) : 0.0f;
+        const float countY = (pitchCpr > 0.0f) ? (resPitchDeg * kDegToRad * pitchCpr) : 0.0f;
+
+        if (residualHistoryCount_ == kResidualHistoryCapacity) {
+            residualHistoryHead_ = (residualHistoryHead_ + 1) % kResidualHistoryCapacity;
+            --residualHistoryCount_;
+        }
+        const std::size_t slot = (residualHistoryHead_ + residualHistoryCount_) % kResidualHistoryCapacity;
+        residualHistory_[slot] = HumanResidualSample{
+            timestampUs,
+            dtUs,
+            dtSec,
+            resYawDeg,
+            resPitchDeg,
+            countX,
+            countY
+        };
+        ++residualHistoryCount_;
+    }
 
     void ConsumeArrivedCommands(uint64_t nowUs,
                                 float& outProgramYawDeg,
@@ -506,6 +847,19 @@ private:
     std::array<CommandEntry, kCommandRingCapacity> commandRing_{};
     std::size_t commandHead_ = 0;
     std::size_t commandCount_ = 0;
+
+    std::array<HumanResidualSample, kResidualHistoryCapacity> residualHistory_{};
+    std::size_t residualHistoryHead_ = 0;
+    std::size_t residualHistoryCount_ = 0;
+
+    std::atomic<float> lastYawCountsPerRad_{0.0f};
+    std::atomic<float> lastPitchCountsPerRad_{0.0f};
+
+    // Lock-free SPSC ring buffer (1024 slots, cache-line padded head/tail) for 1kHz pacer -> 300Hz observer.
+    alignas(64) std::atomic<std::size_t> spscHead_{0};
+    alignas(64) std::atomic<std::size_t> spscTail_{0};
+    alignas(64) std::atomic<uint64_t> spscDroppedCount_{0};
+    std::array<MicroTickSentPacket, kMicroTickSpscCapacity> spscRing_{};
 
     IntentFrameSnapshot snapshot_{};
     float reverseQuietMs_ = 0.0f;

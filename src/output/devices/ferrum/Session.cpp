@@ -7,6 +7,9 @@ namespace V2::Output {
 namespace {
 constexpr uint64_t kButtonPollIntervalMs = 60;
 constexpr uint64_t kButtonPollTimeoutMs = 30;
+constexpr uint64_t kBurstPollSuppressWindowMs = 200;
+constexpr uint64_t kBurstPollHardCapMs = 1000;
+constexpr uint64_t kBurstAfterWriteMinIntervalMs = 8;
 }
 
 void FerrumSession::Reset() {
@@ -17,6 +20,9 @@ void FerrumSession::Reset() {
     nextButtonPollMs = 0;
     buttonPollIndex = 0;
     buttonPollBits = 0;
+    lastMouseMoveMs.store(0, std::memory_order_release);
+    lastBurstAfterWriteMs = 0;
+    burstPollSuppressStartMs = 0;
 }
 
 bool FerrumSession::Identity(std::string_view response) const {
@@ -90,7 +96,30 @@ bool FerrumSession::ReadButtonReplies(SerialChannel& channel) {
     return true;
 }
 
+bool FerrumSession::IsBurstPollSuppressed(uint64_t nowMs) const noexcept {
+    const uint64_t lastMove = lastMouseMoveMs.load(std::memory_order_acquire);
+    return lastMove != 0 && nowMs >= lastMove &&
+        (nowMs - lastMove) < kBurstPollSuppressWindowMs;
+}
+
+bool FerrumSession::EncodeMove(int x, int y, int duration, std::string& command) const {
+    const bool ok = KmTextSession::EncodeMove(x, y, duration, command);
+    if (ok) {
+        lastMouseMoveMs.store(GetTickCount64(), std::memory_order_release);
+    }
+    return ok;
+}
+
 bool FerrumSession::AfterWrite(SerialChannel& channel) {
+    const uint64_t now = GetTickCount64();
+    if (!buttonPollPending && IsBurstPollSuppressed(now) &&
+        lastBurstAfterWriteMs != 0 && now >= lastBurstAfterWriteMs &&
+        (now - lastBurstAfterWriteMs) < kBurstAfterWriteMinIntervalMs) {
+        // Avoid mid-burst per-1ms ClearCommError/ReadFile AfterWrite stalls;
+        // async km.buttons(1) callbacks are still drained at least every 8ms.
+        return true;
+    }
+    lastBurstAfterWriteMs = now;
     return ReadButtonReplies(channel);
 }
 
@@ -99,11 +128,24 @@ bool FerrumSession::Poll(SerialChannel& channel, bool running) {
     const auto now = GetTickCount64();
     if (!running || buttonPollPending || buttonPollNeedsSync || now < nextButtonPollMs)
         return true;
+    const bool activeBurst = IsBurstPollSuppressed(now);
     {
         std::lock_guard lock(snapshotMutex);
         if (physical.available && now - physical.sampledAtMs < kButtonPollIntervalMs)
             return true;
+        if (activeBurst && physical.available) {
+            if (burstPollSuppressStartMs == 0)
+                burstPollSuppressStartMs = now;
+            if (now - burstPollSuppressStartMs < kBurstPollHardCapMs) {
+                // km.buttons(1) push stream is enabled and was just drained above;
+                // keep cached physical button state live without injecting 5 text queries mid-burst.
+                physical.sampledAtMs = now;
+                nextButtonPollMs = now + kButtonPollIntervalMs;
+                return true;
+            }
+        }
     }
+    burstPollSuppressStartMs = 0;
     std::string commands;
     for (const auto query : FerrumProtocol::ButtonQueries) {
         commands += query;

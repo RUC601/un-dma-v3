@@ -17,7 +17,7 @@ if (-not $OutputDirectory) { $OutputDirectory=Join-Path $repo ('dist\'+$version)
 $output=[IO.Path]::GetFullPath($OutputDirectory)
 if ((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count) { throw 'Package output must be empty; choose a new directory' }
 New-Item -ItemType Directory -Force $output | Out-Null
-$requiredRuntimeFiles=@('UNDMA_V3.exe','unleashed-launcher.exe','info.db','unicorn.dll','FTD3XX.dll','FTD3XXWU.dll','Helper64.dll','leechcore.dll','vmm.dll','leechcore_device_rawtcp.dll','leechcore_device_hvsavedstate.dll','leechcore_driver.dll')
+$requiredRuntimeFiles=@('UNDMA_V3.exe','unleashed-launcher.exe','info.db','unicorn.dll','embree4.dll','tbb12.dll','tbbmalloc.dll','FTD3XX.dll','FTD3XXWU.dll','Helper64.dll','leechcore.dll','vmm.dll','leechcore_device_rawtcp.dll','leechcore_device_hvsavedstate.dll','leechcore_driver.dll')
 $optionalRuntimeFiles=@('FTD2XX.dll','vmsavedstatedumpprovider.dll')
 foreach ($required in $requiredRuntimeFiles) {
     $sourcePath = Join-Path $runtime $required
@@ -33,6 +33,18 @@ foreach ($optional in $optionalRuntimeFiles) {
     }
 }
 Copy-Item -LiteralPath (Join-Path $runtime 'assets') -Destination (Join-Path $output 'assets') -Recurse
+$packagedMapsDir = Join-Path $output 'assets\maps'
+if (Test-Path -LiteralPath $packagedMapsDir) {
+    Get-ChildItem -LiteralPath $packagedMapsDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @('.tri', '.obj') } |
+        Remove-Item -Force
+} else {
+    New-Item -ItemType Directory -Force $packagedMapsDir | Out-Null
+}
+$mapsReadme = Join-Path $repo 'assets\maps\README.md'
+if (Test-Path -LiteralPath $mapsReadme -PathType Leaf) {
+    Copy-Item -LiteralPath $mapsReadme -Destination (Join-Path $packagedMapsDir 'README.md') -Force
+}
 $voiceRoot=Join-Path $runtime 'alert-voice'
 $voiceDestination=Join-Path $output 'alert-voice'
 foreach($folder in @('kokoro-int8-multi-lang-v1_1','sherpa-onnx-v2.0.1-win-x64-shared-MD-Release')) {

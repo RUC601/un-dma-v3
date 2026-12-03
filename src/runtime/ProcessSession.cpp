@@ -5,6 +5,9 @@
 #include "Alerts/Service.hpp"
 #include "output/DeviceConnection.hpp"
 #include "output/FerrumLab.hpp"
+#include "output/MicroTickOutputPacer.hpp"
+#include "output/OutputRuntime.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Memory/Memory.h"
 #include "Memory/KeyState.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
@@ -30,6 +33,54 @@ std::atomic<bool> g_ProcessConnectionThreadRunning{false};
 WorkerGroup g_Workers;
 std::thread g_ProcessConnectionThread;
 std::mutex g_ProcessConnectionMutex;
+
+    void EmergencyStopMicroTickPacerAndHumanizer() noexcept
+    {
+        OW::RuntimeMicroTickPacer().EmergencyStop();
+        OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+            OW::Humanizer::HumanizerTransition::HardReset);
+    }
+
+    void SyncMicroTickPacerSession() noexcept
+    {
+        const auto active = V2::Output::ActiveRuntimeSnapshot();
+        const bool gateOpen = V2::Output::IsRuntimeOutputGateOpen();
+        const std::uint64_t epoch = OW::ProcessConnection::IsConnected()
+            ? OW::ProcessConnection::ConnectionEpoch()
+            : 0;
+        OW::RuntimeMicroTickPacer().SetExpectedSession(
+            gateOpen ? active.generation : 0,
+            epoch);
+    }
+
+    void OnOutputRuntimeEmergencyStop() noexcept
+    {
+        EmergencyStopMicroTickPacerAndHumanizer();
+    }
+
+    void OnOutputRuntimeGateOrGenerationChanged(bool gateOpen, std::uint64_t generation) noexcept
+    {
+        const std::uint64_t epoch = OW::ProcessConnection::IsConnected()
+            ? OW::ProcessConnection::ConnectionEpoch()
+            : 0;
+        OW::RuntimeMicroTickPacer().SetExpectedSession(
+            gateOpen ? generation : 0,
+            epoch);
+    }
+
+    void InstallMicroTickPacerRuntimeBindings()
+    {
+        OW::SetOutputRuntimeLifecycleHooks({
+            &OnOutputRuntimeEmergencyStop,
+            &OnOutputRuntimeGateOrGenerationChanged
+        });
+        auto& pacer = OW::RuntimeMicroTickPacer();
+        pacer.SetIntentEngine(&OW::TargetingDetail::RuntimeIntentEngineStorage());
+        pacer.SetStepCallback(&OW::Humanizer::StepActiveHumanizer1kHz);
+        // Starts disarmed/parked (0% CPU burn when Humanizer is disabled or idle).
+        (void)pacer.Start();
+        SyncMicroTickPacerSession();
+    }
     static void RunDmaPeHeaderProbe()
     {
         if (!OW::Config::outputDebugLog) {
@@ -74,6 +125,9 @@ std::mutex g_ProcessConnectionMutex;
                     policy->display.pauseOnFocusLoss ? 1 : 0);
                 std::lock_guard transition(OW::RuntimeOutputProducerTransitionMutex());
                 V2::HostInteraction::paused.store(paused,std::memory_order_release);
+                if (paused) {
+                    EmergencyStopMicroTickPacerAndHumanizer();
+                }
                 OW::InvalidateRuntimeOutputContinuity();
                 OW::RuntimeOutputScheduler().CancelAllAndJoin(OW::OutputActionCancelReason::RuntimeChanged);
                 OW::CancelActiveSkill();
@@ -110,6 +164,9 @@ std::mutex g_ProcessConnectionMutex;
 bool StartBackgroundThreads()
 {
     try {
+        if (!V2::Output::FerrumLabMotionEnabled()) {
+            InstallMicroTickPacerRuntimeBindings();
+        }
         const bool committed = OW::TryCommitRuntimeOperation([] {
             if(g_Workers.Running())return;
             OW::SetRuntimeWorkersRunning(true);
@@ -215,6 +272,7 @@ static void ClearProcessRuntimeSnapshots()
 void DrainProcessRuntimeWorkers(const char* reason)
 {
     OW::SetRuntimeOutputSessionEnabled(false);
+    EmergencyStopMicroTickPacerAndHumanizer();
     // Signal every producer before joining any one of them. The device remains
     // alive until all workers have returned and closed their scatter handles.
     {
@@ -272,6 +330,7 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         }
         void Quarantine() {
             OW::SetRuntimeOutputSessionEnabled(false);
+            EmergencyStopMicroTickPacerAndHumanizer();
             OW::ProcessConnection::SetStatus(false, true, 0, 0,
                 "Rebuilding DMA device; waiting for old calls to finish...");
             Diagnostics::SetDmaReady(false);
@@ -313,6 +372,7 @@ static void MarkProcessDisconnected(const char* statusText)
     // prevents a late scheduler call from self-synchronizing while disconnect
     // cleanup is still draining the old hardware generation.
     OW::SetRuntimeOutputSessionEnabled(false);
+    EmergencyStopMicroTickPacerAndHumanizer();
     const bool wasConnected = OW::ProcessConnection::IsConnected();
     OW::ProcessConnection::SetStatus(false, false, 0, 0,
         statusText ? statusText : "Waiting for Overwatch.exe");
@@ -351,6 +411,7 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
     // a detected disconnect. Close normal output before publishing the
     // reconnecting state, then drain the old process generation completely.
     OW::SetRuntimeOutputSessionEnabled(false);
+    EmergencyStopMicroTickPacerAndHumanizer();
     OW::ProcessConnection::SetStatus(false, true, 0, 0,
         manualRequest ? "Reconnecting UN..." : "Connecting UN...");
     if (forceReconnect || wasConnected || g_Workers.Running())
@@ -429,6 +490,7 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         OW::SetRuntimeOutputSessionEnabled(!mem.IsStaticSource());
     }))
         return false;
+    SyncMicroTickPacerSession();
     Diagnostics::Info("Process attached: %s pid=%d base=0x%llX. Region %s %s (request=%d).",
         kTargetProcessName,
         attachedPid,
@@ -460,6 +522,7 @@ void StartProcessConnectionThread()
         Diagnostics::Info("Process connection thread started. target=%s interval_ms=%lu.",
             kTargetProcessName,
             static_cast<unsigned long>(kProcessScanIntervalMs));
+        InstallMicroTickPacerRuntimeBindings();
         InitializeOutputFromConfig();
 
         DWORD lastAttemptTick = 0;

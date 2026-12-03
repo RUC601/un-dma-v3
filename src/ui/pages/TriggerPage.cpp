@@ -230,8 +230,10 @@ void UI::TriggerPage() {
             const bool zh = OW::Config::uiLanguage == 1;
             const int visMode = UI::Preferences::ActiveVisibilityMode();
             const char* modeDesc =
-                visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
-                    ? (zh ? "射线" : "Ray")
+                visMode == static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree)
+                    ? (zh ? "混合射线 (Embree+UniCore)" : "Hybrid (Embree+UniCore)")
+                : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Ray)
+                    ? (zh ? "射线 (UniCore)" : "Ray (UniCore)")
                 : visMode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)
                     ? (zh ? "轮廓" : "Vision")
                     : (zh ? "实体" : "Lite");

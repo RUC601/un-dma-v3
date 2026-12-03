@@ -9,6 +9,8 @@
 #endif
 
 #include "Backend.hpp"
+#include "Settings.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 #include "output/OutputServices.hpp"
 #include "Utils/Diagnostics.hpp"
 
@@ -417,6 +419,16 @@ KmBoxNetBackend::KmBoxNetBackend()
 KmBoxNetBackend::~KmBoxNetBackend()
 {
     (void)Shutdown();
+}
+
+void KmBoxNetBackend::SetRawCountNoCoalesceMode(bool enabled) noexcept
+{
+    rawCountNoCoalesceMode_.store(enabled, std::memory_order_release);
+}
+
+bool KmBoxNetBackend::IsRawCountNoCoalesceMode() const noexcept
+{
+    return rawCountNoCoalesceMode_.load(std::memory_order_acquire);
 }
 
 OutputConnectionState KmBoxNetBackend::GetConnectionState() const
@@ -880,14 +892,19 @@ int KmBoxNetBackend::EnqueueCommand(const OutputQueuedNetCommand& Command)
             }
         }
 
+        const bool allowCoalesce =
+            !Command.noCoalesce &&
+            !rawCountNoCoalesceMode_.load(std::memory_order_acquire);
         if (enqueueStatus == success &&
+            allowCoalesce &&
             Command.priority == OutputCommandPriority::Normal &&
             !Command.completion &&
             (Command.type == OutputCommandType::MouseMove ||
              Command.type == OutputCommandType::MouseAutoMove) &&
             !commandQueue.empty()) {
             OutputQueuedNetCommand& back = commandQueue.back();
-            if (back.priority == OutputCommandPriority::Normal &&
+            if (!back.noCoalesce &&
+                back.priority == OutputCommandPriority::Normal &&
                 !back.completion &&
                 back.type == Command.type) {
                 back.data.cmd_mouse.x += Command.data.cmd_mouse.x;
@@ -1138,7 +1155,8 @@ int KmBoxNetBackend::ExecuteSafetyReleaseAll()
 void KmBoxNetBackend::QueueWorkerLoop()
 {
     queueThreadId.store(GetCurrentThreadId(), std::memory_order_release);
-    auto lastSendStarted = std::chrono::steady_clock::time_point{};
+    OW::QpcHybridWaiter qpcWaiter;
+    int64_t lastSendStartedQpc = 0;
     while (queueRunning.load(std::memory_order_acquire)) {
         OutputQueuedNetCommand command{};
         {
@@ -1166,10 +1184,16 @@ void KmBoxNetBackend::QueueWorkerLoop()
             }
         }
 
-        const auto flushInterval = std::chrono::milliseconds(FlushIntervalForCommand(command.type));
-        const auto elapsed = std::chrono::steady_clock::now() - lastSendStarted;
-        if (elapsed < flushInterval)
-            std::this_thread::sleep_for(flushInterval - elapsed);
+        const int flushIntervalMs = FlushIntervalForCommand(command.type);
+        if (lastSendStartedQpc != 0 && flushIntervalMs > 0) {
+            const int64_t targetQpc =
+                lastSendStartedQpc + qpcWaiter.UsToTicks(static_cast<int64_t>(flushIntervalMs) * 1000LL);
+            qpcWaiter.WaitUntilTicks(targetQpc, &queueRunning);
+            if (!queueRunning.load(std::memory_order_acquire)) {
+                CompleteCommand(command.completion, err_queue_stopped);
+                break;
+            }
+        }
 
         const bool offlineTestSeam =
             lifecycleState.load(std::memory_order_acquire) == LifecycleState::Stopped &&
@@ -1193,7 +1217,7 @@ void KmBoxNetBackend::QueueWorkerLoop()
 
         if (command.type == OutputCommandType::SafetyReleaseAll) {
             Diagnostics::Aim("udp.queue safety_release_all transport_start");
-            lastSendStarted = std::chrono::steady_clock::now();
+            lastSendStartedQpc = OW::QpcHybridWaiter::NowTicks();
             const int status = ExecuteSafetyReleaseAll();
             if (status != success) {
                 Diagnostics::Error(
@@ -1254,7 +1278,7 @@ void KmBoxNetBackend::QueueWorkerLoop()
                 command.data.cmd_mouse.button);
         }
         // ACK time already counts toward the minimum send-start interval.
-        lastSendStarted = std::chrono::steady_clock::now();
+        lastSendStartedQpc = OW::QpcHybridWaiter::NowTicks();
         const int status = useOutputOverride
             ? safetySendOverride(
                 command.data.head.cmd,
@@ -1542,7 +1566,10 @@ int KmBoxNetBackend::NetHandler()
 
 int KmBoxNetMouse::Move(int x, int y)
 {
-    Diagnostics::Aim("udp.mouse.move build x=%d y=%d", x, y);
+    const bool noCoalesce =
+        V2::Output::KmBoxNetMgr.IsRawCountNoCoalesceMode() ||
+        V2::Output::IsThreadKmBoxNetNoCoalesce();
+    Diagnostics::Aim("udp.mouse.move build x=%d y=%d noCoalesce=%d", x, y, noCoalesce ? 1 : 0);
     client_data packet = V2::Output::KmBoxNetMgr.BuildPacket(cmd_mouse_move, V2::Output::KmBoxNetMgr.NextRandom());
     soft_mouse_t payload{};
     {
@@ -1559,9 +1586,16 @@ int KmBoxNetMouse::Move(int x, int y)
     command.length = sizeof(cmd_head_t) + sizeof(soft_mouse_t);
     command.type = OutputCommandType::MouseMove;
     command.enqueuedAt = std::chrono::steady_clock::now();
+    command.noCoalesce = noCoalesce;
     const int status = V2::Output::KmBoxNetMgr.EnqueueCommand(command);
     Diagnostics::Aim("udp.mouse.move enqueue_result x=%d y=%d status=%d", x, y, status);
     return status;
+}
+
+int KmBoxNetMouse::MoveNoCoalesce(int x, int y)
+{
+    V2::Output::ScopedKmBoxNetNoCoalesce guard(true);
+    return Move(x, y);
 }
 
 int KmBoxNetMouse::Move_Auto(int x, int y, int Runtime)

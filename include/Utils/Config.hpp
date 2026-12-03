@@ -2694,5 +2694,263 @@ namespace OW { namespace Config {
         return changed;
     }
 
+    // ---- 1kHz ABCurves Humanizer (append-only section) ----
+    inline constexpr int kHumanizerMotionOff = 0;
+    inline constexpr int kHumanizerMotionAbCurvesContinuous = 1;
+    inline constexpr int kHumanizerMotionAbCurvesStatic = 2;
+
+    inline int humanizerMotionMode = kHumanizerMotionOff;
+    inline std::uint32_t humanizerCommitmentMs = 16u; // 8, 16, or 32 ms embedded model
+    inline bool humanizerUseGlobalRenderer = true;
+    inline std::string humanizerTextureProfile = "default";
+    inline std::string humanizerProfilesDir = "profiles";
+    inline std::string humanizerDllPathOverride{};
+    inline std::uint64_t humanizerRngSeed = 7u;
+
+    // ABCurves Static (A->B->C) initiation-takeover parameters
+    inline float humanizerStaticMinSpeedDegPerSec = 18.0f;
+    inline float humanizerStaticAlignmentThreshold = 0.65f;
+    inline float humanizerStaticTakeoverFovDeg = 12.0f;
+    inline bool humanizerStaticMicroAdjustHandsOff = true;
+    inline float humanizerStaticMicroAdjustThresholdDeg = 0.65f;
+
+    // Runtime backend status flags (atomic for lock-free 300Hz / 1kHz / UI reads).
+    // Default fallback=true so IsHumanizerMotionActive() stays false until abcurves.dll
+    // (or explicit mock mode) is successfully initialized.
+    inline std::atomic<bool> humanizerDllLoaded{ false };
+    inline std::atomic<bool> humanizerFallbackToTraditional{ true };
+
+    inline bool IsHumanizerSelected() noexcept
+    {
+        return humanizerMotionMode == kHumanizerMotionAbCurvesContinuous ||
+               humanizerMotionMode == kHumanizerMotionAbCurvesStatic;
+    }
+
+    inline bool IsHumanizerStaticSelected() noexcept
+    {
+        return humanizerMotionMode == kHumanizerMotionAbCurvesStatic;
+    }
+
+    inline bool IsHumanizerMotionActive() noexcept
+    {
+        return IsHumanizerSelected() &&
+               !humanizerFallbackToTraditional.load(std::memory_order_acquire);
+    }
+
+    inline void SyncHumanizerBypassGuards() noexcept
+    {
+        OW::SetAimStartLimiterBypassedForHumanizer(IsHumanizerMotionActive());
+    }
+
+    inline void SetHumanizerMotionMode(int mode) noexcept
+    {
+        humanizerMotionMode = std::clamp(mode, kHumanizerMotionOff, kHumanizerMotionAbCurvesStatic);
+        SyncHumanizerBypassGuards();
+    }
+
+    inline void SetHumanizerRuntimeState(bool dllLoaded, bool fallbackToTraditional) noexcept
+    {
+        humanizerDllLoaded.store(dllLoaded, std::memory_order_release);
+        humanizerFallbackToTraditional.store(fallbackToTraditional, std::memory_order_release);
+        SyncHumanizerBypassGuards();
+    }
+
+    inline bool ShouldBypassOvershootCurve() noexcept
+    {
+        return IsHumanizerMotionActive();
+    }
+
+    inline bool ShouldBypassAiAimNoise() noexcept
+    {
+        return IsHumanizerMotionActive();
+    }
+
+    // ---- Wave 2 Tactical Policies & Human Timing (append-only section) ----
+    inline bool  tacticalEnabled = true;                  // Master switch for all 6 tactical controllers
+    inline bool  tacticalInitiationTakeover = true;       // Links to humanizerStatic* A->B->C takeover knobs
+    inline bool  tacticalEmbreePeekHold = true;           // Mode 3 Embree only: shoulder-peek filter + dynamic corner park
+    inline float tacticalShoulderPeekMaxExposure = 0.28f; // [0.05, 0.90] exposure ratio below which peek is a shoulder peek
+    inline float tacticalShoulderPeekMaxMs = 90.0f;       // [10, 300] ms max duration treated as a shoulder peek
+    inline float tacticalDynamicParkMarginM = 0.25f;      // [0.0, 1.5] m lead margin along peekDirection while parked
+    inline bool  tacticalAirborneMixedPolicy = true;      // Mode 3 Embree + ballistic tracker: probabilistic landing-hold vs apex-flick
+    inline float tacticalAirborneHoldProb = 0.80f;        // [0.0, 1.0] probability of holding landing point (vs minority apex flick)
+    inline bool  tacticalPostKillInertia = true;          // Post-kill residual velocity glide with immediate reverse-pull yield
+    inline float tacticalPostKillLagMinMs = 90.0f;        // [20, 300] ms minimum post-kill recognition lag
+    inline float tacticalPostKillLagMaxMs = 160.0f;       // [lagMin, 400] ms maximum post-kill recognition lag
+    inline float tacticalPostKillDecayTauMs = 55.0f;      // [10, 250] ms exponential glide decay time constant
+    inline bool  tacticalRandomizedReaction = true;       // Continuous shifted-Gaussian/lognormal reaction gate
+    inline float tacticalReactionStdMeanMs = 155.0f;      // [40, 400] ms standard target reaction mean
+    inline float tacticalReactionStdSigmaMs = 28.0f;      // [0, 150] ms standard target reaction sigma
+    inline float tacticalReactionHiMobMeanMs = 210.0f;    // [60, 500] ms high-mobility target reaction mean
+    inline float tacticalReactionHiMobSigmaMs = 35.0f;    // [0, 180] ms high-mobility target reaction sigma
+    inline float tacticalReactionPreparedMeanMs = 50.0f;  // [10, 200] ms prepared-hold / pre-aimed reaction mean
+    inline bool  tacticalTargetMicroOffset = true;        // Low-frequency per-lock Gaussian micro-offset inside capsule safety zone
+    inline bool  tacticalTelemetryGuard = true;           // Rolling baseline drift monitor (flags >+/-5% abrupt tuning jumps)
+
+    struct TacticalPolicyConfig {
+        bool  tacticalEnabled = true;
+        bool  tacticalInitiationTakeover = true;
+        bool  tacticalEmbreePeekHold = true;
+        float tacticalShoulderPeekMaxExposure = 0.28f;
+        float tacticalShoulderPeekMaxMs = 90.0f;
+        float tacticalDynamicParkMarginM = 0.25f;
+        bool  tacticalAirborneMixedPolicy = true;
+        float tacticalAirborneHoldProb = 0.80f;
+        bool  tacticalPostKillInertia = true;
+        float tacticalPostKillLagMinMs = 90.0f;
+        float tacticalPostKillLagMaxMs = 160.0f;
+        float tacticalPostKillDecayTauMs = 55.0f;
+        bool  tacticalRandomizedReaction = true;
+        float tacticalReactionStdMeanMs = 155.0f;
+        float tacticalReactionStdSigmaMs = 28.0f;
+        float tacticalReactionHiMobMeanMs = 210.0f;
+        float tacticalReactionHiMobSigmaMs = 35.0f;
+        float tacticalReactionPreparedMeanMs = 50.0f;
+        bool  tacticalTargetMicroOffset = true;
+        bool  tacticalTelemetryGuard = true;
+
+        // Linked Static Humanizer A->B->C takeover knobs (read-through convenience)
+        float staticMinSpeedDegPerSec = 18.0f;
+        float staticAlignmentThreshold = 0.65f;
+        float staticTakeoverFovDeg = 12.0f;
+        bool  staticMicroAdjustHandsOff = true;
+        float staticMicroAdjustThresholdDeg = 0.65f;
+
+        bool operator==(const TacticalPolicyConfig&) const = default;
+    };
+
+    inline TacticalPolicyConfig NormalizeTacticalPolicyConfig(TacticalPolicyConfig cfg) noexcept
+    {
+        auto clampFinite = [](float v, float fallback, float lo, float hi) noexcept {
+            return std::clamp(std::isfinite(v) ? v : fallback, lo, hi);
+        };
+        cfg.tacticalShoulderPeekMaxExposure = clampFinite(cfg.tacticalShoulderPeekMaxExposure, 0.28f, 0.05f, 0.90f);
+        cfg.tacticalShoulderPeekMaxMs = clampFinite(cfg.tacticalShoulderPeekMaxMs, 90.0f, 10.0f, 300.0f);
+        cfg.tacticalDynamicParkMarginM = clampFinite(cfg.tacticalDynamicParkMarginM, 0.25f, 0.0f, 1.50f);
+        cfg.tacticalAirborneHoldProb = clampFinite(cfg.tacticalAirborneHoldProb, 0.80f, 0.0f, 1.0f);
+        cfg.tacticalPostKillLagMinMs = clampFinite(cfg.tacticalPostKillLagMinMs, 90.0f, 20.0f, 300.0f);
+        cfg.tacticalPostKillLagMaxMs = clampFinite(cfg.tacticalPostKillLagMaxMs, 160.0f, cfg.tacticalPostKillLagMinMs, 400.0f);
+        cfg.tacticalPostKillDecayTauMs = clampFinite(cfg.tacticalPostKillDecayTauMs, 55.0f, 10.0f, 250.0f);
+        cfg.tacticalReactionStdMeanMs = clampFinite(cfg.tacticalReactionStdMeanMs, 155.0f, 40.0f, 400.0f);
+        cfg.tacticalReactionStdSigmaMs = clampFinite(cfg.tacticalReactionStdSigmaMs, 28.0f, 0.0f, 150.0f);
+        cfg.tacticalReactionHiMobMeanMs = clampFinite(cfg.tacticalReactionHiMobMeanMs, 210.0f, 60.0f, 500.0f);
+        cfg.tacticalReactionHiMobSigmaMs = clampFinite(cfg.tacticalReactionHiMobSigmaMs, 35.0f, 0.0f, 180.0f);
+        cfg.tacticalReactionPreparedMeanMs = clampFinite(cfg.tacticalReactionPreparedMeanMs, 50.0f, 10.0f, 200.0f);
+        cfg.staticMinSpeedDegPerSec = clampFinite(cfg.staticMinSpeedDegPerSec, 18.0f, 0.0f, 360.0f);
+        cfg.staticAlignmentThreshold = clampFinite(cfg.staticAlignmentThreshold, 0.65f, 0.0f, 1.0f);
+        cfg.staticTakeoverFovDeg = clampFinite(cfg.staticTakeoverFovDeg, 12.0f, 0.5f, 90.0f);
+        cfg.staticMicroAdjustThresholdDeg = clampFinite(cfg.staticMicroAdjustThresholdDeg, 0.65f, 0.0f, 5.0f);
+        return cfg;
+    }
+
+    inline TacticalPolicyConfig ReadTacticalPolicyConfig() noexcept
+    {
+        TacticalPolicyConfig cfg{};
+        cfg.tacticalEnabled = tacticalEnabled;
+        cfg.tacticalInitiationTakeover = tacticalInitiationTakeover;
+        cfg.tacticalEmbreePeekHold = tacticalEmbreePeekHold;
+        cfg.tacticalShoulderPeekMaxExposure = tacticalShoulderPeekMaxExposure;
+        cfg.tacticalShoulderPeekMaxMs = tacticalShoulderPeekMaxMs;
+        cfg.tacticalDynamicParkMarginM = tacticalDynamicParkMarginM;
+        cfg.tacticalAirborneMixedPolicy = tacticalAirborneMixedPolicy;
+        cfg.tacticalAirborneHoldProb = tacticalAirborneHoldProb;
+        cfg.tacticalPostKillInertia = tacticalPostKillInertia;
+        cfg.tacticalPostKillLagMinMs = tacticalPostKillLagMinMs;
+        cfg.tacticalPostKillLagMaxMs = tacticalPostKillLagMaxMs;
+        cfg.tacticalPostKillDecayTauMs = tacticalPostKillDecayTauMs;
+        cfg.tacticalRandomizedReaction = tacticalRandomizedReaction;
+        cfg.tacticalReactionStdMeanMs = tacticalReactionStdMeanMs;
+        cfg.tacticalReactionStdSigmaMs = tacticalReactionStdSigmaMs;
+        cfg.tacticalReactionHiMobMeanMs = tacticalReactionHiMobMeanMs;
+        cfg.tacticalReactionHiMobSigmaMs = tacticalReactionHiMobSigmaMs;
+        cfg.tacticalReactionPreparedMeanMs = tacticalReactionPreparedMeanMs;
+        cfg.tacticalTargetMicroOffset = tacticalTargetMicroOffset;
+        cfg.tacticalTelemetryGuard = tacticalTelemetryGuard;
+        cfg.staticMinSpeedDegPerSec = humanizerStaticMinSpeedDegPerSec;
+        cfg.staticAlignmentThreshold = humanizerStaticAlignmentThreshold;
+        cfg.staticTakeoverFovDeg = humanizerStaticTakeoverFovDeg;
+        cfg.staticMicroAdjustHandsOff = humanizerStaticMicroAdjustHandsOff;
+        cfg.staticMicroAdjustThresholdDeg = humanizerStaticMicroAdjustThresholdDeg;
+        return NormalizeTacticalPolicyConfig(cfg);
+    }
+
+    inline void ApplyTacticalPolicyConfig(const TacticalPolicyConfig& rawCfg) noexcept
+    {
+        const TacticalPolicyConfig cfg = NormalizeTacticalPolicyConfig(rawCfg);
+        tacticalEnabled = cfg.tacticalEnabled;
+        tacticalInitiationTakeover = cfg.tacticalInitiationTakeover;
+        tacticalEmbreePeekHold = cfg.tacticalEmbreePeekHold;
+        tacticalShoulderPeekMaxExposure = cfg.tacticalShoulderPeekMaxExposure;
+        tacticalShoulderPeekMaxMs = cfg.tacticalShoulderPeekMaxMs;
+        tacticalDynamicParkMarginM = cfg.tacticalDynamicParkMarginM;
+        tacticalAirborneMixedPolicy = cfg.tacticalAirborneMixedPolicy;
+        tacticalAirborneHoldProb = cfg.tacticalAirborneHoldProb;
+        tacticalPostKillInertia = cfg.tacticalPostKillInertia;
+        tacticalPostKillLagMinMs = cfg.tacticalPostKillLagMinMs;
+        tacticalPostKillLagMaxMs = cfg.tacticalPostKillLagMaxMs;
+        tacticalPostKillDecayTauMs = cfg.tacticalPostKillDecayTauMs;
+        tacticalRandomizedReaction = cfg.tacticalRandomizedReaction;
+        tacticalReactionStdMeanMs = cfg.tacticalReactionStdMeanMs;
+        tacticalReactionStdSigmaMs = cfg.tacticalReactionStdSigmaMs;
+        tacticalReactionHiMobMeanMs = cfg.tacticalReactionHiMobMeanMs;
+        tacticalReactionHiMobSigmaMs = cfg.tacticalReactionHiMobSigmaMs;
+        tacticalReactionPreparedMeanMs = cfg.tacticalReactionPreparedMeanMs;
+        tacticalTargetMicroOffset = cfg.tacticalTargetMicroOffset;
+        tacticalTelemetryGuard = cfg.tacticalTelemetryGuard;
+    }
+
+    // Lock-free SessionTelemetryGuard live readout published by Wave 2A (300Hz) and read by SettingsPages.cpp (UI).
+    struct TacticalTelemetryReadout {
+        std::uint32_t sampleCount = 0u;
+        float rollingReactionMeanMs = 0.0f;
+        float rollingLockToHeadRatio = 0.0f;
+        float rollingHeadshotRatio = 0.0f;
+        float maxBaselineDriftPercent = 0.0f;
+        bool abruptJumpFlagged = false;
+        std::uint32_t shoulderPeekSuppressedCount = 0u;
+        std::uint32_t airborneHoldCount = 0u;
+        std::uint32_t airborneApexFlickCount = 0u;
+    };
+
+    namespace TacticalTelemetryDetail {
+        inline std::atomic<std::uint32_t> sampleCount{ 0u };
+        inline std::atomic<float> rollingReactionMeanMs{ 0.0f };
+        inline std::atomic<float> rollingLockToHeadRatio{ 0.0f };
+        inline std::atomic<float> rollingHeadshotRatio{ 0.0f };
+        inline std::atomic<float> maxBaselineDriftPercent{ 0.0f };
+        inline std::atomic<bool> abruptJumpFlagged{ false };
+        inline std::atomic<std::uint32_t> shoulderPeekSuppressedCount{ 0u };
+        inline std::atomic<std::uint32_t> airborneHoldCount{ 0u };
+        inline std::atomic<std::uint32_t> airborneApexFlickCount{ 0u };
+    }
+
+    inline void PublishTacticalTelemetryReadout(const TacticalTelemetryReadout& r) noexcept
+    {
+        TacticalTelemetryDetail::sampleCount.store(r.sampleCount, std::memory_order_relaxed);
+        TacticalTelemetryDetail::rollingReactionMeanMs.store(r.rollingReactionMeanMs, std::memory_order_relaxed);
+        TacticalTelemetryDetail::rollingLockToHeadRatio.store(r.rollingLockToHeadRatio, std::memory_order_relaxed);
+        TacticalTelemetryDetail::rollingHeadshotRatio.store(r.rollingHeadshotRatio, std::memory_order_relaxed);
+        TacticalTelemetryDetail::maxBaselineDriftPercent.store(r.maxBaselineDriftPercent, std::memory_order_relaxed);
+        TacticalTelemetryDetail::shoulderPeekSuppressedCount.store(r.shoulderPeekSuppressedCount, std::memory_order_relaxed);
+        TacticalTelemetryDetail::airborneHoldCount.store(r.airborneHoldCount, std::memory_order_relaxed);
+        TacticalTelemetryDetail::airborneApexFlickCount.store(r.airborneApexFlickCount, std::memory_order_relaxed);
+        TacticalTelemetryDetail::abruptJumpFlagged.store(r.abruptJumpFlagged, std::memory_order_release);
+    }
+
+    inline TacticalTelemetryReadout ReadTacticalTelemetryReadout() noexcept
+    {
+        TacticalTelemetryReadout r{};
+        r.abruptJumpFlagged = TacticalTelemetryDetail::abruptJumpFlagged.load(std::memory_order_acquire);
+        r.sampleCount = TacticalTelemetryDetail::sampleCount.load(std::memory_order_relaxed);
+        r.rollingReactionMeanMs = TacticalTelemetryDetail::rollingReactionMeanMs.load(std::memory_order_relaxed);
+        r.rollingLockToHeadRatio = TacticalTelemetryDetail::rollingLockToHeadRatio.load(std::memory_order_relaxed);
+        r.rollingHeadshotRatio = TacticalTelemetryDetail::rollingHeadshotRatio.load(std::memory_order_relaxed);
+        r.maxBaselineDriftPercent = TacticalTelemetryDetail::maxBaselineDriftPercent.load(std::memory_order_relaxed);
+        r.shoulderPeekSuppressedCount = TacticalTelemetryDetail::shoulderPeekSuppressedCount.load(std::memory_order_relaxed);
+        r.airborneHoldCount = TacticalTelemetryDetail::airborneHoldCount.load(std::memory_order_relaxed);
+        r.airborneApexFlickCount = TacticalTelemetryDetail::airborneApexFlickCount.load(std::memory_order_relaxed);
+        return r;
+    }
+
 
 }} // namespace OW::Config

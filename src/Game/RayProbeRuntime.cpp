@@ -4,7 +4,9 @@
 #include "Game/EngineTrace/VisionProbe.hpp"
 #include "Game/Offsets.hpp"
 #include "Game/RaySceneChain.hpp"
+#include "Game/map/MapReader.hpp"
 #include "Game/snapshots/SnapshotAccess.hpp"
+#include "config/UiPreferences.hpp"
 #include "Memory/Memory.h"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -105,6 +107,7 @@ struct ProbeRuntime {
     std::atomic<uint64_t> publishedContext{0};
     std::atomic<uint64_t> rebinds{0};
     std::atomic<int> configuredEngines{kDefaultProbeEngines};
+    std::atomic<uint64_t> embreeUnloadGen{0};
 };
 
 ProbeRuntime& Runtime() {
@@ -243,6 +246,57 @@ bool AttachProbe() {
     return true;
 }
 
+void SyncEmbreeMapForWatchTick(ProbeRuntime& runtime) {
+    const bool connected =
+        ProcessConnection::IsConnected() && SDK->dwGameBase != 0 && SDK->IsInitialized();
+    const bool useEmbree = UI::Preferences::ActiveUsesEmbree();
+    uint64_t mapId = 0;
+    if (connected && useEmbree) {
+        const auto mapSnap = V2::Maps::Snapshot();
+        if (OW::MapData::ValidId(mapSnap.id)) {
+            mapId = mapSnap.id;
+        }
+    }
+
+    const uint64_t unloadGenBefore = runtime.embreeUnloadGen.load(std::memory_order_acquire);
+    std::string err;
+    const EmbreeSyncAction action = SyncEmbreeMapState(connected, useEmbree, mapId, {}, &err);
+    switch (action) {
+    case EmbreeSyncAction::UnloadedDisconnected:
+        Diagnostics::Info("[EMBREE-MAP] unloaded (reason=disconnected)");
+        break;
+    case EmbreeSyncAction::UnloadedModeOff:
+        Diagnostics::Info("[EMBREE-MAP] unloaded (reason=mode_switched_off)");
+        break;
+    case EmbreeSyncAction::UnloadedNoActiveMap:
+        Diagnostics::Info("[EMBREE-MAP] unloaded (reason=no_active_map)");
+        break;
+    case EmbreeSyncAction::Loaded: {
+        const bool stillConnected =
+            ProcessConnection::IsConnected() && SDK->dwGameBase != 0 && SDK->IsInitialized();
+        if (runtime.stopping.load(std::memory_order_acquire) ||
+            runtime.embreeUnloadGen.load(std::memory_order_acquire) != unloadGenBefore ||
+            !stillConnected ||
+            !UI::Preferences::ActiveUsesEmbree()) {
+            UnloadEmbreeMap();
+            Diagnostics::Info(
+                "[EMBREE-MAP] unloaded newly built map=0x%04X (state changed during build)",
+                static_cast<uint32_t>(mapId & 0xFFFFFFu));
+            return;
+        }
+        const auto meta = EmbreeScene().Metadata();
+        Diagnostics::Info(
+            "[EMBREE-MAP] loaded map=0x%04X (%s) verts=%u tris=%u buildMs=%u path=%s",
+            meta.mapIndex, meta.mapName.c_str(),
+            meta.vertexCount, meta.triangleCount, meta.buildTimeMs,
+            meta.triPath.c_str());
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void WatchThread() {
     ProbeRuntime& runtime = Runtime();
     bool attachFailureLogged = false;
@@ -307,10 +361,16 @@ void WatchThread() {
                 }
             }
         }
+        // Mode 3 (HybridEmbree): synchronize static OWTR .tri BVH OFF probeMutex so disk I/O
+        // and BVH compilation never stall StopProbe() or DetachProbeForDisconnect().
+        SyncEmbreeMapForWatchTick(runtime);
         std::this_thread::sleep_for(std::chrono::milliseconds(kWatchIntervalMs));
     }
-    std::lock_guard<std::mutex> lock(runtime.probeMutex);
-    DetachProbe();
+    {
+        std::lock_guard<std::mutex> lock(runtime.probeMutex);
+        DetachProbe();
+    }
+    UnloadEmbreeMap();
 }
 
 }  // namespace
@@ -334,22 +394,28 @@ void StopProbe() {
     ProbeRuntime& runtime = Runtime();
     if (!runtime.running.exchange(false, std::memory_order_acq_rel)) return;
     runtime.stopping.store(true, std::memory_order_release);
+    runtime.embreeUnloadGen.fetch_add(1, std::memory_order_acq_rel);
     if (runtime.worker.joinable()) runtime.worker.join();
     {
         std::lock_guard<std::mutex> lock(runtime.probeMutex);
         DetachProbe();
         runtime.sceneEpoch = 0;
     }
+    UnloadEmbreeMap();
     Diagnostics::Info("[RAY-PROBE] owner stopped");
 }
 
 void DetachProbeForDisconnect() {
     ProbeRuntime& runtime = Runtime();
-    std::lock_guard<std::mutex> lock(runtime.probeMutex);
-    if (runtime.attached) {
-        Diagnostics::Info("[RAY-PROBE] synchronous detach requested by process disconnect/drain");
-        DetachProbe();
+    runtime.embreeUnloadGen.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(runtime.probeMutex);
+        if (runtime.attached) {
+            Diagnostics::Info("[RAY-PROBE] synchronous detach requested by process disconnect/drain");
+            DetachProbe();
+        }
     }
+    UnloadEmbreeMap();
 }
 
 bool ProbeRunning() noexcept { return Runtime().running.load(std::memory_order_acquire); }

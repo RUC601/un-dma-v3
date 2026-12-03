@@ -20,10 +20,411 @@ namespace OW::TrajectoryRay {
 inline constexpr float kParabolicTwoSegArchMeters = 0.15f;
 inline constexpr float kParabolicThreeSegArchMeters = 0.60f;
 inline constexpr float kAirborneMinVerticalSpeedMps = 0.1f;
-inline constexpr float kDefaultActorGravityMps2 = 9.8f;
+// Empirical OW2 actor vertical physics (World155284 live DMA capture, 2026-12-02):
+//   Rising  (v_y > 0): a_y = -g0 = -17.50 m/s^2 (zero air drag)
+//   Falling (v_y < 0): a_y = -g0 * (1 - (v_y / v_term)^2), v_term = 30.0 m/s
+inline constexpr float kDefaultActorGravityMps2 = 17.5f;
+inline constexpr float kActorTerminalFallSpeedMps = 30.0f;
+inline constexpr float kBallisticAccelToleranceMps2 = 4.0f;
+inline constexpr float kDoubleJumpImpulseMinDeltaVyMps = 2.5f;
 inline constexpr float kMaxAirborneHorizonSec = 0.5f;
 inline constexpr size_t kMaxParabolicSegments = 3;
 inline constexpr size_t kMaxRayBatchSlots = EngineTrace::RayQueryBroker::kMaxBatchSize;  // 6
+
+namespace ActorPhysicsDetail {
+
+// Overflow-safe ln(cosh(x)) = |x| + ln((1 + e^{-2|x|}) / 2) for any finite x.
+inline double SafeLogCosh(double x) noexcept {
+    const double ax = std::fabs(x);
+    return ax + std::log1p(std::exp(-2.0 * ax)) - 0.693147180559945309417;
+}
+
+}  // namespace ActorPhysicsDetail
+
+// Theoretical vertical acceleration a_exp(v_y) for an OW2 actor in free flight.
+inline float ExpectedActorVerticalAcceleration(
+    float verticalVelocityMps,
+    float actorGravityMps2 = kDefaultActorGravityMps2,
+    float terminalFallSpeedMps = kActorTerminalFallSpeedMps) noexcept {
+    const float g0 = (std::isfinite(actorGravityMps2) && actorGravityMps2 > 0.0f)
+        ? actorGravityMps2 : kDefaultActorGravityMps2;
+    if (!std::isfinite(verticalVelocityMps) || verticalVelocityMps > 0.0f) {
+        return -g0;
+    }
+    const float vt = (std::isfinite(terminalFallSpeedMps) && terminalFallSpeedMps > 0.1f)
+        ? terminalFallSpeedMps : kActorTerminalFallSpeedMps;
+    const float ratio = std::clamp(-verticalVelocityMps / vt, 0.0f, 0.9999f);
+    return -g0 * (1.0f - ratio * ratio);
+}
+
+// Rising segment (v_y0 > 0, zero drag): exact time to apex and apex height.
+inline void PredictActorApex(float y0,
+                             float vy0,
+                             float& outTimeToApexSec,
+                             float& outApexY,
+                             float actorGravityMps2 = kDefaultActorGravityMps2) noexcept {
+    const float g0 = (std::isfinite(actorGravityMps2) && actorGravityMps2 > 0.0f)
+        ? actorGravityMps2 : kDefaultActorGravityMps2;
+    if (!std::isfinite(y0) || !std::isfinite(vy0) || vy0 <= 0.0f) {
+        outTimeToApexSec = 0.0f;
+        outApexY = std::isfinite(y0) ? y0 : 0.0f;
+        return;
+    }
+    outTimeToApexSec = vy0 / g0;
+    outApexY = y0 + (vy0 * vy0) / (2.0f * g0);
+}
+
+// Falling segment (v_y0 <= 0, quadratic drag v_term = 30.0 m/s): exact downward distance (>= 0)
+// and vertical velocity at dtSec >= 0.
+inline float PredictActorFallDisplacement(
+    float vy0,
+    float dtSec,
+    float* outVyAtDt = nullptr,
+    float actorGravityMps2 = kDefaultActorGravityMps2,
+    float terminalFallSpeedMps = kActorTerminalFallSpeedMps) noexcept {
+    if (!std::isfinite(vy0) || !std::isfinite(dtSec) || dtSec <= 0.0f) {
+        if (outVyAtDt) *outVyAtDt = std::isfinite(vy0) ? vy0 : 0.0f;
+        return 0.0f;
+    }
+    const double g0 = (std::isfinite(actorGravityMps2) && actorGravityMps2 > 0.0f)
+        ? static_cast<double>(actorGravityMps2)
+        : static_cast<double>(kDefaultActorGravityMps2);
+    const double vt = (std::isfinite(terminalFallSpeedMps) && terminalFallSpeedMps > 0.1f)
+        ? static_cast<double>(terminalFallSpeedMps)
+        : static_cast<double>(kActorTerminalFallSpeedMps);
+    const double s0 = std::clamp(static_cast<double>(-vy0), 0.0, 0.999 * vt);
+    const double u0 = std::atanh(s0 / vt);
+    const double u = u0 + (g0 / vt) * static_cast<double>(dtSec);
+    if (outVyAtDt) {
+        *outVyAtDt = static_cast<float>(-vt * std::tanh(u));
+    }
+    const double deltaDown = (vt * vt / g0) *
+        (ActorPhysicsDetail::SafeLogCosh(u) - ActorPhysicsDetail::SafeLogCosh(u0));
+    return std::isfinite(deltaDown) ? (std::max)(0.0f, static_cast<float>(deltaDown)) : 0.0f;
+}
+
+// Unified vertical position & velocity prediction at dtSec >= 0 combining zero-drag rising
+// and closed-form quadratic-drag falling.
+inline float PredictActorVerticalPosition(
+    float y0,
+    float vy0,
+    float dtSec,
+    float* outVyAtDt = nullptr,
+    float actorGravityMps2 = kDefaultActorGravityMps2,
+    float terminalFallSpeedMps = kActorTerminalFallSpeedMps) noexcept {
+    if (!std::isfinite(y0) || !std::isfinite(vy0) || !std::isfinite(dtSec) || dtSec <= 0.0f) {
+        if (outVyAtDt) *outVyAtDt = std::isfinite(vy0) ? vy0 : 0.0f;
+        return std::isfinite(y0) ? y0 : 0.0f;
+    }
+    const float g0 = (std::isfinite(actorGravityMps2) && actorGravityMps2 > 0.0f)
+        ? actorGravityMps2 : kDefaultActorGravityMps2;
+    if (vy0 > 0.0f) {
+        const float tApex = vy0 / g0;
+        if (dtSec <= tApex) {
+            if (outVyAtDt) *outVyAtDt = vy0 - g0 * dtSec;
+            return y0 + vy0 * dtSec - 0.5f * g0 * dtSec * dtSec;
+        }
+        const float yApex = y0 + (vy0 * vy0) / (2.0f * g0);
+        const float fallDown = PredictActorFallDisplacement(
+            0.0f, dtSec - tApex, outVyAtDt, g0, terminalFallSpeedMps);
+        return yApex - fallDown;
+    }
+    const float fallDown = PredictActorFallDisplacement(
+        vy0, dtSec, outVyAtDt, g0, terminalFallSpeedMps);
+    return y0 - fallDown;
+}
+
+// Closed-form (zero-iteration) exact landing time t_land (seconds) to reach groundY,
+// given current height y0 and vertical velocity vy0 (report §3.2).
+inline float PredictActorLandingTimeSec(
+    float y0,
+    float vy0,
+    float groundY,
+    float actorGravityMps2 = kDefaultActorGravityMps2,
+    float terminalFallSpeedMps = kActorTerminalFallSpeedMps) noexcept {
+    if (!std::isfinite(y0) || !std::isfinite(vy0) || !std::isfinite(groundY)) {
+        return 0.0f;
+    }
+    const double g0 = (std::isfinite(actorGravityMps2) && actorGravityMps2 > 0.0f)
+        ? static_cast<double>(actorGravityMps2)
+        : static_cast<double>(kDefaultActorGravityMps2);
+    const double vt = (std::isfinite(terminalFallSpeedMps) && terminalFallSpeedMps > 0.1f)
+        ? static_cast<double>(terminalFallSpeedMps)
+        : static_cast<double>(kActorTerminalFallSpeedMps);
+
+    if (vy0 > 0.0f) {
+        const double tApex = static_cast<double>(vy0) / g0;
+        const double yApex = static_cast<double>(y0) +
+            (static_cast<double>(vy0) * static_cast<double>(vy0)) / (2.0 * g0);
+        const double deltaH = (std::max)(0.0, yApex - static_cast<double>(groundY));
+        if (deltaH <= 0.0) {
+            return static_cast<float>(tApex);
+        }
+        const double exponent = (g0 * deltaH) / (vt * vt);
+        // For very large drops (exponent > 30), acosh(exp(e)) ~= e + ln(2) without overflow.
+        const double acoshVal = exponent > 30.0
+            ? (exponent + 0.693147180559945309417)
+            : std::acosh((std::max)(1.0, std::exp(exponent)));
+        const double tFall = (vt / g0) * acoshVal;
+        return static_cast<float>(tApex + tFall);
+    }
+
+    const double deltaH = static_cast<double>(y0) - static_cast<double>(groundY);
+    if (deltaH <= 0.0) {
+        return 0.0f;
+    }
+    const double s0 = std::clamp(static_cast<double>(-vy0), 0.0, 0.999 * vt);
+    const double u0 = std::atanh(s0 / vt);
+    const double exponent = (g0 * deltaH) / (vt * vt);
+    const double logArg = ActorPhysicsDetail::SafeLogCosh(u0) + exponent;
+    const double acoshVal = logArg > 30.0
+        ? (logArg + 0.693147180559945309417)
+        : std::acosh((std::max)(1.0, std::cosh(u0) * std::exp(exponent)));
+    const double tLand = (vt / g0) * (acoshVal - u0);
+    return std::isfinite(tLand) ? (std::max)(0.0f, static_cast<float>(tLand)) : 0.0f;
+}
+
+// Per-actor vertical motion & ballistic state tracker (zero heap allocations).
+// Evaluates real-time dv_y/dt over a 30-50ms window for isBallistic (automatically rejecting
+// Echo/Mercy/Juno/Pharah glide & hover), detects Genji double-jump mid-air impulse, and
+// identifies AirborneApex & SuddenStop transitions.
+struct ActorVerticalMotionObservation {
+    float measuredAccelY = 0.0f;
+    bool hasMeasuredAccel = false;
+    bool isBallistic = false;
+    bool doubleJumpConsumed = false;
+    bool isAirborneApex = false;
+    bool isSuddenStop = false;
+    bool airborneActive = false;
+};
+
+class ActorVerticalMotionTracker {
+public:
+    static constexpr size_t kActorCapacity = 32;
+    static constexpr size_t kSampleRingCapacity = 10;
+
+    void Reset() noexcept {
+        for (auto& actor : actors_) actor = ActorSlot{};
+    }
+
+    void ClearEntity(uint64_t entityKey, uint64_t actorGeneration = 0) noexcept {
+        for (auto& actor : actors_) {
+            if (actor.used && actor.entityKey == entityKey &&
+                (actorGeneration == 0 || actor.actorGeneration == actorGeneration)) {
+                actor = ActorSlot{};
+            }
+        }
+    }
+
+    ActorVerticalMotionObservation Observe(uint64_t entityKey,
+                                           uint64_t actorGeneration,
+                                           uint64_t nowUs,
+                                           const Vector3& velocity,
+                                           float fallbackReportedAccelY = 0.0f,
+                                           bool hasFallbackReportedAccel = false,
+                                           float previousStableHorizSpeed = 0.0f) noexcept {
+        ActorVerticalMotionObservation out{};
+        if (entityKey == 0 || !std::isfinite(velocity.X) ||
+            !std::isfinite(velocity.Y) || !std::isfinite(velocity.Z)) {
+            return out;
+        }
+
+        const float vy = velocity.Y;
+        const float horizSpeed = std::hypot(velocity.X, velocity.Z);
+        ActorSlot& slot = FindOrAllocate(entityKey, actorGeneration, nowUs);
+
+        // Reset ring if timestamps jumped backward or entity was stale for > 500ms.
+        if (slot.sampleCount > 0 &&
+            (nowUs < slot.lastSampleUs || (nowUs - slot.lastSampleUs) > 500000ULL)) {
+            slot.sampleCount = 0;
+            slot.writeIndex = 0;
+            slot.airborneActive = false;
+            slot.doubleJumpConsumed = false;
+            slot.airborneStartUs = 0;
+            slot.groundedSinceUs = 0;
+            slot.hadRisingInAir = false;
+        }
+
+        // Only append when timestamp advances (ignore duplicate DMA frames at identical timestamp).
+        const bool advanced = (slot.sampleCount == 0 || nowUs > slot.lastSampleUs);
+        if (advanced) {
+            slot.samples[slot.writeIndex] = Sample{nowUs, vy, horizSpeed};
+            slot.writeIndex = (slot.writeIndex + 1) % kSampleRingCapacity;
+            if (slot.sampleCount < kSampleRingCapacity) {
+                ++slot.sampleCount;
+            }
+            slot.lastSampleUs = nowUs;
+        }
+        slot.lastTouchedUs = nowUs;
+
+        // 1. Measure dv_y / dt over a 30-50ms window (accepting [20ms, 80ms]).
+        constexpr uint64_t kTargetWindowUs = 40000ULL;
+        constexpr uint64_t kMinWindowUs = 20000ULL;
+        constexpr uint64_t kMaxWindowUs = 80000ULL;
+        const Sample* bestRef = nullptr;
+        uint64_t bestWindowErr = UINT64_MAX;
+        float recentMaxHorizSpeed = previousStableHorizSpeed;
+        float recentMinVy40ms = vy;
+        float prevVy = vy;
+        uint64_t newestPrevUs = 0;
+
+        for (size_t i = 0; i < slot.sampleCount; ++i) {
+            const Sample& s = slot.samples[i];
+            if (s.timeUs >= nowUs) continue;
+            const uint64_t dtUs = nowUs - s.timeUs;
+            if (s.timeUs > newestPrevUs) {
+                newestPrevUs = s.timeUs;
+                prevVy = s.vy;
+            }
+            if (dtUs <= 120000ULL && s.horizSpeed > recentMaxHorizSpeed) {
+                recentMaxHorizSpeed = s.horizSpeed;
+            }
+            if (dtUs <= 45000ULL && s.vy < recentMinVy40ms) {
+                recentMinVy40ms = s.vy;
+            }
+            if (dtUs >= kMinWindowUs && dtUs <= kMaxWindowUs) {
+                const uint64_t err = dtUs >= kTargetWindowUs
+                    ? (dtUs - kTargetWindowUs)
+                    : (kTargetWindowUs - dtUs);
+                if (err < bestWindowErr) {
+                    bestWindowErr = err;
+                    bestRef = &s;
+                }
+            }
+        }
+
+        float refVy = vy;
+        if (bestRef != nullptr) {
+            const float dtSec = static_cast<float>(nowUs - bestRef->timeUs) / 1000000.0f;
+            if (dtSec > 1e-4f) {
+                out.measuredAccelY = (vy - bestRef->vy) / dtSec;
+                out.hasMeasuredAccel = std::isfinite(out.measuredAccelY);
+                refVy = bestRef->vy;
+            }
+        } else if (hasFallbackReportedAccel && std::isfinite(fallbackReportedAccelY)) {
+            out.measuredAccelY = fallbackReportedAccelY;
+            out.hasMeasuredAccel = true;
+        }
+
+        // 2. Airborne lifecycle & Genji / double-jump mid-air upward impulse detection.
+        const bool clearlyAirborne = std::fabs(vy) > 1.0f;
+        const bool apexCandidate = slot.airborneActive &&
+            std::fabs(vy) <= 1.0f &&
+            ((out.hasMeasuredAccel && out.measuredAccelY <= -6.0f) ||
+             (slot.hadRisingInAir && prevVy > 0.25f));
+
+        if (clearlyAirborne || apexCandidate) {
+            slot.groundedSinceUs = 0;
+            if (!slot.airborneActive) {
+                slot.airborneActive = true;
+                slot.doubleJumpConsumed = false;
+                slot.airborneStartUs = nowUs;
+                slot.hadRisingInAir = (vy > 1.0f);
+            } else {
+                if (vy > 1.0f) {
+                    slot.hadRisingInAir = true;
+                }
+                const uint64_t airElapsedUs = nowUs >= slot.airborneStartUs
+                    ? (nowUs - slot.airborneStartUs)
+                    : 0ULL;
+                // Mid-air positive velocity jump (> +2.5 m/s over recent samples after takeoff)
+                // marks double-jump consumption (handles both 1-frame and 2-3 frame ramped impulses).
+                if (!slot.doubleJumpConsumed &&
+                    airElapsedUs >= 40000ULL &&
+                    (vy - recentMinVy40ms) > kDoubleJumpImpulseMinDeltaVyMps &&
+                    vy > 2.5f) {
+                    slot.doubleJumpConsumed = true;
+                }
+            }
+        } else {
+            // Require >= 40ms of quiet vertical motion before declaring grounded so the 1-2 tick
+            // zero-crossing at jump apex never resets airborneActive / doubleJumpConsumed.
+            if (slot.groundedSinceUs == 0) {
+                slot.groundedSinceUs = nowUs;
+            }
+            if (nowUs >= slot.groundedSinceUs && (nowUs - slot.groundedSinceUs) >= 40000ULL) {
+                slot.airborneActive = false;
+                slot.doubleJumpConsumed = false;
+                slot.airborneStartUs = 0;
+                slot.hadRisingInAir = false;
+            }
+        }
+
+        out.airborneActive = slot.airborneActive;
+        out.doubleJumpConsumed = slot.doubleJumpConsumed;
+        out.isAirborneApex = apexCandidate;
+
+        // 3. Real-time isBallistic gate (report §4.1):
+        //    |a_meas - a_exp(v_y_mid)| <= 4.0 m/s^2 while airborne.
+        if (slot.airborneActive && out.hasMeasuredAccel) {
+            const float midVy = 0.5f * (vy + refVy);
+            const float expectedAccel = ExpectedActorVerticalAcceleration(midVy);
+            out.isBallistic = std::fabs(out.measuredAccelY - expectedAccel) <= kBallisticAccelToleranceMps2;
+        }
+
+        // 4. SuddenStop detection when not airborne: rapid horizontal deceleration to near-zero.
+        if (!clearlyAirborne && !apexCandidate) {
+            if (recentMaxHorizSpeed >= 2.5f &&
+                horizSpeed <= 0.8f &&
+                (recentMaxHorizSpeed - horizSpeed) >= 2.0f) {
+                out.isSuddenStop = true;
+            }
+        }
+
+        return out;
+    }
+
+private:
+    struct Sample {
+        uint64_t timeUs = 0;
+        float vy = 0.0f;
+        float horizSpeed = 0.0f;
+    };
+
+    struct ActorSlot {
+        bool used = false;
+        uint64_t entityKey = 0;
+        uint64_t actorGeneration = 0;
+        uint64_t lastTouchedUs = 0;
+        uint64_t lastSampleUs = 0;
+        std::array<Sample, kSampleRingCapacity> samples{};
+        size_t sampleCount = 0;
+        size_t writeIndex = 0;
+        bool airborneActive = false;
+        bool doubleJumpConsumed = false;
+        bool hadRisingInAir = false;
+        uint64_t airborneStartUs = 0;
+        uint64_t groundedSinceUs = 0;
+    };
+
+    ActorSlot& FindOrAllocate(uint64_t entityKey, uint64_t actorGeneration, uint64_t nowUs) noexcept {
+        for (auto& a : actors_) {
+            if (a.used && a.entityKey == entityKey && a.actorGeneration == actorGeneration) {
+                return a;
+            }
+        }
+        size_t victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < kActorCapacity; ++i) {
+            if (!actors_[i].used) {
+                victim = i;
+                break;
+            }
+            if (actors_[i].lastTouchedUs < oldest) {
+                oldest = actors_[i].lastTouchedUs;
+                victim = i;
+            }
+        }
+        actors_[victim] = ActorSlot{};
+        actors_[victim].used = true;
+        actors_[victim].entityKey = entityKey;
+        actors_[victim].actorGeneration = actorGeneration;
+        actors_[victim].lastTouchedUs = nowUs;
+        return actors_[victim];
+    }
+
+    std::array<ActorSlot, kActorCapacity> actors_{};
+};
 
 struct ParabolicChordPlan {
     uint8_t segmentCount = 1;
@@ -280,9 +681,11 @@ inline bool BuildAirborneGroundClipRay(const Vector3& entityRootPos,
     const float g = (std::isfinite(actorGravityMps2) && actorGravityMps2 >= 0.0f)
         ? actorGravityMps2 : kDefaultActorGravityMps2;
 
+    const float predictedY = PredictActorVerticalPosition(
+        entityRootPos.Y, targetVelocity.Y, dt, nullptr, g, kActorTerminalFallSpeedMps);
     const Vector3 predictedRoot(
         entityRootPos.X + targetVelocity.X * dt,
-        entityRootPos.Y + targetVelocity.Y * dt - 0.5f * g * dt * dt,
+        predictedY,
         entityRootPos.Z + targetVelocity.Z * dt);
 
     // Start slightly above feet to avoid grazing the floor at t=0; cast down to predicted root
@@ -705,7 +1108,7 @@ inline BarrierEvaluationResult EvaluateBarrierLayerDecision(
         out.hitKind = TraceHitKind::World;
         return out;
     }
-    if (visibilityPolicy != VisibilityPolicy::RayWorldAndBarrier ||
+    if (!IsEngineBarrierPolicy(visibilityPolicy) ||
         barrierPolicy != BarrierPolicy::WaitBarrierDrop ||
         barrierMask == 0 ||
         sceneEpoch == 0) {

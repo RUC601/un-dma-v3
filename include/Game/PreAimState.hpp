@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -332,6 +333,7 @@ struct PreAimConfig {
     float retreatMinSpeedMps = 0.8f;         // Lateral speed deeper behind cover to count as retreating
     float retreatMinAngularRateDegPerSec = 0.5f;  // Polling-rate-invariant angular trend floor (F8 fix)
     float retreatPlateauResetMs = 120.0f;    // Reset retreat episode if angle plateaus without fresh increase
+    float parkedCornerRefreshMs = 25.0f;     // Throttle Embree corner telemetry refresh while Parked (~40Hz)
     bool enableRefinementPass = true;        // Optional Pass 2 local 6-ray refinement (§5.4)
 };
 
@@ -366,6 +368,13 @@ public:
         hasParkPoint_ = false;
         parkPoint_ = {};
         parkTargetOrigin_ = {};
+        peekDistanceMeters_ = (std::numeric_limits<float>::infinity)();
+        timeToVisibleSec_ = (std::numeric_limits<float>::infinity)();
+        peekSide_ = PeekSide::None;
+        blockingWallNormal_ = {};
+        hasBlockingWallNormal_ = false;
+        hasCornerEstimate_ = false;
+        lastCornerProbeMs_ = 0;
     }
 
     // Clears both active PreAim state and any released-episode suppression (session/scene reset).
@@ -429,6 +438,27 @@ public:
     Vector3 ParkPoint() const noexcept { return parkPoint_; }
     Vector3 LateralDir() const noexcept { return lateralDir_; }
     float MaxFanWidthMeters() const noexcept { return maxFanWidthMeters_; }
+    float PeekDistanceMeters() const noexcept { return peekDistanceMeters_; }
+    float TimeToVisibleSec() const noexcept { return timeToVisibleSec_; }
+    PeekSide CurrentPeekSide() const noexcept { return peekSide_; }
+    Vector3 BlockingWallNormal() const noexcept { return blockingWallNormal_; }
+    bool HasBlockingWallNormal() const noexcept { return hasBlockingWallNormal_; }
+    bool HasCornerEstimate() const noexcept { return hasCornerEstimate_; }
+    uint64_t LastCornerProbeMs() const noexcept { return lastCornerProbeMs_; }
+
+    // Throttles synchronous Embree corner telemetry re-probing while PreAimPhase::Parked
+    // to config_.parkedCornerRefreshMs (~25ms) so 300Hz aim ticks don't hammer Embree when parked.
+    bool ShouldRefreshDirectCornerEstimate(uint64_t nowMs) const noexcept {
+        if (!active_)
+            return false;
+        if (phase_ != PreAimPhase::Parked || !hasCornerEstimate_)
+            return true;
+        if (config_.parkedCornerRefreshMs <= 0.0f)
+            return true;
+        if (lastCornerProbeMs_ == 0 || nowMs < lastCornerProbeMs_)
+            return true;
+        return static_cast<float>(nowMs - lastCornerProbeMs_) >= config_.parkedCornerRefreshMs;
+    }
 
     bool IsTrackingEntity(uint64_t entityKey, uint64_t actorGeneration) const noexcept {
         return active_ && entityKey_ == entityKey &&
@@ -632,6 +662,10 @@ public:
         if (analysis.status == EdgeFanStatus::EdgeFound) {
             hasParkPoint_ = true;
             parkPoint_ = analysis.parkPoint;
+            if (analysis.usedHitNormal) {
+                blockingWallNormal_ = analysis.wallNormal;
+                hasBlockingWallNormal_ = true;
+            }
             if (!wasRefinementPass) {
                 pass1Done_ = true;
                 refineLoMeters_ = analysis.bracketLoMeters;
@@ -640,6 +674,60 @@ public:
                 pass2Done_ = true;
             }
         }
+    }
+
+    // Synchronous Embree corner-estimate handoff (Mode 3 HybridEmbree):
+    // Populates the exact millimeter-bisected corner park point ONCE on entry without
+    // borrowing 6 Unicorn EdgeFan slots, while updating live peekDistance/TTV/PeekSide/wallNormal
+    // telemetry without ever dragging parkPoint_ after a hidden target behind cover.
+    void ApplyDirectCornerEstimate(bool cornerFound,
+                                   const Vector3& parkPoint,
+                                   const Vector3& peekDirection,
+                                   float distanceToVisibleMeters,
+                                   float timeToVisibleSec,
+                                   uint64_t nowMs = 0,
+                                   PeekSide peekSide = PeekSide::None,
+                                   const Vector3& blockingWallNormal = {},
+                                   bool hasBlockingWallNormal = false) noexcept {
+        if (!active_)
+            return;
+        pass1Done_ = true;
+        pass2Done_ = true;
+        hasCornerEstimate_ = true;
+        if (nowMs != 0) {
+            lastCornerProbeMs_ = nowMs;
+        }
+        peekDistanceMeters_ = distanceToVisibleMeters;
+        timeToVisibleSec_ = timeToVisibleSec;
+        peekSide_ = cornerFound ? peekSide : PeekSide::None;
+        if (cornerFound && hasBlockingWallNormal &&
+            std::isfinite(blockingWallNormal.X) &&
+            std::isfinite(blockingWallNormal.Y) &&
+            std::isfinite(blockingWallNormal.Z)) {
+            blockingWallNormal_ = blockingWallNormal;
+            hasBlockingWallNormal_ = true;
+        } else {
+            blockingWallNormal_ = {};
+            hasBlockingWallNormal_ = false;
+        }
+        if (!hasParkPoint_ &&
+            std::isfinite(peekDirection.X) && std::isfinite(peekDirection.Y) &&
+            std::isfinite(peekDirection.Z) &&
+            (peekDirection.X * peekDirection.X + peekDirection.Z * peekDirection.Z) > 0.01f) {
+            lateralDir_ = peekDirection;
+        }
+        if (phase_ != PreAimPhase::Positioning)
+            return;
+        if (hasParkPoint_)
+            return;
+        if (!cornerFound || !std::isfinite(parkPoint.X) ||
+            !std::isfinite(parkPoint.Y) || !std::isfinite(parkPoint.Z)) {
+            hasParkPoint_ = false;
+            phase_ = PreAimPhase::Parked;
+            return;
+        }
+        hasParkPoint_ = true;
+        parkPoint_ = parkPoint;
     }
 
     // Once crosshair reaches within parkToleranceDeg of parkPoint, transition permanently
@@ -686,13 +774,35 @@ private:
     bool hasParkPoint_ = false;
     Vector3 parkPoint_{};
     Vector3 parkTargetOrigin_{};
+    float peekDistanceMeters_ = (std::numeric_limits<float>::infinity)();
+    float timeToVisibleSec_ = (std::numeric_limits<float>::infinity)();
+    PeekSide peekSide_ = PeekSide::None;
+    Vector3 blockingWallNormal_{};
+    bool hasBlockingWallNormal_ = false;
+    bool hasCornerEstimate_ = false;
+    uint64_t lastCornerProbeMs_ = 0;
 };
 
 struct ReactionDelayConfig {
     bool enabled = true;
-    float standardWindowMs = 140.0f;      // §5.5: 120-160 ms baseline
+    float standardWindowMs = 140.0f;      // §5.5: 120-160 ms baseline (or log-normal mean when randomizeWindow==true)
     float highMobilityWindowMs = 200.0f;  // §5.5: 180-240 ms for dive/blink/jump-peek
     uint64_t recentOcclusionMemoryMs = 1500;
+
+    // Wave 2 randomized log-normal / truncated-Gaussian reaction distribution & prepared-hold
+    // left shift. Defaults to false so legacy deterministic tests (V3TargetPipelineSelfTest) keep
+    // exact constant 140ms / 200ms behavior unless enabled by TacticalPolicyEngine.
+    bool randomizeWindow = false;
+    float standardSigmaMs = 28.0f;
+    float standardMinMs = 105.0f;
+    float standardMaxMs = 240.0f;
+    float highMobilitySigmaMs = 35.0f;
+    float highMobilityMinMs = 150.0f;
+    float highMobilityMaxMs = 310.0f;
+    float preparedHoldMeanMs = 50.0f;
+    float preparedHoldSigmaMs = 9.0f;
+    float preparedHoldMinMs = 35.0f;
+    float preparedHoldMaxMs = 70.0f;
 };
 
 // Unified Peek Reaction Delay Gate (§5.5, Decision #2):
@@ -702,11 +812,15 @@ class ReactionDelayGate {
 public:
     static constexpr size_t kCapacity = 32;
 
-    explicit ReactionDelayGate(const ReactionDelayConfig& config = {}) noexcept
-        : config_(config) {}
+    explicit ReactionDelayGate(const ReactionDelayConfig& config = {},
+                               uint64_t seed = 0x73D2A19E4B8C6F11ULL) noexcept
+        : config_(config), prngState_(seed != 0 ? seed : 0x73D2A19E4B8C6F11ULL) {}
 
     void SetConfig(const ReactionDelayConfig& config) noexcept { config_ = config; }
     const ReactionDelayConfig& Config() const noexcept { return config_; }
+    void Seed(uint64_t seed) noexcept {
+        prngState_ = seed != 0 ? seed : 0x73D2A19E4B8C6F11ULL;
+    }
 
     void Reset() noexcept {
         for (auto& entry : entries_) entry = Entry{};
@@ -725,12 +839,22 @@ public:
     void ObserveOccludedOrPreAim(uint64_t entityKey,
                                  uint64_t actorGeneration,
                                  uint64_t nowMs,
-                                 bool inPreAim) noexcept {
+                                 bool inPreAim,
+                                 bool wasParkedPreAim = false,
+                                 const Vector3& expectedPeekDir = {}) noexcept {
         if (entityKey == 0) return;
         Entry& slot = FindOrAllocate(entityKey, actorGeneration, nowMs);
         slot.lastOccludedAtMs = nowMs;
         slot.lastTouchedAtMs = nowMs;
         slot.wasPreAim = slot.wasPreAim || inPreAim;
+        if (wasParkedPreAim) {
+            slot.wasParkedPreAim = true;
+            if (std::isfinite(expectedPeekDir.X) && std::isfinite(expectedPeekDir.Z) &&
+                std::hypot(expectedPeekDir.X, expectedPeekDir.Z) > 0.1f) {
+                slot.expectedPeekDir = expectedPeekDir;
+                slot.hasExpectedPeekDir = true;
+            }
+        }
         // Re-arm emergence gate whenever the target returns behind cover.
         slot.emergedAtMs = 0;
         slot.activeWindowMs = 0.0f;
@@ -744,7 +868,8 @@ public:
                        uint64_t heroId,
                        float verticalVelocityMps,
                        uint64_t nowMs,
-                       bool& outPeekEmerge) noexcept {
+                       bool& outPeekEmerge,
+                       const Vector3& targetVelocity = {}) noexcept {
         outPeekEmerge = false;
         if (entityKey == 0 || !config_.enabled)
             return 0.0f;
@@ -762,14 +887,48 @@ public:
                 (nowMs - slot->lastOccludedAtMs) <= config_.recentOcclusionMemoryMs;
             if (!withinMemory) {
                 slot->wasPreAim = false;
+                slot->wasParkedPreAim = false;
+                slot->hasExpectedPeekDir = false;
                 slot->lastOccludedAtMs = 0;
                 return 0.0f;
             }
             slot->emergedAtMs = nowMs;
-            slot->activeWindowMs = IsHighMobilityPeek(heroId, verticalVelocityMps)
-                ? (std::max)(0.0f, config_.highMobilityWindowMs)
-                : (std::max)(0.0f, config_.standardWindowMs);
+            const bool highMob = IsHighMobilityPeek(heroId, verticalVelocityMps);
+            if (config_.randomizeWindow) {
+                bool preparedAligned = slot->wasParkedPreAim;
+                if (preparedAligned && slot->hasExpectedPeekDir) {
+                    const float velHoriz = (std::isfinite(targetVelocity.X) && std::isfinite(targetVelocity.Z))
+                        ? std::hypot(targetVelocity.X, targetVelocity.Z) : 0.0f;
+                    const float dirHoriz = std::hypot(slot->expectedPeekDir.X, slot->expectedPeekDir.Z);
+                    if (velHoriz >= 0.35f && dirHoriz > 0.1f) {
+                        const float cosAlign =
+                            (targetVelocity.X * slot->expectedPeekDir.X +
+                             targetVelocity.Z * slot->expectedPeekDir.Z) /
+                            (velHoriz * dirHoriz);
+                        preparedAligned = std::isfinite(cosAlign) && cosAlign >= 0.30f;
+                    }
+                }
+                if (preparedAligned) {
+                    slot->activeWindowMs = SampleTruncatedGaussianMs(
+                        config_.preparedHoldMeanMs, config_.preparedHoldSigmaMs,
+                        config_.preparedHoldMinMs, config_.preparedHoldMaxMs);
+                } else if (highMob) {
+                    slot->activeWindowMs = SampleClampedLogNormalMs(
+                        config_.highMobilityWindowMs, config_.highMobilitySigmaMs,
+                        config_.highMobilityMinMs, config_.highMobilityMaxMs);
+                } else {
+                    slot->activeWindowMs = SampleClampedLogNormalMs(
+                        config_.standardWindowMs, config_.standardSigmaMs,
+                        config_.standardMinMs, config_.standardMaxMs);
+                }
+            } else {
+                slot->activeWindowMs = highMob
+                    ? (std::max)(0.0f, config_.highMobilityWindowMs)
+                    : (std::max)(0.0f, config_.standardWindowMs);
+            }
             slot->wasPreAim = false;
+            slot->wasParkedPreAim = false;
+            slot->hasExpectedPeekDir = false;
             slot->lastOccludedAtMs = 0;
             outPeekEmerge = true;
             return slot->activeWindowMs;
@@ -816,7 +975,55 @@ private:
         uint64_t emergedAtMs = 0;
         float activeWindowMs = 0.0f;
         bool wasPreAim = false;
+        bool wasParkedPreAim = false;
+        bool hasExpectedPeekDir = false;
+        Vector3 expectedPeekDir{};
     };
+
+    float NextUnitFloat() noexcept {
+        uint64_t z = (prngState_ += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        constexpr double kInv53 = 1.0 / 9007199254740992.0;
+        const double u = (static_cast<double>(z >> 11) + 0.5) * kInv53;
+        return static_cast<float>(std::clamp(u, 1e-6, 1.0 - 1e-6));
+    }
+
+    float NextGaussian() noexcept {
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        const float u1 = NextUnitFloat();
+        const float u2 = NextUnitFloat();
+        return std::sqrt(-2.0f * std::log(u1)) * std::cos(kTwoPi * u2);
+    }
+
+    float SampleTruncatedGaussianMs(float mean, float sigma, float lo, float hi) noexcept {
+        if (hi <= lo) return (std::max)(0.0f, lo);
+        if (!std::isfinite(sigma) || sigma <= 0.0f) return std::clamp(mean, lo, hi);
+        for (int i = 0; i < 8; ++i) {
+            const float v = mean + sigma * NextGaussian();
+            if (std::isfinite(v) && v >= lo && v <= hi) return v;
+        }
+        return std::clamp(mean + sigma * NextGaussian(), lo, hi);
+    }
+
+    float SampleClampedLogNormalMs(float mean, float sigma, float lo, float hi) noexcept {
+        if (hi <= lo) return (std::max)(0.0f, lo);
+        if (!std::isfinite(mean) || mean <= 1e-3f || !std::isfinite(sigma) || sigma <= 1e-3f) {
+            return std::clamp(mean, lo, hi);
+        }
+        const double m = static_cast<double>(mean);
+        const double s = static_cast<double>(sigma);
+        const double sigmaSq = std::log(1.0 + (s * s) / (m * m));
+        const double sigmaLn = std::sqrt(sigmaSq);
+        const double muLn = std::log(m) - 0.5 * sigmaSq;
+        for (int i = 0; i < 8; ++i) {
+            const double v = std::exp(muLn + sigmaLn * static_cast<double>(NextGaussian()));
+            if (std::isfinite(v) && v >= lo && v <= hi) return static_cast<float>(v);
+        }
+        const double fallback = std::exp(muLn + sigmaLn * static_cast<double>(NextGaussian()));
+        return std::clamp(static_cast<float>(fallback), lo, hi);
+    }
 
     Entry* Find(uint64_t entityKey, uint64_t actorGeneration) noexcept {
         for (auto& entry : entries_) {
@@ -862,6 +1069,7 @@ private:
     }
 
     ReactionDelayConfig config_{};
+    uint64_t prngState_ = 0x73D2A19E4B8C6F11ULL;
     std::array<Entry, kCapacity> entries_{};
 };
 

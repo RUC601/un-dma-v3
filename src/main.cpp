@@ -50,6 +50,8 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "Game/Overwatch.hpp"     // main threads: viewmatrix, entity, aimbot, ...
 #include "Game/Offsets.hpp"       // offset constants
 #include "output/OutputRuntime.hpp" // single-owner Output runtime controller
+#include "output/MicroTickOutputPacer.hpp" // 1kHz QPC output pacer lifecycle
+#include "Features/humanizer/HumanizerRuntime.hpp" // 1kHz humanizer lifecycle
 #include "Utils/Config.hpp"       // OW::Config
 #include "Utils/HostMouseDpi.hpp" // OW::RefreshHostMouseDpi
 #include "Utils/ProcessConnection.hpp"
@@ -298,6 +300,9 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     V2::Runtime::RestoreNativeOutlineBeforeShutdown();
     OW::RequestRuntimeShutdown([] {
         OW::SetRuntimeOutputSessionEnabled(false);
+        OW::RuntimeMicroTickPacer().EmergencyStop();
+        OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+            OW::Humanizer::HumanizerTransition::HardReset);
     });
     // Close ordinary output and signal workers before a capture driver can
     // block in Stop/join. Brightness restoration above still needs the reader.
@@ -306,6 +311,12 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     StopProcessConnectionThread();
     V2::Alerts::Stop();
     V2::Runtime::DrainProcessRuntimeWorkers(reason);
+    OW::SetOutputRuntimeLifecycleHooks({});
+    OW::RuntimeMicroTickPacer().Stop();
+    OW::RuntimeMicroTickPacer().ClearStepCallback();
+    OW::RuntimeMicroTickPacer().SetIntentEngine(nullptr);
+    OW::Humanizer::ActiveHumanizerRuntime().CancelTextureCalibration();
+    OW::Humanizer::ActiveHumanizerRuntime().Backend().Shutdown();
     OW::RayRuntime::StopProbe();
     OW::RayRuntime::Stop();
     TestServer::Stop();
