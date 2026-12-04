@@ -358,8 +358,104 @@ int main() {
               "concurrent hero JSON edit during async save is preserved on disk (27.5)");
     }
 
+    // 9. Profile switch clobber protection: queued/in-flight async save or auto-save poll targeting
+    //    Profile A must NEVER overwrite Profile A with Profile B's settings after LoadConfig(profileB).
+    {
+        const std::string profA = (tempDir / "profile_a.ini").string();
+        const std::string profB = (tempDir / "profile_b.ini").string();
+
+        {
+            std::lock_guard<std::mutex> lock(OW::Config::mutex);
+            OW::Config::overlayFrameLimit = 100;
+        }
+        {
+            OW::Config::HeroPreset p = OW::Config::GetHeroAimPresetOrDefault(OW::eHero::HERO_ZARYA, 0);
+            p.fov = 11.0f;
+            OW::Config::SetHeroAimPreset(OW::eHero::HERO_ZARYA, 0, p);
+        }
+        Check(OW::Config::SaveAllConfig(profA), "save profile A baseline");
+
+        {
+            std::lock_guard<std::mutex> lock(OW::Config::mutex);
+            OW::Config::overlayFrameLimit = 222;
+        }
+        {
+            OW::Config::HeroPreset p = OW::Config::GetHeroAimPresetOrDefault(OW::eHero::HERO_ZARYA, 0);
+            p.fov = 22.0f;
+            OW::Config::SetHeroAimPreset(OW::eHero::HERO_ZARYA, 0, p);
+        }
+        Check(OW::Config::SaveAllConfig(profB), "save profile B baseline");
+
+        Check(OW::Config::LoadConfig(profA) == OW::Config::ConfigLoadResult::Loaded,
+              "load profile A before switch race");
+        OW::Config::RequestAsyncSaveAllConfig(profA);
+        OW::Config::RequestAsyncAutoSavePoll(profA, 50000);
+        Check(OW::Config::LoadConfig(profB) == OW::Config::ConfigLoadResult::Loaded,
+              "switch to profile B immediately after queueing profile A async jobs");
+        (void)OW::Config::FlushAndShutdownAsyncPersistence(profB, 55000);
+
+        Check(OW::Config::LoadConfig(profA) == OW::Config::ConfigLoadResult::Loaded,
+              "reload profile A after switch race");
+        {
+            OW::Config::ScopedConfigRead readScope;
+            Check(OW::Config::overlayFrameLimit == 100,
+                  "profile A INI not clobbered by profile B (overlayFrameLimit==100)");
+            OW::Config::HeroSlotPreset zaryaSlot{};
+            Check(OW::Config::TryGetHeroAimSlot(OW::eHero::HERO_ZARYA, 0, zaryaSlot) &&
+                  std::abs(zaryaSlot.preset.fov - 11.0f) < 0.01f,
+                  "profile A hero JSON not clobbered by profile B (Zarya fov==11.0)");
+        }
+    }
+
+    // 10. Revert-during-async-SaveAll debounce protection: reverting an edit while SaveAllConfig
+    //     is in flight must start a fresh 4s debounce window instead of saving immediately on stale changedMs.
+    {
+        Check(OW::Config::LoadConfig(cfgPath) == OW::Config::ConfigLoadResult::Loaded,
+              "reload cfgPath before revert-during-SaveAll test");
+        const int baselineLimit = OW::Config::overlayFrameLimit;
+        {
+            std::lock_guard<std::mutex> lock(OW::Config::mutex);
+            OW::Config::overlayFrameLimit = (baselineLimit == 144) ? 165 : 144;
+        }
+        OW::Config::RequestAsyncSaveAllConfig(cfgPath);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        {
+            std::lock_guard<std::mutex> lock(OW::Config::mutex);
+            OW::Config::overlayFrameLimit = baselineLimit;
+        }
+        OW::Config::AsyncPersistenceCompletion comp;
+        Check(WaitForAsyncCompletion(comp, 5000) && comp.result == OW::Config::AutoSaveResult::Saved,
+              "revert-during-SaveAll async save completes");
+        Check(OW::Config::PollAutoSave(cfgPath, 60000, false) == OW::Config::AutoSaveResult::Idle,
+              "first PollAutoSave after revert-during-SaveAll observes change without immediate save");
+        Check(OW::Config::PollAutoSave(cfgPath, 63999, false) == OW::Config::AutoSaveResult::Idle,
+              "revert-during-SaveAll respects full 4000ms debounce window");
+        Check(OW::Config::PollAutoSave(cfgPath, 64000, false) == OW::Config::AutoSaveResult::Saved,
+              "revert-during-SaveAll saves once 4000ms debounce elapses");
+    }
+
+    // 11. Concurrent StopAndJoin / FlushAndShutdownAsyncPersistence vs RequestAsyncAutoSavePoll
+    //     must never deadlock or spawn duplicate workers.
+    {
+        std::atomic<bool> stopSpam{false};
+        std::thread spammer([&]() {
+            uint64_t ts = 70000;
+            while (!stopSpam.load(std::memory_order_acquire)) {
+                OW::Config::RequestAsyncAutoSavePoll(cfgPath, ts++);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        for (int i = 0; i < 6; ++i) {
+            const auto res = OW::Config::FlushAndShutdownAsyncPersistence(cfgPath, 80000 + i);
+            Check(res == OW::Config::AutoSaveResult::Idle || res == OW::Config::AutoSaveResult::Saved,
+                  "concurrent FlushAndShutdownAsyncPersistence completes cleanly");
+        }
+        stopSpam.store(true, std::memory_order_release);
+        spammer.join();
+    }
+
     // Final clean shutdown before temp dir removal.
-    (void)OW::Config::FlushAndShutdownAsyncPersistence(cfgPath, 45000);
+    (void)OW::Config::FlushAndShutdownAsyncPersistence(cfgPath, 90000);
     fs::remove_all(tempDir, ec);
 
     if (g_failures == 0) {

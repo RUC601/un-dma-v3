@@ -615,15 +615,23 @@ std::string NormalizeProfileFileName(const char* rawName) {
 
     OW::Config::ConfigLoadResult ReloadConfigProfile()
     {
-        const std::string savedName = OW::Config::configFileName;
-        const std::string path = OW::Config::ConfigPath();
+        std::string savedName;
+        std::string path;
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            savedName = OW::Config::configFileName;
+            path = OW::Config::ConfigPath();
+        }
         const auto loadResult = OW::Config::LoadConfig(path);
         if (loadResult == OW::Config::ConfigLoadResult::Failed) return loadResult;
-        if (!UI::Preferences::ActiveAllowMemoryWrite()) {
-            OW::Config::gameOutlines = false;
-            OW::OutlineBrightness::Disable();
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            if (!UI::Preferences::ActiveAllowMemoryWrite()) {
+                OW::Config::gameOutlines = false;
+                OW::OutlineBrightness::Disable();
+            }
+            OW::Config::configFileName = savedName;
         }
-        OW::Config::configFileName = savedName;
         OW::RefreshScreenSizeFromConfig();
         (void)RequestAsyncOutputRuntimeApply(std::chrono::milliseconds(500), savedName);
         return loadResult;
@@ -649,16 +657,28 @@ bool SelectConfigProfile(const char* name, char (&profileName)[kConfigProfileNam
                              bool saveCurrent) {
         if (saveCurrent && !OW::Config::SaveAllConfig(OW::Config::ConfigPath()))
             return false;
-        const std::string previousName = OW::Config::configFileName;
-        OW::Config::configFileName = name ? name : "config.ini";
+        std::string previousName;
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            previousName = OW::Config::configFileName;
+            OW::Config::configFileName = name ? name : "config.ini";
+        }
         const auto loadResult = ReloadConfigProfile();
         if (loadResult == OW::Config::ConfigLoadResult::Failed) {
-            OW::Config::configFileName = previousName;
+            {
+                std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+                OW::Config::configFileName = previousName;
+            }
             CopyConfigProfileName(profileName, previousName);
             return false;
         }
-        CopyConfigProfileName(profileName, OW::Config::configFileName);
-        OW::Config::lastConfigProfile = OW::Config::configFileName;
+        std::string activeName;
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            activeName = OW::Config::configFileName;
+            OW::Config::lastConfigProfile = activeName;
+        }
+        CopyConfigProfileName(profileName, activeName);
         InvalidateConfigProfileCache();
         ApplySelectedTypePreset();
         return loadResult == OW::Config::ConfigLoadResult::Loaded;

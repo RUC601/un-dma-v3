@@ -3739,8 +3739,12 @@ namespace OW { namespace Config {
         }
 
         // Serializes disk persistence operations independently of Config::mutex.
-        // Lock order: persistenceIoMutex -> Config::mutex (never acquire persistenceIoMutex while holding Config::mutex).
+        // Lock order: persistenceIoMutex -> Config::mutex -> workerMutex_ (never reversed).
         std::mutex persistenceIoMutex;
+        // Even = stable, odd = profile/config load in progress; bumped on every full or hero config load
+        // so stale queued/in-flight async saves from an old profile can never clobber disk with a newly loaded profile.
+        std::atomic<uint64_t> asyncPersistenceEpoch{ 0 };
+        void InvalidateAsyncPersistenceForLoad();
 
         struct ScopedSnapshotConfigView {
             std::unique_ptr<ConfigValues> view;
@@ -7771,7 +7775,10 @@ namespace OW { namespace Config {
         std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
-        if (!LoadHeroConfigOrMigrateUnlocked(ResolveHeroConfigPath(path), nullptr)) {
+        if (LoadHeroConfigOrMigrateUnlocked(ResolveHeroConfigPath(path), nullptr)) {
+            asyncPersistenceEpoch.fetch_add(2, std::memory_order_acq_rel);
+            InvalidateAsyncPersistenceForLoad();
+        } else {
             LogConfig(Diagnostics::LogLevel::Warn,
                 "%s is missing or unreadable; no hero presets were loaded.",
                 path.c_str());
@@ -7783,6 +7790,8 @@ namespace OW { namespace Config {
         std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
+        asyncPersistenceEpoch.fetch_add(2, std::memory_order_acq_rel);
+        InvalidateAsyncPersistenceForLoad();
         heroSkillPresets.clear();
         if (!LoadHeroSkillConfigUnlocked(ResolveHeroConfigPath(path))) {
             LogConfig(Diagnostics::LogLevel::Warn,
@@ -7987,8 +7996,15 @@ namespace OW { namespace Config {
             }
         } autoSaveLoadGuard{path, migrationSaved};
         struct ProfileLoadGuard {
-            ProfileLoadGuard() { configLoadGeneration.fetch_add(1, std::memory_order_acq_rel); }
-            ~ProfileLoadGuard() { configLoadGeneration.fetch_add(1, std::memory_order_release); }
+            ProfileLoadGuard() {
+                configLoadGeneration.fetch_add(1, std::memory_order_acq_rel);
+                asyncPersistenceEpoch.fetch_add(1, std::memory_order_acq_rel);
+                InvalidateAsyncPersistenceForLoad();
+            }
+            ~ProfileLoadGuard() {
+                asyncPersistenceEpoch.fetch_add(1, std::memory_order_release);
+                configLoadGeneration.fetch_add(1, std::memory_order_release);
+            }
         } profileLoadGuard;
         const bool hadOutputProfiles = V2::Output::DeviceSettings::Profiles().projectedDeviceId >= 0;
         if (hadOutputProfiles) SynchronizeOutputDeviceProfileUnlocked();
@@ -8175,25 +8191,182 @@ namespace OW { namespace Config {
             }
             if (autoSave.path == snap.path) {
                 autoSave.saved = PersistedConfigContents{ snap.systemComparable, savedCompactHero };
+                // Record the exact persisted snapshot as last observed so any concurrent INI or hero edit
+                // made during disk I/O is detected on the next PollAutoSave with a fresh debounce window
+                // (or flushed immediately when flush=true) without firing on a stale changedMs timestamp.
+                autoSave.observed = autoSave.saved;
+                autoSave.pending = false;
+                autoSave.retryMs = 0;
+            }
+        }
+
+        enum class AsyncSaveAttempt { Stale, Saved, Failed };
+
+        AsyncSaveAttempt SaveAllConfigIfEpochMatches(const std::string& path, uint64_t expectedEpoch)
+        {
+            std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
+            if ((expectedEpoch & 1u) != 0 ||
+                asyncPersistenceEpoch.load(std::memory_order_acquire) != expectedEpoch) {
+                return AsyncSaveAttempt::Stale;
+            }
+            BeginPersistenceOperation();
+            AllConfigSaveSnapshot snap;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (asyncPersistenceEpoch.load(std::memory_order_acquire) != expectedEpoch)
+                    return AsyncSaveAttempt::Stale;
+                if (!PrepareAllConfigSaveSnapshotLocked(path, snap))
+                    return AsyncSaveAttempt::Failed;
+            }
+            std::shared_ptr<const std::string> savedCompactHero;
+            if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero))
+                return AsyncSaveAttempt::Failed;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero));
+            }
+            return AsyncSaveAttempt::Saved;
+        }
+
+        AutoSaveResult PollAutoSaveInternal(const std::string& path,
+                                            uint64_t nowMs,
+                                            bool flush,
+                                            const uint64_t* expectedEpoch)
+        {
+            std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
+            if (expectedEpoch && ((*expectedEpoch & 1u) != 0 ||
+                asyncPersistenceEpoch.load(std::memory_order_acquire) != *expectedEpoch)) {
+                return AutoSaveResult::Idle;
+            }
+            const std::string heroPath = HeroConfigPath(path);
+
+            AllConfigSaveSnapshot saveSnap;
+            bool shouldSave = false;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                // Phase 1: briefly hold Config::mutex to capture comparable system text and decide
+                // whether the hero JSON comparison cache must be rebuilt outside Config::mutex.
                 std::string currentSystem;
-                std::vector<IniWriteOp> unusedOps;
+                std::shared_ptr<const std::string> cachedHeroContents;
+                std::shared_ptr<const ConfigValues> heroBuildSnapshot;
+                std::shared_ptr<const V2::HeroSettings::Store> heroBuildSettings;
+                std::string heroBuildFallbackName;
+                uint64_t heroBuildConfigVersion = 0;
+                uint64_t heroBuildProfilesVersion = 0;
+                bool needsReset = false;
+                bool needsHeroBuild = false;
                 {
-                    ScopedConfigAuthority authority(false);
-                    CaptureSystemOpsUnlocked(snap.path, currentSystem, unusedOps);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    {
+                        ScopedConfigAuthority authority(false);
+                        if (!HeroSaveAllowed(heroPath)) return AutoSaveResult::Failed;
+                        needsReset = (autoSave.path != path);
+                        std::vector<IniWriteOp> unusedOps;
+                        CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
+                        heroBuildSettings = V2::HeroSettings::Snapshot();
+                        heroBuildProfilesVersion = predictionProfilesVersion.load(std::memory_order_acquire);
+                        heroBuildConfigVersion = configValuesVersion;
+                        needsHeroBuild = needsReset || !heroDocumentCache.contents ||
+                            heroDocumentCache.path != path ||
+                            heroDocumentCache.configVersion != heroBuildConfigVersion ||
+                            heroDocumentCache.predictionProfilesVersion != heroBuildProfilesVersion ||
+                            heroDocumentCache.settings != heroBuildSettings;
+                        if (needsHeroBuild) {
+                            heroBuildFallbackName = configFileName;
+                        } else {
+                            cachedHeroContents = heroDocumentCache.contents;
+                        }
+                    }
+                    if (needsHeroBuild)
+                        heroBuildSnapshot = EnsurePublishedSnapshotUnlocked();
                 }
-                const bool unchangedDuringIo =
-                    currentSystem == snap.systemComparable &&
-                    configValuesVersion == snap.configVersion &&
-                    predictionProfilesVersion.load(std::memory_order_acquire) == snap.profilesVersion &&
-                    V2::HeroSettings::Snapshot() == snap.heroSettings;
-                if (unchangedDuringIo) {
-                    autoSave.observed = autoSave.saved;
-                    autoSave.pending = false;
-                    autoSave.retryMs = 0;
-                } else {
-                    autoSave.pending = autoSave.observed != autoSave.saved;
+
+                // Phase 2: build compact hero JSON outside Config::mutex so readers/UI never block.
+                std::shared_ptr<const std::string> builtHeroContents;
+                if (needsHeroBuild) {
+                    rapidjson::Document doc = HeroPresetsDocumentFromSnapshot(
+                        heroPath, heroBuildFallbackName, heroBuildSnapshot, heroBuildSettings);
+                    builtHeroContents = SerializeCompactJsonDocument(doc);
+                }
+
+                // Phase 3: briefly hold Config::mutex to update observation state and capture save snapshot if due.
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    std::shared_ptr<const std::string> currentHeroContents;
+                    if (needsHeroBuild) {
+                        auto next = std::move(builtHeroContents);
+                        if (heroDocumentCache.contents && *heroDocumentCache.contents == *next)
+                            next = heroDocumentCache.contents;
+                        heroDocumentCache = {
+                            path,
+                            heroBuildConfigVersion,
+                            heroBuildProfilesVersion,
+                            heroBuildSettings,
+                            std::move(next)
+                        };
+#ifdef UNLEASHED_SELF_TESTS
+                        ++autoSaveHeroDocumentBuilds;
+#endif
+                        currentHeroContents = heroDocumentCache.contents;
+                        // Refresh system comparable state so INI edits made while Phase 2 serialized JSON
+                        // are observed immediately (especially important when flush=true at shutdown).
+                        std::vector<IniWriteOp> unusedOps;
+                        ScopedConfigAuthority authority(false);
+                        CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
+                    } else {
+                        currentHeroContents = std::move(cachedHeroContents);
+                    }
+
+                    PersistedConfigContents current{ std::move(currentSystem), std::move(currentHeroContents) };
+                    if (autoSave.path != path) {
+                        autoSave = {};
+                        autoSave.path = path;
+                        autoSave.observed = autoSave.saved = current;
+                    }
+                    if (current != autoSave.observed) {
+                        autoSave.observed = current;
+                        autoSave.pending = current != autoSave.saved;
+                        autoSave.changedMs = nowMs;
+                        autoSave.retryMs = 0;
+                    }
+                    if (flush && needsHeroBuild && !autoSave.pending && attempt == 0 &&
+                        (configValuesVersion != heroBuildConfigVersion ||
+                         predictionProfilesVersion.load(std::memory_order_acquire) != heroBuildProfilesVersion ||
+                         V2::HeroSettings::Snapshot() != heroBuildSettings)) {
+                        continue;
+                    }
+                    if (!autoSave.pending || (!flush &&
+                        (nowMs - autoSave.changedMs < kAutoSaveDelayMs || nowMs < autoSave.retryMs))) {
+                        return AutoSaveResult::Idle;
+                    }
+                    BeginPersistenceOperation();
+                    if (!PrepareAllConfigSaveSnapshotLocked(path, saveSnap)) {
+                        autoSave.retryMs = nowMs + kAutoSaveDelayMs;
+                        LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
+                        return AutoSaveResult::Failed;
+                    }
+                    shouldSave = true;
+                    break;
                 }
             }
+
+            if (!shouldSave)
+                return AutoSaveResult::Idle;
+
+            // Phase 4: perform disk I/O completely outside Config::mutex.
+            std::shared_ptr<const std::string> savedCompactHero;
+            const bool saved = WriteAllConfigSnapshotUnlockedIo(saveSnap, savedCompactHero);
+
+            // Phase 5: commit auto-save state under Config::mutex.
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (saved) {
+                    CommitSavedAllConfigAutoSaveLocked(saveSnap, std::move(savedCompactHero));
+                    return AutoSaveResult::Saved;
+                }
+                autoSave.retryMs = nowMs + kAutoSaveDelayMs;
+            }
+            LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
+            return AutoSaveResult::Failed;
         }
     }
 
@@ -8219,122 +8392,7 @@ namespace OW { namespace Config {
 
     AutoSaveResult PollAutoSave(const std::string& path, uint64_t nowMs, bool flush)
     {
-        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
-        const std::string heroPath = HeroConfigPath(path);
-
-        // Phase 1: briefly hold Config::mutex to capture comparable system text and decide
-        // whether the hero JSON comparison cache must be rebuilt outside Config::mutex.
-        std::string currentSystem;
-        std::shared_ptr<const std::string> cachedHeroContents;
-        std::shared_ptr<const ConfigValues> heroBuildSnapshot;
-        std::shared_ptr<const V2::HeroSettings::Store> heroBuildSettings;
-        std::string heroBuildFallbackName;
-        uint64_t heroBuildConfigVersion = 0;
-        uint64_t heroBuildProfilesVersion = 0;
-        bool needsReset = false;
-        bool needsHeroBuild = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            {
-                ScopedConfigAuthority authority(false);
-                if (!HeroSaveAllowed(heroPath)) return AutoSaveResult::Failed;
-                needsReset = (autoSave.path != path);
-                std::vector<IniWriteOp> unusedOps;
-                CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
-                heroBuildSettings = V2::HeroSettings::Snapshot();
-                heroBuildProfilesVersion = predictionProfilesVersion.load(std::memory_order_acquire);
-                heroBuildConfigVersion = configValuesVersion;
-                needsHeroBuild = needsReset || !heroDocumentCache.contents ||
-                    heroDocumentCache.path != path ||
-                    heroDocumentCache.configVersion != heroBuildConfigVersion ||
-                    heroDocumentCache.predictionProfilesVersion != heroBuildProfilesVersion ||
-                    heroDocumentCache.settings != heroBuildSettings;
-                if (needsHeroBuild) {
-                    heroBuildFallbackName = configFileName;
-                } else {
-                    cachedHeroContents = heroDocumentCache.contents;
-                }
-            }
-            if (needsHeroBuild)
-                heroBuildSnapshot = EnsurePublishedSnapshotUnlocked();
-        }
-
-        // Phase 2: build compact hero JSON outside Config::mutex so readers/UI never block.
-        std::shared_ptr<const std::string> builtHeroContents;
-        if (needsHeroBuild) {
-            rapidjson::Document doc = HeroPresetsDocumentFromSnapshot(
-                heroPath, heroBuildFallbackName, heroBuildSnapshot, heroBuildSettings);
-            builtHeroContents = SerializeCompactJsonDocument(doc);
-        }
-
-        // Phase 3: briefly hold Config::mutex to update observation state and capture save snapshot if due.
-        AllConfigSaveSnapshot saveSnap;
-        bool shouldSave = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            std::shared_ptr<const std::string> currentHeroContents;
-            if (needsHeroBuild) {
-                auto next = std::move(builtHeroContents);
-                if (heroDocumentCache.contents && *heroDocumentCache.contents == *next)
-                    next = heroDocumentCache.contents;
-                heroDocumentCache = {
-                    path,
-                    heroBuildConfigVersion,
-                    heroBuildProfilesVersion,
-                    heroBuildSettings,
-                    std::move(next)
-                };
-#ifdef UNLEASHED_SELF_TESTS
-                ++autoSaveHeroDocumentBuilds;
-#endif
-                currentHeroContents = heroDocumentCache.contents;
-            } else {
-                currentHeroContents = std::move(cachedHeroContents);
-            }
-
-            PersistedConfigContents current{ std::move(currentSystem), std::move(currentHeroContents) };
-            if (autoSave.path != path) {
-                autoSave = {};
-                autoSave.path = path;
-                autoSave.observed = autoSave.saved = current;
-            }
-            if (current != autoSave.observed) {
-                autoSave.observed = current;
-                autoSave.pending = current != autoSave.saved;
-                autoSave.changedMs = nowMs;
-                autoSave.retryMs = 0;
-            }
-            if (!autoSave.pending || (!flush &&
-                (nowMs - autoSave.changedMs < kAutoSaveDelayMs || nowMs < autoSave.retryMs))) {
-                return AutoSaveResult::Idle;
-            }
-            BeginPersistenceOperation();
-            if (!PrepareAllConfigSaveSnapshotLocked(path, saveSnap)) {
-                autoSave.retryMs = nowMs + kAutoSaveDelayMs;
-                LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
-                return AutoSaveResult::Failed;
-            }
-            shouldSave = true;
-        }
-
-        if (!shouldSave)
-            return AutoSaveResult::Idle;
-
-        // Phase 4: perform disk I/O completely outside Config::mutex.
-        std::shared_ptr<const std::string> savedCompactHero;
-        const bool saved = WriteAllConfigSnapshotUnlockedIo(saveSnap, savedCompactHero);
-
-        // Phase 5: commit auto-save state under Config::mutex.
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (saved) {
-                CommitSavedAllConfigAutoSaveLocked(saveSnap, std::move(savedCompactHero));
-                return AutoSaveResult::Saved;
-            }
-            autoSave.retryMs = nowMs + kAutoSaveDelayMs;
-        }
-        LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
-        return AutoSaveResult::Failed;
+        return PollAutoSaveInternal(path, nowMs, flush, nullptr);
     }
 
     namespace {
@@ -8347,21 +8405,44 @@ namespace OW { namespace Config {
 
             void RequestAutoSavePoll(const std::string& path, uint64_t nowMs)
             {
-                std::lock_guard<std::mutex> lock(workerMutex_);
+                const uint64_t epoch = asyncPersistenceEpoch.load(std::memory_order_acquire);
+                if ((epoch & 1u) != 0)
+                    return;
+                std::unique_lock<std::mutex> lock(workerMutex_);
+                stopCv_.wait(lock, [this]() { return !stopping_; });
+                if (asyncPersistenceEpoch.load(std::memory_order_acquire) != epoch)
+                    return;
                 pendingPoll_ = true;
                 pendingPollPath_ = path;
                 pendingPollNowMs_ = nowMs;
+                pendingPollEpoch_ = epoch;
                 EnsureStartedLocked();
                 cv_.notify_one();
             }
 
             void RequestSaveAll(const std::string& path)
             {
-                std::lock_guard<std::mutex> lock(workerMutex_);
+                const uint64_t epoch = asyncPersistenceEpoch.load(std::memory_order_acquire);
+                if ((epoch & 1u) != 0)
+                    return;
+                std::unique_lock<std::mutex> lock(workerMutex_);
+                stopCv_.wait(lock, [this]() { return !stopping_; });
+                if (asyncPersistenceEpoch.load(std::memory_order_acquire) != epoch)
+                    return;
                 pendingManualSave_ = true;
                 pendingManualPath_ = path;
+                pendingManualEpoch_ = epoch;
                 EnsureStartedLocked();
                 cv_.notify_one();
+            }
+
+            void InvalidateForLoad()
+            {
+                std::lock_guard<std::mutex> lock(workerMutex_);
+                pendingPoll_ = false;
+                pendingManualSave_ = false;
+                hasCompletion_ = false;
+                latestCompletion_ = {};
             }
 
             bool ConsumeCompletion(AsyncPersistenceCompletion& out)
@@ -8379,20 +8460,26 @@ namespace OW { namespace Config {
             {
                 std::thread toJoin;
                 {
-                    std::lock_guard<std::mutex> lock(workerMutex_);
+                    std::unique_lock<std::mutex> lock(workerMutex_);
+                    stopCv_.wait(lock, [this]() { return !stopping_; });
                     if (!worker_.joinable()) {
                         pendingPoll_ = false;
+                        pendingManualSave_ = false;
                         return;
                     }
-                    stopRequested_ = true;
+                    stopping_ = true;
+                    ++activeGeneration_;
                     pendingPoll_ = false;
-                    cv_.notify_one();
+                    cv_.notify_all();
                     toJoin = std::move(worker_);
                 }
                 if (toJoin.joinable())
                     toJoin.join();
-                std::lock_guard<std::mutex> lock(workerMutex_);
-                stopRequested_ = false;
+                {
+                    std::lock_guard<std::mutex> lock(workerMutex_);
+                    stopping_ = false;
+                }
+                stopCv_.notify_all();
             }
 
         private:
@@ -8400,53 +8487,62 @@ namespace OW { namespace Config {
             {
                 if (worker_.joinable())
                     return;
-                stopRequested_ = false;
-                worker_ = std::thread([this]() { WorkerLoop(); });
+                const uint64_t myGen = activeGeneration_;
+                worker_ = std::thread([this, myGen]() { WorkerLoop(myGen); });
             }
 
-            void WorkerLoop()
+            void WorkerLoop(uint64_t myGen)
             {
                 for (;;) {
                     bool doManual = false;
                     bool doPoll = false;
                     std::string path;
                     uint64_t nowMs = 0;
+                    uint64_t jobEpoch = 0;
                     {
                         std::unique_lock<std::mutex> lock(workerMutex_);
-                        cv_.wait(lock, [this]() {
-                            return stopRequested_ || pendingManualSave_ || pendingPoll_;
+                        cv_.wait(lock, [this, myGen]() {
+                            return activeGeneration_ != myGen || pendingManualSave_ || pendingPoll_;
                         });
                         if (pendingManualSave_) {
                             doManual = true;
                             pendingManualSave_ = false;
                             path = pendingManualPath_;
-                        } else if (stopRequested_) {
+                            jobEpoch = pendingManualEpoch_;
+                        } else if (activeGeneration_ != myGen) {
                             break;
                         } else if (pendingPoll_) {
                             doPoll = true;
                             pendingPoll_ = false;
                             path = pendingPollPath_;
                             nowMs = pendingPollNowMs_;
+                            jobEpoch = pendingPollEpoch_;
                         }
                     }
 
                     if (doManual) {
-                        const bool ok = SaveAllConfig(path);
-                        const std::string err = ok ? std::string() : LastPersistenceError();
-                        std::lock_guard<std::mutex> lock(workerMutex_);
-                        latestCompletion_.result = ok ? AutoSaveResult::Saved : AutoSaveResult::Failed;
-                        latestCompletion_.isManual = true;
-                        latestCompletion_.error = err;
-                        hasCompletion_ = true;
+                        const AsyncSaveAttempt attempt = SaveAllConfigIfEpochMatches(path, jobEpoch);
+                        if (attempt != AsyncSaveAttempt::Stale) {
+                            const bool ok = (attempt == AsyncSaveAttempt::Saved);
+                            const std::string err = ok ? std::string() : LastPersistenceError();
+                            std::lock_guard<std::mutex> lock(workerMutex_);
+                            if (asyncPersistenceEpoch.load(std::memory_order_acquire) == jobEpoch) {
+                                latestCompletion_.result = ok ? AutoSaveResult::Saved : AutoSaveResult::Failed;
+                                latestCompletion_.isManual = true;
+                                latestCompletion_.error = err;
+                                hasCompletion_ = true;
+                            }
+                        }
                     } else if (doPoll) {
-                        const AutoSaveResult res = PollAutoSave(path, nowMs, false);
+                        const AutoSaveResult res = PollAutoSaveInternal(path, nowMs, false, &jobEpoch);
                         if (res != AutoSaveResult::Idle) {
                             const std::string err = (res == AutoSaveResult::Saved)
                                 ? std::string()
                                 : LastPersistenceError();
                             std::lock_guard<std::mutex> lock(workerMutex_);
-                            // Do not overwrite an unconsumed manual completion with an auto-save status.
-                            if (!hasCompletion_ || !latestCompletion_.isManual) {
+                            // Do not overwrite an unconsumed manual completion or publish across a profile load.
+                            if (asyncPersistenceEpoch.load(std::memory_order_acquire) == jobEpoch &&
+                                (!hasCompletion_ || !latestCompletion_.isManual)) {
                                 latestCompletion_.result = res;
                                 latestCompletion_.isManual = false;
                                 latestCompletion_.error = err;
@@ -8459,13 +8555,17 @@ namespace OW { namespace Config {
 
             std::mutex workerMutex_;
             std::condition_variable cv_;
+            std::condition_variable stopCv_;
             std::thread worker_;
-            bool stopRequested_ = false;
+            uint64_t activeGeneration_ = 0;
+            bool stopping_ = false;
             bool pendingPoll_ = false;
             std::string pendingPollPath_;
             uint64_t pendingPollNowMs_ = 0;
+            uint64_t pendingPollEpoch_ = 0;
             bool pendingManualSave_ = false;
             std::string pendingManualPath_;
+            uint64_t pendingManualEpoch_ = 0;
             bool hasCompletion_ = false;
             AsyncPersistenceCompletion latestCompletion_;
         };
@@ -8474,6 +8574,13 @@ namespace OW { namespace Config {
         {
             static AsyncConfigPersistenceWorker worker;
             return worker;
+        }
+    }
+
+    namespace Detail {
+        void InvalidateAsyncPersistenceForLoad()
+        {
+            AsyncPersistence().InvalidateForLoad();
         }
     }
 

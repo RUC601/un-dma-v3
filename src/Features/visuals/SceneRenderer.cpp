@@ -1069,6 +1069,7 @@ void V2::Visuals::DrawFrame()
 {
     Diagnostics::RecordFrame();
     if (V3::RayScene::Draw()) return;
+    OW::Config::ScopedConfigRead configRead;
     const bool boxPerfMode = OW::Config::boxPerfMode;
     Diagnostics::BeginRenderWorkloadFrame(boxPerfMode);
 

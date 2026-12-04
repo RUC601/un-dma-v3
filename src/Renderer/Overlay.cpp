@@ -382,10 +382,13 @@ void UpdateRemoteCursorActivation(ImGuiContext* menuContext, bool menuVisible) {
     int64_t newlyLockedDelta = 0;
     int newlyLockedW = 0, newlyLockedH = 0;
     if (RemoteMenuCursor::ConsumeNewlyLocked(newlyLockedDelta, newlyLockedW, newlyLockedH)) {
-        OW::Config::remoteCursorDelta = newlyLockedDelta;
-        OW::Config::remoteCursorHostWidth = newlyLockedW;
-        OW::Config::remoteCursorHostHeight = newlyLockedH;
-        OW::Config::SaveAllConfig(OW::Config::ConfigPath());
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            OW::Config::remoteCursorDelta = newlyLockedDelta;
+            OW::Config::remoteCursorHostWidth = newlyLockedW;
+            OW::Config::remoteCursorHostHeight = newlyLockedH;
+        }
+        OW::Config::RequestAsyncSaveAllConfig(OW::Config::ConfigPath());
     }
 
     const int mode = std::clamp(OW::Config::remoteCursorMode, 0, 2);
