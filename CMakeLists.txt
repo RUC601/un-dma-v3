@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(UNLEASHED_TEST_SERVER "Build the optional localhost read-only test server" ON)
 option(UNLEASHED_OBSERVATION_ONLY "Disable physical output and target writes for visual validation" OFF)
-option(UNLEASHED_ENABLE_TESTS "Build offline self-tests from the Scenario V3 test root and Phase A+ tests" OFF)
+option(UNLEASHED_ENABLE_TESTS "Build offline V3 self-tests, Scenario V3 tests, and Phase A+ tests" OFF)
 set(UNLEASHED_TEST_ROOT "" CACHE PATH "Path to the isolated V3 self-test root under 04_SCENARIO/un-dma-v3/tests")
 # UniCore ray backend. The SDK is a local build artifact, not a package dependency; the
 # product now owns the backend, so a missing SDK is a configuration error instead of a
@@ -405,6 +405,12 @@ if(UNLEASHED_TEST_SERVER)
     target_compile_definitions(UnleashedV3 PRIVATE UNLEASHED_TEST_SERVER=1)
 endif()
 
+# ============================================================================
+# Optional: V3 offline self-tests (enabled via UNLEASHED_ENABLE_TESTS)
+# ============================================================================
+
+if(UNLEASHED_ENABLE_TESTS)
+
 # V3 raycast geometry and selector regression. This target is pure local/replay
 # work and never opens a game process or an input/output device.
 add_executable(V3RaycastSelfTest
@@ -459,6 +465,12 @@ target_link_libraries(V3AcquisitionPhaseAPlusSelfTest PRIVATE
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
     psapi)
+add_custom_command(TARGET V3AcquisitionPhaseAPlusSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.dll" "$<TARGET_FILE_DIR:V3AcquisitionPhaseAPlusSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.dll" "$<TARGET_FILE_DIR:V3AcquisitionPhaseAPlusSelfTest>"
+    COMMENT "V3AcquisitionPhaseAPlusSelfTest: stage VMM/LeechCore runtime DLLs")
 add_test(NAME V3AcquisitionPhaseAPlusSelfTest COMMAND V3AcquisitionPhaseAPlusSelfTest)
 
 # V3 3D depth-stencil hitbox fill regression: zero overlap alpha darkening,
@@ -753,6 +765,8 @@ if(MSVC)
 endif()
 target_link_libraries(V3ConfigPersistenceStallSelfTest PRIVATE UnContourVision winmm)
 add_test(NAME V3ConfigPersistenceStallSelfTest COMMAND V3ConfigPersistenceStallSelfTest)
+
+endif()
 
 # ============================================================================
 # Optional: UniCore trace bench (experimental, not part of the product binary)
