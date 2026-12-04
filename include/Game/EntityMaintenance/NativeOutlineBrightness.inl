@@ -7,8 +7,23 @@
             const auto shutdownRestore = Brightness::ShutdownRestoreRequest.load(std::memory_order_acquire);
             const bool restoreForShutdown = shutdownRestore !=
                 Brightness::ShutdownRestoreAcknowledged.load(std::memory_order_acquire);
-            const bool enabled = requested.enabled && !restoreForShutdown;
             auto& state = nativeBrightnessState;
+            if (!UI::Preferences::ActiveAllowMemoryWrite()) {
+                if (restoreForShutdown) {
+                    Brightness::ShutdownRestoreAcknowledged.store(shutdownRestore, std::memory_order_release);
+                }
+                if (state.owned || Brightness::AppliedCount.load() != 0 ||
+                    Brightness::FailureCount.load() != 0 || Brightness::RestoreCount.load() != 0 ||
+                    Brightness::LastResult.load() != Brightness::Result::Idle) {
+                    state.Abandon();
+                    Brightness::Disable();
+                    Brightness::AppliedCount = 0;
+                    Brightness::FailureCount = 0;
+                    Brightness::RestoreCount = 0;
+                    Brightness::LastResult = Brightness::Result::Idle;
+                }
+            } else {
+            const bool enabled = requested.enabled && !restoreForShutdown;
             const DWORD now = GetTickCount();
             if (restoreForShutdown && !state.owned) {
                 Brightness::ShutdownRestoreAcknowledged.store(shutdownRestore, std::memory_order_release);
@@ -53,6 +68,7 @@
                         offset::Active().name, static_cast<unsigned long long>(target.value), double(requested.value),
                         static_cast<unsigned long long>(requested.revision), double(std::bit_cast<float>(state.original)),
                         double(std::bit_cast<float>(state.written)), Brightness::ResultText(state.result));
+            }
             }
         }
 #endif

@@ -69,6 +69,21 @@ struct CycleDeadlineBudget {
         }
         return 0;
     }
+
+    // Tail outline maintenance (bounded to outlineBudget=1 per cycle and per-entity
+    // refresh cooldown) runs whenever there is no active hot batch, enough tail slack
+    // remains, or this cycle received a maintenance budget (including the anti-starvation
+    // floor), preventing indefinite starvation under continuous hot-batch pressure.
+    bool ShouldRunOutlineMaintenance(
+        uint64_t nowUs,
+        bool hasActiveHotBatch,
+        uint64_t maintenanceBudgetUs,
+        uint64_t tailQuantumUs = 250) const noexcept
+    {
+        return !hasActiveHotBatch ||
+            CanStartQuantum(nowUs, tailQuantumUs) ||
+            maintenanceBudgetUs > 0;
+    }
 };
 
 // Camera tail guard tied to actual camera sample age instead of a blind cold duration threshold.

@@ -1,5 +1,6 @@
 #include "config/UiPreferences.hpp"
 #include "config/RayBackendMigration.hpp"
+#include "ui/Search.hpp"
 #include "ui/Theme.hpp"
 
 #include <Windows.h>
@@ -68,6 +69,7 @@ bool TestFirstLoadDefaults() {
     if (!UI::Preferences::Loaded() || !UI::Preferences::Error().empty()) return false;
     if (UI::Preferences::values.language != 1) return false;
     if (UI::Preferences::ActiveVisibilityMode() != 0 || UI::Preferences::ActiveRayBackend() != 0) return false;
+    if (UI::Preferences::values.allowMemoryWrite || UI::Preferences::ActiveAllowMemoryWrite()) return false;
     if (UI::Preferences::values.activeThemeId != "crimson") return false;
     if (!UI::Preferences::values.customThemes.empty()) return false;
     return true;
@@ -260,6 +262,84 @@ bool TestConcurrentVisibilityModeReads() {
     return true;
 }
 
+bool TestAllowMemoryWritePreferenceAndSearchGating() {
+    // 1. Legacy v3 file without allowMemoryWrite must default to false.
+    if (!WriteTextFile(PrefsPath(), R"({"version":3,"language":1,"visibilityMode":0})"))
+        return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (UI::Preferences::values.allowMemoryWrite || UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+
+    // 2. Enabling allowMemoryWrite persists across Save/Load round-trip.
+    UI::Preferences::SetActiveAllowMemoryWrite(true);
+    if (!UI::Preferences::values.allowMemoryWrite || !UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+    if (!UI::Preferences::Save()) return false;
+
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!UI::Preferences::values.allowMemoryWrite || !UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+
+    // 3. Disabling allowMemoryWrite persists across Save/Load round-trip.
+    UI::Preferences::SetActiveAllowMemoryWrite(false);
+    if (UI::Preferences::values.allowMemoryWrite || UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+    if (!UI::Preferences::Save()) return false;
+
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (UI::Preferences::values.allowMemoryWrite || UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+
+    // 4. Non-boolean allowMemoryWrite field is ignored (stays safe false).
+    if (!WriteTextFile(PrefsPath(), R"({"version":3,"allowMemoryWrite":"true"})"))
+        return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (UI::Preferences::values.allowMemoryWrite || UI::Preferences::ActiveAllowMemoryWrite())
+        return false;
+
+    // 5. Concurrent atomic reads/writes stay consistent.
+    std::atomic<bool> stop{false};
+    std::thread writer([&]() {
+        for (int i = 0; i < 4000; ++i)
+            UI::Preferences::SetActiveAllowMemoryWrite((i & 1) != 0);
+        stop.store(true, std::memory_order_release);
+    });
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)UI::Preferences::ActiveAllowMemoryWrite();
+        }
+    });
+    writer.join();
+    reader.join();
+    UI::Preferences::SetActiveAllowMemoryWrite(false);
+    if (UI::Preferences::ActiveAllowMemoryWrite()) return false;
+
+    // 6. Search entries: outline settings hidden when allowMemoryWrite=false and visible when true;
+    // "Allow memory write" itself is always visible on General page (14).
+    bool sawAllowToggle = false;
+    int gatedOutlineCount = 0;
+    for (const auto& entry : UI::Search::entries) {
+        if (std::string(entry.label) == "Allow memory write") {
+            sawAllowToggle = (entry.page == 14) &&
+                UI::Search::EntryVisible(entry, false) &&
+                UI::Search::EntryVisible(entry, true);
+        }
+        if (std::string(entry.label) == "Game Outlines" ||
+            std::string(entry.label) == "Rainbow Color" ||
+            std::string(entry.label) == "Native Outline Brightness (%)") {
+            if (UI::Search::EntryVisible(entry, false)) return false;
+            if (!UI::Search::EntryVisible(entry, true)) return false;
+            ++gatedOutlineCount;
+        }
+    }
+    if (!sawAllowToggle || gatedOutlineCount != 3) return false;
+    return true;
+}
+
 bool TestSanitizeBaseDarkColor() {
     const ImVec4 bright = UI::Theme::SanitizeBaseDarkColor(ImVec4(1.0f, 1.0f, 1.0f, 0.3f));
     const float brightLum = 0.2126f * bright.x + 0.7152f * bright.y + 0.0722f * bright.z;
@@ -303,8 +383,9 @@ int main() {
     if (!TestMalformedPreservation()) return Fail("malformed JSON / unsupported version preservation");
     if (!TestCustomThemeRoundTripAndSanitization()) return Fail("v3 customThemes round-trip, duplicates, and color sanitization");
     if (!TestConcurrentVisibilityModeReads()) return Fail("concurrent visibility mode reads/writes");
+    if (!TestAllowMemoryWritePreferenceAndSearchGating()) return Fail("allowMemoryWrite persistence, atomic access, and search gating");
     if (!TestSanitizeBaseDarkColor()) return Fail("UI::Theme::SanitizeBaseDarkColor luminance cap");
 
-    std::cout << "PASS V3UiPreferencesSelfTest: defaults + v1/v2/v3 migration + malformed preservation + customThemes + concurrent mode + SanitizeBaseDarkColor\n";
+    std::cout << "PASS V3UiPreferencesSelfTest: defaults + v1/v2/v3 migration + malformed preservation + customThemes + concurrent mode + allowMemoryWrite + SanitizeBaseDarkColor\n";
     return EXIT_SUCCESS;
 }

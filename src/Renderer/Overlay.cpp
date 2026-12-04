@@ -17,6 +17,7 @@
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
+#include "Utils/DisplayWakeLock.hpp"
 #include "resource.h"
 
 #include <algorithm>
@@ -881,6 +882,7 @@ void Overlay::RequestExit() {
 }
 
 void Overlay::Shutdown() {
+    OW::DisplayWakeLock::Release();
     m_canvasModeChangePending = false;
     m_inFrame = false;
     m_recreatingCanvasWindow = false;
@@ -977,6 +979,11 @@ bool Overlay::CreateWindows(const wchar_t* overlayTitle, HINSTANCE instance) {
     const DWORD menuStyle = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
     const DWORD menuExStyle = WS_EX_TOPMOST | WS_EX_APPWINDOW;
     UI::Preferences::Load(OW::Config::uiLanguage);
+    if (!UI::Preferences::ActiveAllowMemoryWrite()) {
+        OW::Config::gameOutlines = false;
+        OW::OutlineBrightness::Disable();
+    }
+    OW::DisplayWakeLock::Apply(UI::Preferences::values.preventDisplaySleep);
     const float dpi=GetDpiForSystem()/96.f;
     const int menuW=int(UI::Preferences::values.windowWidth*dpi+.5f);
     const int menuH=int(UI::Preferences::values.windowHeight*dpi+.5f);

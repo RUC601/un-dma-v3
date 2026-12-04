@@ -9,6 +9,7 @@
 #include "ui/Text.hpp"
 #include "ui/Theme.hpp"
 #include "ui/ColorPicker.hpp"
+#include "config/UiPreferences.hpp"
 #include "config/ContourSettings.hpp"
 #include "vision/ContourService.hpp"
 using UI::Text::UiText;
@@ -517,7 +518,8 @@ void UI::VisualsPage() {
         changed|=CrosshairRow(settings,OW::Config::crosscircle);
     });
     Card(OW::Config::uiLanguage==1 ? "碰撞体" : "Hitboxes",[&]{HitboxControls(settings, changed);});
-    Card("Game Outlines",[]{OutlineControls();});
+    if (UI::Preferences::ActiveAllowMemoryWrite())
+        Card("Game Outlines",[]{OutlineControls();});
     Card("World",[&]{
         auto& world=settings.world;
         SettingRow("Enabled");changed|=UICheckbox("##worldEnabled",&world.enabled);

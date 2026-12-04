@@ -5,7 +5,10 @@
 #include "ui/Text.hpp"
 #include "ui/Theme.hpp"
 namespace UI::Search {
-struct Entry {const char* label;int page;};
+struct Entry {const char* label;int page;bool requiresMemoryWrite=false;};
+inline constexpr bool EntryVisible(const Entry& entry,bool allowMemoryWrite) noexcept {
+    return !entry.requiresMemoryWrite || allowMemoryWrite;
+}
 inline constexpr Entry entries[]{
     {"Action",1},
     {"Activation Key",1},
@@ -13,6 +16,7 @@ inline constexpr Entry entries[]{
     {"Aim Activation Key",0},
     {"Aim Behavior",2},
     {"Aim Wind-up",2},
+    {"Allow memory write",14},
     {"Ally HP Threshold",2},
     {"Ally HP limit",0},
     {"Ally HP limit",1},
@@ -56,9 +60,9 @@ inline constexpr Entry entries[]{
     {"FOV Preset",0},
     {"Fallback FOV",0},
     {"Font",12},
-    {"Game Outlines",5},
-    {"Rainbow Color",5},
-    {"Native Outline Brightness (%)",5},
+    {"Game Outlines",5,true},
+    {"Rainbow Color",5,true},
+    {"Native Outline Brightness (%)",5,true},
     {"Health Threshold",2},
     {"Hero Status",5},
     {"Hero Status Team",5},
@@ -95,6 +99,7 @@ inline constexpr Entry entries[]{
     {"Predict FOV Entry",0},
     {"Prediction",0},
     {"Prediction",2},
+    {"Prevent display sleep",14},
     {"Projectile Gravity",2},
     {"Projectile Radius",2},
     {"Projectile Speed",2},

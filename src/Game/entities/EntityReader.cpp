@@ -23,6 +23,7 @@
 #include "Alerts/Settings.hpp"
 #include "Renderer/VisualSettings.hpp"
 #include "Game/OutlineBrightness.hpp"
+#include "config/UiPreferences.hpp"
 #include "Game/WorldObjectRead.hpp"
 #include "Game/ProjectileThreat.hpp"
 #include "Game/HeroSettings.hpp"
@@ -4546,14 +4547,20 @@ void entity_thread() {
             continue;
         }
 
-        if (!hasActiveHotBatch || cycleDeadline.CanStartQuantum(RuntimeTrace::NowUs(), 250)) {
+        const uint64_t tailNowUs = RuntimeTrace::NowUs();
+        const bool hasTailSlack = !hasActiveHotBatch || cycleDeadline.CanStartQuantum(tailNowUs, 250);
+        if (hasTailSlack) {
             if (!dualThreadActive)
                 refreshAutoSensitivityCold(processLoopTick);
+        }
+        if (cycleDeadline.ShouldRunOutlineMaintenance(tailNowUs, hasActiveHotBatch, maintenanceBudgetUs, 250)) {
 #include "Game/EntityMaintenance/Outlines.inl"
+        }
 
-        // Swap processed entities
-        if(!bootstrapFirst)runBootstrapBatch();
-        bootstrapFirst=!bootstrapFirst;
+        if (hasTailSlack) {
+            // Swap processed entities
+            if (!bootstrapFirst) runBootstrapBatch();
+            bootstrapFirst = !bootstrapFirst;
         } else if (maintenanceBudgetUs > 0) {
             // Only alternate bootstrapFirst on cycles that actually received a maintenance
             // budget (e.g. anti-starvation floor), so even skip periods (k=4) cannot lock
@@ -4905,7 +4912,7 @@ void entity_thread() {
     coldBridge.NotifyWake();
 #ifndef UNLEASHED_OBSERVATION_ONLY
     OW::OutlineBrightness::Disable();
-    if (nativeBrightnessState.owned) {
+    if (nativeBrightnessState.owned && UI::Preferences::ActiveAllowMemoryWrite()) {
         auto read = [](uint64_t at, void* data, size_t size) { return mem.ReadFreshExact(at, data, size); };
         auto write = [](uint64_t at, const void* data, size_t size) { return mem.Write(at, data, size); };
         auto current = [&] {

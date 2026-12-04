@@ -23,6 +23,7 @@ using namespace UI::ValueFormat;
 #include "Game/HeroSkills.hpp"
 #include "Game/HeroSettings.hpp"
 #include "Game/Offsets.hpp"
+#include "Game/OutlineBrightness.hpp"
 #include "Game/Overwatch.hpp"
 #include "Game/Target.hpp"
 #include "Game/Structs.hpp"
@@ -31,6 +32,7 @@ using namespace UI::ValueFormat;
 #include "Renderer/Renderer.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Utils/Diagnostics.hpp"
+#include "Utils/DisplayWakeLock.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Utils/ProcessConnection.hpp"
 #include "resource.h"
@@ -342,6 +344,43 @@ void DrawMiscGeneralPage() {
         SettingRow(L("Actual overlay FPS"));
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%.0f FPS", Diagnostics::RenderFps());
+
+        SettingRow(L("Prevent display sleep"));
+        if (UICheckbox("##preventDisplaySleep", &UI::Preferences::values.preventDisplaySleep)) {
+            OW::DisplayWakeLock::Apply(UI::Preferences::values.preventDisplaySleep);
+            UI::Preferences::Save();
+        }
+        SettingTooltip(zh
+            ? "阻止当前运行 V3 的电脑（副机）因空闲自动熄屏或休眠，适合双机融合器长期挂机。不影响手动 Win+L 锁屏。"
+            : "Prevents this PC running V3 from turning off the display or sleeping while idle. Ideal for dual-PC fuser setups; does not block manual Win+L lock.");
+
+        SettingRow(L("Allow memory write"));
+#ifdef UNLEASHED_OBSERVATION_ONLY
+        {
+            bool allowWrite = false;
+            ImGui::BeginDisabled();
+            UICheckbox("##allowMemoryWrite", &allowWrite);
+            ImGui::EndDisabled();
+            SettingTooltip(zh
+                ? "当前为只读观察构建（UNLEASHED_OBSERVATION_ONLY），编译期已禁用所有内存写入。"
+                : "This build was compiled with UNLEASHED_OBSERVATION_ONLY; all memory writes are disabled at build time.");
+        }
+#else
+        {
+            bool allowWrite = UI::Preferences::ActiveAllowMemoryWrite();
+            if (UICheckbox("##allowMemoryWrite", &allowWrite)) {
+                UI::Preferences::SetActiveAllowMemoryWrite(allowWrite);
+                if (!allowWrite) {
+                    OW::Config::gameOutlines = false;
+                    OW::OutlineBrightness::Disable();
+                }
+                UI::Preferences::Save();
+            }
+            SettingTooltip(zh
+                ? "开启后允许写入游戏内存以控制游戏描边与原生轮廓亮度，并在视觉页面显示「游戏描边」设置；关闭时隐藏相关开关并停止描边写入。"
+                : "Allows writing game memory for Game Outlines and Native Outline Brightness, and shows the Game Outlines card in Visuals. When off, outline controls are hidden and outline writes are disabled.");
+        }
+#endif
 
         const bool reconnectBusy = OW::ProcessConnection::IsRecoveryBusy();
         SettingRow("DMA");

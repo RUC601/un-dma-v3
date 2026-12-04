@@ -117,6 +117,7 @@ set(GAME_HEADERS
     include/Utils/Config.hpp
     include/Utils/CrashDump.hpp
     include/Utils/Diagnostics.hpp
+    include/Utils/DisplayWakeLock.hpp
     include/Utils/InputLabels.hpp
     include/Utils/TestServer.hpp
     include/Utils/Types.hpp

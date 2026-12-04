@@ -370,7 +370,9 @@ void Render(Model& model, const std::function<void()>& save,
             ImGui::InputTextWithHint("##searchQuery",zh?"搜索设置…":"Search settings...",query,sizeof(query));
             if(ImGui::IsWindowAppearing())ImGui::SetKeyboardFocusHere(-1);
             bool matched=false;
+            const bool allowMemoryWrite=Preferences::ActiveAllowMemoryWrite();
             for(const auto& entry:Search::entries) {
+                if(!Search::EntryVisible(entry,allowMemoryWrite))continue;
                 if(entry.page<0||entry.page>=int(model.pages.size())||!model.pages[entry.page].visible)continue;
                 const auto* localized=UI::Text::Label(entry.label,zh);
                 if(!query[0]||(!ImStristr(entry.label,nullptr,query,nullptr)&&!ImStristr(localized,nullptr,query,nullptr)))continue;

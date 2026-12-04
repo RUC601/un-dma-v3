@@ -18,6 +18,7 @@
 #include "Game/map/MapReader.hpp"
 #include "Game/ProductImageIdentity.hpp"
 #include "Game/profiles/ProfileState.hpp"
+#include "config/UiPreferences.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/ProcessConnection.hpp"
 #include <chrono>
@@ -300,6 +301,7 @@ void RestoreNativeOutlineBeforeShutdown()
     namespace Brightness = OW::OutlineBrightness;
     OW::SetRuntimeOutputSessionEnabled(false);
     Brightness::Disable();
+    if (!UI::Preferences::ActiveAllowMemoryWrite()) return;
     if (!OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected()) return;
     const auto connection = OW::ProcessConnection::ConnectionEpoch();
     const auto request = Brightness::ShutdownRestoreRequest.fetch_add(1, std::memory_order_acq_rel) + 1;

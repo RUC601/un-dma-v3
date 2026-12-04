@@ -32,6 +32,7 @@ namespace {
 bool loaded = false;
 std::string error;
 std::atomic<int> activeVisibilityMode{0};
+std::atomic<bool> activeAllowMemoryWrite{false};
 
 std::string Path() { return OW::Config::ConfigDirectoryPath() + "/ui-preferences.json"; }
 
@@ -173,6 +174,7 @@ void ResetForTesting() {
     error.clear();
     values = Values{};
     activeVisibilityMode.store(0, std::memory_order_release);
+    activeAllowMemoryWrite.store(false, std::memory_order_release);
 }
 
 int ActiveVisibilityMode() noexcept {
@@ -192,6 +194,25 @@ int ActiveRayBackend() noexcept {
 
 bool ActiveUsesEmbree() noexcept {
     return IsHybridEmbreeVisibilityMode(ActiveVisibilityMode());
+}
+
+bool ActiveAllowMemoryWrite() noexcept {
+#ifdef UNLEASHED_OBSERVATION_ONLY
+    return false;
+#else
+    return activeAllowMemoryWrite.load(std::memory_order_acquire);
+#endif
+}
+
+void SetActiveAllowMemoryWrite(bool value) noexcept {
+#ifdef UNLEASHED_OBSERVATION_ONLY
+    (void)value;
+    values.allowMemoryWrite = false;
+    activeAllowMemoryWrite.store(false, std::memory_order_release);
+#else
+    values.allowMemoryWrite = value;
+    activeAllowMemoryWrite.store(value, std::memory_order_release);
+#endif
 }
 
 void SetActiveRayBackend(int value) noexcept {
@@ -215,6 +236,7 @@ bool Load(int legacyLanguage) {
     values.language = std::clamp(legacyLanguage, 0, 1);
     ApplyThemePreset("crimson");
     SetActiveVisibilityMode(values.visibilityMode);
+    SetActiveAllowMemoryWrite(values.allowMemoryWrite);
     std::ifstream file(Path(), std::ios::binary | std::ios::ate);
     if (!file) return true;
     const auto size = file.tellg();
@@ -257,6 +279,9 @@ bool Load(int legacyLanguage) {
     boolean("loginGlass", values.loginGlass);
     boolean("consoleLayers", values.consoleLayers);
     boolean("sidebarCollapsed", values.sidebarCollapsed);
+    boolean("preventDisplaySleep", values.preventDisplaySleep);
+    boolean("allowMemoryWrite", values.allowMemoryWrite);
+    SetActiveAllowMemoryWrite(values.allowMemoryWrite);
     boolean("customAccent", values.customAccent);
 
     // Custom theme presets (v3+).
@@ -334,6 +359,8 @@ bool Save() {
     w.Key("loginGlass"); w.Bool(values.loginGlass);
     w.Key("consoleLayers"); w.Bool(values.consoleLayers);
     w.Key("sidebarCollapsed"); w.Bool(values.sidebarCollapsed);
+    w.Key("preventDisplaySleep"); w.Bool(values.preventDisplaySleep);
+    w.Key("allowMemoryWrite"); w.Bool(values.allowMemoryWrite);
     w.Key("windowWidth"); w.Int(values.windowWidth);
     w.Key("windowHeight"); w.Int(values.windowHeight);
     w.Key("customAccent"); w.Bool(values.customAccent);

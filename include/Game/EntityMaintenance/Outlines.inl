@@ -1,6 +1,6 @@
         // Optional game writes stay on the acquisition owner, separate from Overlay rendering.
 #ifndef UNLEASHED_OBSERVATION_ONLY
-        {
+        if (UI::Preferences::ActiveAllowMemoryWrite()) {
             size_t outlineBudget = 1;
             const bool world = offset::ActiveProfile() == offset::RuntimeProfile::World155284;
             const bool supported = world || offset::Active().componentTransform == offset::ComponentTransformMode::Cn155284;

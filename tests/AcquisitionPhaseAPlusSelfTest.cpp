@@ -837,6 +837,39 @@ void TestDeadlineSchedulingAndCameraAgeGuard() {
             Check(bootstrapFirstGrants >= 1 && entityFirstGrants >= 1 && (bootstrapFirstGrants + entityFirstGrants == 3),
                   "anti-starvation floor alternates bootstrap-first and entity-first phases without parity starvation");
         }
+
+        // Verify tail outline maintenance does not starve under continuous tight hot-batch cycles
+        // or when the entity maintenance loop consumes remaining slack before the tail check.
+        {
+            uint32_t outlineSkips = 0;
+            int outlineGrants = 0;
+            for (int cycle = 0; cycle < 12; ++cycle) {
+                const uint64_t grant = budget.MaintenanceBudgetUsWithAntiStarvation(9700, true, outlineSkips);
+                // Even if nowUs has zero remaining slack at the tail (9700 -> remaining 0 < 250),
+                // outline maintenance runs on anti-starvation floor cycles (grant > 0) and skips
+                // non-grant tight cycles (grant == 0).
+                const bool runOutline = budget.ShouldRunOutlineMaintenance(9700, true, grant, 250);
+                Check(runOutline == (grant > 0),
+                      "tight hot cycle runs outline maintenance iff anti-starvation maintenance budget was granted");
+                if (runOutline) ++outlineGrants;
+            }
+            Check(outlineGrants == 3,
+                  "outline maintenance receives bounded forward progress on anti-starvation cycles instead of starving");
+
+            // Healthy cycle where entity loop consumed slack down to < 250us still runs outlines
+            // because maintenanceBudgetUs > 0 was granted for this cycle.
+            Check(budget.ShouldRunOutlineMaintenance(9500, true, 1650, 250),
+                  "consumed maintenance budget still allows bounded outline maintenance");
+            // Empty hot batch always allows outline maintenance even with zero remaining slack.
+            Check(budget.ShouldRunOutlineMaintenance(9700, false, 0, 250),
+                  "idle hot batch always allows outline maintenance");
+            // Tight hot cycle with no grant and insufficient tail slack suppresses outline maintenance.
+            Check(!budget.ShouldRunOutlineMaintenance(9500, true, 0, 250),
+                  "tight hot cycle with zero maintenance grant and <250us slack suppresses outline maintenance");
+            // Healthy tail slack (>=250us) allows outline maintenance directly.
+            Check(budget.ShouldRunOutlineMaintenance(9300, true, 0, 250),
+                  "sufficient tail slack allows outline maintenance");
+        }
     }
 
     // Camera-age tail guard tests.

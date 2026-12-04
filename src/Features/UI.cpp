@@ -455,6 +455,10 @@ std::string NormalizeProfileFileName(const char* rawName) {
         const std::string path = OW::Config::ConfigPath();
         const auto loadResult = OW::Config::LoadConfig(path);
         if (loadResult == OW::Config::ConfigLoadResult::Failed) return loadResult;
+        if (!UI::Preferences::ActiveAllowMemoryWrite()) {
+            OW::Config::gameOutlines = false;
+            OW::OutlineBrightness::Disable();
+        }
         OW::Config::configFileName = savedName;
         OW::RefreshScreenSizeFromConfig();
         const OutputConnectionTestResult runtimeResult =

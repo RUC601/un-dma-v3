@@ -246,11 +246,25 @@ void TestIncrementalSlotDiffAndDeadlineAntiStarvation() {
     OW::EntityMaintenance::CycleDeadlineBudget tightBudget{1000};
     uint32_t skipped = 0;
     uint32_t grantedCount = 0;
+    uint32_t outlineGrantedCount = 0;
     for (int i = 0; i < 8; ++i) {
         const uint64_t b = tightBudget.MaintenanceBudgetUsWithAntiStarvation(900, true, skipped);
         if (b > 0) ++grantedCount;
+        const bool runOutline = tightBudget.ShouldRunOutlineMaintenance(900, true, b, 250);
+        Check(runOutline == (b > 0),
+            "ShouldRunOutlineMaintenance runs on tight hot cycles iff anti-starvation budget was granted");
+        if (runOutline) ++outlineGrantedCount;
     }
     Check(grantedCount == 2, "CycleDeadlineBudget anti-starvation grants bounded quantum every 4 tight cycles");
+    Check(outlineGrantedCount == 2, "Outline maintenance receives anti-starvation forward progress instead of starving");
+    Check(tightBudget.ShouldRunOutlineMaintenance(900, true, 500, 250),
+        "Consumed maintenance budget still allows bounded outline maintenance");
+    Check(tightBudget.ShouldRunOutlineMaintenance(900, false, 0, 250),
+        "Idle hot batch always allows outline maintenance");
+    Check(!tightBudget.ShouldRunOutlineMaintenance(900, true, 0, 250),
+        "Tight hot cycle without budget or tail slack suppresses outline maintenance");
+    Check(tightBudget.ShouldRunOutlineMaintenance(300, true, 0, 250),
+        "Sufficient tail slack allows outline maintenance");
 
     // Phase B SingleWriterHandoff contract: D.Va skeleton_form & ActiveProfile isolation.
     OW::EntityDiscovery::SingleWriterHandoff handoff;
