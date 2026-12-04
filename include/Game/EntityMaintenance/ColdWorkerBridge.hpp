@@ -204,6 +204,44 @@ public:
         cv_.notify_all();
     }
 
+    // Deduplicated urgent LinkParent probe queue shared cleanly between EntityReader (producer)
+    // and EntityDiscovery (consumer) without creating a circular link dependency between TUs.
+    void EnqueueUrgentLinkProbe(uint64_t linkParent) {
+        if (!linkParent)
+            return;
+        bool added = false;
+        {
+            std::lock_guard<std::mutex> lock(urgentLinkProbesMutex_);
+            if (urgentLinkProbes_.size() < kMaxUrgentQueue &&
+                std::find(urgentLinkProbes_.begin(), urgentLinkProbes_.end(), linkParent) == urgentLinkProbes_.end()) {
+                urgentLinkProbes_.push_back(linkParent);
+                added = true;
+            }
+        }
+        if (added) {
+            NotifyWake();
+        }
+    }
+
+    bool HasUrgentLinkProbes() const {
+        std::lock_guard<std::mutex> lock(urgentLinkProbesMutex_);
+        return !urgentLinkProbes_.empty();
+    }
+
+    uint64_t PopUrgentLinkProbe() {
+        std::lock_guard<std::mutex> lock(urgentLinkProbesMutex_);
+        if (urgentLinkProbes_.empty())
+            return 0;
+        const uint64_t parent = urgentLinkProbes_.front();
+        urgentLinkProbes_.pop_front();
+        return parent;
+    }
+
+    void ClearUrgentLinkProbes() {
+        std::lock_guard<std::mutex> lock(urgentLinkProbesMutex_);
+        urgentLinkProbes_.clear();
+    }
+
     // Bounded wait for Cold thread; wakes immediately on urgent request, context reset, or shutdown.
     template <typename Pred>
     void WaitForWork(std::chrono::milliseconds timeout, Pred&& wakePred) {
@@ -323,6 +361,9 @@ private:
     std::condition_variable cv_{};
     std::deque<ColdWorkRequest> urgentQueue_{};
     uint64_t wakeSeq_ = 0;
+
+    mutable std::mutex urgentLinkProbesMutex_{};
+    std::deque<uint64_t> urgentLinkProbes_{};
 
     std::atomic<uint64_t> coldCycles_{ 0 };
     std::atomic<uint64_t> coldDiscoverySteps_{ 0 };

@@ -154,6 +154,10 @@ namespace OW {
 
     ActionOutputStatus PulseAction(GameAction action, DWORD durationMs = 10);
 
+    // Non-blocking timed action pulse owned by RuntimeOutputScheduler(). Never stalls
+    // the caller thread with Sleep(), and auto-releases on disconnect/runtime transition.
+    ActionOutputStatus ScheduleActionPulse(GameAction action, DWORD durationMs = 10);
+
     void ForceReleaseMouseButtons();
 
     void ForceReleaseMouseButton(int button);

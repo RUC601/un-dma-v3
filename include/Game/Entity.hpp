@@ -314,6 +314,7 @@ namespace OW {
             uint64_t revision = 0, hits = 0, misses = 0;
             Skeleton::ReadMetrics metrics{};
             Skeleton::GuardFailureSeries guardFailures{};
+            uint32_t geometricFailures = 0;
             Skeleton::ReadStatus status = Skeleton::ReadStatus::Empty;
             uint64_t heroId = 0;
             uint64_t boneData = 0;
@@ -374,11 +375,36 @@ namespace OW {
             std::array<float, 3> heights{1.65f, 1.35f, 1.05f};
             // The established synthetic bot type owns its geometry in both
             // cold and hot samples; changing health must not change its anchors.
-            if (offset::UsesProtectedEntityLayout() && !HeroBase) {
-                if (HeroID == eHero::HERO_TRAININGBOT4)
-                    heights = {1.45f, 1.10f, 0.75f};
-                else if (HeroID == eHero::HERO_TRAININGBOT5)
-                    heights = {2.00f, 1.55f, 1.05f};
+            if (offset::UsesProtectedEntityLayout() && !HeroBase && HeroID == eHero::HERO_TRAININGBOT4) {
+                heights = {1.45f, 1.10f, 0.75f};
+            } else if (offset::UsesProtectedEntityLayout() && !HeroBase && HeroID == eHero::HERO_TRAININGBOT5) {
+                heights = {2.00f, 1.55f, 1.05f};
+            } else {
+                switch (HeroID) {
+                case eHero::HERO_REINHARDT:
+                case eHero::HERO_WINSTON:
+                case eHero::HERO_MAUGA:
+                case eHero::HERO_RAMATTRA:
+                case eHero::HERO_ORISA:
+                case eHero::HERO_DVA:
+                case eHero::HERO_ROADHOG:
+                case eHero::HERO_SIGMA:
+                case eHero::HERO_HAZARD:
+                case eHero::HERO_BASTION:
+                    heights = {2.05f, 1.65f, 1.25f};
+                    break;
+                case eHero::HERO_TORBJORN:
+                case eHero::HERO_WRECKINGBALL:
+                    heights = {1.35f, 1.05f, 0.78f};
+                    break;
+                case eHero::HERO_TRACER:
+                case eHero::HERO_KIRIKO:
+                case eHero::HERO_JUNO:
+                    heights = {1.52f, 1.24f, 0.96f};
+                    break;
+                default:
+                    break;
+                }
             }
             fillMissing(head_pos, heights[0], 0);
             fillMissing(neck_pos, heights[1], 1);
@@ -549,6 +575,22 @@ namespace OW {
                 match_id, Alive && std::isfinite(PlayerHealth) && PlayerHealth > 0.f};
         }
 
+        // Zero-copy equivalent of cloning c_entity, applying cached component bases /
+        // runtime epoch / life fields, and calling SkeletonIdentity().
+        Skeleton::BodyIdentity SkeletonIdentityWithOverrides(
+            uint64_t overrideConnectionEpoch,
+            uint64_t overrideSceneGeneration,
+            uint64_t overrideVelocityBase,
+            uint64_t overrideBoneBase,
+            uint64_t overrideLinkBase,
+            bool overrideAlive,
+            float overridePlayerHealth) const noexcept {
+            return {address, LinkParent, HeroID, actor_generation, overrideConnectionEpoch,
+                overrideSceneGeneration, body_absence_revision, overrideVelocityBase,
+                overrideBoneBase, overrideLinkBase, match_id,
+                overrideAlive && std::isfinite(overridePlayerHealth) && overridePlayerHealth > 0.f};
+        }
+
         void ClearModelWorldTransform() {
             model_world = {};
             model_world_identity = {};
@@ -681,6 +723,7 @@ namespace OW {
             }
             const auto form = SkeletonSemantics::ResolveForm(HeroID, observed.formKnown, observed.linkD4, observed.linkD8);
             cache.guardFailures.Reset();
+            cache.geometricFailures = 0;
             const auto ids = SkeletonSemantics::RequestedIds(HeroID, form);
             if (cache.valid && cache.identity == identity && cache.layout == observed && cache.requestedBoneIds == ids) {
                 ++cache.hits;
@@ -773,6 +816,210 @@ namespace OW {
             return ApplyVerifiedSkeletonPoses(mapping, ranges, poses, requested, botRequested);
         }
 
+        static bool IsLocalBoneWithinHeroBounds(const XMFLOAT3& local) noexcept {
+            constexpr float kMaxLocalXZ = 4.5f;
+            constexpr float kMaxLocalY = 4.5f;
+            return IsFiniteBoneValue(local) &&
+                std::fabs(local.x) <= kMaxLocalXZ &&
+                std::fabs(local.y) <= kMaxLocalY &&
+                std::fabs(local.z) <= kMaxLocalXZ;
+        }
+
+        // Zero-DMA geometric sanity validation on committed native hitbox shapes against actorPos.
+        static bool ValidateNativeHitboxesGeometry(const NativeHitboxes::Sample& sample,
+                                                   const Vector3& actorPos) noexcept {
+            if (!sample.world.valid || sample.shapes.empty() ||
+                sample.shapes.size() != sample.poses.size() ||
+                !IsPlausibleSpatialAnchor(actorPos)) {
+                return false;
+            }
+            constexpr float kMaxHitboxDistFromPos = 5.5f;
+            constexpr float kMaxHitboxRadius = 3.5f;
+            constexpr float kMaxHitboxSegmentLen = 4.5f;
+            for (size_t i = 0; i < sample.shapes.size(); ++i) {
+                const auto& shape = sample.shapes[i];
+                const auto& pose = sample.poses[i];
+                if (!pose.Valid())
+                    return false;
+                if (!std::isfinite(shape.radius) || shape.radius < 0.0f || shape.radius > kMaxHitboxRadius)
+                    return false;
+                const Vector3 localA = ModelShapes::Transform(shape.a, pose);
+                const Vector3 localB = ModelShapes::Transform(shape.b, pose);
+                const Vector3 worldA = sample.world.TransformPoint(localA);
+                const Vector3 worldB = sample.world.TransformPoint(localB);
+                if (!IsFiniteVectorValue(worldA) || !IsFiniteVectorValue(worldB))
+                    return false;
+                if (worldA.DistTo(actorPos) > kMaxHitboxDistFromPos ||
+                    worldB.DistTo(actorPos) > kMaxHitboxDistFromPos) {
+                    return false;
+                }
+                const float segLen = worldA.DistTo(worldB);
+                if (!std::isfinite(segLen) || segLen > kMaxHitboxSegmentLen)
+                    return false;
+            }
+            return true;
+        }
+
+        // Zero-DMA CPU geometric sanity checks on skeleton poses to prevent spiderweb artifacts
+        // on hero-swap / D.Va demech / torn memory reuse without a second scatter pass.
+        bool SanitizeSkeletonGeometry() noexcept {
+            if (!IsPlausibleSpatialAnchor(pos))
+                return false;
+
+            constexpr float kMaxBoneDistFromPos = 4.5f;
+            constexpr float kMaxHeadHorizFromPos = 3.5f;
+            constexpr float kMinHeadDeltaY = -1.0f;
+            constexpr float kMaxHeadDeltaY = 4.0f;
+
+            // 1. Per-bone world bounding sphere relative to actor pos.
+            std::array<bool, 18> rejectedBySanity{};
+            for (size_t slot = 0; slot < skeleton_bones.size(); ++slot) {
+                if (!skeleton_bone_valid[slot])
+                    continue;
+                if (!IsFiniteVectorValue(skeleton_bones[slot]) ||
+                    skeleton_bones[slot].DistTo(pos) > kMaxBoneDistFromPos) {
+                    skeleton_bone_valid[slot] = false;
+                    skeleton_bones[slot] = {};
+                    rejectedBySanity[slot] = true;
+                }
+            }
+            if (cached_bot_chest_bone_valid &&
+                (!IsFiniteVectorValue(cached_bot_chest_bone) ||
+                 cached_bot_chest_bone.DistTo(pos) > kMaxBoneDistFromPos)) {
+                cached_bot_chest_bone_valid = false;
+                cached_bot_chest_bone = {};
+            }
+
+            // 2. Core anchor (head, or torso fallback when head absent) height & horizontal sanity vs actor pos.
+            auto checkAnchorBounds = [&](const Vector3& anchor, float minDy, float maxDy) -> bool {
+                const float dy = anchor.Y - pos.Y;
+                const float dx = anchor.X - pos.X;
+                const float dz = anchor.Z - pos.Z;
+                const float horizSq = dx * dx + dz * dz;
+                return dy >= minDy && dy <= maxDy &&
+                    horizSq <= kMaxHeadHorizFromPos * kMaxHeadHorizFromPos;
+            };
+            if (skeleton_bone_valid[0]) {
+                if (!checkAnchorBounds(skeleton_bones[0], kMinHeadDeltaY, kMaxHeadDeltaY))
+                    return false;
+            } else {
+                // When head is missing, validate upper torso anchors so a floating headless torso cannot slip through.
+                for (size_t coreSlot : { size_t{1}, size_t{2}, size_t{3} }) {
+                    if (skeleton_bone_valid[coreSlot] &&
+                        !checkAnchorBounds(skeleton_bones[coreSlot], kMinHeadDeltaY, 3.5f)) {
+                        return false;
+                    }
+                }
+            }
+
+            // 3. Core spine segment length checks (rejection fails whole pose to stop spiderweb).
+            auto checkCoreSegment = [&](size_t a, size_t b, float maxLen) -> bool {
+                if (!skeleton_bone_valid[a] || !skeleton_bone_valid[b])
+                    return true;
+                const float len = skeleton_bones[a].DistTo(skeleton_bones[b]);
+                return std::isfinite(len) && len <= maxLen;
+            };
+            if (!checkCoreSegment(0, 1, 1.25f) || // Head - Neck
+                !checkCoreSegment(1, 2, 1.45f) || // Neck - Chest
+                !checkCoreSegment(0, 2, 2.25f) || // Head - Chest
+                !checkCoreSegment(2, 3, 1.65f)) { // Chest - Pelvis
+                return false;
+            }
+
+            // 4. Limb segment length limits (ordered proximal -> distal).
+            // Invalidate individual outlier limbs and cascade to distal children of any
+            // sanity-rejected parent so detached forearms/shins never draw as floating spiderwebs;
+            // count independent limb breaks and reject the whole frame if >= 3 limbs broke.
+            struct SegmentRule { size_t parent; size_t child; float maxLen; };
+            constexpr SegmentRule kLimbRules[] = {
+                { 1,  4, 1.85f }, { 1,  5, 1.85f }, // Neck -> L/R Shoulder
+                { 4,  6, 1.85f }, { 5,  7, 1.85f }, // Shoulder -> Elbow
+                { 6, 12, 1.85f }, { 7, 13, 1.85f }, // Elbow -> Hand
+                { 3,  8, 1.85f }, { 3,  9, 1.85f }, // Pelvis -> UpperLeg/Knee
+                { 8, 10, 1.85f }, { 9, 11, 1.85f }, // UpperLeg -> LowerLeg
+                {10, 14, 1.85f }, {11, 15, 1.85f }, // LowerLeg -> Foot
+            };
+            int brokenLimbs = 0;
+            for (const auto& rule : kLimbRules) {
+                if (!skeleton_bone_valid[rule.child])
+                    continue;
+                if (rejectedBySanity[rule.parent]) {
+                    skeleton_bone_valid[rule.child] = false;
+                    skeleton_bones[rule.child] = {};
+                    rejectedBySanity[rule.child] = true;
+                    continue;
+                }
+                if (!skeleton_bone_valid[rule.parent])
+                    continue;
+                const float len = skeleton_bones[rule.parent].DistTo(skeleton_bones[rule.child]);
+                if (!std::isfinite(len) || len > rule.maxLen) {
+                    skeleton_bone_valid[rule.child] = false;
+                    skeleton_bones[rule.child] = {};
+                    rejectedBySanity[rule.child] = true;
+                    ++brokenLimbs;
+                }
+            }
+            if (brokenLimbs >= 3)
+                return false;
+
+            const bool anyValid = cached_bot_chest_bone_valid ||
+                std::any_of(skeleton_bone_valid.begin(), skeleton_bone_valid.end(),
+                    [](bool valid) { return valid; });
+            return anyValid;
+        }
+
+        bool CommitSkeletonPosesSingleGuard(SkeletonBoneCache& mapping,
+                                            const Skeleton::LayoutGuard& before,
+                                            uint64_t revision, std::span<const Skeleton::PoseRange> ranges,
+                                            std::span<const uint8_t> poses,
+                                            const std::array<bool, 18>& requested, bool botRequested,
+                                            uint32_t sampleTick = 0) {
+            ClearSkeletonObservation(true);
+            const bool current = mapping.valid && revision == mapping.revision && mapping.identity == SkeletonIdentity();
+            const auto first = before.Compare(mapping.layout);
+            if (!current || first == Skeleton::GuardResult::Changed) {
+                mapping.valid = false;
+                mapping.geometricFailures = 0;
+                mapping.status = skeleton_status = Skeleton::ReadStatus::LayoutChanged;
+                return false;
+            }
+            if (first != Skeleton::GuardResult::Same) {
+                if (mapping.guardFailures.Expired(sampleTick, PresentationTiming::kAnchorFreshMs))
+                    mapping.valid = false;
+                mapping.status = skeleton_status = Skeleton::ReadStatus::DescriptorReadFailed;
+                return false;
+            }
+            mapping.guardFailures.Reset();
+            mapping.status = Skeleton::ReadStatus::Ready;
+            for (size_t slot = 0; slot < requested.size(); ++slot) {
+                const int index = mapping.mappedIndices[slot];
+                if (requested[slot] && index >= 0 && !before.Covers(index)) {
+                    mapping.status = skeleton_status = Skeleton::ReadStatus::PoseReadFailed;
+                    return false;
+                }
+            }
+            if (botRequested && mapping.hasBotChest && mapping.botChestMappedIndex >= 0 &&
+                !before.Covers(mapping.botChestMappedIndex)) {
+                mapping.status = skeleton_status = Skeleton::ReadStatus::PoseReadFailed;
+                return false;
+            }
+            if (!HasBoneWorldTransform()) {
+                mapping.status = skeleton_status = Skeleton::ReadStatus::InvalidTransform;
+                return false;
+            }
+            if (!ApplyVerifiedSkeletonPoses(mapping, ranges, poses, requested, botRequested, true)) {
+                if (++mapping.geometricFailures >= 3) {
+                    mapping.valid = false;
+                    mapping.geometricFailures = 0;
+                    mapping.status = skeleton_status = Skeleton::ReadStatus::LayoutChanged;
+                }
+                return false;
+            }
+            mapping.geometricFailures = 0;
+            ++mapping.hits;
+            return true;
+        }
+
         bool CommitSkeletonPosesGuarded(SkeletonBoneCache& mapping,
                                        const Skeleton::LayoutGuard& before, const Skeleton::LayoutGuard& after,
                                        uint64_t revision, std::span<const Skeleton::PoseRange> ranges,
@@ -784,6 +1031,7 @@ namespace OW {
             const auto first=before.Compare(mapping.layout),last=after.Compare(mapping.layout);
             if (!current || first==Skeleton::GuardResult::Changed || last==Skeleton::GuardResult::Changed) {
                 mapping.valid = false;
+                mapping.geometricFailures = 0;
                 mapping.status = skeleton_status = Skeleton::ReadStatus::LayoutChanged;
                 return false;
             }
@@ -811,13 +1059,14 @@ namespace OW {
                 return false;
             }
             ++mapping.hits;
-            return ApplyVerifiedSkeletonPoses(mapping, ranges, poses, requested, botRequested);
+            return ApplyVerifiedSkeletonPoses(mapping, ranges, poses, requested, botRequested, false);
         }
 
         bool ApplyVerifiedSkeletonPoses(SkeletonBoneCache& mapping,
                                        std::span<const Skeleton::PoseRange> ranges,
                                        std::span<const uint8_t> poses,
-                                       const std::array<bool, 18>& requested, bool botRequested) {
+                                       const std::array<bool, 18>& requested, bool botRequested,
+                                       bool enforceGeometricSanity = false) {
             ApplySkeletonMapping(mapping);
             // CN uses the model transform sampled beside these poses; no
             // velocity-origin or Wrecking Ball height correction is added.
@@ -839,6 +1088,7 @@ namespace OW {
                         debugHeadLocalNonZero = debugHeadLocalFinite && IsNonZeroBoneValue(local);
                     }
                     if (!IsFiniteBoneValue(local)) return false;
+                    if (enforceGeometricSanity && !IsLocalBoneWithinHeroBounds(local)) return false;
                     if (useModelWorld) {
                         point = model_world.TransformPoint({local.x, local.y, local.z});
                     } else {
@@ -855,6 +1105,12 @@ namespace OW {
                 if (requested[slot]) skeleton_bone_valid[slot] = world(mapping.mappedIndices[slot], skeleton_bones[slot]);
             if (botRequested && mapping.hasBotChest)
                 cached_bot_chest_bone_valid = world(mapping.botChestMappedIndex, cached_bot_chest_bone);
+            if (enforceGeometricSanity && !SanitizeSkeletonGeometry()) {
+                ClearSkeletonObservation(true);
+                skeleton_status = Skeleton::ReadStatus::PoseReadFailed;
+                ApplySkeletonCoreAnchors();
+                return false;
+            }
             debugHeadLookupAttempted = true;
             debugHeadLookupResolved = mapping.valid;
             debugHeadBoneData = mapping.boneData;

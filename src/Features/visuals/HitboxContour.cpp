@@ -10,10 +10,10 @@
 namespace OverlayRenderDetail {
 namespace {
 
-bool Reasonable(Vector2 p) {
+bool Reasonable(Vector2 p, Vector2 screenSize) {
     return std::isfinite(p.X) && std::isfinite(p.Y) &&
-        p.X >= -OW::ScreenWidth() * 4.0f && p.X <= OW::ScreenWidth() * 4.0f &&
-        p.Y >= -OW::ScreenHeight() * 4.0f && p.Y <= OW::ScreenHeight() * 4.0f;
+        p.X >= -screenSize.X * 4.0f && p.X <= screenSize.X * 4.0f &&
+        p.Y >= -screenSize.Y * 4.0f && p.Y <= screenSize.Y * 4.0f;
 }
 
 template <class WorldTransform>
@@ -28,9 +28,15 @@ bool DrawProjectedHitboxContour(std::span<const OW::ModelShapes::Shape> shapes,
                                 Vector2 offset,
                                 bool drawContour,
                                 bool drawFill) {
-    struct ScreenCircle { Vector2 center{}; float radius{}; };
-    std::vector<ScreenCircle> samples;
-    samples.reserve(shapes.size() * 5);
+    if (!drawContour && !drawFill)
+        return false;
+
+    const Vector2 screenSize = OW::ScreenSizeSnapshot();
+    thread_local std::vector<HitboxContourDetail::ContourScreenCircle> samples;
+    samples.clear();
+    if (samples.capacity() < shapes.size() * 5)
+        samples.reserve(shapes.size() * 5);
+
     for (size_t i = 0; i < shapes.size(); ++i) {
         if (i >= poses.size() || (!valid.empty() && (i >= valid.size() || !valid[i])))
             continue;
@@ -41,19 +47,17 @@ bool DrawProjectedHitboxContour(std::span<const OW::ModelShapes::Shape> shapes,
             const float t = count == 1 ? 0.0f : float(n) / float(count - 1);
             const Vector3 p = shape.a + (shape.b - shape.a) * t;
             Vector2 center{};
-            if (!view.WorldToScreen(world(i, p), &center, OW::ScreenSizeSnapshot()) ||
-                !Reasonable(center))
+            if (!view.WorldToScreen(world(i, p), &center, screenSize) ||
+                !Reasonable(center, screenSize))
                 continue;
             float radius = 0.0f;
             for (const Vector3 axis : {Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)}) {
                 Vector2 edge{};
-                if (view.WorldToScreen(world(i, p + axis * shape.radius), &edge,
-                                        OW::ScreenSizeSnapshot())) {
+                if (view.WorldToScreen(world(i, p + axis * shape.radius), &edge, screenSize)) {
                     radius = (std::max)(radius, std::fabs(edge.X - center.X));
                     radius = (std::max)(radius, std::fabs(edge.Y - center.Y));
                 }
-                if (view.WorldToScreen(world(i, p - axis * shape.radius), &edge,
-                                        OW::ScreenSizeSnapshot())) {
+                if (view.WorldToScreen(world(i, p - axis * shape.radius), &edge, screenSize)) {
                     radius = (std::max)(radius, std::fabs(edge.X - center.X));
                     radius = (std::max)(radius, std::fabs(edge.Y - center.Y));
                 }
@@ -80,21 +84,31 @@ bool DrawProjectedHitboxContour(std::span<const OW::ModelShapes::Shape> shapes,
     const int cols = (std::clamp)(int(std::ceil(width / step)) + 1, 2, 160);
     const int rows = (std::clamp)(int(std::ceil(height / step)) + 1, 2, 320);
     const size_t stride = size_t(cols + 1);
-    std::vector<float> grid(stride * size_t(rows + 1), -FLT_MAX);
-    for (const auto& circle : samples) {
-        const int x0 = (std::max)(0, int((circle.center.X - circle.radius - minX) / step) - 1);
-        const int x1 = (std::min)(cols, int((circle.center.X + circle.radius - minX) / step) + 1);
-        const int y0 = (std::max)(0, int((circle.center.Y - circle.radius - minY) / step) - 1);
-        const int y1 = (std::min)(rows, int((circle.center.Y + circle.radius - minY) / step) + 1);
-        for (int y = y0; y <= y1; ++y)
-            for (int x = x0; x <= x1; ++x) {
-                const float px = minX + x * step, py = minY + y * step;
-                auto& value = grid[size_t(y) * stride + size_t(x)];
-                value = (std::max)(value, circle.radius - std::hypot(px - circle.center.X, py - circle.center.Y));
+
+    thread_local std::vector<float> grid;
+    HitboxContourDetail::FillContourSdfGrid(samples, minX, minY, step, cols, rows, grid);
+
+    bool drew = false;
+    if (drawFill) {
+        thread_local std::vector<HitboxContourDetail::ContourFillSpan> fillSpans;
+        HitboxContourDetail::CollectContourFillSpans(grid, cols, rows, fillSpans);
+        if (!fillSpans.empty()) {
+            drew = true;
+            const ImColor fillColor(fill);
+            for (const auto& span : fillSpans) {
+                Render::DrawFilledRect(
+                    Vector2(minX + static_cast<float>(span.x0) * step,
+                            minY + static_cast<float>(span.y) * step),
+                    static_cast<float>(span.x1 - span.x0) * step,
+                    step,
+                    fillColor);
             }
+        }
     }
 
-    auto value = [&](int x, int y) { return grid[size_t(y) * stride + size_t(x)]; };
+    if (!drawContour)
+        return drew;
+
     auto interp = [](float a, float b) {
         const float delta = b - a;
         return std::fabs(delta) < 1e-5f ? 0.5f : (std::clamp)(-a / delta, 0.0f, 1.0f);
@@ -110,33 +124,32 @@ bool DrawProjectedHitboxContour(std::span<const OW::ModelShapes::Shape> shapes,
         {2, 3, -1, -1}, {0, 2, -1, -1}, {0, 1, 2, 3}, {1, 2, -1, -1},
         {1, 3, -1, -1}, {0, 1, -1, -1}, {3, 0, -1, -1}, {-1, -1, -1, -1},
     };
-    bool drew = false;
-    for (int y = 0; y < rows; ++y)
+    for (int y = 0; y < rows; ++y) {
+        const float* row0 = grid.data() + static_cast<size_t>(y) * stride;
+        const float* row1 = row0 + stride;
+        const float cellMinY = minY + static_cast<float>(y) * step;
         for (int x = 0; x < cols; ++x) {
-            const float a = value(x, y), b = value(x + 1, y);
-            const float c = value(x + 1, y + 1), d = value(x, y + 1);
+            const float a = row0[x], b = row0[x + 1];
+            const float c = row1[x + 1], d = row1[x];
             const int code = (a > 0 ? 1 : 0) | (b > 0 ? 2 : 0) | (c > 0 ? 4 : 0) | (d > 0 ? 8 : 0);
             if (!code)
                 continue;
             drew = true;
-            const Vector2 cellMin(minX + x * step, minY + y * step);
-            if (drawFill)
-                Render::DrawFilledRect(cellMin, step, step, ImColor(fill));
+            if (code == 15)
+                continue;
+            const float cellMinX = minX + static_cast<float>(x) * step;
             const Vector2 points[4] = {
-                {cellMin.X + interp(a, b) * step, cellMin.Y},
-                {cellMin.X + step, cellMin.Y + interp(b, c) * step},
-                {cellMin.X + interp(d, c) * step, cellMin.Y + step},
-                {cellMin.X, cellMin.Y + interp(a, d) * step},
-            };
-            auto line = [&](int i, int j) {
-                if (drawContour)
-                    Render::DrawLine(points[i], points[j], contourColor, thickness);
+                {cellMinX + interp(a, b) * step, cellMinY},
+                {cellMinX + step, cellMinY + interp(b, c) * step},
+                {cellMinX + interp(d, c) * step, cellMinY + step},
+                {cellMinX, cellMinY + interp(a, d) * step},
             };
             if (edges[code][0] >= 0)
-                line(edges[code][0], edges[code][1]);
+                Render::DrawLine(points[edges[code][0]], points[edges[code][1]], contourColor, thickness);
             if (edges[code][2] >= 0)
-                line(edges[code][2], edges[code][3]);
+                Render::DrawLine(points[edges[code][2]], points[edges[code][3]], contourColor, thickness);
         }
+    }
     return drew;
 }
 

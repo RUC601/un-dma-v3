@@ -155,6 +155,14 @@ namespace OW { namespace Config {
     inline constexpr int kUiLanguageCount = 2;
     inline int uiLanguage = kUiLanguageEnglish;
     inline int overlayFrameLimit = 0; // 0 = unlimited; canvas only, menu stays at ~60 Hz.
+    inline std::atomic<int> entityHotRateHz{ 300 }; // Interleaved entity hot scatter rate (150/200/240/300 Hz); ViewMatrix stays at 300 Hz.
+    inline constexpr int NormalizeEntityHotRateHz(int hz) noexcept
+    {
+        if (hz <= 175) return 150;
+        if (hz <= 220) return 200;
+        if (hz <= 270) return 240;
+        return 300;
+    }
     inline bool overlayTransparentBackground = false; // false = Dual-PC fuser (solid), true = Single-PC (transparent click-through)
     inline ImVec4 overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
     inline int ClampUiLanguage(int value)
@@ -2024,6 +2032,15 @@ namespace OW { namespace Config {
     bool SaveAllConfig(const std::string& path);
     enum class AutoSaveResult { Idle, Saved, Failed };
     AutoSaveResult PollAutoSave(const std::string& path, uint64_t nowMs, bool flush = false);
+    struct AsyncPersistenceCompletion {
+        AutoSaveResult result = AutoSaveResult::Idle;
+        bool isManual = false;
+        std::string error;
+    };
+    void RequestAsyncAutoSavePoll(const std::string& path, uint64_t nowMs);
+    void RequestAsyncSaveAllConfig(const std::string& path);
+    bool ConsumeAsyncPersistenceCompletion(AsyncPersistenceCompletion& out);
+    AutoSaveResult FlushAndShutdownAsyncPersistence(const std::string& path, uint64_t nowMs);
     bool CreateConfigProfileFromCurrent(const std::string& path);
     // Failed leaves live values untouched; MigrationSaveFailed has loaded the new profile.
     enum class ConfigLoadResult { Failed, Loaded, MigrationSaveFailed };
@@ -2134,6 +2151,7 @@ namespace OW { namespace Config {
         SharedConfigStore<decltype(Config::dynamicFovPresets)> dynamicFovPresets;
         SharedConfigStore<decltype(Config::heroAimPresets)> heroAimPresets;
         SharedConfigStore<decltype(Config::heroTriggerPresets)> heroTriggerPresets;
+        SharedConfigStore<HeroSkillPresetStore> heroSkillPresets;
         decltype(Config::hitbox) hitbox;
         decltype(Config::triggerbot) triggerbot;
         decltype(Config::triggerbot2) triggerbot2;
@@ -2230,6 +2248,7 @@ namespace OW { namespace Config {
         value.dynamicFovPresets = dynamicFovPresets;
         value.heroAimPresets = heroAimPresets;
         value.heroTriggerPresets = heroTriggerPresets;
+        value.heroSkillPresets = heroSkillPresets;
         value.hitbox = hitbox;
         value.triggerbot = triggerbot;
         value.triggerbot2 = triggerbot2;
@@ -2349,6 +2368,7 @@ namespace OW { namespace Config {
     inline const decltype(heroAimPresets)& Read_heroAimPresets() { return configAuthority ? heroAimPresets : CurrentConfigValues().heroAimPresets.Read(); }
     inline decltype(heroTriggerPresets)& View_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Write(); }
     inline const decltype(heroTriggerPresets)& Read_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Read(); }
+    inline const HeroSkillPresetStore& Read_heroSkillPresets() { return configAuthority ? heroSkillPresets : CurrentConfigValues().heroSkillPresets.Read(); }
     inline decltype(hitbox)& View_hitbox() { return configAuthority ? hitbox : CurrentConfigValues().hitbox; }
     inline decltype(triggerbot)& View_triggerbot() { return configAuthority ? triggerbot : CurrentConfigValues().triggerbot; }
     inline decltype(triggerbot2)& View_triggerbot2() { return configAuthority ? triggerbot2 : CurrentConfigValues().triggerbot2; }
@@ -2753,12 +2773,18 @@ namespace OW { namespace Config {
         tacticalReactionPreparedMeanMs = cfg.tacticalReactionPreparedMeanMs;
         tacticalTargetMicroOffset = cfg.tacticalTargetMicroOffset;
         tacticalTelemetryGuard = cfg.tacticalTelemetryGuard;
+        humanizerStaticMinSpeedDegPerSec = cfg.staticMinSpeedDegPerSec;
+        humanizerStaticAlignmentThreshold = cfg.staticAlignmentThreshold;
+        humanizerStaticTakeoverFovDeg = cfg.staticTakeoverFovDeg;
+        humanizerStaticMicroAdjustHandsOff = cfg.staticMicroAdjustHandsOff;
+        humanizerStaticMicroAdjustThresholdDeg = cfg.staticMicroAdjustThresholdDeg;
     }
 
     // Lock-free SessionTelemetryGuard live readout published by Wave 2A (300Hz) and read by SettingsPages.cpp (UI).
     struct TacticalTelemetryReadout {
         std::uint32_t sampleCount = 0u;
         float rollingReactionMeanMs = 0.0f;
+        float rollingLockToHeadMs = 0.0f;
         float rollingLockToHeadRatio = 0.0f;
         float rollingHeadshotRatio = 0.0f;
         float maxBaselineDriftPercent = 0.0f;
@@ -2771,6 +2797,7 @@ namespace OW { namespace Config {
     namespace TacticalTelemetryDetail {
         inline std::atomic<std::uint32_t> sampleCount{ 0u };
         inline std::atomic<float> rollingReactionMeanMs{ 0.0f };
+        inline std::atomic<float> rollingLockToHeadMs{ 0.0f };
         inline std::atomic<float> rollingLockToHeadRatio{ 0.0f };
         inline std::atomic<float> rollingHeadshotRatio{ 0.0f };
         inline std::atomic<float> maxBaselineDriftPercent{ 0.0f };
@@ -2784,6 +2811,7 @@ namespace OW { namespace Config {
     {
         TacticalTelemetryDetail::sampleCount.store(r.sampleCount, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingReactionMeanMs.store(r.rollingReactionMeanMs, std::memory_order_relaxed);
+        TacticalTelemetryDetail::rollingLockToHeadMs.store(r.rollingLockToHeadMs, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingLockToHeadRatio.store(r.rollingLockToHeadRatio, std::memory_order_relaxed);
         TacticalTelemetryDetail::rollingHeadshotRatio.store(r.rollingHeadshotRatio, std::memory_order_relaxed);
         TacticalTelemetryDetail::maxBaselineDriftPercent.store(r.maxBaselineDriftPercent, std::memory_order_relaxed);
@@ -2799,6 +2827,7 @@ namespace OW { namespace Config {
         r.abruptJumpFlagged = TacticalTelemetryDetail::abruptJumpFlagged.load(std::memory_order_acquire);
         r.sampleCount = TacticalTelemetryDetail::sampleCount.load(std::memory_order_relaxed);
         r.rollingReactionMeanMs = TacticalTelemetryDetail::rollingReactionMeanMs.load(std::memory_order_relaxed);
+        r.rollingLockToHeadMs = TacticalTelemetryDetail::rollingLockToHeadMs.load(std::memory_order_relaxed);
         r.rollingLockToHeadRatio = TacticalTelemetryDetail::rollingLockToHeadRatio.load(std::memory_order_relaxed);
         r.rollingHeadshotRatio = TacticalTelemetryDetail::rollingHeadshotRatio.load(std::memory_order_relaxed);
         r.maxBaselineDriftPercent = TacticalTelemetryDetail::maxBaselineDriftPercent.load(std::memory_order_relaxed);

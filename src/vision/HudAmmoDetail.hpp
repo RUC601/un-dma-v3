@@ -65,9 +65,9 @@ inline Digit Recognize(const HudMask& mask,const Piece& p,
 }
 
 struct Candidate { size_t index; Digit digit; };
-inline bool Prepare(const Frame& frame, HudMask& mask, std::vector<Piece>& pieces,
-                    std::vector<Candidate>& digits,
-                    std::span<const AsheAmmoDetail::GlyphTemplate> extraTemplates = {}) {
+
+inline bool SegmentHud(const Frame& frame, HudMask& mask, std::vector<Piece>& pieces) {
+    pieces.clear();
     if(frame.width<640 || frame.height<360 || frame.width>8192 || frame.height>8192 ||
         static_cast<size_t>(frame.width)*frame.height>33554432 ||
         frame.pixels.size()!=static_cast<size_t>(frame.width)*frame.height*4)return false;
@@ -75,39 +75,83 @@ inline bool Prepare(const Frame& frame, HudMask& mask, std::vector<Piece>& piece
     // equal the game viewport (window borders and taskbars may be captured).
     mask.left=frame.width*7/10;mask.top=frame.height*7/10;
     mask.width=frame.width-mask.left;mask.height=frame.height-mask.top;
-    mask.pixels.resize(static_cast<size_t>(mask.width)*mask.height);
-    for(int y=0;y<mask.height;++y)for(int x=0;x<mask.width;++x) {
-        const auto at=(static_cast<size_t>(y+mask.top)*frame.width+x+mask.left)*4;
-        const auto b=frame.pixels[at],g=frame.pixels[at+1],r=frame.pixels[at+2];
-        const int low=(std::min)({b,g,r}),high=(std::max)({b,g,r});
-        mask.pixels[static_cast<size_t>(y)*mask.width+x]=low>170 && high-low<45;
-    }
-    auto unvisited=mask.pixels;
-    std::vector<int> pending;
-    pending.reserve(2048);pieces.reserve(64);
-    for(int y=0;y<mask.height;++y)for(int x=0;x<mask.width;++x) {
-        const int at=y*mask.width+x;
-        if(!unvisited[at])continue;
-        pending.clear();pending.push_back(at);unvisited[at]=0;
-        Piece piece{x,y,x+1,y+1,0};
-        for(size_t next=0;next<pending.size();++next) {
-            const int current=pending[next],cx=current%mask.width,cy=current/mask.width;
-            piece.left=(std::min)(piece.left,cx);piece.top=(std::min)(piece.top,cy);
-            piece.right=(std::max)(piece.right,cx+1);piece.bottom=(std::max)(piece.bottom,cy+1);
-            ++piece.pixels;
-            for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
-                const int nx=cx+dx,ny=cy+dy;
-                if(nx<0||ny<0||nx>=mask.width||ny>=mask.height)continue;
-                const int ni=ny*mask.width+nx;
-                if(unvisited[ni]){unvisited[ni]=0;pending.push_back(ni);}
-            }
+    const size_t maskArea = static_cast<size_t>(mask.width)*mask.height;
+    mask.pixels.resize(maskArea);
+
+    thread_local std::vector<std::uint8_t> tlRowHasPixel;
+    thread_local std::vector<std::uint8_t> tlUnvisited;
+    struct HudCell { int x; int y; };
+    thread_local std::vector<HudCell> tlPending;
+
+    tlRowHasPixel.resize(static_cast<size_t>(mask.height));
+    tlUnvisited.resize(maskArea);
+    bool anyPixel = false;
+    for(int y=0;y<mask.height;++y) {
+        const std::uint8_t* rowPix = frame.pixels.data() +
+            (static_cast<size_t>(y+mask.top)*frame.width + mask.left)*4;
+        std::uint8_t* dstMask = mask.pixels.data() + static_cast<size_t>(y)*mask.width;
+        std::uint8_t* dstUnv = tlUnvisited.data() + static_cast<size_t>(y)*mask.width;
+        bool rowAny = false;
+        for(int x=0;x<mask.width;++x) {
+            const auto b=rowPix[x*4], g=rowPix[x*4+1], r=rowPix[x*4+2];
+            const int low=(std::min)({b,g,r}), high=(std::max)({b,g,r});
+            const std::uint8_t hit = (low>170 && high-low<45) ? 1u : 0u;
+            dstMask[x] = hit;
+            dstUnv[x] = hit;
+            if (hit) rowAny = true;
         }
-        if(piece.pixels<12)continue;
-        piece.left+=mask.left;piece.right+=mask.left;
-        piece.top+=mask.top;piece.bottom+=mask.top;
-        pieces.push_back(piece);
-        if(pieces.size()>1024)return false;
+        tlRowHasPixel[static_cast<size_t>(y)] = rowAny ? 1u : 0u;
+        if (rowAny) anyPixel = true;
     }
+    if (!anyPixel) return true;
+
+    if (tlPending.capacity() < 2048) tlPending.reserve(2048);
+    if (pieces.capacity() < 64) pieces.reserve(64);
+    const int w = mask.width;
+    const int h = mask.height;
+    const int wMinus1 = w - 1;
+    const int hMinus1 = h - 1;
+    for(int y=0;y<h;++y) {
+        if (!tlRowHasPixel[static_cast<size_t>(y)]) continue;
+        const size_t rowBase = static_cast<size_t>(y)*w;
+        for(int x=0;x<w;++x) {
+            const size_t at = rowBase + x;
+            if(!tlUnvisited[at])continue;
+            tlPending.clear();tlPending.push_back(HudCell{x,y});tlUnvisited[at]=0;
+            Piece piece{x,y,x+1,y+1,0};
+            for(size_t next=0;next<tlPending.size();++next) {
+                const int cx=tlPending[next].x, cy=tlPending[next].y;
+                if (cx < piece.left) piece.left = cx;
+                if (cy < piece.top) piece.top = cy;
+                if (cx + 1 > piece.right) piece.right = cx + 1;
+                if (cy + 1 > piece.bottom) piece.bottom = cy + 1;
+                ++piece.pixels;
+                const int nyMin = cy > 0 ? cy - 1 : 0;
+                const int nyMax = cy < hMinus1 ? cy + 1 : hMinus1;
+                const int nxMin = cx > 0 ? cx - 1 : 0;
+                const int nxMax = cx < wMinus1 ? cx + 1 : wMinus1;
+                for(int ny=nyMin;ny<=nyMax;++ny) {
+                    const size_t nRow = static_cast<size_t>(ny)*w;
+                    for(int nx=nxMin;nx<=nxMax;++nx) {
+                        const size_t ni = nRow + nx;
+                        if(tlUnvisited[ni]){tlUnvisited[ni]=0;tlPending.push_back(HudCell{nx,ny});}
+                    }
+                }
+            }
+            if(piece.pixels<12)continue;
+            piece.left+=mask.left;piece.right+=mask.left;
+            piece.top+=mask.top;piece.bottom+=mask.top;
+            pieces.push_back(piece);
+            if(pieces.size()>1024)return false;
+        }
+    }
+    return true;
+}
+
+inline void ClassifyDigits(const Frame& frame, const HudMask& mask, const std::vector<Piece>& pieces,
+                           std::vector<Candidate>& digits,
+                           std::span<const AsheAmmoDetail::GlyphTemplate> extraTemplates = {}) {
+    digits.clear();
     const int minimumHeight=(std::max)(7,frame.height/180);
     const int maximumHeight=(std::max)(16,frame.height/24);
     for(size_t i=0;i<pieces.size();++i) {
@@ -115,6 +159,29 @@ inline bool Prepare(const Frame& frame, HudMask& mask, std::vector<Piece>& piece
         if(Height(p)<minimumHeight || Height(p)>maximumHeight || Width(p)>Height(p)*1.2)continue;
         digits.push_back({i,Recognize(mask,p,extraTemplates)});
     }
+}
+
+inline bool Prepare(const Frame& frame, HudMask& mask, std::vector<Piece>& pieces,
+                    std::vector<Candidate>& digits,
+                    std::span<const AsheAmmoDetail::GlyphTemplate> extraTemplates = {}) {
+    if (!SegmentHud(frame, mask, pieces)) return false;
+    ClassifyDigits(frame, mask, pieces, digits, extraTemplates);
     return true;
+}
+
+void DetectAsheAmmoSegmented(Frame& frame, const HudMask& mask, const std::vector<Piece>& pieces);
+void DetectZaryaAmmoSegmented(Frame& frame, const HudMask& mask, const std::vector<Piece>& pieces);
+
+inline void DetectHudAmmo(Frame& frame) {
+    frame.asheAmmoRemaining = -1;
+    frame.asheAmmoConfidence = 0.0;
+    frame.zaryaAmmoRemaining = -1;
+    frame.zaryaAmmoConfidence = 0.0;
+    thread_local HudMask tlMask;
+    thread_local std::vector<Piece> tlPieces;
+    if (!SegmentHud(frame, tlMask, tlPieces)) return;
+    if (tlPieces.empty()) return;
+    DetectAsheAmmoSegmented(frame, tlMask, tlPieces);
+    DetectZaryaAmmoSegmented(frame, tlMask, tlPieces);
 }
 }

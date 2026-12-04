@@ -68,6 +68,7 @@ public:
           microOffset_(seed ^ 0x4444ULL) {}
 
     void Reset() noexcept {
+        initiation_.Reset();
         peekHold_.Reset();
         airborne_.Reset();
         postKillInertia_.Reset();
@@ -95,7 +96,8 @@ public:
 
         // 1. Embree Peek Hold / Shoulder Peek vs Full Swing
         out.peekHold = peekHold_.Evaluate(
-            cand, in.nowMs, in.localWeaponSupportsCharge, 0.85f, cfg.peekHold);
+            cand, in.nowMs, in.localWeaponSupportsCharge, 0.85f, cfg.peekHold,
+            in.embreeScene, &in.cameraPos);
         if (out.peekHold.active) {
             out.suppressPull = out.suppressPull || out.peekHold.suppressPull;
             out.suppressFire = out.suppressFire || out.peekHold.suppressFire;
@@ -108,7 +110,8 @@ public:
 
         // 2. Empirical Airborne Mixed Tactical Policy (only when Engageable & not suppressed by peek hold)
         if (cand.tier == VisibilityTier::Engageable && !out.suppressPull) {
-            out.airborne = airborne_.Evaluate(cand, in.nowMs, in.embreeScene, cfg.airborne);
+            out.airborne = airborne_.Evaluate(
+                cand, in.nowMs, in.embreeScene, cfg.airborne, nullptr, &in.cameraPos);
             if (out.airborne.active) {
                 if (out.airborne.overrideAimPoint) {
                     out.effectiveAimPoint = out.airborne.tacticalAimPoint;
@@ -147,7 +150,9 @@ public:
                 in.yawCountsPerRad,
                 in.pitchCountsPerRad,
                 cfg.initiation,
-                outHumanizerCmd);
+                outHumanizerCmd,
+                cand.entityKey,
+                cand.actorGeneration);
             if (out.initiation.evaluated && !out.initiation.engaged) {
                 out.suppressPull = true;
             }
@@ -159,6 +164,7 @@ public:
     InitiationTakeoverGate& Initiation() noexcept { return initiation_; }
     EmbreePeekHoldEngine& PeekHold() noexcept { return peekHold_; }
     AirborneTacticalPolicy& Airborne() noexcept { return airborne_; }
+    InitiationTakeoverGate& InitiationGate() noexcept { return initiation_; }
     PostKillInertiaController& PostKillInertia() noexcept { return postKillInertia_; }
     RandomizedReactionGate& Reaction() noexcept { return reaction_; }
     TargetPointMicroOffset& MicroOffset() noexcept { return microOffset_; }

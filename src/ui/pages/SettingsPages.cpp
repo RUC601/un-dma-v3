@@ -345,6 +345,31 @@ void DrawMiscGeneralPage() {
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%.0f FPS", Diagnostics::RenderFps());
 
+        {
+            static constexpr int kHotRateValues[] = { 150, 200, 240, 300 };
+            const char* hotRateLabelsZh[] = { "150 Hz (2:1 省流)", "200 Hz", "240 Hz", "300 Hz (全速)" };
+            const char* hotRateLabelsEn[] = { "150 Hz (2:1 Eco)", "200 Hz", "240 Hz", "300 Hz (Full)" };
+            const int currentHz = OW::Config::NormalizeEntityHotRateHz(
+                OW::Config::entityHotRateHz.load(std::memory_order_acquire));
+            int rateIndex = 3;
+            for (int idx = 0; idx < 4; ++idx) {
+                if (kHotRateValues[idx] == currentHz) {
+                    rateIndex = idx;
+                    break;
+                }
+            }
+            SettingRow(zh ? "实体热读频率" : "Entity hot read rate");
+            PushControlWidth();
+            if (UISelect("##entityHotRateHz", &rateIndex, zh ? hotRateLabelsZh : hotRateLabelsEn, 4, false)) {
+                rateIndex = std::clamp(rateIndex, 0, 3);
+                OW::Config::entityHotRateHz.store(kHotRateValues[rateIndex], std::memory_order_release);
+            }
+            ImGui::PopItemWidth();
+            SettingTooltip(zh
+                ? "保持 ViewMatrix 固定 300 Hz（瞄准与 1kHz 拟人相机反馈不变），实体热读按设定频率在单线程内交错执行。150 Hz 与 300 Hz 严格 2:1 锁相，可大幅降低 DMA 带宽占空比。"
+                : "Keeps ViewMatrix locked at 300 Hz for aimbot/1kHz humanizer camera feedback while interleaving entity hot scatter at the selected rate inside entity_thread. 150 Hz is cleanly 2:1 phase-locked with 300 Hz.");
+        }
+
         SettingRow(L("Prevent display sleep"));
         if (UICheckbox("##preventDisplaySleep", &UI::Preferences::values.preventDisplaySleep)) {
             OW::DisplayWakeLock::Apply(UI::Preferences::values.preventDisplaySleep);
@@ -866,9 +891,9 @@ void DrawMiscBehaviorPage() {
             if (tele.sampleCount > 0u) {
                 ImGui::Indent(kDefaultLabelWidth);
                 ImGui::TextDisabled(
-                    "RT %.0f ms | Lock->Head %.1f%% | HS %.1f%% | PeekSuppr %u | Air H/A %u/%u",
+                    "RT %.0f ms | Lock->Head %.0f ms | HS %.1f%% | PeekSuppr %u | Air H/A %u/%u",
                     tele.rollingReactionMeanMs,
-                    tele.rollingLockToHeadRatio * 100.0f,
+                    tele.rollingLockToHeadMs,
                     tele.rollingHeadshotRatio * 100.0f,
                     tele.shoulderPeekSuppressedCount,
                     tele.airborneHoldCount,

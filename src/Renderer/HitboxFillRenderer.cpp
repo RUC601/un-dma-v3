@@ -355,10 +355,11 @@ bool Hitbox3DFillRenderer::EnsureInstanceBuffer(size_t requiredInstances) {
     if (requiredInstances <= m_instanceCapacity && m_instanceBuffer)
         return true;
 
+    const size_t prevCapacity = m_instanceCapacity;
     SafeRelease(m_instanceBuffer);
     m_instanceCapacity = 0;
 
-    const size_t nextCapacity = (std::max)(requiredInstances, (std::max)(size_t{256}, m_instanceCapacity * 2));
+    const size_t nextCapacity = (std::max)(requiredInstances, (std::max)(size_t{256}, prevCapacity * 2));
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = static_cast<UINT>(nextCapacity * sizeof(Instance));
     desc.Usage = D3D11_USAGE_DYNAMIC;

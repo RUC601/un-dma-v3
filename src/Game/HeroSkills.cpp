@@ -22,7 +22,9 @@
 #include "Game/GenjiAssist.hpp"
 #include "Game/ProjectileThreat.hpp"
 #include "output/OutputRuntime.hpp"
+#include "output/MicroTickOutputPacer.hpp"
 #include "output/GameMemoryActions.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -374,6 +376,34 @@ namespace {
     std::mutex g_randomMutex;
     std::atomic<bool> g_anyInputSequenceActive{ false };
     std::atomic<bool> g_anyInputSequenceActivationHeld{ false };
+    std::mutex g_skillGlobalAimPreemptMutex;
+    std::uint64_t g_skillGlobalAimPreemptLease = 0;
+
+    void DisarmGlobalAimPacerForSkillTakeover() noexcept {
+        OW::RuntimeMicroTickPacer().SetArmed(false);
+        OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+            OW::Humanizer::HumanizerTransition::HardReset);
+    }
+
+    void SyncSkillGlobalAimPreemptLease(bool active, bool clearTrailingHold = false) noexcept {
+        std::lock_guard<std::mutex> lock(g_skillGlobalAimPreemptMutex);
+        if (active) {
+            if (g_skillGlobalAimPreemptLease == 0) {
+                DisarmGlobalAimPacerForSkillTakeover();
+                g_skillGlobalAimPreemptLease = RuntimeMouseMoveOwnership().Acquire(
+                    MouseMoveOwner::HeroSkill,
+                    /*trailingSoftMuteHoldUs=*/25000ULL);
+            }
+            return;
+        }
+        if (g_skillGlobalAimPreemptLease != 0) {
+            RuntimeMouseMoveOwnership().Release(g_skillGlobalAimPreemptLease);
+            g_skillGlobalAimPreemptLease = 0;
+        }
+        if (clearTrailingHold) {
+            RuntimeMouseMoveOwnership().ClearSoftMuteHold();
+        }
+    }
     std::uint64_t g_lastTimedOutputGeneration = 0;
     bool g_lastTimedOutputGateOpen = false;
     SkillConditions::BodyIdentity g_lastSkillBody{};
@@ -1637,6 +1667,10 @@ namespace {
         runtime.phase = ViewpointPhase::PitchDown;
         runtime.phaseStarted = Clock::now();
         runtime.lastTick = runtime.phaseStarted;
+        g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
 
         Diagnostics::Info("Hero skill viewpoint started. skill=%s durationMs=%.2f requestedDownTarget=%.2f effectiveDownTarget=%.2f downSpeed=%.2f returnJitter=%.2f effectiveUpTarget=%.2f upSpeed=%.2f initialPitch=%.2f initialYaw=%.2f",
             skillId.c_str(),
@@ -1667,11 +1701,20 @@ namespace {
         const OutputRuntimeState runtime = CurrentOutputRuntimeState();
         if (!runtime.outputGateOpen || runtime.backendGeneration == 0)
             return;
-        (void)V2::Output::DispatchMouseMoveForGeneration(
+        ScopedMouseMoveOwnership skillMouseLease(
+            MouseMoveOwner::HeroSkill,
+            /*trailingSoftMuteHoldUs=*/25000ULL);
+        const int status = V2::Output::DispatchMouseMoveForGeneration(
             runtime.backendGeneration,
             px,
             py,
             0);
+        const float yaw = Config::OutputYawCountsPerRadian();
+        const float pitch = Config::OutputPitchCountsPerRadian();
+        if (status == 0 && yaw > 0.0f && pitch > 0.0f) {
+            TargetingDetail::RecordIntentProgramSent(
+                Vector3{ static_cast<float>(py) / pitch, -static_cast<float>(px) / yaw, 0.0f });
+        }
     }
 
     bool MovePitchToward(float targetPitch, float speedDeg, float deltaSeconds)
@@ -1787,10 +1830,16 @@ namespace {
         const int method = Config::ActiveAimBehaviorPreset(behavior)
             ? Config::AimBehaviorMethod(behavior)
             : Config::ClampAimMethodIndex(params.method);
-        const Vector3 targetVector = GetVector3(prediction);
-        c_entity target{};
+        const TargetCandidate candidate = AcquireCurrentAimTarget(prediction);
+        const Vector3 targetVector =
+            (candidate.valid &&
+             candidate.tier == VisibilityTier::Engageable &&
+             candidate.reactionRemainingMs <= 0.0f)
+                ? candidate.aimPoint
+                : Vector3{};
+        const c_entity& target = candidate.entitySnapshot;
         if (AimbotDetail::IsZeroVector(targetVector) ||
-            !AimbotDetail::IsPrimaryTargetActionable(target)) {
+            !AimbotDetail::IsPrimaryTargetSnapshotActionable(target)) {
             if (runtime.aimTarget[0]) {
                 ResetAimSmoothingState();
                 runtime.aimTarget = {};
@@ -1811,6 +1860,9 @@ namespace {
             Config::AimBehaviorAcceleration(behavior),
             method, -1.0f, true, true, false);
         if (aim.valid && !AimbotDetail::IsZeroVector(aim.smoothed_angle)) {
+            ScopedMouseMoveOwnership skillMouseLease(
+                MouseMoveOwner::HeroSkill,
+                /*trailingSoftMuteHoldUs=*/25000ULL);
             const Vector3 outputAngle = ScaleSequenceAimStep(
                 aim.local_angle, aim.smoothed_angle, params, phase);
             AimbotDetail::MoveAimDelta(aim.local_angle, outputAngle);
@@ -2028,6 +2080,11 @@ namespace {
 
         const std::vector<c_entity> snapshot = TargetingDetail::SnapshotEntities();
         const float expansion = std::clamp(settings.meleeRadius, 0.0f, 2.0f);
+        const EmbreeWorld::CompiledScenePtr embreeSnap =
+            (Config::View_aimbotIgnoreInvisible() && UI::Preferences::ActiveUsesEmbree())
+                ? RayRuntime::SnapshotEmbreeScene()
+                : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
         float bestScore = (std::numeric_limits<float>::max)();
         float bestDistance = (std::numeric_limits<float>::max)();
 
@@ -2061,6 +2118,8 @@ namespace {
                     settings.tracking.hitbox,
                     expansion);
                 if (!AutoMelee::InWindow(view, point, radius, effectiveRange))
+                    continue;
+                if (checkEmbreeStaticWall && embreeSnap->IsSegmentOccluded(view.camera, point))
                     continue;
                 const float score = TargetingDetail::FovScoreDeg(view, point);
                 if (!std::isfinite(score) ||
@@ -2136,6 +2195,11 @@ namespace {
         const TargetingDetail::FovRuntimeContext fovContext =
             TargetingDetail::SnapshotFovRuntimeContext();
         const ProjectileRuntimeSpec projectileSpec = projectile.LeadSpec();
+        const EmbreeWorld::CompiledScenePtr embreeSnap =
+            (settings.requireVisible && UI::Preferences::ActiveUsesEmbree())
+                ? RayRuntime::SnapshotEmbreeScene()
+                : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeLoS = embreeSnap && embreeSnap->Valid();
 
         int matchingTargets = 0;
         float bestScore = (std::numeric_limits<float>::max)();
@@ -2178,18 +2242,48 @@ namespace {
             }
 
             Vector3 aimPoint = rawAimPoint;
+            LeadPredictionResult lead{};
+            bool hasLead = false;
             if (projectile.speed > 0.0f || projectile.preFireDelayMs > 0.0f) {
-                const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
+                lead = TargetingDetail::ResolveLeadPrediction(
                     entity,
                     rawAimPoint,
                     projectileSpec,
                     true,
                     false);
+                hasLead = true;
                 aimPoint = lead.finalAimPoint;
             }
 
             if (!IsUsablePosition(aimPoint))
                 continue;
+            if (checkEmbreeLoS) {
+                if (projectileSpec.projectileSpeed > 0.0f &&
+                    projectileSpec.gravity &&
+                    projectileSpec.gravityAcceleration > 0.0f) {
+                    const TrajectoryRay::ParabolicChordPlan chordPlan =
+                        TrajectoryRay::BuildParabolicChordPlan(
+                            source,
+                            hasLead ? lead.preFireAimPoint : rawAimPoint,
+                            hasLead ? lead.targetVelocity : entity.velocity,
+                            projectileSpec.projectileSpeed,
+                            projectileSpec.gravityAcceleration,
+                            aimPoint);
+                    bool parabolicOccluded = false;
+                    for (uint8_t segIdx = 0; segIdx < chordPlan.segmentCount; ++segIdx) {
+                        if (embreeSnap->IsSegmentOccluded(
+                                chordPlan.segments[segIdx].first,
+                                chordPlan.segments[segIdx].second)) {
+                            parabolicOccluded = true;
+                            break;
+                        }
+                    }
+                    if (parabolicOccluded)
+                        continue;
+                } else if (embreeSnap->IsSegmentOccluded(source, aimPoint)) {
+                    continue;
+                }
+            }
 
             const float aimedDistance = source.DistTo(aimPoint);
             if (!std::isfinite(aimedDistance) ||
@@ -2228,11 +2322,7 @@ namespace {
                 best.fovScore = fovScore;
                 best.rawAimPoint = rawAimPoint;
                 best.aimPoint = aimPoint;
-                best.hitWindow = ResolveSkillHitWindow(
-                    entity,
-                    selectedBoneId,
-                    projectile,
-                    settings.tracking.hitbox);
+                best.hitWindow = hitWindow;
                 bestScore = priorityScore;
                 bestDistance = aimedDistance;
             }
@@ -2894,6 +2984,9 @@ namespace {
 
         Vector3 targetAngle = aim.target_angle;
         targetAngle.Y += yawJitterDeg * kDegToRad;
+        ScopedMouseMoveOwnership skillMouseLease(
+            MouseMoveOwner::HeroSkill,
+            /*trailingSoftMuteHoldUs=*/25000ULL);
         AimbotDetail::MoveAimDelta(aim.local_angle, targetAngle, std::clamp(moveMs, 1, 20));
 
         Diagnostics::Aim("genji.combo flick skill=%s phase=%s moveMs=%d yawJitterDeg=%.2f deltaPitchDeg=%.2f deltaYawDeg=%.2f target=(%.3f,%.3f,%.3f)",
@@ -2967,6 +3060,9 @@ namespace {
         runtime.initialDistance = candidate.distance;
         runtime.dashWaitMs = GenjiDashWaitMs(candidate.distance);
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         MarkActionExecuted(runtimeKey);
 
         if (!MoveGenjiAimToPoint(
@@ -4019,6 +4115,10 @@ namespace {
         const float speed = DoomfistPunch::kNormalSpeed * scale;
         const auto fov = TargetingDetail::SnapshotFovRuntimeContext();
         const auto entities = TargetingDetail::SnapshotEntities();
+        const EmbreeWorld::CompiledScenePtr embreeSnap = UI::Preferences::ActiveUsesEmbree()
+            ? RayRuntime::SnapshotEmbreeScene()
+            : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
         float bestScore = (std::numeric_limits<float>::max)();
         for (size_t index = 0; index < entities.size(); ++index) {
             c_entity entity = entities[index];
@@ -4044,6 +4144,8 @@ namespace {
                 continue;
             rawPoint.Y = source.Y;
             point.Y = source.Y;
+            if (checkEmbreeStaticWall && embreeSnap->IsSegmentOccluded(source, point))
+                continue;
             FovGeometry::CandidateFovEvaluation fovEvaluation{};
             if (!TargetingDetail::EvaluateCandidateFov(
                     fov,
@@ -4211,6 +4313,7 @@ namespace {
             (rightDown && (runtime.charge.requested || assistHeld));
         const bool previouslyOwned = g_rocketPunchOwnsAim.exchange(ownsAim, std::memory_order_acq_rel);
         if (ownsAim && !previouslyOwned) {
+            SyncSkillGlobalAimPreemptLease(true);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         }
@@ -4245,6 +4348,9 @@ namespace {
         const float yawError = std::fabs(NormalizeAngle(aim.target_angle.Y - aim.local_angle.Y));
         const float tolerance = std::atan2(candidate.hitWindow, candidate.distance);
         if (yawError > tolerance) {
+            ScopedMouseMoveOwnership skillMouseLease(
+                MouseMoveOwner::HeroSkill,
+                /*trailingSoftMuteHoldUs=*/25000ULL);
             aim.smoothed_angle.X = aim.local_angle.X;
             aim.smoothed_angle.Z = aim.local_angle.Z;
             AimbotDetail::MoveAimDelta(aim.local_angle, aim.smoothed_angle);
@@ -4719,6 +4825,7 @@ void RunAsheInputSequence(const std::string& skillId, int key,
         runtime.active = true;
         runtime.activationKey = key;
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         ResetAimSmoothingState();
@@ -4804,6 +4911,7 @@ void RunInputSequence(const std::string& skillId,
         runtime.stepStarted = Clock::now();
         runtime.effectiveDurationMs = PickSequenceDurationMs(steps.front());
         g_anyInputSequenceActive.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         ResetAimSmoothingState();
@@ -5123,6 +5231,7 @@ void CancelActiveSkillStateLocked()
     g_skillAimSessions.clear();
     g_skillAimMotions.clear();
     RefreshAnyInputSequenceActive();
+    SyncSkillGlobalAimPreemptLease(false, /*clearTrailingHold=*/true);
 }
 
 } // namespace
@@ -5201,6 +5310,7 @@ void ProcessHeroSkills()
 
     if (heroId == 0) {
         g_anyInputSequenceActivationHeld.store(false, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(false);
         return;
     }
 
@@ -5223,7 +5333,10 @@ void ProcessHeroSkills()
     ProcessAutoMeleeMemory(localSnapshot, pause);
     if (!outputReady)
         g_anyInputSequenceActivationHeld.store(false, std::memory_order_release);
-    if (pause & SkillConditions::Aim) TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+    if (pause & SkillConditions::Aim) {
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
+    }
     if (pause & SkillConditions::Trigger) TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
     for (const auto& definition : AllHeroSkillDefinitions()) {
         if (definition.automation != SkillAutomation::GenjiBlade || definition.heroId != heroId) continue;
@@ -5465,6 +5578,8 @@ void ProcessHeroSkills()
     g_anyInputSequenceActivationHeld.store(
         processedAnyForHero && anySequenceActivationHeld,
         std::memory_order_release);
+    SyncSkillGlobalAimPreemptLease(
+        ShouldBlockForActiveSequence(ExecutionSource::GlobalAim));
 }
 
 #ifdef UNLEASHED_SELF_TESTS

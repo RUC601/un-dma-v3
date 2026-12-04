@@ -20,13 +20,12 @@ bool IsRifle(const HudMask& mask,const Piece& p,double& confidence) {
 }
 }
 
-void DetectAsheAmmo(Frame& frame) {
+namespace HudAmmoDetail {
+void DetectAsheAmmoSegmented(Frame& frame, const HudMask& mask, const std::vector<Piece>& pieces) {
     frame.asheAmmoRemaining=-1;
     frame.asheAmmoConfidence=0.0;
-    HudMask mask;
-    std::vector<Piece> pieces;
     std::vector<Candidate> digits;
-    if (!Prepare(frame, mask, pieces, digits)) return;
+    ClassifyDigits(frame, mask, pieces, digits);
     int recognized=-1;
     double recognizedConfidence=0;
     for(const auto& one:digits) {
@@ -79,6 +78,16 @@ void DetectAsheAmmo(Frame& frame) {
     }
     frame.asheAmmoRemaining=recognized;
     frame.asheAmmoConfidence=recognized>=0?recognizedConfidence:0;
+}
+} // namespace HudAmmoDetail
+
+void DetectAsheAmmo(Frame& frame) {
+    frame.asheAmmoRemaining=-1;
+    frame.asheAmmoConfidence=0.0;
+    HudMask mask;
+    std::vector<Piece> pieces;
+    if (!SegmentHud(frame, mask, pieces)) return;
+    HudAmmoDetail::DetectAsheAmmoSegmented(frame, mask, pieces);
 }
 
 AsheAmmoSnapshot ReadAsheAmmo(bool localIsAshe) {

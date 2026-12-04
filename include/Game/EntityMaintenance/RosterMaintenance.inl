@@ -315,6 +315,22 @@
             ++it;
         }
 
+        if (completeActorMembershipKnown) {
+            std::erase_if(componentBaseCache, [&](const auto& pair) {
+                return !latestCompleteActorMembers.contains(pair.first);
+            });
+        } else if (rosterStats.fresh > 0) {
+            // Prune unverified entries carried over from a prior EntityRegistry generation
+            // (layoutCheckTick == 0) once the new generation has admitted live actors,
+            // keeping componentBaseCache bounded to current actors without discarding warm
+            // caches for surviving actors.
+            std::erase_if(componentBaseCache, [](const auto& pair) {
+                return pair.second && pair.second->layoutCheckTick == 0 &&
+                       !pair.second->seenThisCycle &&
+                       pair.second->entity.roster_state != OW::EntityRosterState::Fresh;
+            });
+        }
+
         if (collectPublished) {
             std::sort(published.begin(), published.end(),
                 [](const OW::c_entity& lhs, const OW::c_entity& rhs) {

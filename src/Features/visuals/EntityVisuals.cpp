@@ -15,135 +15,6 @@ namespace OverlayRenderDetail {
         return ImGui::ColorConvertFloat4ToU32(color);
     }
 
-    struct RenderPredictionInfo {
-        bool trainingBot = false;
-        bool shortExtrapolationCandidate = false;
-        bool velocityReasonable = false;
-        bool applied = false;
-        bool usedWorldDeltaFallback = false;
-        int leadMs = 0;
-        int offsetCm = 0;
-    };
-
-    inline bool ApplyShortRenderExtrapolation(
-        OW::c_entity& entity,
-        DWORD now,
-        RenderPredictionInfo* predictionInfo = nullptr) {
-        const auto presentation = PresentationTiming::Evaluate(entity.previous_render_sample_tick_ms,
-            entity.render_sample_tick_ms, now, entity.has_previous_render_sample);
-        if (presentation.leadMs == 0)
-            return false;
-        if (predictionInfo)
-            predictionInfo->shortExtrapolationCandidate = true;
-
-        const OW::Motion::EntityMotionEstimate motion = OW::Motion::EstimateEntityMotion(entity);
-        if (!motion.valid)
-            return false;
-
-        float speed = 0.0f;
-        if (!IsReasonableRenderVelocity(motion.effectiveVelocity, &speed))
-            return false;
-
-        constexpr float kMaxOffsetMeters = 1.35f;
-        float leadSeconds = static_cast<float>(presentation.leadMs) / 1000.0f;
-        Vector3 offset = motion.effectiveVelocity * leadSeconds;
-        float offsetSize = offset.Size();
-        if (!std::isfinite(offsetSize) || offsetSize < 0.005f)
-            return false;
-        if (offsetSize > kMaxOffsetMeters) {
-            const float scale = kMaxOffsetMeters / offsetSize;
-            offset = offset * scale;
-            offsetSize = kMaxOffsetMeters;
-            leadSeconds = (std::min)(leadSeconds, offsetSize / speed);
-        }
-
-        OffsetRenderPoint(entity.pos, offset);
-        OffsetRenderPoint(entity.head_pos, offset);
-        OffsetRenderPoint(entity.neck_pos, offset);
-        OffsetRenderPoint(entity.chest_pos, offset);
-        if (entity.cached_bot_chest_bone_valid)
-            OffsetRenderPoint(entity.cached_bot_chest_bone, offset);
-
-        for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
-            if (entity.skeleton_bone_valid[i])
-                OffsetRenderPoint(entity.skeleton_bones[i], offset);
-        }
-
-        if (predictionInfo) {
-            predictionInfo->trainingBot = OW::GameData::IsTrainingBotHeroId(entity.HeroID);
-            predictionInfo->velocityReasonable = true;
-            predictionInfo->applied = true;
-            predictionInfo->usedWorldDeltaFallback = motion.usedWorldDeltaFallback;
-            predictionInfo->leadMs = static_cast<int>(std::lround(leadSeconds * 1000.0f));
-            predictionInfo->offsetCm = static_cast<int>(std::lround(offsetSize * 100.0f));
-        }
-        return true;
-    }
-
-    inline RenderPredictionInfo ApplyTrainingBotRenderPrediction(OW::c_entity& entity, DWORD now) {
-        RenderPredictionInfo info{};
-        if (!OW::GameData::IsTrainingBotHeroId(entity.HeroID))
-            return info;
-        info.trainingBot = true;
-
-        if (entity.position_sample_tick_ms == 0 || now <= entity.position_sample_tick_ms)
-            return info;
-
-        // Render-only extrapolation snaps back when a fresh bot position sample resets the age.
-        constexpr bool kTrainingBotRenderPredictionEnabled = false;
-        if (!kTrainingBotRenderPredictionEnabled)
-            return info;
-
-        float speed = 0.0f;
-        if (!IsReasonableRenderVelocity(entity.velocity, &speed))
-            return info;
-        info.velocityReasonable = true;
-
-        const DWORD ageMs = now - entity.position_sample_tick_ms;
-        if (ageMs < 20)
-            return info;
-
-        constexpr float kMaxTrainingBotRenderLeadSeconds = 0.22f;
-        const float leadSeconds = (std::min)(
-            static_cast<float>(ageMs) / 1000.0f,
-            kMaxTrainingBotRenderLeadSeconds);
-        info.applied = true;
-        info.leadMs = static_cast<int>(std::lround(leadSeconds * 1000.0f));
-        const Vector3 offset = entity.velocity * leadSeconds;
-        info.offsetCm = static_cast<int>(std::lround(offset.Size() * 100.0f));
-
-        OffsetRenderPoint(entity.pos, offset);
-        OffsetRenderPoint(entity.head_pos, offset);
-        OffsetRenderPoint(entity.neck_pos, offset);
-        OffsetRenderPoint(entity.chest_pos, offset);
-        if (entity.cached_bot_chest_bone_valid)
-            OffsetRenderPoint(entity.cached_bot_chest_bone, offset);
-
-        for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
-            if (entity.skeleton_bone_valid[i])
-                OffsetRenderPoint(entity.skeleton_bones[i], offset);
-        }
-
-        return info;
-    }
-
-    inline OW::c_entity InterpolateEntityForRender(
-        const OW::c_entity& source,
-        DWORD now,
-        RenderPredictionInfo* predictionInfo = nullptr) {
-        if (predictionInfo)
-            *predictionInfo = RenderPredictionInfo{};
-
-        const float alpha = EntityInterpolationAlpha(source, now);
-        // Interpolation and extrapolation share now - delay. Adding a second
-        // prediction to an interpolated sample makes each new observation rewind.
-        if (alpha < 1.0f)
-            return InterpolateEntitySamples(source, alpha);
-        OW::c_entity entity = source;
-        ApplyShortRenderExtrapolation(entity, now, predictionInfo);
-        return entity;
-    }
-
     inline int ToByte(float value) {
         return static_cast<int>(Clamp01(value) * 255.0f + 0.5f);
     }
@@ -172,10 +43,14 @@ namespace OverlayRenderDetail {
                std::isfinite(point.X) && std::isfinite(point.Y);
     }
 
-    inline bool IsReasonableProjectedPoint(const Vector2& point) {
+    inline bool IsReasonableProjectedPoint(const Vector2& point, const Vector2& screenSize) {
         return std::isfinite(point.X) && std::isfinite(point.Y) &&
-               point.X > -OW::ScreenWidth() && point.X < OW::ScreenWidth() * 2.0f &&
-               point.Y > -OW::ScreenHeight() && point.Y < OW::ScreenHeight() * 2.0f;
+               point.X > -screenSize.X && point.X < screenSize.X * 2.0f &&
+               point.Y > -screenSize.Y && point.Y < screenSize.Y * 2.0f;
+    }
+
+    inline bool IsReasonableProjectedPoint(const Vector2& point) {
+        return IsReasonableProjectedPoint(point, OW::ScreenSizeSnapshot());
     }
 
     struct ProjectedEntityBounds {
@@ -187,15 +62,6 @@ namespace OverlayRenderDetail {
         float centerX = 0.0f;
     };
 
-    struct ProjectedBoundsState {
-        bool valid = false;
-        float centerX = 0.0f;
-        float centerY = 0.0f;
-        float height = 0.0f;
-        float width = 0.0f;
-        DWORD tick = 0;
-    };
-
     struct ProjectionJumpTrack {
         bool valid = false;
         Vector3 world{};
@@ -204,31 +70,29 @@ namespace OverlayRenderDetail {
         DWORD tick = 0;
     };
 
-    struct TrainingBotPredictionTrack {
-        bool valid = false;
-        int leadMs = 0;
-        int offsetCm = 0;
-        DWORD tick = 0;
-    };
-
-    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm = nullptr) {
+    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm, const Vector2& screenSize) {
         if (!IsFiniteVector(world) || !IsNonZeroVector(world))
             return false;
         OW::Matrix snapshot{}, camera{};
         if (!vm && !OW::TryGetViewMatricesSnapshot(snapshot, camera))
             return false;
         const OW::Matrix& proj = vm ? *vm : snapshot;
-        if (!proj.WorldToScreen(world, &screen, OW::ScreenSizeSnapshot()))
+        if (!proj.WorldToScreen(world, &screen, screenSize))
             return false;
-        return IsReasonableProjectedPoint(screen);
+        return IsReasonableProjectedPoint(screen, screenSize);
     }
 
-    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm = nullptr) {
+        return TryProjectPoint(world, screen, vm, OW::ScreenSizeSnapshot());
+    }
+
+    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds,
+                                         const OW::Matrix* vm, const Vector2& screenSize) {
         Vector2 low{}, high{};
         const Vector3 head = entity.head_pos;
-        if (!TryProjectPoint(Vector3(head.X, head.Y - 1.5f, head.Z), low, vm))
+        if (!TryProjectPoint(Vector3(head.X, head.Y - 1.5f, head.Z), low, vm, screenSize))
             return false;
-        if (!TryProjectPoint(Vector3(head.X, head.Y + 1.0f, head.Z), high, vm))
+        if (!TryProjectPoint(Vector3(head.X, head.Y + 1.0f, head.Z), high, vm, screenSize))
             return false;
 
         const float height = std::fabs(low.Y - high.Y);
@@ -245,7 +109,12 @@ namespace OverlayRenderDetail {
         return true;
     }
 
+    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+        return TryBuildHeadOffsetBounds(entity, bounds, vm, OW::ScreenSizeSnapshot());
+    }
+
     inline bool TryBuildProjectedBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+        const Vector2 screenSize = OW::ScreenSizeSnapshot();
         float minX = 0.0f;
         float maxX = 0.0f;
         float minY = 0.0f;
@@ -265,34 +134,37 @@ namespace OverlayRenderDetail {
             ++projectedCount;
         };
 
-        auto includeWorldPoint = [&](const Vector3& world) {
+        auto includeWorldPoint = [&](const Vector3& world, Vector2* outScreen = nullptr) -> bool {
             Vector2 screen{};
-            if (TryProjectPoint(world, screen, vm))
+            if (TryProjectPoint(world, screen, vm, screenSize)) {
                 includeScreenPoint(screen);
+                if (outScreen)
+                    *outScreen = screen;
+                return true;
+            }
+            return false;
         };
 
         for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
             if (entity.skeleton_bone_valid[i])
                 includeWorldPoint(entity.skeleton_bones[i]);
         }
-        includeWorldPoint(entity.head_pos);
+        Vector2 headScreen{};
+        Vector2 posScreen{};
+        const bool hasHead = includeWorldPoint(entity.head_pos, &headScreen);
         includeWorldPoint(entity.neck_pos);
         includeWorldPoint(entity.chest_pos);
-        includeWorldPoint(entity.pos);
+        const bool hasPos = includeWorldPoint(entity.pos, &posScreen);
         if (entity.cached_bot_chest_bone_valid)
             includeWorldPoint(entity.cached_bot_chest_bone);
 
         if (projectedCount < 3)
-            return TryBuildHeadOffsetBounds(entity, bounds, vm);
+            return TryBuildHeadOffsetBounds(entity, bounds, vm, screenSize);
 
         float height = maxY - minY;
         if (height <= 8.0f || !std::isfinite(height))
-            return TryBuildHeadOffsetBounds(entity, bounds, vm);
+            return TryBuildHeadOffsetBounds(entity, bounds, vm, screenSize);
 
-        Vector2 headScreen{};
-        Vector2 posScreen{};
-        const bool hasHead = TryProjectPoint(entity.head_pos, headScreen, vm);
-        const bool hasPos = TryProjectPoint(entity.pos, posScreen, vm);
         float centerX = (minX + maxX) * 0.5f;
         if (hasHead && hasPos)
             centerX = (headScreen.X + posScreen.X) * 0.5f;
@@ -325,64 +197,8 @@ namespace OverlayRenderDetail {
         return true;
     }
 
-    inline void StabilizeProjectedBounds(
-        uint64_t address,
-        ProjectedEntityBounds& bounds,
-        DWORD now,
-        std::unordered_map<uint64_t, ProjectedBoundsState>& states) {
-        auto stateIt = states.find(address);
-        if (stateIt != states.end() && stateIt->second.valid &&
-            stateIt->second.height > 2.0f && now - stateIt->second.tick <= 250) {
-            const DWORD elapsed = now - stateIt->second.tick;
-            const float frameScale = std::clamp(static_cast<float>(elapsed) / 16.0f, 1.0f, 4.0f);
-            const float maxScaleStep = 1.0f + 0.10f * frameScale;
-            const float minHeight = stateIt->second.height / maxScaleStep;
-            const float maxHeight = stateIt->second.height * maxScaleStep;
-            const float targetHeight = std::clamp(bounds.height, minHeight, maxHeight);
-            float centerX = bounds.centerX;
-            float centerY = (bounds.top + bounds.bottom) * 0.5f;
-
-            bounds.height = Lerp(stateIt->second.height, targetHeight, 0.65f);
-            bounds.width = std::clamp(bounds.width, bounds.height * 0.45f, bounds.height * 0.95f);
-            bounds.top = centerY - bounds.height * 0.5f;
-            bounds.bottom = centerY + bounds.height * 0.5f;
-            bounds.left = bounds.centerX - bounds.width * 0.5f;
-        }
-
-        ProjectedBoundsState next{};
-        next.valid = true;
-        next.centerX = bounds.centerX;
-        next.centerY = (bounds.top + bounds.bottom) * 0.5f;
-        next.height = bounds.height;
-        next.width = bounds.width;
-        next.tick = now;
-        states.insert_or_assign(address, next);
-    }
-
-    inline void PruneProjectedBoundsStates(
-        std::unordered_map<uint64_t, ProjectedBoundsState>& states,
-        DWORD now) {
-        for (auto it = states.begin(); it != states.end();) {
-            if (now - it->second.tick > 1000)
-                it = states.erase(it);
-            else
-                ++it;
-        }
-    }
-
     inline void PruneProjectionJumpTracks(
         std::unordered_map<uint64_t, ProjectionJumpTrack>& states,
-        DWORD now) {
-        for (auto it = states.begin(); it != states.end();) {
-            if (now - it->second.tick > 1000)
-                it = states.erase(it);
-            else
-                ++it;
-        }
-    }
-
-    inline void PruneTrainingBotPredictionTracks(
-        std::unordered_map<uint64_t, TrainingBotPredictionTrack>& states,
         DWORD now) {
         for (auto it = states.begin(); it != states.end();) {
             if (now - it->second.tick > 1000)
@@ -1081,11 +897,16 @@ namespace OverlayRenderDetail {
                                                color, width, shift, outline, !outline);
             };
             static std::unordered_map<uint64_t, DWORD> lastLog;
-            if (lastLog.size() > 256) lastLog.clear();
-            const DWORD now = GetTickCount();
-            auto& previous = lastLog[entity.address];
-            const bool log = (drawWire || classifiedFill) && now - previous >= 1000;
-            if (log) previous = now;
+            const bool traceActive = Diagnostics::GetLogLevel() >= Diagnostics::LogLevel::Trace;
+            DWORD now = 0;
+            bool log = false;
+            if (traceActive && (drawWire || classifiedFill)) {
+                if (lastLog.size() > 256) lastLog.clear();
+                now = GetTickCount();
+                auto& previous = lastLog[entity.address];
+                log = now - previous >= 1000;
+                if (log) previous = now;
+            }
             const auto record = [&](size_t i, bool isFill, bool submitted, Render::Color color) {
                 if (!log) return;
                 const auto& shape = native.shapes[i];
@@ -1247,33 +1068,29 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
     static DWORD lastPlayerInfoLogTick = 0;
     static std::unordered_map<uint64_t,uint64_t> renderedActorGenerations;
     static std::unordered_map<uint64_t, OverlayRenderDetail::ProjectionJumpTrack> projectionJumpTracks;
-    static std::unordered_map<uint64_t, OverlayRenderDetail::TrainingBotPredictionTrack> trainingBotPredictionTracks;
     static uint64_t renderedScene=0;
     const auto scene=OW::EntitySceneGeneration();
     if(renderedScene!=scene) {
-        renderedActorGenerations.clear();projectionJumpTracks.clear();trainingBotPredictionTracks.clear();
+        renderedActorGenerations.clear();projectionJumpTracks.clear();
         renderedScene=scene;
     }
-    static size_t trainingBotPredictionLeadDropTotal = 0;
-    static uint64_t trainingBotPredictionLastDropAddress = 0;
-    static int trainingBotPredictionLastDropFromMs = 0;
-    static int trainingBotPredictionLastDropToMs = 0;
-    static int trainingBotPredictionLastDropOffsetCm = 0;
     const DWORD renderTick = GetTickCount();
     const OW::TargetingDetail::TargetLockRuntime targetLock =
         OW::TargetingDetail::SnapshotTargetLockRuntime();
     const uint64_t selectedTargetKey = targetLock.active ? targetLock.entityKey : 0;
     const int selectedTargetIndex = OW::Config::Targetenemyi;
-    std::vector<float> projectionJumpDx;
-    std::vector<float> projectionJumpDy;
-    std::vector<float> projectionJumpDelta;
+    thread_local std::vector<float> projectionJumpDx;
+    thread_local std::vector<float> projectionJumpDy;
+    thread_local std::vector<float> projectionJumpDelta;
+    projectionJumpDx.clear();
+    projectionJumpDy.clear();
+    projectionJumpDelta.clear();
 
     OW::Matrix renderViewMatrix{}, renderViewMatrixXor{};
     uint64_t renderCameraSequence=0;
     if (!OW::TryGetLiveViewMatricesSnapshot(renderViewMatrix, renderViewMatrixXor,&renderCameraSequence)) {
         RuntimeTrace::Emit(RuntimeTrace::RenderSkip, 1, entity_snapshot.size());
         projectionJumpTracks.clear();
-        trainingBotPredictionTracks.clear();
         Diagnostics::SetPlayerInfoStats(renderStats);
         return;
     }
@@ -1331,7 +1148,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
     if (entity_snapshot.empty()) {
         RuntimeTrace::Emit(RuntimeTrace::RenderSkip,4);
         projectionJumpTracks.clear();
-        trainingBotPredictionTracks.clear();
         publishStats();
         return;
     }
@@ -1419,62 +1235,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         projectionJumpTracks.insert_or_assign(entity.address, next);
     };
 
-    auto trackTrainingBotPrediction = [&](uint64_t address,
-                                          const OverlayRenderDetail::RenderPredictionInfo& info) {
-        if (!info.trainingBot || address == 0)
-            return;
-
-        renderStats.trainingBotPredictionCandidates++;
-        if (info.applied) {
-            renderStats.trainingBotPredictionApplied++;
-            renderStats.trainingBotPredictionMaxLeadMs =
-                (std::max)(renderStats.trainingBotPredictionMaxLeadMs, info.leadMs);
-            renderStats.trainingBotPredictionMaxOffsetCm =
-                (std::max)(renderStats.trainingBotPredictionMaxOffsetCm, info.offsetCm);
-        }
-
-        auto previousIt = trainingBotPredictionTracks.find(address);
-        if (previousIt != trainingBotPredictionTracks.end() &&
-            previousIt->second.valid &&
-            renderTick - previousIt->second.tick <= 500) {
-            const OverlayRenderDetail::TrainingBotPredictionTrack& previous = previousIt->second;
-            if (previous.leadMs >= 80 && info.leadMs <= 20 && previous.offsetCm >= 25) {
-                trainingBotPredictionLeadDropTotal++;
-                trainingBotPredictionLastDropAddress = address;
-                trainingBotPredictionLastDropFromMs = previous.leadMs;
-                trainingBotPredictionLastDropToMs = info.leadMs;
-                trainingBotPredictionLastDropOffsetCm = previous.offsetCm;
-            }
-        }
-
-        OverlayRenderDetail::TrainingBotPredictionTrack next{};
-        next.valid = true;
-        next.leadMs = info.leadMs;
-        next.offsetCm = info.offsetCm;
-        next.tick = renderTick;
-        trainingBotPredictionTracks.insert_or_assign(address, next);
-    };
-
-    auto trackRenderPrediction = [&](uint64_t address,
-                                     const OverlayRenderDetail::RenderPredictionInfo& info) {
-        if (address == 0)
-            return;
-
-        if (info.shortExtrapolationCandidate || info.trainingBot)
-            renderStats.renderPredictionCandidates++;
-
-        if (!info.applied)
-            return;
-
-        renderStats.renderPredictionApplied++;
-        if (info.usedWorldDeltaFallback)
-            renderStats.renderPredictionWorldDeltaFallback++;
-        renderStats.renderPredictionMaxLeadMs =
-            (std::max)(renderStats.renderPredictionMaxLeadMs, info.leadMs);
-        renderStats.renderPredictionMaxOffsetCm =
-            (std::max)(renderStats.renderPredictionMaxOffsetCm, info.offsetCm);
-    };
-
     const auto offscreenForward = renderViewMatrixXor.get_rotation();
     float offscreenRightX = renderViewMatrixXor.m11;
     float offscreenRightZ = renderViewMatrixXor.m31;
@@ -1513,18 +1273,23 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         offscreenBasisValid = true;
     }
 
+    const float uiScale = Render::SourceUiScale();
+    const float canvasScale = Render::CanvasUiScale();
+    const ImVec2 canvasSize = Render::CanvasSize();
+    const float screenW = OW::ScreenWidth();
+    const float screenH = OW::ScreenHeight();
+    const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : screenW;
+    const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : screenH;
+
     for (size_t index = 0; index < entity_snapshot.size(); ++index) {
-        OverlayRenderDetail::RenderPredictionInfo predictionInfo{};
         const OW::c_entity& entity = entity_snapshot[index];
         auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entity.address,entity.actor_generation);
         if(!inserted && generationIt->second!=entity.actor_generation) {
             projectionJumpTracks.erase(entity.address);
-            trainingBotPredictionTracks.erase(entity.address);generationIt->second=entity.actor_generation;
+            generationIt->second=entity.actor_generation;
         }
         if(renderedActorGenerations.size()>1024)renderedActorGenerations.clear();
-        trackRenderPrediction(entity.address, predictionInfo);
-        trackTrainingBotPrediction(entity.address, predictionInfo);
-        if (!entity.team_known || !entity.HasUsableBody(renderTick,OW::EntitySceneGeneration()) ||
+        if (!entity.team_known || !entity.HasUsableBody(renderTick,scene) ||
             !OW::PresentationTiming::Fresh(entity.anchor_sample_tick_ms, renderTick)) {
             RuntimeTrace::Emit(RuntimeTrace::RenderSkip, 2, entity.address,entity.anchor_sample_tick_ms,renderTick);
             renderStats.skippedDead++;
@@ -1568,11 +1333,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             return OverlayRenderDetail::ToImU32(OverlayRenderDetail::ApplyVisualState(V2::VisualSettings::Color(style,entity.Team,entity.Vis,selected),entity,distanceOpacity));
         };
         auto elementStyle=[&](VisualElement element)->const V2::VisualSettings::Style& {return display.elements[int(element)];};
-        const float uiScale = Render::SourceUiScale();
-        const float canvasScale = Render::CanvasUiScale();
-        const ImVec2 canvasSize = Render::CanvasSize();
-        const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : OW::ScreenWidth();
-        const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : OW::ScreenHeight();
         auto drawDirectionIndicator = [&](bool isOnScreen, float screenX, float screenY) -> bool {
             const bool indicatorEnabled = display.offscreen || display.centerArrow;
             if (!indicatorEnabled) return false;
@@ -1729,7 +1489,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         }
         renderStats.projected++;
 
-        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){drawDirectionIndicator(false,0.0f,0.0f);continue;}
+        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>screenW||bounds.bottom<0||bounds.top>screenH){drawDirectionIndicator(false,0.0f,0.0f);continue;}
         float top = bounds.top;
         float bottom = bounds.bottom;
         float centerX = bounds.centerX;
@@ -1944,12 +1704,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         }
     }
     OverlayRenderDetail::PruneProjectionJumpTracks(projectionJumpTracks, renderTick);
-    OverlayRenderDetail::PruneTrainingBotPredictionTracks(trainingBotPredictionTracks, renderTick);
-    renderStats.trainingBotPredictionLeadDrops = trainingBotPredictionLeadDropTotal;
-    renderStats.trainingBotPredictionLastDropAddress = trainingBotPredictionLastDropAddress;
-    renderStats.trainingBotPredictionLastDropFromMs = trainingBotPredictionLastDropFromMs;
-    renderStats.trainingBotPredictionLastDropToMs = trainingBotPredictionLastDropToMs;
-    renderStats.trainingBotPredictionLastDropOffsetCm = trainingBotPredictionLastDropOffsetCm;
     if (projectionJumpDelta.size() >= 3) {
         const float medianDx = medianFloat(projectionJumpDx);
         const float medianDy = medianFloat(projectionJumpDy);

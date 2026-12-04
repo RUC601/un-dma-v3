@@ -60,6 +60,12 @@ public:
         out.ray = req.baseActorDecision;
         out.resolvedAimPoint = req.resolvedAimPoint;
         out.resolvedChordPlan = req.chordPlan;
+        if (out.resolvedChordPlan.segmentCount == 0) {
+            out.resolvedChordPlan.segmentCount = 1;
+            out.resolvedChordPlan.segmentKind = RaySegmentKind::Direct;
+            out.resolvedChordPlan.impactPoint = out.resolvedAimPoint;
+            out.resolvedChordPlan.segments[0] = {ctx.camera, out.resolvedAimPoint};
+        }
 
         if (!req.entity || out.ray.actor == RayDecisionStatus::Miss) {
             out.hitKind = TraceHitKind::Unknown;
@@ -83,18 +89,35 @@ public:
             staticAgg.fraction = 1.0f;
             uint8_t blockedSegIdx = 0;
             uint32_t totalLatencyUs = 0;
-            for (uint8_t s = 0; s < segCount; ++s) {
-                const auto segHit = embree.TraceSegment(plan.segments[s].first, plan.segments[s].second);
-                totalLatencyUs += segHit.latencyUs;
+            if (segCount == 1) {
+                const auto segHit = embree.TraceSegment(plan.segments[0].first, plan.segments[0].second);
+                totalLatencyUs = segHit.latencyUs;
                 if (!segHit.valid) {
                     staticAgg.valid = false;
-                    break;
-                }
-                if (segHit.hit) {
+                } else if (segHit.hit) {
                     staticAgg = segHit;
-                    staticAgg.latencyUs = totalLatencyUs;
-                    blockedSegIdx = s;
-                    break;
+                    blockedSegIdx = 0;
+                }
+            } else {
+                std::array<EmbreeWorld::StaticRayHit, TrajectoryRay::kMaxParabolicSegments> segHits{};
+                embree.TraceBatch(
+                    std::span<const std::pair<Vector3, Vector3>>(plan.segments.data(), segCount),
+                    std::span<EmbreeWorld::StaticRayHit>(segHits.data(), segCount),
+                    1e-4f,
+                    /*coherent=*/false);
+                for (uint8_t s = 0; s < segCount; ++s) {
+                    totalLatencyUs = (std::max)(totalLatencyUs, segHits[s].latencyUs);
+                }
+                for (uint8_t s = 0; s < segCount; ++s) {
+                    if (!segHits[s].valid) {
+                        staticAgg.valid = false;
+                        break;
+                    }
+                    if (segHits[s].hit) {
+                        staticAgg = segHits[s];
+                        blockedSegIdx = s;
+                        break;
+                    }
                 }
             }
             staticAgg.latencyUs = totalLatencyUs;
@@ -166,10 +189,13 @@ public:
 
         const bool nativeUsable = NativeHitboxSampleUsable(*req.entity, ctx.nowMs);
 
-        // Behind-cover lead guard: prevent lead extrapolation past a static corner from
-        // firing into open air while the target's actual bone & capsule remain behind cover.
+        // Behind-cover lead guard: prevent straight-line lead extrapolation past a static corner
+        // from firing into open air while the target's actual bone & capsule remain behind cover.
+        // Exempt multi-segment parabolic arcs (segmentCount > 1, Decision #8): an over-wall
+        // ballistic arc legitimately clears a low wall even when the straight line to root is blocked.
         bool leadBlockedBehindStaticCover = false;
         if (!req.entity->Vis && !out.staticWorldOccluded &&
+            out.resolvedChordPlan.segmentCount == 1 &&
             (out.resolvedAimPoint - req.rootPosition).Size() > 0.05f &&
             embree.IsSegmentOccluded(ctx.camera, req.rootPosition)) {
             bool anyCurrentEdgeVisible = false;

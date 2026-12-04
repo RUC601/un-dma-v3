@@ -37,13 +37,12 @@ double CannonConfidence(const HudMask& mask, const std::vector<Piece>& pieces,
 }
 }
 
-void DetectZaryaAmmo(Frame& frame) {
+namespace HudAmmoDetail {
+void DetectZaryaAmmoSegmented(Frame& frame, const HudMask& mask, const std::vector<Piece>& pieces) {
     frame.zaryaAmmoRemaining = -1;
     frame.zaryaAmmoConfidence = 0.0;
-    HudMask mask;
-    std::vector<Piece> pieces;
     std::vector<Candidate> digits;
-    if (!Prepare(frame, mask, pieces, digits, ZaryaAmmoDetail::kDigits)) return;
+    ClassifyDigits(frame, mask, pieces, digits, ZaryaAmmoDetail::kDigits);
 
     int recognized = -1;
     double confidence = 0.0;
@@ -118,6 +117,16 @@ void DetectZaryaAmmo(Frame& frame) {
     }
     frame.zaryaAmmoRemaining = recognized;
     frame.zaryaAmmoConfidence = recognized >= 0 ? confidence : 0.0;
+}
+} // namespace HudAmmoDetail
+
+void DetectZaryaAmmo(Frame& frame) {
+    frame.zaryaAmmoRemaining = -1;
+    frame.zaryaAmmoConfidence = 0.0;
+    HudMask mask;
+    std::vector<Piece> pieces;
+    if (!SegmentHud(frame, mask, pieces)) return;
+    HudAmmoDetail::DetectZaryaAmmoSegmented(frame, mask, pieces);
 }
 
 ZaryaAmmoSnapshot ReadZaryaAmmo(bool localIsZarya) {

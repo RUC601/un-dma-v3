@@ -825,6 +825,58 @@ namespace OW {
             operationGeneration);
     }
 
+    ActionOutputStatus ScheduleActionPulse(GameAction action, DWORD durationMs) {
+        const char* ownerKey = GameActionOwnerKey(action);
+        if (!ownerKey)
+            return ActionOutputStatus::InvalidAction;
+
+        const int vk = MappedActionVk(action);
+        int button = -1;
+        if (vk == VK_LBUTTON) button = 0;
+        else if (vk == VK_RBUTTON) button = 1;
+        else if (vk == VK_MBUTTON) button = 2;
+        else if (vk == VK_XBUTTON1) button = 3;
+        else if (vk == VK_XBUTTON2) button = 4;
+        const unsigned char hid = V2::HeroSettings::HidUsage(vk);
+        if (button < 0 && !hid)
+            return ActionOutputStatus::InvalidAction;
+
+        const OutputControl control{
+            button >= 0
+                ? OutputControlKind::MouseButton
+                : (hid >= 0xE0 ? OutputControlKind::KeyboardModifier : OutputControlKind::KeyboardUsage),
+            static_cast<std::uint16_t>(button >= 0 ? button : hid)
+        };
+        if (control.kind == OutputControlKind::MouseButton && control.code > 4)
+            return ActionOutputStatus::UnsupportedTransport;
+
+        const V2::Output::OutputRuntimeAppliedState applied =
+            V2::Output::RuntimeController().Applied();
+        if (applied.descriptor.backend == V2::Output::OutputRuntimeBackend::None ||
+            !V2::Output::RuntimeController().CanDispatch(applied.generation) ||
+            applied.generation == 0) {
+            return UnavailableActionOutputStatus();
+        }
+        const bool requireKeyboard = button < 0;
+        if (ShouldSuppressOutput(requireKeyboard ? "keyboard" : "mouse_button", OutputIntent::Normal))
+            return ActionOutputStatus::Suppressed;
+        if (requireKeyboard && !V2::Output::SupportsKeyboardOutput(applied.descriptor))
+            return ActionOutputStatus::UnsupportedTransport;
+
+        OutputScheduler& scheduler = RuntimeOutputScheduler();
+        if (!scheduler.SynchronizeRuntime({ applied.generation, true }))
+            return ActionOutputStatus::TransportError;
+
+        const DWORD boundedDurationMs = (std::max)(DWORD{ 1 }, durationMs);
+        return scheduler.ScheduleTimedHold(
+                   ownerKey,
+                   OutputOwnerSource::GameAction,
+                   { control },
+                   std::chrono::milliseconds(boundedDurationMs))
+            ? ActionOutputStatus::Sent
+            : ActionOutputStatus::TransportError;
+    }
+
     void ForceReleaseMouseButtons() {
         if (ShouldSuppressOutput(
                 "force_release_buttons", OutputIntent::SafetyRelease))

@@ -43,7 +43,7 @@ struct MapMetadata {
 // concurrently with zero locking once obtained via EmbreeWorldScene::Snapshot().
 class CompiledScene final {
 public:
-    CompiledScene() = default;
+    CompiledScene();
     ~CompiledScene();
 
     CompiledScene(const CompiledScene&) = delete;
@@ -70,10 +70,11 @@ public:
                        float tNearEps = 1e-4f,
                        bool coherent = true) const noexcept;
 
-    // Closest-hit batch query.
+    // SIMD 8-wide packet closest-hit batch query (uses Embree rtcIntersect8 with scalar tail).
     void TraceBatch(std::span<const std::pair<Vector3, Vector3>> segments,
                     std::span<StaticRayHit> outHits,
-                    float tNearEps = 1e-4f) const noexcept;
+                    float tNearEps = 1e-4f,
+                    bool coherent = true) const noexcept;
 
     // Convenience converter to EngineTrace::Result for seamless broker/pipeline interop.
     EngineTrace::Result TraceEngineResult(const EngineTrace::Request& request,

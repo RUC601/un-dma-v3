@@ -7,6 +7,7 @@
 #include "features/aim/BehaviorController.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Diagnostics.hpp"
+#include "Utils/ProcessConnection.hpp"
 #include <imgui_internal.h>
 #include <cstdio>
 
@@ -18,8 +19,71 @@ void DrawMiscOutputPage() {
         bool outputRuntimeReinitRequested = false;
         static bool outputConnectionTestOk = false;
         static std::string outputConnectionTestMessage;
+        static uint64_t pendingOutputApplySeq = 0;
+        static bool pendingOutputApplyDisabled = false;
         static bool gameSensitivityReadOk = false;
         static std::string gameSensitivityReadMessage;
+        static uint64_t pendingSensReqSeq = 0;
+        static bool pendingSensManual = false;
+
+        if (pendingOutputApplySeq != 0) {
+            const auto asyncStatus = SnapshotAsyncOutputRuntimeApplyStatus();
+            if (asyncStatus.latestRequestSeq > pendingOutputApplySeq) {
+                pendingOutputApplySeq = asyncStatus.latestRequestSeq;
+                pendingOutputApplyDisabled = !OW::Config::outputEnabled;
+            }
+            if (!asyncStatus.pending &&
+                asyncStatus.completedSeq >= pendingOutputApplySeq &&
+                asyncStatus.completedSeq == asyncStatus.latestRequestSeq) {
+                outputConnectionTestOk = asyncStatus.ok;
+                outputConnectionTestMessage =
+                    (asyncStatus.ok && pendingOutputApplyDisabled)
+                        ? T(UiText::Disabled)
+                        : asyncStatus.message;
+                pendingOutputApplySeq = 0;
+            }
+        }
+
+        if (pendingSensReqSeq != 0) {
+            const auto sensStatus = OW::SnapshotGameSensitivityRequestStatus();
+            if (sensStatus.completedSeq >= pendingSensReqSeq) {
+                // Use the completed snapshot (exact or newer) so an overlapping urgent
+                // request (e.g. Calibrate) never leaves the UI stuck on "reading...".
+                const bool manualResult =
+                    (sensStatus.completedSeq == pendingSensReqSeq)
+                        ? pendingSensManual
+                        : sensStatus.manualRead;
+                gameSensitivityReadOk = sensStatus.ok;
+                char buffer[96] = {};
+                if (manualResult) {
+                    if (sensStatus.ok)
+                        std::snprintf(buffer, sizeof(buffer), "read %.2f", sensStatus.value);
+                    else
+                        std::snprintf(buffer, sizeof(buffer), "read failed");
+                } else {
+                    if (sensStatus.ok)
+                        std::snprintf(buffer, sizeof(buffer), "live %.2f", sensStatus.value);
+                    else
+                        std::snprintf(buffer, sizeof(buffer), "not available");
+                }
+                gameSensitivityReadMessage = buffer;
+                pendingSensReqSeq = 0;
+            } else if (!OW::ProcessConnection::IsConnected()) {
+                gameSensitivityReadOk = false;
+                gameSensitivityReadMessage = pendingSensManual ? "read failed" : "not available";
+                pendingSensReqSeq = 0;
+            }
+        }
+
+        auto scheduleAsyncOutputApply = [&]() {
+            pendingOutputApplyDisabled = !OW::Config::outputEnabled;
+            pendingOutputApplySeq = RequestAsyncOutputRuntimeApply();
+            if (pendingOutputApplySeq != 0) {
+                outputConnectionTestOk = true;
+                outputConnectionTestMessage =
+                    OW::Config::uiLanguage == 1 ? "应用中..." : "Applying...";
+            }
+        };
         auto markOutputRuntimeConfigChanged = [&]() {
             outputConnectionTestMessage.clear();
             UI::OutputSettings::ResetDeviceFeedback();
@@ -32,18 +96,8 @@ void DrawMiscOutputPage() {
         const bool wasOutputEnabled = OW::Config::outputEnabled;
         if (UICheckbox("##Enable", &OW::Config::outputEnabled)) {
             UI::OutputSettings::ResetDeviceFeedback();
-            if (OW::Config::outputEnabled && !wasOutputEnabled) {
-                const OutputConnectionTestResult initResult =
-                    ApplyOutputRuntimeFromCurrentConfig();
-                outputConnectionTestOk = initResult.ok;
-                outputConnectionTestMessage = initResult.message;
-            } else if (!OW::Config::outputEnabled && wasOutputEnabled) {
-                const OutputConnectionTestResult disableResult =
-                    ApplyOutputRuntimeFromCurrentConfig();
-                outputConnectionTestOk = disableResult.ok;
-                outputConnectionTestMessage = disableResult.ok
-                    ? T(UiText::Disabled)
-                    : disableResult.message;
+            if (OW::Config::outputEnabled != wasOutputEnabled) {
+                scheduleAsyncOutputApply();
             }
         }
         if (!outputConnectionTestMessage.empty()) {
@@ -108,9 +162,7 @@ void DrawMiscOutputPage() {
             ImGui::SetTooltip("%s", L("Device relative mouse counts per radian. Calibration updates this value directly; editing it manually clears the previous calibration."));
         ImGui::PopItemWidth();
 
-        if (OW::Config::ReadOutputConversionSnapshot().autoReadGameMouseSensitivity)
-            OW::RefreshAutoGameMouseSensitivity();
-
+        // Consume cold-thread sensitivity snapshot only (no UI-thread direct DMA reads).
         auto convSnapshot = OW::Config::ReadOutputConversionSnapshot();
         SettingRow(T(UiText::CurrentGameSens));
         {
@@ -166,40 +218,33 @@ void DrawMiscOutputPage() {
         if (UICheckbox("##AutoReadGameSens", &autoReadEnabled)) {
             OW::Config::SetAutoReadGameMouseSensitivity(autoReadEnabled);
             gameSensitivityReadMessage.clear();
+            pendingSensReqSeq = 0;
             if (autoReadEnabled) {
-                gameSensitivityReadOk = OW::RefreshAutoGameMouseSensitivity(true);
-                const auto refreshed = OW::Config::ReadOutputConversionSnapshot();
-                char buffer[96] = {};
-                std::snprintf(buffer, sizeof(buffer),
-                    gameSensitivityReadOk ? "live %.2f" : "not available",
-                    refreshed.detectedGameSensitivity);
-                gameSensitivityReadMessage = buffer;
+                if (!OW::ProcessConnection::IsConnected()) {
+                    gameSensitivityReadOk = false;
+                    gameSensitivityReadMessage = "not available";
+                } else {
+                    pendingSensManual = false;
+                    pendingSensReqSeq = OW::RequestUrgentGameMouseSensitivityRefresh(false);
+                    gameSensitivityReadOk = true;
+                    gameSensitivityReadMessage = "reading...";
+                }
             }
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", L("Reads current in-game sensitivity from the live singleton path when available, with input.MouseScaleX/Y as the World fallback. Manual sensitivity remains the final fallback."));
         ImGui::SameLine();
         if (UIActionButton(T(UiText::ReadGameSens), 64.0f)) {
-            float detectedSensitivity = 0.0f;
-            uint64_t sourceObject = 0;
-            gameSensitivityReadOk = OW::TryReadGameMouseSensitivity(detectedSensitivity, &sourceObject);
-            char buffer[128] = {};
-            if (gameSensitivityReadOk) {
-                if (autoReadEnabled) {
-                    OW::Config::SetAutoDetectedGameMouseSensitivity(detectedSensitivity, true);
-                } else {
-                    OW::Config::SetManualGameMouseSensitivity(detectedSensitivity);
-                    OW::Config::SetAutoDetectedGameMouseSensitivity(0.0f, false);
-                }
-                std::snprintf(buffer, sizeof(buffer), "read %.2f", detectedSensitivity);
-                Diagnostics::Aim("game_sens.manual_read value=%.6f object=0x%llX autoRead=%d",
-                    detectedSensitivity,
-                    static_cast<unsigned long long>(sourceObject),
-                    autoReadEnabled ? 1 : 0);
+            if (!OW::ProcessConnection::IsConnected()) {
+                pendingSensReqSeq = 0;
+                gameSensitivityReadOk = false;
+                gameSensitivityReadMessage = "read failed";
             } else {
-                std::snprintf(buffer, sizeof(buffer), "read failed");
+                pendingSensManual = true;
+                pendingSensReqSeq = OW::RequestUrgentGameMouseSensitivityRefresh(true);
+                gameSensitivityReadOk = true;
+                gameSensitivityReadMessage = "reading...";
             }
-            gameSensitivityReadMessage = buffer;
         }
         if (!gameSensitivityReadMessage.empty()) {
             ImGui::SameLine();
@@ -272,6 +317,7 @@ void DrawMiscOutputPage() {
 
         SettingRow(T(UiText::ConnectionTest));
         if (UIActionButton(T(UiText::Test), 72.0f)) {
+            pendingOutputApplySeq = 0;
             const OutputConnectionTestResult testResult = TestOutputConnection();
             outputConnectionTestOk = testResult.ok;
             outputConnectionTestMessage = testResult.message;
@@ -291,7 +337,7 @@ void DrawMiscOutputPage() {
             const bool zh = OW::Config::uiLanguage == 1;
             auto& humanizerRt = OW::Humanizer::ActiveHumanizerRuntime();
             static bool humanizerSyncedOnce = false;
-            if (!humanizerSyncedOnce) {
+            if (!humanizerSyncedOnce && OW::Config::IsHumanizerSelected()) {
                 humanizerRt.SyncFromConfig(false);
                 humanizerSyncedOnce = true;
             }
@@ -310,6 +356,10 @@ void DrawMiscOutputPage() {
                     humStatus.abiMajor,
                     humStatus.abiMinor,
                     humStatus.commitmentMs);
+            } else if (!OW::Config::IsHumanizerSelected()) {
+                ImGui::TextDisabled("%s",
+                    zh ? "待机（当前使用传统平滑，按需延迟加载）"
+                       : "Standby (Traditional smoothing active; lazy-loaded on demand)");
             } else {
                 ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.22f, 1.0f), "%s",
                     zh ? "回退传统平滑（未找到 abcurves.dll）"
@@ -333,13 +383,13 @@ void DrawMiscOutputPage() {
                 lastSyncedTextureName = OW::Config::humanizerTextureProfile;
             }
 
-            const std::vector<std::string> profiles = humanizerRt.EnumerateTextureProfiles();
             SettingRow(zh ? "纹理配置" : "Texture Profile");
             PushControlWidth();
             const char* previewName = OW::Config::humanizerTextureProfile.empty()
                 ? "default"
                 : OW::Config::humanizerTextureProfile.c_str();
             if (ImGui::BeginCombo("##HumanizerTextureProfile", previewName)) {
+                const std::vector<std::string> profiles = humanizerRt.EnumerateTextureProfiles();
                 if (profiles.empty()) {
                     ImGui::TextDisabled("%s", zh ? "尚无已校准配置" : "No calibrated profiles yet");
                 } else {
@@ -437,7 +487,7 @@ void DrawMiscOutputPage() {
                               ImVec2(72.0f, ControlHeight()))) {
                 if (!OW::Config::calibrationInProgress) {
                     if (OW::Config::autoReadGameMouseSensitivity)
-                        OW::RefreshAutoGameMouseSensitivity(true);
+                        OW::RequestUrgentGameMouseSensitivityRefresh(false);
                     const float result = OW::CalibrateSensitivity();
                     calibrationFailed = !(result > 0.0f);
                     calibrationStatus = L(calibrationFailed
@@ -474,10 +524,7 @@ void DrawMiscOutputPage() {
         }
 
         if (outputRuntimeReinitRequested) {
-            const OutputConnectionTestResult initResult =
-                ApplyOutputRuntimeFromCurrentConfig();
-            outputConnectionTestOk = initResult.ok;
-            outputConnectionTestMessage = initResult.message;
+            scheduleAsyncOutputApply();
         }
 
 

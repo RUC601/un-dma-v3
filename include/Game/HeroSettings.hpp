@@ -31,6 +31,7 @@ int Key(uint64_t hero,Action action);
 unsigned char HidUsage(int vk);
 bool SupportedKey(int vk);
 bool Decode(const std::string& json,bool commit=true);
+std::string EncodeSnapshot(const std::shared_ptr<const Store>& snapshot);
 std::string Encode();
 void Migrate(Alerts::Settings alerts);
 }

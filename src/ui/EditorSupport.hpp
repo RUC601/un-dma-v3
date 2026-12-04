@@ -162,6 +162,14 @@ inline constexpr size_t kConfigProfileNameBufferSize = 64;
         std::string message;
     };
 
+    struct AsyncOutputRuntimeApplyStatus {
+        uint64_t latestRequestSeq = 0;
+        uint64_t completedSeq = 0;
+        bool pending = false;
+        bool ok = false;
+        std::string message;
+    };
+
 namespace UI::EditorCommands {
 std::string GetFirePatternRecorderStatus(bool& interrupted);
 bool IsFirePatternRecorderRunning();
@@ -170,6 +178,11 @@ void StopFirePatternRecorder();
 OutputConnectionTestResult TestOutputConnection();
 OutputConnectionTestResult ApplyOutputRuntimeFromCurrentConfig(
         std::chrono::milliseconds timeout = std::chrono::milliseconds(500));
+uint64_t RequestAsyncOutputRuntimeApply(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds(500),
+        std::string profileLogName = {});
+AsyncOutputRuntimeApplyStatus SnapshotAsyncOutputRuntimeApplyStatus();
+void RequestAsyncAutomaticDevicePoll();
 void CopyConfigProfileName(char (&destination)[kConfigProfileNameBufferSize], const std::string& name);
 std::string NormalizeProfileFileName(const char* rawName);
 bool SelectConfigProfile(const char* name, char (&profileName)[kConfigProfileNameBufferSize],

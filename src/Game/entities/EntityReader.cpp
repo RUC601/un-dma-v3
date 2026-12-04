@@ -130,10 +130,6 @@ ColdWorkerTelemetrySnapshot GetColdWorkerTelemetrySnapshot() {
     return out;
 }
 
-void NotifyColdWorkerWake() noexcept {
-    OW::EntityMaintenance::ColdWorkerBridge::Global().NotifyWake();
-}
-
 void entity_cold_thread() {
     Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::EntityDecrypt);
     auto& bridge = OW::EntityMaintenance::ColdWorkerBridge::Global();
@@ -328,10 +324,11 @@ void entity_cold_thread() {
             V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
             SampleGameResolutionCold(lastResolutionSampleTick);
         }
-        if (lastAutoSensTick == 0 || static_cast<DWORD>(coldNow - lastAutoSensTick) >= 1000u) {
+        if (OW::HasUrgentGameMouseSensitivityRequest() ||
+            lastAutoSensTick == 0 || static_cast<DWORD>(coldNow - lastAutoSensTick) >= 1000u) {
             lastAutoSensTick = coldNow;
             V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
-            OW::RefreshAutoGameMouseSensitivity(false);
+            OW::ServicePendingGameMouseSensitivityRequest();
         }
 
         // 3. Per-actor cold metadata probes using lock-free Hot->Cold work roster.
@@ -724,7 +721,8 @@ void entity_cold_thread() {
             ? std::chrono::milliseconds(1)
             : (hasActiveRoster ? std::chrono::milliseconds(3) : std::chrono::milliseconds(10));
         bridge.WaitForWork(idleWait, [&]() {
-            return !OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected();
+            return !OW::RuntimeWorkersRunning() || !OW::ProcessConnection::IsConnected() ||
+                OW::HasUrgentGameMouseSensitivityRequest();
         });
     }
 
@@ -1102,7 +1100,6 @@ void entity_thread() {
     OW::EntityMaintenance::HotBatchContext<RosterEntry> hotBatch{};
     OW::EntityMaintenance::ColdMaintenanceContext coldMaint{};
     const auto hotFieldScatter = hotBatch.HotScatter();
-    const auto hotGuardScatter = hotBatch.GuardScatter();
     struct DynamicScatterOwner {
         VMMDLL_SCATTER_HANDLE value = mem.CreateScatterHandle();
         ~DynamicScatterOwner() { if (value) mem.CloseScatterHandle(value); }
@@ -1114,7 +1111,6 @@ void entity_thread() {
     auto& successfulSamples = hotBatch.successfulSamples;
     auto& nativeHitboxLogSignatures = hotBatch.nativeHitboxLogSignatures;
     auto& hotScatterPages = hotBatch.hotScatterPages;
-    auto& guardScatterPages = hotBatch.guardScatterPages;
     auto& rosterByAddress = hotBatch.rosterByAddress;
     auto& rawScanSeenComponents = coldMaint.rawScanSeenComponents;
     auto& scheduledRawComponents = coldMaint.scheduledRawComponents;
@@ -1128,13 +1124,17 @@ void entity_thread() {
     auto measurementStart=std::chrono::steady_clock::now();
     size_t measuredCycles=0; double hotTotalMs=0, hotMaxMs=0;
     OW::AcquisitionTelemetry::PhaseWindow phaseWindow{};
+    int lastHotRateHz = OW::Config::NormalizeEntityHotRateHz(
+        OW::Config::entityHotRateHz.load(std::memory_order_acquire));
+    int hotRatePhaseAccum = V2::Acquisition::kTargetHz - lastHotRateHz;
     auto refreshAutoSensitivityCold = [&](DWORD nowTick) {
         if (!OW::ProcessConnection::IsConnected()) return;
-        if (lastAutoSensRefreshTick != 0 && static_cast<DWORD>(nowTick - lastAutoSensRefreshTick) < 1000u)
+        const bool urgent = OW::HasUrgentGameMouseSensitivityRequest();
+        if (!urgent && lastAutoSensRefreshTick != 0 && static_cast<DWORD>(nowTick - lastAutoSensRefreshTick) < 1000u)
             return;
         lastAutoSensRefreshTick = nowTick;
         V2::Memory::DmaAdmissionController::ScopedContext coldSensScope(V2::Memory::DmaReadClass::Cold);
-        OW::RefreshAutoGameMouseSensitivity(false);
+        OW::ServicePendingGameMouseSensitivityRequest();
     };
     DWORD lastColdWorkRosterPublishTick = 0;
     uint64_t lastColdWorkRosterSig = 0;
@@ -1205,6 +1205,33 @@ void entity_thread() {
 
         V2::Acquisition::Wait(nextProcessTick, entityProcessPeriod);
         const bool dualThreadActive = OW::IsDualThreadColdSplitActive();
+        const int targetHotHz = OW::Config::NormalizeEntityHotRateHz(
+            OW::Config::entityHotRateHz.load(std::memory_order_acquire));
+        if (targetHotHz != lastHotRateHz) {
+            lastHotRateHz = targetHotHz;
+            hotRatePhaseAccum = V2::Acquisition::kTargetHz - targetHotHz;
+        }
+        bool runEntityHotThisTick = true;
+        if (targetHotHz < V2::Acquisition::kTargetHz && !entityRoster.empty()) {
+            hotRatePhaseAccum += targetHotHz;
+            if (hotRatePhaseAccum >= V2::Acquisition::kTargetHz) {
+                hotRatePhaseAccum -= V2::Acquisition::kTargetHz;
+                runEntityHotThisTick = true;
+            } else {
+                runEntityHotThisTick = false;
+            }
+        }
+        if (!runEntityHotThisTick) {
+            bool cameraSampled = false;
+            {
+                V2::Memory::DmaAdmissionController::ScopedContext hotDmaScope(V2::Memory::DmaReadClass::Hot);
+                cameraSampled = SampleAcquisitionCamera();
+            }
+            if (cameraSampled) {
+                OW::TargetingDetail::TryPublishCameraOnlyFrame(connectionEpoch, processSceneGeneration);
+            }
+            continue;
+        }
 
     auto sampleGameResolution = [&]() {
         SampleGameResolutionCold(lastFallbackResolutionSampleTick);
@@ -1774,6 +1801,74 @@ void entity_thread() {
             for(const auto& slot:slots->second)if(slot.present && slot.enabled)
                 neededBones|=slot.preset.trigger.boneMask;
 
+        // Dynamically determine whether any active feature requires ally skeleton/hitbox geometry.
+        bool needAllyGeometry = false;
+        {
+            const auto visualSettings = V2::HeroSettings::Snapshot();
+            if (visualSettings && visualSettings->display.allies &&
+                (OW::Config::draw_skel || OW::Config::draw_hitbox ||
+                 visualSettings->display.hitboxContour || visualSettings->display.hitboxFill)) {
+                needAllyGeometry = true;
+            }
+            if (!needAllyGeometry) {
+                const int globalTeam = OW::Config::View_aimbotTeam();
+                const auto globalRoleMode = OW::ClampRoleUtilityMode(OW::Config::aimRoleUtilityMode);
+                if (globalTeam == 1 || globalTeam == 2 ||
+                    globalRoleMode == OW::RoleUtilityMode::SmartAna) {
+                    needAllyGeometry = true;
+                }
+            }
+            const auto slotNeedsAllies = [](const OW::Config::HeroSlotPreset& slot) -> bool {
+                if (!slot.present || !slot.enabled)
+                    return false;
+                if (slot.preset.targetTeam == 1 || slot.preset.targetTeam == 2)
+                    return true;
+                if (slot.preset.allyKey != OW::Labels::kAimActivationKeyNoneIndex)
+                    return true;
+                if (OW::ClampRoleUtilityMode(slot.preset.roleUtilityMode) == OW::RoleUtilityMode::SmartAna)
+                    return true;
+                return false;
+            };
+            auto checkHeroStoreNeedsAllies = [&](const auto& store, uint64_t heroKey) -> bool {
+                const auto slots = store.find(heroKey);
+                if (slots == store.end())
+                    return false;
+                for (const auto& slot : slots->second) {
+                    if (slotNeedsAllies(slot))
+                        return true;
+                }
+                return false;
+            };
+            if (!needAllyGeometry) {
+                needAllyGeometry =
+                    checkHeroStoreNeedsAllies(heroSlots, localCycleSnapshot.HeroID) ||
+                    (localCycleSnapshot.HeroID != 0 && checkHeroStoreNeedsAllies(heroSlots, 0)) ||
+                    checkHeroStoreNeedsAllies(heroTriggerSlots, localCycleSnapshot.HeroID) ||
+                    (localCycleSnapshot.HeroID != 0 && checkHeroStoreNeedsAllies(heroTriggerSlots, 0));
+            }
+            if (!needAllyGeometry && localCycleSnapshot.HeroID != 0) {
+                for (const auto& def : OW::AllHeroSkillDefinitions()) {
+                    if (!OW::IsHeroSkillDefinitionActiveForRuntime(def, localCycleSnapshot.HeroID))
+                        continue;
+                    const bool allySkill =
+                        OW::HasHeroSkillControl(def, OW::HeroSkillControls::AllyHealthThreshold) ||
+                        def.automation == OW::SkillAutomation::MercyBeam ||
+                        def.automation == OW::SkillAutomation::LucioSong;
+                    if (!allySkill)
+                        continue;
+                    if (OW::Config::GetHeroSkillSettings(
+                            localCycleSnapshot.HeroID, def.skillId, def.defaultSettings).enabled) {
+                        needAllyGeometry = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool localTeamConfirmedForSkip =
+            localCycleSnapshot.address != 0 &&
+            localCycleSnapshot.team_known &&
+            !OW::c_entity::IsDeathmatchTeamKey(localCycleSnapshot.team_key);
+
         const auto& activeOffsetsForHotBatch = offset::Active();
         const auto prepareSkeletonScatter=[&](VMMDLL_SCATTER_HANDLE scatter,uint64_t at,void* dst,size_t bytes,DWORD* actual) {
             ++pipelineStats.hotScatterRequestedCount;
@@ -1923,102 +2018,111 @@ void entity_thread() {
                 }
                 if(cached.angle)extraRequest(item,cached.angle+OW::kPlayerControllerViewDirectionOffset,
                     &item.viewDirection,sizeof(item.viewDirection),item.viewDirectionBytes);
-                auto skeletonOwner = cacheIt->second->entity;
-                cached.ApplyBases(skeletonOwner);
-                skeletonOwner.connection_epoch = connectionEpoch;
-                skeletonOwner.scene_generation = processSceneGeneration;
-                skeletonOwner.Alive=cached.alive;skeletonOwner.PlayerHealth=cached.playerHealth;
-                item.skeletonPrepared = cached.skeletonCache.valid &&
-                    cached.skeletonCache.identity==skeletonOwner.SkeletonIdentity();
-                item.skeletonRevision = cached.skeletonCache.revision;
-                if (!item.skeletonPrepared) {
-                    cached.cachedSkeletonValid = false;
-                    cached.skeletonCache.valid=false;
-                }
-                const auto& skeleton=cached.skeletonCache;
-                const bool nativeGeometry=NativeHitboxRuntimeEnabled() && offset::UsesNativeModelGeometry() && item.skeletonPrepared;
-                if(nativeGeometry && !cached.nativeHitboxLayout.Matches(cached.velocity,skeleton.revision)) {
-                    ++pipelineStats.hotGeometryLayoutLoads;
-                    OW::NativeHitboxes::LoadLayout(cached.nativeHitboxLayout,cached.velocity,skeleton.revision,skeleton.boneCount,
-                        [&](uint64_t at,void* data,size_t size) {
-                            ++pipelineStats.hotGeometryLayoutReads;pipelineStats.hotGeometryLayoutBytes+=size;
-                            const bool ok=mem.ReadFreshExact(at,data,size);
-                            if(!ok)++pipelineStats.hotGeometryLayoutFailures;
-                            return ok;
-                        }, processLoopTick);
-                }
-                if(item.skeletonPrepared && skeleton.bonesBase) {
-                    std::array<int,19> indices{}; size_t count=0;
-                    for(size_t slot=0;slot<18;++slot) {
-                        if(skeleton.mappedIndices[slot]<0 || (!OW::Config::draw_skel && slot>=3 &&
-                            !OW::SkeletonBoneMaskIncludesRenderSlot(neededBones,slot)))continue;
-                        item.boneRequested[slot]=true;indices[count++]=skeleton.mappedIndices[slot];
-                        item.guardedBoneIndices.push_back(skeleton.mappedIndices[slot]);
+                const bool isLocalActor = (cached.angle != 0) ||
+                    (localCycleSnapshot.address != 0 && componentParent == localCycleSnapshot.address);
+                const bool isConfirmedAlly = !isLocalActor &&
+                    localTeamConfirmedForSkip &&
+                    cached.matchIdValid &&
+                    cached.confirmedTeam.ConfirmIdentity(linkParent, cached.matchId) &&
+                    !OW::c_entity::IsDeathmatchTeamKey(cached.confirmedTeam.key) &&
+                    cached.confirmedTeam.key == localCycleSnapshot.team_key;
+                item.geometrySkipped = isLocalActor || (isConfirmedAlly && !needAllyGeometry);
+
+                if (!item.geometrySkipped) {
+                    const auto expectedSkeletonIdentity = cached.ExpectedSkeletonIdentity(
+                        cacheIt->second->entity, connectionEpoch, processSceneGeneration);
+                    item.skeletonPrepared = cached.skeletonCache.valid &&
+                        cached.skeletonCache.identity == expectedSkeletonIdentity;
+                    item.skeletonRevision = cached.skeletonCache.revision;
+                    if (!item.skeletonPrepared) {
+                        cached.cachedSkeletonValid = false;
+                        cached.skeletonCache.valid=false;
                     }
-                    if(skeleton.hasBotChest && skeleton.botChestMappedIndex>=0) {
-                        item.botChestRequested=true;indices[count++]=skeleton.botChestMappedIndex;
-                        item.guardedBoneIndices.push_back(skeleton.botChestMappedIndex);
+                    const auto& skeleton=cached.skeletonCache;
+                    const bool nativeGeometry=NativeHitboxRuntimeEnabled() && offset::UsesNativeModelGeometry() && item.skeletonPrepared;
+                    if(nativeGeometry && !cached.nativeHitboxLayout.Matches(cached.velocity,skeleton.revision)) {
+                        ++pipelineStats.hotGeometryLayoutLoads;
+                        OW::NativeHitboxes::LoadLayout(cached.nativeHitboxLayout,cached.velocity,skeleton.revision,skeleton.boneCount,
+                            [&](uint64_t at,void* data,size_t size) {
+                                ++pipelineStats.hotGeometryLayoutReads;pipelineStats.hotGeometryLayoutBytes+=size;
+                                const bool ok=mem.ReadFreshExact(at,data,size);
+                                if(!ok)++pipelineStats.hotGeometryLayoutFailures;
+                                return ok;
+                            }, processLoopTick);
                     }
-                    std::sort(indices.begin(),indices.begin()+count);
-                    if(nativeGeometry && cached.nativeHitboxLayout.Matches(cached.velocity,skeleton.revision)) {
-                        item.sharedGeometryPoses=item.geometryPoses.Build(std::span(indices.data(),count),
-                            cached.nativeHitboxLayout.boneIndices,skeleton.boneCount,skeleton.bonesBase);
-                    }
-                    if(item.sharedGeometryPoses) {
-                        for(auto& range:item.geometryPoses.ranges)
-                            range.prepared=extraRequest(item,skeleton.bonesBase+uint64_t(range.first)*48,
-                                item.geometryPoses.data.data()+range.offset,range.size,range.bytes);
-                        for(const auto index:cached.nativeHitboxLayout.boneIndices)
-                            item.guardedBoneIndices.push_back(index);
-                        // Translation views are completed only after ExecuteReadScatter.
-                        for(size_t n=0;n<count;++n)item.boneRanges[item.boneRangeCount++]={indices[n],indices[n],0,12,0,false};
-                        pipelineStats.hotGeometryPoseBytes+=item.geometryPoses.data.size();
-                        pipelineStats.hotGeometryPoseRanges+=item.geometryPoses.ranges.size();
-                        pipelineStats.hotGeometryFullPoseBytes+=size_t(skeleton.boneCount)*48;
-                    } else {
-                    size_t packedOffset=0;
-                    for(size_t begin=0;begin<count;) {
-                        size_t end=begin+1;
-                        while(end<count && indices[end]<=indices[end-1]+2)++end;
-                        auto& range=item.boneRanges[item.boneRangeCount++];
-                        range.first=indices[begin];range.last=indices[end-1];range.offset=packedOffset;
-                        range.size=size_t(range.last-range.first)*0x30+sizeof(XMFLOAT3);
-                        range.prepared=extraRequest(item,skeleton.bonesBase+0x20+uint64_t(range.first)*0x30,
-                            item.boneData.data()+packedOffset,range.size,range.bytes);
-                        packedOffset+=range.size;begin=end;
-                    }
-                    }
-                }
-                if(nativeGeometry) {
-                    auto& capture=item.nativeHitboxes;
-                    const bool rereadShapes = !cached.nativeHitboxLayout.ShapesCacheFresh(
-                        processLoopTick, nativeHitboxShapeCacheMs);
-                    capture.Reset(cached.nativeHitboxLayout, rereadShapes);
-                    if(capture.prepared) {
-                        const auto request=[&](uint64_t at,void* data,size_t size,DWORD& bytes) {
-                            if(!extraRequest(item,at,data,size,bytes))capture.prepared=false;
-                        };
-                        request(cached.velocity+0xC8,&capture.observedRoot,8,capture.rootBytes);
-                        request(capture.layout.root,capture.observedHeader.data(),48,capture.headerBytes);
-                        if (!capture.usedCachedShapes) {
-                            request(capture.layout.spheres,capture.spheres.data(),capture.spheres.size(),capture.sphereBytes);
-                            request(capture.layout.capsules,capture.capsules.data(),capture.capsules.size(),capture.capsuleBytes);
-                            pipelineStats.hotGeometryShapeBytes+=capture.spheres.size()+capture.capsules.size();
+                    if(item.skeletonPrepared && skeleton.bonesBase) {
+                        std::array<int,19> indices{}; size_t count=0;
+                        for(size_t slot=0;slot<18;++slot) {
+                            if(skeleton.mappedIndices[slot]<0 || (!OW::Config::draw_skel && slot>=3 &&
+                                !OW::SkeletonBoneMaskIncludesRenderSlot(neededBones,slot)))continue;
+                            item.boneRequested[slot]=true;indices[count++]=skeleton.mappedIndices[slot];
+                            item.guardedBoneIndices.push_back(skeleton.mappedIndices[slot]);
+                        }
+                        if(skeleton.hasBotChest && skeleton.botChestMappedIndex>=0) {
+                            item.botChestRequested=true;indices[count++]=skeleton.botChestMappedIndex;
+                            item.guardedBoneIndices.push_back(skeleton.botChestMappedIndex);
+                        }
+                        std::sort(indices.begin(),indices.begin()+count);
+                        if(nativeGeometry && cached.nativeHitboxLayout.Matches(cached.velocity,skeleton.revision)) {
+                            item.sharedGeometryPoses=item.geometryPoses.Build(std::span(indices.data(),count),
+                                cached.nativeHitboxLayout.boneIndices,skeleton.boneCount,skeleton.bonesBase);
+                        }
+                        if(item.sharedGeometryPoses) {
+                            for(auto& range:item.geometryPoses.ranges)
+                                range.prepared=extraRequest(item,skeleton.bonesBase+uint64_t(range.first)*48,
+                                    item.geometryPoses.data.data()+range.offset,range.size,range.bytes);
+                            for(const auto index:cached.nativeHitboxLayout.boneIndices)
+                                item.guardedBoneIndices.push_back(index);
+                            // Translation views are completed only after ExecuteReadScatter.
+                            for(size_t n=0;n<count;++n)item.boneRanges[item.boneRangeCount++]={indices[n],indices[n],0,12,0,false};
+                            pipelineStats.hotGeometryPoseBytes+=item.geometryPoses.data.size();
+                            pipelineStats.hotGeometryPoseRanges+=item.geometryPoses.ranges.size();
+                            pipelineStats.hotGeometryFullPoseBytes+=size_t(skeleton.boneCount)*48;
+                        } else {
+                        size_t packedOffset=0;
+                        for(size_t begin=0;begin<count;) {
+                            size_t end=begin+1;
+                            while(end<count && indices[end]<=indices[end-1]+2)++end;
+                            auto& range=item.boneRanges[item.boneRangeCount++];
+                            range.first=indices[begin];range.last=indices[end-1];range.offset=packedOffset;
+                            range.size=size_t(range.last-range.first)*0x30+sizeof(XMFLOAT3);
+                            range.prepared=extraRequest(item,skeleton.bonesBase+0x20+uint64_t(range.first)*0x30,
+                                item.boneData.data()+packedOffset,range.size,range.bytes);
+                            packedOffset+=range.size;begin=end;
+                        }
                         }
                     }
-                } else if(item.skeletonPrepared && ModelHitboxRuntimeEnabled() && OW::ModelShapes::Supported(cached.heroId) &&
-                   skeleton.valid && skeleton.shapeModelIndex>=0 && skeleton.shapeMaxIndex>=0 && skeleton.shapeMaxIndex<skeleton.boneCount) {
-                    item.shapeBoneData.resize(size_t(skeleton.shapeMaxIndex+1)*0x30);
-                    if(!extraRequest(item,skeleton.bonesBase,item.shapeBoneData.data(),
-                        item.shapeBoneData.size(),item.shapeBoneBytes))item.shapeBoneData.clear();
-                    else for(const auto mapped:skeleton.shapeMapped)if(mapped>=0)item.guardedBoneIndices.push_back(mapped);
-                }
-                if(item.skeletonPrepared) {
-                    item.skeletonBefore.Queue(skeleton.layout,skeleton.identity,
-                        skeleton.heroId==OW::eHero::HERO_DVA,item.guardedBoneIndices,
-                        [&](uint64_t at,void* dst,size_t bytes,DWORD* actual) {
-                            return prepareSkeletonScatter(hotFieldScatter,at,dst,bytes,actual);
-                        });
+                    if(nativeGeometry) {
+                        auto& capture=item.nativeHitboxes;
+                        const bool rereadShapes = !cached.nativeHitboxLayout.ShapesCacheFresh(
+                            processLoopTick, nativeHitboxShapeCacheMs);
+                        capture.Reset(cached.nativeHitboxLayout, rereadShapes);
+                        if(capture.prepared) {
+                            const auto request=[&](uint64_t at,void* data,size_t size,DWORD& bytes) {
+                                if(!extraRequest(item,at,data,size,bytes))capture.prepared=false;
+                            };
+                            request(cached.velocity+0xC8,&capture.observedRoot,8,capture.rootBytes);
+                            request(capture.layout.root,capture.observedHeader.data(),48,capture.headerBytes);
+                            if (!capture.usedCachedShapes) {
+                                request(capture.layout.spheres,capture.spheres.data(),capture.spheres.size(),capture.sphereBytes);
+                                request(capture.layout.capsules,capture.capsules.data(),capture.capsules.size(),capture.capsuleBytes);
+                                pipelineStats.hotGeometryShapeBytes+=capture.spheres.size()+capture.capsules.size();
+                            }
+                        }
+                    } else if(item.skeletonPrepared && ModelHitboxRuntimeEnabled() && OW::ModelShapes::Supported(cached.heroId) &&
+                       skeleton.valid && skeleton.shapeModelIndex>=0 && skeleton.shapeMaxIndex>=0 && skeleton.shapeMaxIndex<skeleton.boneCount) {
+                        item.shapeBoneData.resize(size_t(skeleton.shapeMaxIndex+1)*0x30);
+                        if(!extraRequest(item,skeleton.bonesBase,item.shapeBoneData.data(),
+                            item.shapeBoneData.size(),item.shapeBoneBytes))item.shapeBoneData.clear();
+                        else for(const auto mapped:skeleton.shapeMapped)if(mapped>=0)item.guardedBoneIndices.push_back(mapped);
+                    }
+                    if(item.skeletonPrepared) {
+                        item.skeletonBefore.Queue(skeleton.layout,skeleton.identity,
+                            skeleton.heroId==OW::eHero::HERO_DVA,item.guardedBoneIndices,
+                            [&](uint64_t at,void* dst,size_t bytes,DWORD* actual) {
+                                return prepareSkeletonScatter(hotFieldScatter,at,dst,bytes,actual);
+                            });
+                    }
                 }
                 item.prepared=true;
                 hotFieldBatchIndex.emplace(componentParent, itemIndex);
@@ -2067,16 +2171,16 @@ void entity_thread() {
                 continue;
             }
             auto& entry = *rosterLookup->second;
-            OW::c_entity next=entry.entity;
-            cached.ApplyBases(next);
-            const auto* discovery=cycleDiscoveries.Find(next.address,next.LinkParent,GetTickCount());
-            if(!discovery || item.observedMatchId!=next.match_id ||
-                discovery->match!=next.match_id || discovery->hero!=next.HeroID ||
-                next.body_absence_revision!=OW::EntityBodyAbsenceRevision(next.address) ||
+            const auto* discovery=cycleDiscoveries.Find(entry.entity.address,entry.entity.LinkParent,GetTickCount());
+            if(!discovery || item.observedMatchId!=entry.entity.match_id ||
+                discovery->match!=entry.entity.match_id || discovery->hero!=entry.entity.HeroID ||
+                entry.entity.body_absence_revision!=OW::EntityBodyAbsenceRevision(entry.entity.address) ||
                 (completeActorMembershipKnown && std::find(cycleMemberPairs.begin(),cycleMemberPairs.end(),
-                    std::make_pair(next.address,next.LinkParent))==cycleMemberPairs.end())) {
+                    std::make_pair(entry.entity.address,entry.entity.LinkParent))==cycleMemberPairs.end())) {
                 entry.entity.body_valid=false;rejectHot(14);continue;
             }
+            OW::c_entity next=entry.entity;
+            cached.ApplyBases(next);
             if(item.reads.DeathRead() && item.reads.health.death==1) {
                 item.applied=commitObservedDeath(entry,next,*discovery,item.bodyObservation,item.readStartedTick);
                 if(item.applied)++hotUpdated;
@@ -2112,7 +2216,7 @@ void entity_thread() {
             next.pos=position;next.velocity={velocity.velocity.x,velocity.velocity.y,velocity.velocity.z};
             next.rotation_valid = item.RotationRead() && item.RotationGuarded();
             if (next.rotation_valid) next.Rot = item.rotation;
-            const auto previousNativeHitboxes = next.native_hitboxes;
+            auto previousNativeHitboxes = std::move(next.native_hitboxes);
             const auto previousModelWorld = next.model_world;
             next.ClearSkeletonObservation();
             if(item.reads.scatterOk && item.reads.modelWorldRequested && item.reads.modelWorldBytes==sizeof(item.reads.modelWorld))
@@ -2120,20 +2224,57 @@ void entity_thread() {
             if(item.sharedGeometryPoses)
                 for(size_t n=0;n<item.boneRangeCount;++n)
                     item.boneRanges[n]=item.geometryPoses.TranslationView(item.boneRanges[n].first);
-            const bool skeletonConfirmed = item.skeletonPrepared &&
+            bool skeletonConfirmed = !item.geometrySkipped && item.skeletonPrepared &&
                 item.skeletonRevision == cached.skeletonCache.revision &&
                 (!next.VelocityBase || cached.skeletonCache.layout.sourceAddress != next.VelocityBase + 0x8B0 ||
                  item.reads.velocity.bonedata == cached.skeletonCache.boneData) &&
-                next.CommitSkeletonPosesGuarded(cached.skeletonCache,item.skeletonBefore,item.skeletonAfter,item.skeletonRevision,
+                next.CommitSkeletonPosesSingleGuard(cached.skeletonCache,item.skeletonBefore,item.skeletonRevision,
                     std::span(item.boneRanges.data(), item.boneRangeCount),
                     item.sharedGeometryPoses ? std::span<const uint8_t>(item.geometryPoses.data) : std::span<const uint8_t>(item.boneData),
                     item.boneRequested, item.botChestRequested,item.readCompletedTick);
+            bool rejectedByJump = false;
+            if (skeletonConfirmed &&
+                next.skeleton_bone_valid[0] &&
+                cached.cachedSkeletonValid &&
+                cached.cachedSkeletonBoneValid[0] &&
+                cached.skeletonCache.revision == next.skeleton_revision &&
+                DWORD(item.readStartedTick - cached.skeletonUpdateTick) <= 80u) {
+                const OW::Vector3 prevRelHead = cached.cachedSkeletonBones[0] - cached.cachedSkeletonPos;
+                const OW::Vector3 nextRelHead = next.skeleton_bones[0] - next.pos;
+                const float relHeadJump = nextRelHead.DistTo(prevRelHead);
+                if (std::isfinite(relHeadJump) && relHeadJump > 2.5f && cached.skeletonJumpRejectCount < 2) {
+                    ++cached.skeletonJumpRejectCount;
+                    next.ClearSkeletonObservation(true);
+                    next.skeleton_status = OW::Skeleton::ReadStatus::PoseReadFailed;
+                    skeletonConfirmed = false;
+                    rejectedByJump = true;
+                } else {
+                    cached.skeletonJumpRejectCount = 0;
+                }
+            } else if (skeletonConfirmed) {
+                cached.skeletonJumpRejectCount = 0;
+            }
             if (!skeletonConfirmed) {
-                // A failed pose/rotation sample does not discard an otherwise
-                // verified mapping. Only guard/identity drift schedules a rebuild.
-                cached.cachedSkeletonValid = false;
-                cached.cachedModelShapes = {};
-                next.skeleton_status = cached.skeletonCache.status;
+                if (item.geometrySkipped) {
+                    // Preserve the warm skeletonCache layout mapping so re-enabling ally
+                    // targeting/visuals resumes immediately, while clearing stale bone sample
+                    // validity so skipped frames never leak old bones or trip jump checks.
+                    cached.cachedSkeletonValid = false;
+                    cached.skeletonJumpRejectCount = 0;
+                    cached.cachedModelShapes = {};
+                } else if (rejectedByJump) {
+                    // Keep cached.cachedSkeletonValid intact as the reference pose so a 2nd
+                    // consecutive corrupt frame is still caught up to the 2-frame cap, and
+                    // preserve PoseReadFailed status instead of overwriting with cache.status.
+                    cached.cachedModelShapes = {};
+                } else {
+                    // A failed pose/rotation sample does not discard an otherwise
+                    // verified mapping. Only guard/identity drift schedules a rebuild.
+                    cached.cachedSkeletonValid = false;
+                    cached.skeletonJumpRejectCount = 0;
+                    cached.cachedModelShapes = {};
+                    next.skeleton_status = cached.skeletonCache.status;
+                }
             }
             const DWORD skeletonCompleted = GetTickCount();
             if (!OW::PresentationTiming::ObservationWindowFresh32(item.readStartedTick, skeletonCompleted, skeletonCompleted)) {
@@ -2162,7 +2303,8 @@ void entity_thread() {
                     auto candidateNative = item.nativeHitboxes.Commit(
                         cached.skeletonCache.revision,item.readStartedTick,next.model_world,
                         item.geometryPoses,nativeModel,cached.skeletonCache.shapeMapped);
-                    committedNativeValid = candidateNative.Matches(next.VelocityBase,next.skeleton_revision);
+                    committedNativeValid = candidateNative.Matches(next.VelocityBase,next.skeleton_revision) &&
+                        OW::c_entity::ValidateNativeHitboxesGeometry(candidateNative, next.pos);
                     if (!committedNativeValid) {
                         if (item.nativeHitboxes.Complete())
                             ++pipelineStats.hotGeometryRejectedSamples;
@@ -2231,7 +2373,7 @@ void entity_thread() {
                         }
                     }
                 }
-                if (!committedNativeValid) {
+                if (!committedNativeValid && !item.geometrySkipped) {
                     const bool retainFreshNative =
                         cached.skeletonCache.valid &&
                         cached.nativeHitboxLayout.Matches(next.VelocityBase,cached.skeletonCache.revision) &&
@@ -2244,7 +2386,7 @@ void entity_thread() {
                           item.nativeHitboxes.observedHeader == cached.nativeHitboxLayout.header)) &&
                         DWORD(item.readStartedTick - previousNativeHitboxes.tick) <= 100;
                     if (retainFreshNative) {
-                        next.native_hitboxes = previousNativeHitboxes;
+                        next.native_hitboxes = std::move(previousNativeHitboxes);
                         if (!next.HasCurrentModelWorldTransform() &&
                             previousModelWorld.valid &&
                             previousModelWorld.modelBase == next.VelocityBase) {
@@ -2341,13 +2483,13 @@ void entity_thread() {
             if(resetHotHistory){resetRenderHistory(next,item.readCompletedTick);entry.skippedJumpObservations=0;}
             next.team_known=cached.confirmedTeam.ConfirmIdentity(next.LinkParent,next.match_id);
             next.team_key=next.team_known?cached.confirmedTeam.key:0;
-            entry.entity=next;entry.seenThisCycle=true;entry.lastHotReadTick=item.readCompletedTick;
-            if(rawScanSeenComponents.contains(next.address)) {
-                entry.lastScanSeenTick=discovery->tick;entry.entity.actual_scan_generation=OW::last_consumed_raw_scan_generation;
-                entry.entity.actual_scan_source=consumedScanSource;
-            }
             if(next.address==localCycleSnapshot.address) {
                 if(OW::TryCommitLocalEntity(next,item.readCompletedTick))localCycleSnapshot=next;
+            }
+            entry.entity=std::move(next);entry.seenThisCycle=true;entry.lastHotReadTick=item.readCompletedTick;
+            if(rawScanSeenComponents.contains(entry.entity.address)) {
+                entry.lastScanSeenTick=discovery->tick;entry.entity.actual_scan_generation=OW::last_consumed_raw_scan_generation;
+                entry.entity.actual_scan_source=consumedScanSource;
             }
             item.applied=true;
             ++hotUpdated;
@@ -2412,57 +2554,12 @@ void entity_thread() {
                     hotCameraStartedMs,
                     hotCameraCompletedMs,
                     ok && fusedCameraBytes == sizeof(fusedCamera) && fusedProjectionBytes == sizeof(fusedProjection));
-            bool guardQueued=false;
-            guardScatterPages.clear();
-            size_t guardReqCount = 0;
-            const auto recordGuardPrepare = [&](VMMDLL_SCATTER_HANDLE scatter, uint64_t at, void* dst, size_t bytes, DWORD* actual) {
-                ++guardReqCount;
-                if (bytes) {
-                    const auto last = (at + bytes - 1) & kScatterPageMask;
-                    for (auto page = at & kScatterPageMask;; page += 0x1000) {
-                        guardScatterPages.insert(page);
-                        if (page == last) break;
-                    }
-                }
-                return prepareSkeletonScatter(scatter, at, dst, bytes, actual);
-            };
-            const auto guardPrepStarted = std::chrono::steady_clock::now();
-            if(ok && hotGuardScatter)for(auto& item:hotFieldBatchItems) {
-                const auto found=componentBaseCache.find(item.componentParent);
-                if(found==componentBaseCache.end() || found->second->linkParent!=item.linkParent)continue;
-                const auto& cached=*found->second;
-                if(item.rotationGuard.beforePrepared && cached.rotation) {
-                    guardQueued=true;
-                    item.rotationGuard.afterPrepared=recordGuardPrepare(hotGuardScatter,
-                        OW::Skeleton::AddressOffset(cached.rotation,offset::RotationBase_Sub1),
-                        &item.rotationGuard.after,sizeof(item.rotationGuard.after),&item.rotationGuard.afterBytes);
-                }
-                if(item.skeletonPrepared && item.skeletonRevision==cached.skeletonCache.revision) {
-                    guardQueued=true;
-                    item.skeletonAfter.Queue(cached.skeletonCache.layout,cached.skeletonCache.identity,
-                        cached.skeletonCache.heroId==OW::eHero::HERO_DVA,item.guardedBoneIndices,
-                        [&](uint64_t at,void* dst,size_t bytes,DWORD* actual) {
-                            return recordGuardPrepare(hotGuardScatter,at,dst,bytes,actual);
-                        });
-                }
-            }
-            cycleTelemetry.guardPrepareMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - guardPrepStarted).count();
-            cycleTelemetry.guardDistinctPages = guardScatterPages.size();
-            cycleTelemetry.guardScatterReqs = guardReqCount;
-            bool guardOk=ok && hotGuardScatter;
-            if(guardOk && guardQueued) {
-                const auto guardExecStarted = std::chrono::steady_clock::now();
-                {
-                    ScopedPipelinePhaseTimer timer(pipelineStats.phase.hotScatterExecuteMs);
-                    Diagnostics::ScopedDmaCallsite tag(Diagnostics::DmaCallsite::EntityHotScatter);
-                    guardOk=mem.ExecuteReadScatter(hotGuardScatter);
-                }
-                cycleTelemetry.guardExecClearMs = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - guardExecStarted).count();
-                ++pipelineStats.hotScatterExecuteCount; ++dmaFieldWindow.hotScatterExecute;
-                if(!guardOk){++pipelineStats.hotScatterExecuteFailCount; ++dmaFieldWindow.hotScatterExecuteFail;}
-            }
+            // Single-pass lightweight metadata guards + zero-DMA CPU geometric sanity checks
+            // replace the second-pass hotGuardScatter round-trip.
+            cycleTelemetry.guardPrepareMs = 0.0;
+            cycleTelemetry.guardExecClearMs = 0.0;
+            cycleTelemetry.guardDistinctPages = 0;
+            cycleTelemetry.guardScatterReqs = 0;
             if (!fusedCameraOk)
                 SampleAcquisitionCamera();
             const DWORD completed=GetTickCount();
@@ -2471,21 +2568,18 @@ void entity_thread() {
             for(auto& item:hotFieldBatchItems) {
                 item.skeletonReadStartedTick=started;
                 item.readStartedTick=started;
-                // Visibility belongs to the first scatter; the second skeleton
-                // guard must not extend its sample time or next due time.
                 item.hotFieldsReadStartedTick=started;
                 item.hotFieldsReadCompletedTick=hotFieldsCompleted;
                 item.readCompletedTick=completed;
-                item.rotationGuard.executed=guardOk;
+                item.rotationGuard.executed=ok;
                 item.skeletonBefore.executed=ok;
-                item.skeletonAfter.executed=guardOk;
                 const auto found=componentBaseCache.find(item.componentParent);
                 if(item.rotationGuard.beforePrepared &&
                    found!=componentBaseCache.end() && found->second->linkParent==item.linkParent) {
                     // New/moved rotation leaves become eligible on the next hot
                     // batch; never follow the new pointer synchronously here.
-                    const bool leafKnown=item.rotationGuard.Stable() && OW::IsPlausibleUserPointer(item.rotationGuard.after);
-                    found->second->rotationLeaf=leafKnown?item.rotationGuard.after:0;
+                    const bool leafKnown=item.rotationGuard.BeforeValid() && OW::IsPlausibleUserPointer(item.rotationGuard.before);
+                    found->second->rotationLeaf=leafKnown?item.rotationGuard.before:0;
                 }
                 item.sampleTimeUs=RuntimeTrace::NowUs();
                 item.reads.scatterExecuted=false; item.reads.scatterOk=ok && item.prepared;
@@ -2730,7 +2824,7 @@ void entity_thread() {
                 !cache->second->baseUpdateTick || !cache->second->entity.body_valid ||
                 cache->second->entity.HeroID!=proof->hero ||
                 (cache->second->stat && !cache->second->participantIdentityValid) ||
-                (cache->second->alive && cache->second->velocity && !cache->second->skeletonCache.valid &&
+                (!cache->second->angle && cache->second->alive && cache->second->velocity && !cache->second->skeletonCache.valid &&
                  (cache->second->skeletonCache.status==OW::Skeleton::ReadStatus::Empty ||
                   cache->second->skeletonCache.status==OW::Skeleton::ReadStatus::LayoutChanged));
         }
@@ -3004,7 +3098,7 @@ void entity_thread() {
             // so hero-swap deduplication and admission stay zero-latency.
             markCold(ColdStage::Identity,!dualThreadActive && coldRecord.stat && !coldRecord.participantIdentityValid &&
                 (!coldRecord.participantIdentityUpdateTick || coldNow-coldRecord.participantIdentityUpdateTick>=1000));
-            markCold(ColdStage::Skeleton,coldRecord.velocity && (!coldRecord.skeletonCache.valid ||
+            markCold(ColdStage::Skeleton,!coldRecord.angle && coldRecord.velocity && (!coldRecord.skeletonCache.valid ||
                 coldRecord.skeletonCache.identity!=skeletonIdentityOwner.SkeletonIdentity()));
             markCold(ColdStage::TeamName,!coldRecord.teamUpdateTick ||
                 coldNow-coldRecord.teamUpdateTick>=OW::kEntityDeadComponentRefreshMs);
@@ -3036,7 +3130,7 @@ void entity_thread() {
                 (!coldRecord.participantIdentityUpdateTick || coldNow-coldRecord.participantIdentityUpdateTick>=250);
             const bool essentialTeam=initializingBody && coldRecord.team && !coldRecord.confirmedTeam.known;
             const bool essentialSkeleton=initializingBody && OW::offset::UsesNativeModelGeometry() &&
-                coldRecord.velocity && !coldRecord.skeletonCache.valid &&
+                !coldRecord.angle && coldRecord.velocity && !coldRecord.skeletonCache.valid &&
                 (coldRecord.skeletonCache.status==OW::Skeleton::ReadStatus::Empty ||
                  coldRecord.skeletonCache.status==OW::Skeleton::ReadStatus::LayoutChanged);
             const auto selectedCold=initializingBody
@@ -3565,14 +3659,16 @@ void entity_thread() {
                         static_cast<unsigned long long>(velocityBoneData),
                         0ull);
                 }
-                const bool forceLocalSkeletonRefresh = entity.AngleBase != 0;
+                // Local actor skips skeleton/hitbox geometry in the hot batch; do not spend
+                // maintenance DMA reads rebuilding a local bone-ID layout that is never consumed.
+                const bool skipLocalSkeleton = entity.AngleBase != 0;
                 const auto hotSkeletonItem=hotFieldBatchIndex.find(ComponentParent);
                 const bool hotSkeletonCurrent=hotSkeletonItem!=hotFieldBatchIndex.end() && skeletonSlowCache.cachedSkeletonValid &&
                     skeletonSlowCache.skeletonUpdateTick==hotFieldBatchItems[hotSkeletonItem->second].readStartedTick;
-                const bool rebuildSkeleton = !skeletonSlowCache.skeletonCache.valid ||
-                    skeletonSlowCache.skeletonCache.identity!=entity.SkeletonIdentity();
-                const bool refreshSkeleton = rebuildSkeleton &&
-                    (forceLocalSkeletonRefresh || consumeCycleBudget(skeletonRefreshBudget));
+                const bool rebuildSkeleton = !skipLocalSkeleton &&
+                    (!skeletonSlowCache.skeletonCache.valid ||
+                     skeletonSlowCache.skeletonCache.identity!=entity.SkeletonIdentity());
+                const bool refreshSkeleton = rebuildSkeleton && consumeCycleBudget(skeletonRefreshBudget);
                 if (offset::UsesNativeModelGeometry() && refreshSkeleton) {
                     // Rebuild only the binding here. The next hot batch supplies
                     // the model transform and joint poses from one observation.
@@ -4667,8 +4763,8 @@ void entity_thread() {
             phaseWindow.Record(cycleTelemetry);
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - measurementStart).count();
             if (elapsed >= 5.0 && measuredCycles > 0) {
-                Diagnostics::Info("[UNDMA-V3] target_hz=%d cycles=%zu actual_cycle_hz=%.2f entities=%zu hot_mean_ms=%.3f hot_max_ms=%.3f",
-                    V2::Acquisition::kTargetHz, measuredCycles, measuredCycles / elapsed, hotFieldBatchItems.size(),
+                Diagnostics::Info("[UNDMA-V3] target_hz=%d hot_target_hz=%d cycles=%zu actual_cycle_hz=%.2f entities=%zu hot_mean_ms=%.3f hot_max_ms=%.3f",
+                    V2::Acquisition::kTargetHz, targetHotHz, measuredCycles, measuredCycles / elapsed, hotFieldBatchItems.size(),
                     hotTotalMs / measuredCycles, hotMaxMs);
                 Diagnostics::Info(
                     "[UNDMA-V3-PHASE-TIMING] cycles=%zu hot_prepare_ms=%.3f/%.3f cam_prepare_ms=%.3f/%.3f "

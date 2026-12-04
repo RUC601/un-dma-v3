@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "Game/AimArchitecture.hpp"
+#include "Game/EmbreeWorldScene.hpp"
 #include "Game/TargetSolutionTypes.hpp"
 #include "Utils/Types.hpp"
 
@@ -63,17 +64,24 @@ public:
         const float safeSpeed = (std::isfinite(approachSpeedMps) && approachSpeedMps > 0.0f)
             ? approachSpeedMps : 0.0f;
         const float rawOffset = cfg.baseParkMarginM + safeSpeed * cfg.approachLeadReactionSec;
-        const float hi = (std::isfinite(doorwayMaxMeters) && doorwayMaxMeters > cfg.dynamicParkMarginMinM)
-            ? (std::min)(cfg.dynamicParkMarginMaxM, doorwayMaxMeters)
-            : cfg.dynamicParkMarginMaxM;
-        return std::clamp(rawOffset, cfg.dynamicParkMarginMinM, hi);
+        const float cfgLo = (std::isfinite(cfg.dynamicParkMarginMinM) && cfg.dynamicParkMarginMinM >= 0.0f)
+            ? cfg.dynamicParkMarginMinM : 0.0f;
+        const float cfgHi = (std::isfinite(cfg.dynamicParkMarginMaxM) && cfg.dynamicParkMarginMaxM >= cfgLo)
+            ? cfg.dynamicParkMarginMaxM : cfgLo;
+        const float hi = (std::isfinite(doorwayMaxMeters) && doorwayMaxMeters >= 0.0f)
+            ? (std::min)(cfgHi, doorwayMaxMeters)
+            : cfgHi;
+        const float lo = (std::min)(cfgLo, hi);
+        return std::clamp(rawOffset, lo, hi);
     }
 
     EmbreePeekHoldDecision Evaluate(const TargetCandidate& candidate,
                                     uint64_t nowMs,
                                     bool localWeaponSupportsCharge,
                                     float doorwayMaxMeters = 0.85f,
-                                    const EmbreePeekHoldConfig& cfg = {}) noexcept {
+                                    const EmbreePeekHoldConfig& cfg = {},
+                                    const EmbreeWorld::CompiledScene* embreeScene = nullptr,
+                                    const Vector3* cameraPos = nullptr) noexcept {
         EmbreePeekHoldDecision out{};
         if (!cfg.enabled || !candidate.valid) {
             return out;
@@ -86,6 +94,15 @@ public:
         }
 
         ActorPeekState& state = FindOrAllocate(candidate.entityKey, candidate.actorGeneration, nowMs);
+        // If this actor was unobserved for > 500ms (e.g. rotated to a new angle without entering
+        // PreAim), clear the old FullSwing latch so future shoulder peeks are still suppressed.
+        if (state.prevTouchedMs != 0 && nowMs > state.prevTouchedMs &&
+            (nowMs - state.prevTouchedMs) > 500ULL) {
+            state.wasFullSwing = false;
+            state.emergeStartedMs = 0;
+            state.inPreAim = false;
+            state.hasLastParkPoint = false;
+        }
 
         // --------------------------------------------------------------------
         // Case 1: PreAim behind cover (World vs DynamicWorld, VerticalCrest, TTV pre-charge)
@@ -130,17 +147,40 @@ public:
                     const float approachSpeed =
                         candidate.motion.worldVelocity.X * peekDir.X +
                         candidate.motion.worldVelocity.Z * peekDir.Z;
-                    const float desiredOffset = ComputeDynamicParkOffset(
-                        approachSpeed, doorwayMaxMeters, cfg);
-                    out.computedParkOffsetMeters = desiredOffset;
                     const float baseOffset = (std::max)(0.0f, candidate.peekDistanceMeters);
+                    float effectiveDoorwayMax = doorwayMaxMeters;
+                    if (embreeScene != nullptr && embreeScene->Valid()) {
+                        // Measure actual corridor/doorway width outward from the exact corner
+                        // along peekDir (matching proposedPark's origin) so narrow doorways
+                        // neither under-measure by bodyMargin nor punch into the opposite wall.
+                        const float probeDist = (std::max)(doorwayMaxMeters, cfg.dynamicParkMarginMaxM) + 0.25f;
+                        Vector3 probeStart = (std::isfinite(baseOffset) && baseOffset < 20.0f)
+                            ? (candidate.rawAimPoint + peekDir * (baseOffset + 0.02f))
+                            : candidate.aimPoint;
+                        probeStart.Y = candidate.aimPoint.Y;
+                        const Vector3 probeEnd = probeStart + peekDir * probeDist;
+                        const auto oppHit = embreeScene->TraceSegment(probeStart, probeEnd);
+                        if (oppHit.valid && oppHit.hit) {
+                            const float freeSpan = (std::max)(0.0f, oppHit.fraction * probeDist - 0.15f);
+                            effectiveDoorwayMax = (std::min)(effectiveDoorwayMax, freeSpan);
+                        }
+                    }
+                    const float desiredOffset = ComputeDynamicParkOffset(
+                        approachSpeed, effectiveDoorwayMax, cfg);
+                    out.computedParkOffsetMeters = desiredOffset;
                     if (std::isfinite(baseOffset) && baseOffset < 20.0f) {
-                        out.adjustedParkPoint = candidate.rawAimPoint +
+                        Vector3 proposedPark = candidate.rawAimPoint +
                             peekDir * (baseOffset + desiredOffset);
-                        out.adjustedParkPoint.Y = candidate.aimPoint.Y;
-                        out.overrideParkPoint = true;
-                        state.lastParkPoint = out.adjustedParkPoint;
-                        state.hasLastParkPoint = true;
+                        proposedPark.Y = candidate.aimPoint.Y;
+                        const bool occludedFromCamera = (embreeScene != nullptr && embreeScene->Valid() &&
+                            cameraPos != nullptr && (*cameraPos - proposedPark).Size() > 0.25f &&
+                            embreeScene->IsSegmentOccluded(*cameraPos, proposedPark));
+                        if (!occludedFromCamera) {
+                            out.adjustedParkPoint = proposedPark;
+                            out.overrideParkPoint = true;
+                            state.lastParkPoint = out.adjustedParkPoint;
+                            state.hasLastParkPoint = true;
+                        }
                     }
                 }
             } else if (candidate.preAimPhase == PreAimPhase::Parked) {
@@ -218,6 +258,7 @@ private:
         uint64_t entityKey = 0;
         uint64_t actorGeneration = 0;
         uint64_t lastTouchedMs = 0;
+        uint64_t prevTouchedMs = 0;
         uint64_t emergeStartedMs = 0;
         float initialExposure = 0.0f;
         float prevExposure = 0.0f;
@@ -233,6 +274,7 @@ private:
                                    uint64_t nowMs) noexcept {
         for (auto& s : slots_) {
             if (s.used && s.entityKey == entityKey && s.actorGeneration == actorGeneration) {
+                s.prevTouchedMs = s.lastTouchedMs;
                 s.lastTouchedMs = nowMs;
                 return s;
             }

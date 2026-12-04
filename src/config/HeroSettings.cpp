@@ -77,15 +77,19 @@ bool Decode(const std::string& json,bool commit) {
     }
     if(commit){std::lock_guard lock(edits);current.store(std::move(next));}return true;
 }
-std::string Encode() {
-    const auto snapshot=Snapshot();rapidjson::Document document;document.SetObject();auto& a=document.GetAllocator();
-    document.AddMember("version",1,a);document.AddMember("defaults",Json(snapshot->defaults,a),a);
-    document.AddMember("display",VisualSettings::Encode(snapshot->display,a),a);
+std::string EncodeSnapshot(const std::shared_ptr<const Store>& snapshot) {
+    const auto state = snapshot ? snapshot : Snapshot();
+    rapidjson::Document document;document.SetObject();auto& a=document.GetAllocator();
+    document.AddMember("version",1,a);document.AddMember("defaults",Json(state->defaults,a),a);
+    document.AddMember("display",VisualSettings::Encode(state->display,a),a);
     rapidjson::Value heroes(rapidjson::kObjectType);
     // Stable order keeps autosave comparisons and diffs independent of hash iteration.
-    std::vector<uint64_t> ids;for(const auto& item:snapshot->heroes)ids.push_back(item.first);std::sort(ids.begin(),ids.end());
-    for(auto hero:ids){const auto key=std::to_string(hero);rapidjson::Value name;name.SetString(key.c_str(),a);heroes.AddMember(name,Json(snapshot->heroes.at(hero),a),a);}
+    std::vector<uint64_t> ids;for(const auto& item:state->heroes)ids.push_back(item.first);std::sort(ids.begin(),ids.end());
+    for(auto hero:ids){const auto key=std::to_string(hero);rapidjson::Value name;name.SetString(key.c_str(),a);heroes.AddMember(name,Json(state->heroes.at(hero),a),a);}
     document.AddMember("heroes",heroes,a);rapidjson::StringBuffer buffer;rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);document.Accept(writer);
     return {buffer.GetString(),buffer.GetSize()};
+}
+std::string Encode() {
+    return EncodeSnapshot(Snapshot());
 }
 }

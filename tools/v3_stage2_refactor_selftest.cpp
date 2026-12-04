@@ -28,10 +28,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Thread-local heap allocation counter to prove zero heap allocations in Embree hot-path probes.
@@ -560,6 +562,34 @@ bool TestInSelectedAimHitWindowStaticWallBlock() {
         return false;
     }
 
+    // Supported native weapon aiming off-target MUST stay fail-closed.
+    const Vector3 offAngle(0.0f, 0.25f, 0.0f);
+    if (InSelectedAimHitWindow(cand, offAngle, viewAngle, camera, cand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+
+    // Unsupported native weapon class (Shotgun/Beam/Melee -> projectileRadius = -1.0f)
+    // MUST fall back cleanly to angular hit window instead of failing closed!
+    TargetCandidate shotgunCand = cand;
+    shotgunCand.nativeHitWindow.projectileRadius = -1.0f;
+    if (!InSelectedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    if (!InAllowedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint,
+                               static_cast<SkeletonBoneMask>(1u << 0))) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    // Static wall block MUST still apply on the angular fallback path for Shotgun/Beam/Melee.
+    g_mockStaticBlocked.store(true, std::memory_order_release);
+    if (InSelectedAimHitWindow(shotgunCand, viewAngle, viewAngle, camera, shotgunCand.aimPoint)) {
+        RegisterHitWindowStaticOccludedHook(nullptr);
+        return false;
+    }
+    g_mockStaticBlocked.store(false, std::memory_order_release);
+
     RegisterHitWindowStaticOccludedHook(nullptr);
 
     // Unified CandidateAutoFireGateAllowed (capability-driven overload)
@@ -785,6 +815,249 @@ bool TestEmpiricalActorGravityAndMotionState() {
     return true;
 }
 
+// ============================================================================
+// 6. P0 HybridEmbreeProvider behind-cover lead guard vs parabolic over-wall (Decision #8)
+// ============================================================================
+bool TestParabolicOverWallLeadGuard() {
+    using namespace OW;
+    using namespace OW::Visibility;
+
+    std::vector<Vector3> verts;
+    std::vector<uint32_t> indices;
+    // Low wall at z = 5.0m, x in [-4, 4], y in [0, 2.2m]:
+    // blocks straight line at y=1.5m, cleared by a parabolic arc peaking at y=3.5m.
+    verts.push_back(Vector3(-4.0f, 0.0f, 5.0f));
+    verts.push_back(Vector3( 4.0f, 0.0f, 5.0f));
+    verts.push_back(Vector3( 4.0f, 2.2f, 5.0f));
+    verts.push_back(Vector3(-4.0f, 2.2f, 5.0f));
+    indices = {0, 1, 2, 0, 2, 3};
+
+    EmbreeWorld::EmbreeWorldScene world;
+    if (!world.LoadFromTriangles(verts, indices, 0x0688, "parabolic_low_wall_test")) {
+        return false;
+    }
+    const auto scene = world.Snapshot();
+    if (!scene || !scene->Valid()) {
+        return false;
+    }
+
+    HybridEmbreeProvider provider;
+    FrameContext fctx{};
+    fctx.policy = VisibilityPolicy::HybridEmbreeWorld;
+    fctx.camera = Vector3(0.0f, 1.5f, 0.0f);
+    fctx.cameraForward = Vector3(0.0f, 0.0f, 1.0f);
+    fctx.cameraValid = true;
+    fctx.embreeScene = scene;
+    fctx.unicornAttached = false;
+    fctx.unicornSceneBound = false;
+    fctx.nowMs = 1000;
+    fctx.now64Ms = 1000;
+
+    c_entity ent{};
+    ent.Vis = false;
+    ent.actor_generation = 1;
+    ent.connection_epoch = 1;
+
+    // Case 1: 2-segment parabolic over-wall arc for moving target behind low wall -> MUST allow!
+    BoneVisibilityRequest paraReq{};
+    paraReq.entity = &ent;
+    paraReq.entityKey = 0x9301;
+    paraReq.boneId = 17;
+    paraReq.rootPosition = Vector3(0.0f, 1.5f, 10.0f);
+    paraReq.resolvedAimPoint = Vector3(0.8f, 1.5f, 10.0f);
+    paraReq.chordPlan.segmentCount = 2;
+    paraReq.chordPlan.segmentKind = RaySegmentKind::ParabolicChord;
+    paraReq.chordPlan.impactPoint = paraReq.resolvedAimPoint;
+    paraReq.chordPlan.segments[0] = {fctx.camera, Vector3(0.4f, 3.5f, 5.0f)};
+    paraReq.chordPlan.segments[1] = {Vector3(0.4f, 3.5f, 5.0f), paraReq.resolvedAimPoint};
+
+    BoneVisibilityResult paraRes{};
+    if (!provider.EvaluateBoneVisibility(fctx, paraReq, paraRes)) {
+        return false;
+    }
+    if (paraRes.staticWorldOccluded || !paraRes.allowsSelection || !paraRes.allowsAutoFire) {
+        return false;
+    }
+
+    // Case 2: Straight-line (segmentCount == 1) extrapolated past corner x=4.5 while root x=0
+    // remains occluded behind wall -> MUST stay blocked by behind-cover lead guard!
+    BoneVisibilityRequest straightReq = paraReq;
+    straightReq.resolvedAimPoint = Vector3(4.5f, 1.5f, 10.0f);
+    straightReq.chordPlan.segmentCount = 1;
+    straightReq.chordPlan.segmentKind = RaySegmentKind::Direct;
+    straightReq.chordPlan.impactPoint = straightReq.resolvedAimPoint;
+    straightReq.chordPlan.segments[0] = {fctx.camera, straightReq.resolvedAimPoint};
+
+    BoneVisibilityResult straightRes{};
+    if (provider.EvaluateBoneVisibility(fctx, straightReq, straightRes)) {
+        return false;
+    }
+    if (!straightRes.staticWorldOccluded || straightRes.allowsSelection || straightRes.allowsAutoFire) {
+        return false;
+    }
+
+    // Case 3: Default-initialized chordPlan (segmentCount == 0) MUST normalize to 1-segment
+    // direct ray and stay blocked by behind-cover lead guard!
+    BoneVisibilityRequest defaultPlanReq = paraReq;
+    defaultPlanReq.resolvedAimPoint = Vector3(4.5f, 1.5f, 10.0f);
+    defaultPlanReq.chordPlan = TrajectoryRay::ParabolicChordPlan{};
+    BoneVisibilityResult defaultPlanRes{};
+    if (provider.EvaluateBoneVisibility(fctx, defaultPlanReq, defaultPlanRes)) {
+        return false;
+    }
+    if (!defaultPlanRes.staticWorldOccluded ||
+        defaultPlanRes.resolvedChordPlan.segmentCount != 1 ||
+        defaultPlanRes.allowsSelection || defaultPlanRes.allowsAutoFire) {
+        return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 7. OW::in_range ±π Yaw Seam, SyncEmbreeMapState Mode-Toggle Retry & RayQueryBroker Churn
+// ============================================================================
+bool TestYawSeamInRangeAndRayBrokerLifecycle() {
+    using namespace OW;
+
+    // 7A. OW::in_range across South (±π) yaw seam and degenerate distance guards
+    {
+        const Vector3 mySouthPos(0.0f, 3.135f, 0.0f);
+        const Vector3 enemySouthNeg(0.0f, -3.135f, 0.0f); // True angular delta ~= 0.0132 rad (~0.76 deg)
+        const Vector3 myOrigin(0.0f, 1.5f, 0.0f);
+        const Vector3 enemy10m(0.0f, 1.5f, -10.0f);
+        // radius/dist = 0.5 / 10.0 = 0.05 rad (~2.86 deg) -> MUST be in range across ±π seam!
+        if (!OW::in_range(mySouthPos, enemySouthNeg, myOrigin, enemy10m, 0.5f)) {
+            return false;
+        }
+        // 180 deg apart -> MUST NOT be in range
+        if (OW::in_range(Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 3.14f, 0.0f), myOrigin, enemy10m, 0.5f)) {
+            return false;
+        }
+        // Zero / negative / NaN distance or radius -> MUST return false (no divide-by-zero +inf pass)
+        if (OW::in_range(mySouthPos, mySouthPos, myOrigin, myOrigin, 0.5f)) {
+            return false;
+        }
+        if (OW::in_range(mySouthPos, mySouthPos, myOrigin, enemy10m, 0.0f)) {
+            return false;
+        }
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        if (OW::in_range(mySouthPos, mySouthPos, myOrigin, Vector3(qnan, 1.5f, -10.0f), 0.5f)) {
+            return false;
+        }
+    }
+
+    // 7B. RayRuntime::SyncEmbreeMapState clears lastFailedMapIndex on mode-off so re-enabling retries
+    {
+        RayRuntime::UnloadEmbreeMap();
+        const auto retryDir = std::filesystem::path(g_testConfigDir) / "embree_retry_0999";
+        std::error_code ec;
+        std::filesystem::remove_all(retryDir, ec);
+        std::filesystem::create_directories(retryDir, ec);
+
+        std::string err;
+        // 1) Initial load with missing .tri fails and records lastFailedMapIndex = 0x0999
+        if (RayRuntime::SyncEmbreeMapState(true, true, 0x0999u, retryDir.string(), &err) !=
+            RayRuntime::EmbreeSyncAction::LoadFailed) {
+            return false;
+        }
+        // 2) User switches HybridEmbree off -> must reset lastFailedMapIndex even when !HasLoadedEmbreeMap()
+        if (RayRuntime::SyncEmbreeMapState(true, false, 0x0999u, retryDir.string(), &err) !=
+            RayRuntime::EmbreeSyncAction::NoOp) {
+            return false;
+        }
+        // 3) Materialize valid minimal OWTR v1 .tri file (0999_retry.tri)
+        {
+            struct OwtrHdr {
+                char magic[4];
+                uint32_t version;
+                uint32_t vertexCount;
+                uint32_t triangleCount;
+            } hdr{{'O', 'W', 'T', 'R'}, 1u, 3u, 1u};
+            const float verts[9] = {
+                -1.0f, 0.0f, 5.0f,
+                 1.0f, 0.0f, 5.0f,
+                 0.0f, 2.0f, 5.0f
+            };
+            const uint32_t tris[3] = {0u, 1u, 2u};
+            std::ofstream out(retryDir / "0999_retry.tri", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(verts), sizeof(verts));
+            out.write(reinterpret_cast<const char*>(tris), sizeof(tris));
+        }
+        // 4) User re-enables HybridEmbree -> MUST retry and load 0x0999!
+        if (RayRuntime::SyncEmbreeMapState(true, true, 0x0999u, retryDir.string(), &err) !=
+                RayRuntime::EmbreeSyncAction::Loaded ||
+            !RayRuntime::HasLoadedEmbreeMap() ||
+            RayRuntime::LoadedEmbreeMapIndex() != 0x0999u) {
+            RayRuntime::UnloadEmbreeMap();
+            return false;
+        }
+        RayRuntime::UnloadEmbreeMap();
+        std::filesystem::remove_all(retryDir, ec);
+    }
+
+    // 7C. RayQueryBroker rapid Attach -> SubmitBatch -> Detach -> Attach concurrency stress
+    {
+        class SlowMockBackend final : public EngineTrace::IBackend {
+        public:
+            std::atomic<int> inBackend{0};
+            std::atomic<bool> destroyedWhileActive{false};
+            const char* Name() const override { return "SlowMockBackend"; }
+            bool BindScene(uint64_t) override { return true; }
+            void ReleaseScene() override {}
+            EngineTrace::Status Trace(const EngineTrace::Request&, EngineTrace::Result& res) override {
+                inBackend.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                res.fraction = 1.0f;
+                res.latencyUs = 1000;
+                inBackend.fetch_sub(1, std::memory_order_acq_rel);
+                return EngineTrace::Status::Ok;
+            }
+        };
+
+        EngineTrace::RayQueryBroker broker;
+        broker.Start();
+        for (uint64_t cycle = 1; cycle <= 12; ++cycle) {
+            SlowMockBackend backend;
+            EngineTrace::Service svc(&backend);
+            broker.Attach(&svc);
+            broker.SetScene(cycle);
+
+            EngineTrace::RayQueryBroker::Query batch[3]{};
+            for (uint8_t i = 0; i < 3; ++i) {
+                batch[i].request.sceneEpoch = cycle;
+                batch[i].request.start = {0.0f, 1.5f, 0.0f};
+                batch[i].request.end = {static_cast<float>(i), 1.5f, 10.0f};
+                batch[i].request.mask = 0x69ULL;
+                batch[i].frame = cycle;
+                batch[i].connectionEpoch = cycle;
+                batch[i].sceneEpoch = cycle;
+                batch[i].entityKey = 0xABC0ULL + i;
+                batch[i].actorGeneration = 1;
+                batch[i].boneId = 17;
+                batch[i].sampleTick = static_cast<uint32_t>(GetTickCount());
+            }
+            broker.SubmitBatch(batch);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // Detach MUST synchronously drain any in-flight TraceBatch wave before svc/backend go out of scope!
+            broker.Detach();
+            if (backend.inBackend.load(std::memory_order_acquire) != 0 || broker.HasService()) {
+                broker.Stop();
+                return false;
+            }
+            // Cache MUST have been cleared on Detach (zero stale results across cycles)
+            if (broker.Latest(batch[0].request, cycle, cycle, cycle, batch[0].entityKey, 1, 17).has_value()) {
+                broker.Stop();
+                return false;
+            }
+        }
+        broker.Stop();
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -792,31 +1065,41 @@ int main() {
     std::error_code ec;
     std::filesystem::create_directories(g_testConfigDir, ec);
 
-    std::cout << "[1/5] Testing VisibilityCapabilities, 4 Providers & BuildBoneWorldShapes...\n";
+    std::cout << "[1/6] Testing VisibilityCapabilities, 4 Providers & BuildBoneWorldShapes...\n";
     if (!TestVisibilityCapabilitiesAndProviders()) {
         return Fail("TestVisibilityCapabilitiesAndProviders");
     }
 
-    std::cout << "[2/5] Testing P0 multipointExposureRatio semantics (no inversion)...\n";
+    std::cout << "[2/6] Testing P0 multipointExposureRatio semantics (no inversion)...\n";
     if (!TestMultipointExposureRatioSemantics()) {
         return Fail("TestMultipointExposureRatioSemantics");
     }
 
-    std::cout << "[3/5] Testing P0 InSelectedAimHitWindow static wall block & unified fire gate...\n";
+    std::cout << "[3/6] Testing P0 InSelectedAimHitWindow static wall block & unified fire gate...\n";
     if (!TestInSelectedAimHitWindowStaticWallBlock()) {
         return Fail("TestInSelectedAimHitWindowStaticWallBlock");
     }
 
-    std::cout << "[4/5] Testing P1 zero-alloc Embree peek probing, 25ms parked throttle & corner metadata...\n";
+    std::cout << "[4/6] Testing P1 zero-alloc Embree peek probing, 25ms parked throttle & corner metadata...\n";
     if (!TestZeroAllocPeekProbingAndParkedThrottle()) {
         return Fail("TestZeroAllocPeekProbingAndParkedThrottle");
     }
 
-    std::cout << "[5/5] Testing P1 empirical actor gravity (17.5/30.0) & ActorVerticalMotionTracker...\n";
+    std::cout << "[5/6] Testing P1 empirical actor gravity (17.5/30.0) & ActorVerticalMotionTracker...\n";
     if (!TestEmpiricalActorGravityAndMotionState()) {
         return Fail("TestEmpiricalActorGravityAndMotionState");
     }
 
-    std::cout << "PASS V3Stage2RefactorSelfTest (5/5)\n";
+    std::cout << "[6/7] Testing P0 HybridEmbree parabolic over-wall vs straight-line lead guard (Decision #8)...\n";
+    if (!TestParabolicOverWallLeadGuard()) {
+        return Fail("TestParabolicOverWallLeadGuard");
+    }
+
+    std::cout << "[7/7] Testing OW::in_range +-pi yaw seam, SyncEmbreeMapState retry & RayQueryBroker churn...\n";
+    if (!TestYawSeamInRangeAndRayBrokerLifecycle()) {
+        return Fail("TestYawSeamInRangeAndRayBrokerLifecycle");
+    }
+
+    std::cout << "PASS V3Stage2RefactorSelfTest (7/7)\n";
     return EXIT_SUCCESS;
 }

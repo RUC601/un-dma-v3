@@ -169,14 +169,19 @@ bool ReadScene(const Json& doc, Scene& out) {
 }
 
 bool DrawRuntimeProbe() {
+    if (Diagnostics::GetLogLevel() < Diagnostics::LogLevel::Trace)
+        return false;
+    const DWORD nowTick = GetTickCount();
+    const int selectedValue = UI::Preferences::ActiveRayBackend();
+    if (nowTick - lastRuntimeProbeTick < 100 && selectedValue == lastRuntimeBackend)
+        return false;
     OW::ScopedConsumptionFrame scope;
     const auto& frame = scope.Get();
-    const int selectedValue = UI::Preferences::ActiveRayBackend();
     if (frame.sequence == 0 ||
-        (frame.sequence == lastRuntimeSequence && selectedValue == lastRuntimeBackend) ||
-        GetTickCount() - lastRuntimeProbeTick < 100) return false;
+        (frame.sequence == lastRuntimeSequence && selectedValue == lastRuntimeBackend))
+        return false;
     lastRuntimeSequence = frame.sequence;
-    lastRuntimeProbeTick = GetTickCount();
+    lastRuntimeProbeTick = nowTick;
     const OW::c_entity* target = nullptr;
     for (const auto& candidate : frame.entities) {
         if (!candidate.native_hitboxes.Matches(candidate.VelocityBase, candidate.skeleton_revision))

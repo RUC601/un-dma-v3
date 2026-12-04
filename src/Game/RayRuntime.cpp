@@ -144,6 +144,10 @@ EmbreeSyncAction SyncEmbreeMapState(bool connected,
                 ? EmbreeSyncAction::UnloadedDisconnected
                 : EmbreeSyncAction::UnloadedModeOff;
         }
+        {
+            std::lock_guard<std::mutex> lock(embreeStateMutex);
+            lastFailedMapIndex = 0;
+        }
         return EmbreeSyncAction::NoOp;
     }
 

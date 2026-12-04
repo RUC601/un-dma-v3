@@ -14,6 +14,7 @@
 struct IDCompositionDevice;
 struct IDCompositionTarget;
 struct IDCompositionVisual;
+struct ITaskbarList2;
 
 // -----------------------------------------------------------------------
 // Overlay -- two-layer DX11 overlay:
@@ -31,6 +32,8 @@ public:
     void HideMenu();
     void OnMenuActivated();
     void OnMenuDeactivated(HWND activatedWindow);
+    void OnTaskbarCreated();
+    UINT TaskbarCreatedMessage() const noexcept { return m_taskbarCreatedMsg; }
     bool SetCanvasTransparentBackground(bool enabled);
     bool IsCanvasTransparentBackground() const { return m_canvasTransparentBackground; }
     bool IsRecreatingCanvasWindow() const { return m_recreatingCanvasWindow; }
@@ -59,6 +62,9 @@ private:
     ImGuiContext*           m_canvasContext = nullptr;
     ImGuiContext*           m_menuContext = nullptr;
     std::wstring            m_overlayTitle;
+    std::string             m_loadedCanvasFontPath;
+    std::string             m_loadedCanvasChineseFontPath;
+    bool                    m_canvasFontsConfigured = false;
     int                     m_canvasX = 0;
     int                     m_canvasY = 0;
     UINT                    m_canvasWidth = 0;
@@ -82,9 +88,17 @@ private:
     bool                    m_forceCanvasRender = false;
     bool                    m_uiResourcesInitialized = false;
     DWORD                   m_windowServicesThread = 0;
+    ITaskbarList2*          m_taskbarList = nullptr;
+    UINT                    m_taskbarCreatedMsg = 0;
+    bool                    m_taskbarFullscreenApplied = false;
+    bool                    m_taskbarFullscreenState = false;
+    HWND                    m_taskbarFullscreenCanvas = nullptr;
+    HWND                    m_taskbarFullscreenMenu = nullptr;
 
     bool InitializeWindowServices();
     void ShutdownWindowServices();
+    void ResetTaskbarList();
+    void MarkFullscreenCached(bool fullscreen);
     bool RegisterWindowClasses(HINSTANCE instance);
     HWND CreateCanvasWindow(bool transparentBackground, HINSTANCE instance) const;
     bool CreateWindows(const wchar_t* overlayTitle, HINSTANCE instance);

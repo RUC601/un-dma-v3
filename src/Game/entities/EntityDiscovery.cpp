@@ -10,8 +10,6 @@
 #include <mutex>
 
 namespace {
-std::mutex g_urgentLinkProbesMutex;
-std::deque<uint64_t> g_urgentLinkProbes;
 struct ScopedScatterHandle {
     VMMDLL_SCATTER_HANDLE handle = nullptr;
     ScopedScatterHandle() = default;
@@ -572,10 +570,7 @@ static void AdvanceDiscovery(DiscoveryState& state) {
             preservedLocalLink = state.localLink;
         }
         state.ResetForContext(epoch, scene, registry.snapshot, currentProfile);
-        {
-            std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
-            g_urgentLinkProbes.clear();
-        }
+        OW::EntityMaintenance::ColdWorkerBridge::Global().ClearUrgentLinkProbes();
         if (sameSceneRealloc) {
             state.localLink = preservedLocalLink;
             state.knownLinks = std::move(preservedLinks);
@@ -593,15 +588,10 @@ static void AdvanceDiscovery(DiscoveryState& state) {
         OW::offset::Active().contextMap==OW::offset::ContextMapMode::Protected155284 ||
         OW::offset::Active().contextMap==OW::offset::ContextMapMode::World155284;
     auto hasUrgentProbes = [&]() {
-        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
-        return !g_urgentLinkProbes.empty();
+        return OW::EntityMaintenance::ColdWorkerBridge::Global().HasUrgentLinkProbes();
     };
     auto popUrgentProbe = [&]() -> uint64_t {
-        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
-        if (g_urgentLinkProbes.empty()) return 0;
-        const uint64_t parent = g_urgentLinkProbes.front();
-        g_urgentLinkProbes.pop_front();
-        return parent;
+        return OW::EntityMaintenance::ColdWorkerBridge::Global().PopUrgentLinkProbe();
     };
     if (hasUrgentProbes()) {
         // After a registry_realloc, read the new pointer table first (~2-3ms) so
@@ -1657,23 +1647,6 @@ void StepAcquisitionDiscoveryWithBudget(uint64_t deadlineUs) {
             OW::EntityDiscovery::AcquisitionFallbackSwitch::LegacyFallbackActive() ? 1 : 0,
             static_cast<unsigned long long>(OW::EntityDiscovery::AcquisitionFallbackSwitch::RollbackCount()));
         maximum=0;reportedAt=started;
-    }
-}
-
-void RequestDiscoveryLinkProbe(uint64_t linkParent) {
-    if (!linkParent)
-        return;
-    bool added = false;
-    {
-        std::lock_guard<std::mutex> lock(g_urgentLinkProbesMutex);
-        if (g_urgentLinkProbes.size() < 64 &&
-            std::find(g_urgentLinkProbes.begin(), g_urgentLinkProbes.end(), linkParent) == g_urgentLinkProbes.end()) {
-            g_urgentLinkProbes.push_back(linkParent);
-            added = true;
-        }
-    }
-    if (added) {
-        OW::NotifyColdWorkerWake();
     }
 }
 

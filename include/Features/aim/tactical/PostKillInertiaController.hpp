@@ -88,8 +88,9 @@ public:
         const float lo = (std::min)(cfg.lagMinMs, cfg.lagMaxMs);
         const float hi = (std::max)(cfg.lagMinMs, cfg.lagMaxMs);
         sampledLagMs_ = prng_.NextUniform(lo, hi);
-        const float tauBase = std::clamp(cfg.decayTauMs, 45.0f, 70.0f);
-        sampledTauMs_ = std::clamp(prng_.NextUniform(tauBase - 8.0f, tauBase + 8.0f), 45.0f, 70.0f);
+        const float tauBase = std::clamp(cfg.decayTauMs, 10.0f, 250.0f);
+        const float tauJitter = (std::min)(8.0f, tauBase * 0.14f);
+        sampledTauMs_ = std::clamp(prng_.NextUniform(tauBase - tauJitter, tauBase + tauJitter), 10.0f, 250.0f);
         dropoutStartMs_ = nowMs;
         lastStepMs_ = nowMs;
         active_ = true;

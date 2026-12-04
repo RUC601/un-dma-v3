@@ -5,20 +5,6 @@
 
 #pragma comment(lib, "ole32.lib")
 
-namespace {
-void MarkFullscreen(HWND canvas, HWND menu, bool fullscreen) {
-    ITaskbarList2* taskbar = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(TaskbarList), nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(&taskbar)))) {
-        if (SUCCEEDED(taskbar->HrInit())) {
-            taskbar->MarkFullscreenWindow(canvas, fullscreen);
-            taskbar->MarkFullscreenWindow(menu, fullscreen);
-        }
-        taskbar->Release();
-    }
-}
-}
-
 bool Overlay::InitializeWindowServices() {
     const DWORD thread = GetCurrentThreadId();
     if (m_windowServicesThread)
@@ -34,7 +20,74 @@ bool Overlay::InitializeWindowServices() {
         return false;
     }
     m_windowServicesThread = thread;
+    m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     return true;
+}
+
+void Overlay::ResetTaskbarList() {
+    if (m_taskbarList) {
+        m_taskbarList->Release();
+        m_taskbarList = nullptr;
+    }
+    m_taskbarFullscreenApplied = false;
+    m_taskbarFullscreenState = false;
+    m_taskbarFullscreenCanvas = nullptr;
+    m_taskbarFullscreenMenu = nullptr;
+}
+
+void Overlay::OnTaskbarCreated() {
+    if (!m_windowServicesThread || m_windowServicesThread != GetCurrentThreadId())
+        return;
+    ResetTaskbarList();
+}
+
+void Overlay::MarkFullscreenCached(bool fullscreen) {
+    if (!m_windowServicesThread || m_windowServicesThread != GetCurrentThreadId())
+        return;
+    if (m_taskbarFullscreenApplied &&
+        m_taskbarFullscreenState == fullscreen &&
+        m_taskbarFullscreenCanvas == m_canvasHWnd &&
+        m_taskbarFullscreenMenu == m_menuHWnd) {
+        return;
+    }
+
+    auto tryApply = [&]() -> HRESULT {
+        if (!m_taskbarList) {
+            ITaskbarList2* taskbar = nullptr;
+            HRESULT hr = CoCreateInstance(__uuidof(TaskbarList), nullptr, CLSCTX_INPROC_SERVER,
+                                          IID_PPV_ARGS(&taskbar));
+            if (FAILED(hr) || !taskbar)
+                return FAILED(hr) ? hr : E_FAIL;
+            hr = taskbar->HrInit();
+            if (FAILED(hr)) {
+                taskbar->Release();
+                return hr;
+            }
+            m_taskbarList = taskbar;
+        }
+        HRESULT hrCanvas = S_OK;
+        HRESULT hrMenu = S_OK;
+        if (m_canvasHWnd && IsWindow(m_canvasHWnd))
+            hrCanvas = m_taskbarList->MarkFullscreenWindow(m_canvasHWnd, fullscreen ? TRUE : FALSE);
+        if (m_menuHWnd && IsWindow(m_menuHWnd))
+            hrMenu = m_taskbarList->MarkFullscreenWindow(m_menuHWnd, fullscreen ? TRUE : FALSE);
+        return FAILED(hrCanvas) ? hrCanvas : hrMenu;
+    };
+
+    const bool wasCached = (m_taskbarList != nullptr);
+    HRESULT hr = tryApply();
+    if (FAILED(hr)) {
+        // Handle RPC/Explorer restart failure by resetting cached proxy; retry once if stale.
+        ResetTaskbarList();
+        if (wasCached)
+            hr = tryApply();
+    }
+    if (SUCCEEDED(hr)) {
+        m_taskbarFullscreenApplied = true;
+        m_taskbarFullscreenState = fullscreen;
+        m_taskbarFullscreenCanvas = m_canvasHWnd;
+        m_taskbarFullscreenMenu = m_menuHWnd;
+    }
 }
 
 void Overlay::ShutdownWindowServices() {
@@ -44,6 +97,8 @@ void Overlay::ShutdownWindowServices() {
         Diagnostics::Error("Overlay UI COM shutdown attempted on a different thread.");
         return;
     }
+    // Release cached shell COM interfaces before tearing down the STA apartment.
+    ResetTaskbarList();
     // S_OK and S_FALSE both acquire one reference; release only our reference,
     // after both windows and all UI resources have finished their callbacks.
     m_windowServicesThread = 0;
@@ -68,7 +123,7 @@ void Overlay::MinimizeToTaskbar() {
 
     // 先记录“整层已收起”，再操作窗口：ShowWindow 会同步触发激活/尺寸消息，顺序反了可能立刻恢复。
     m_minimizedToTaskbar = true;
-    MarkFullscreen(m_canvasHWnd, m_menuHWnd, false);
+    MarkFullscreenCached(false);
     OW::Config::Menu = false;
     if (GetCapture() == m_menuHWnd)
         ReleaseCapture();
@@ -153,7 +208,7 @@ void Overlay::SetWindowsTopmost(bool topmost) {
         changed = true;
     }
     if (changed)
-        MarkFullscreen(m_canvasHWnd, m_menuHWnd, topmost && !m_canvasTransparentBackground);
+        MarkFullscreenCached(topmost && !m_canvasTransparentBackground);
 }
 
 void Overlay::UpdateWindowVisibility() {

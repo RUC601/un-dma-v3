@@ -53,7 +53,6 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "output/MicroTickOutputPacer.hpp" // 1kHz QPC output pacer lifecycle
 #include "Features/humanizer/HumanizerRuntime.hpp" // 1kHz humanizer lifecycle
 #include "Utils/Config.hpp"       // OW::Config
-#include "Utils/HostMouseDpi.hpp" // OW::RefreshHostMouseDpi
 #include "Utils/ProcessConnection.hpp"
 #include "Renderer/IconManager.hpp" // IconManager
 #include "Renderer/Overlay.hpp"   // g_Overlay
@@ -265,7 +264,6 @@ static void LoadRuntimeConfigForDiagnostics()
     const std::string configPath = OW::Config::ConfigPath();
     const std::string configPathForLog = AbsolutePathForLog(configPath);
     OW::Config::LoadConfig(configPath);
-    OW::RefreshHostMouseDpi();
     OW::RefreshScreenSizeFromConfig();
     Diagnostics::Aim("main.config_loaded configPath=%s screen=%.0fx%.0f outputEnabled=%d deviceType=%d ip=%s commandPort=%d effectiveMonitorPort=%d monitorPortSetting=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d hostMouseDpi=%.6f hostDpiDetected=%d",
         configPathForLog.c_str(),
@@ -629,6 +627,11 @@ int main(int argc, char** argv)
     // ---------------------------------------------------------------
     Diagnostics::Initialize(Diagnostics::LogLevel::Info, "./undma_v3_diag.log");
     Diagnostics::InitializeAimLog("./undma_v3_aim_diag.log");
+    const auto shutdownEarlyDiagnosticsAndTrace = [] {
+        Diagnostics::ShutdownAimLog();
+        Diagnostics::Shutdown();
+        RuntimeTrace::Stop();
+    };
     Diagnostics::SetProcessTimerResolutionStatus(
         processTimerResolution.Requested(),
         processTimerResolution.Enabled(),
@@ -643,13 +646,18 @@ int main(int argc, char** argv)
     const std::string configPathForLog = AbsolutePathForLog(configPath);
     if (OW::Config::LoadConfig(configPath) != OW::Config::ConfigLoadResult::Loaded) {
         Diagnostics::Error("Config load failed: %s", OW::Config::LastPersistenceError().c_str());
+        shutdownEarlyDiagnosticsAndTrace();
         return EXIT_FAILURE;
     }
-    if (HasCommandLineFlag(argc, argv, "--ray-probe"))
-        return RunRayProbeCheck(argc, argv);
+    if (HasCommandLineFlag(argc, argv, "--ray-probe")) {
+        const int probeRc = RunRayProbeCheck(argc, argv);
+        shutdownEarlyDiagnosticsAndTrace();
+        return probeRc;
+    }
     const bool localScene = !rayScenePath.empty();
     if (localScene && !V3::RayScene::Open(rayScenePath)) {
         Diagnostics::Error("Invalid or unreadable ray scene: %s", rayScenePath.c_str());
+        shutdownEarlyDiagnosticsAndTrace();
         return 2;
     }
     const bool capturePreferencesLoaded = localScene || V2::Vision::Preferences::Load();
@@ -665,7 +673,6 @@ int main(int argc, char** argv)
         OW::Config::boxPerfMode = true;
         OW::Config::boxPerfFastRect = true;
     }
-    OW::RefreshHostMouseDpi();
     OW::RefreshScreenSizeFromConfig();
     Diagnostics::Aim("main.config_loaded configPath=%s screen=%.0fx%.0f outputEnabled=%d deviceType=%d ip=%s commandPort=%d effectiveMonitorPort=%d monitorPortSetting=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d hostMouseDpi=%.6f hostDpiDetected=%d",
         configPathForLog.c_str(),
@@ -729,10 +736,15 @@ int main(int argc, char** argv)
     if (!g_Overlay.Initialize(L"UNDMA V3")) {
         std::fprintf(stderr, "[FATAL] Overlay initialisation failed.\n");
         Diagnostics::Error("Overlay initialisation failed.");
-        if (localScene) return 1;
+        if (localScene) {
+            shutdownEarlyDiagnosticsAndTrace();
+            return 1;
+        }
         ShutdownHeadlessRuntime("overlay_init_failure");
-        std::printf("[INFO] Press Enter to exit.\n");
-        std::getchar();
+        if (!V2::Launcher::enabled && runSeconds == 0) {
+            std::printf("[INFO] Press Enter to exit.\n");
+            std::getchar();
+        }
         return 1;
     }
     std::printf("[MAIN] Overlay ready.\n\n");
@@ -769,6 +781,7 @@ int main(int argc, char** argv)
     Diagnostics::SetRenderThread();
 
 #ifdef UNLEASHED_OBSERVATION_ONLY
+    UINT_PTR observeTimerId = 0;
     if(std::getenv("UN_DMA_OBSERVE_SHAPES")) OW::Config::draw_hitbox=true;
     // Keep the canvas running while the observer inspects OBS on this machine.
     // This is a validation launch option; it does not alter saved settings.
@@ -776,24 +789,31 @@ int main(int argc, char** argv)
         g_Overlay.HideMenu();
     if(const char* seconds=std::getenv("UN_DMA_OBSERVE_SECONDS")) {
         const auto duration=std::clamp(std::strtoul(seconds,nullptr,10),1ul,1800ul)*1000;
-        SetTimer(nullptr,0,static_cast<UINT>(duration),[](HWND,UINT,UINT_PTR timer,DWORD) {
+        observeTimerId = SetTimer(nullptr,0,static_cast<UINT>(duration),[](HWND,UINT,UINT_PTR timer,DWORD) {
             KillTimer(nullptr,timer);g_Overlay.RequestExit();
         });
     }
 #endif
     // 有界现场验证使用正式消息循环和正式停机/重连路径，不强杀、不改持久配置。
     if(HasCommandLineFlag(argc,argv,"--canvas-only"))g_Overlay.HideMenu();
-    if(runSeconds)SetTimer(nullptr,0,UINT(runSeconds*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
+    UINT_PTR runTimerId = 0;
+    UINT_PTR reconnectTimerId = 0;
+    if(runSeconds) runTimerId = SetTimer(nullptr,0,UINT(runSeconds*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
         KillTimer(nullptr,timer);
         Diagnostics::Info("Validation duration reached; requesting normal exit.");
         g_Overlay.RequestExit();
     });
-    if(!localScene && reconnectAfter)SetTimer(nullptr,0,UINT(reconnectAfter*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
+    if(!localScene && reconnectAfter) reconnectTimerId = SetTimer(nullptr,0,UINT(reconnectAfter*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
         KillTimer(nullptr,timer);
         Diagnostics::Info("Validation timer requesting normal reconnect.");
         OW::ProcessConnection::RequestReconnect();
     });
     g_Overlay.Run(V2::Visuals::DrawFrame);
+#ifdef UNLEASHED_OBSERVATION_ONLY
+    if (observeTimerId != 0) KillTimer(nullptr, observeTimerId);
+#endif
+    if (runTimerId != 0) KillTimer(nullptr, runTimerId);
+    if (reconnectTimerId != 0) KillTimer(nullptr, reconnectTimerId);
 
     // ---------------------------------------------------------------
     // Cleanup  --  Run() calls Shutdown() internally, so we just tidy up

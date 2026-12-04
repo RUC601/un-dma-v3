@@ -5,11 +5,25 @@
 #include "Game/AimHoldWindow.hpp"
 #include "Game/AimReleaseFire.hpp"
 #include "Game/HitboxMotionAssist.hpp"
+#include "Features/aim/ReaperReloadCancel.hpp"
 
 // UN Behavior 控制器：worker 独占 RuntimeState；技能只使用下列计算/输出接口。
 // 输入为已发布实体/矩阵和当前配置视图；输出仍经代次、身份和释放门控。
 // 断连/停止结束 activation；这里不拥有 DMA 或设备连接。
-namespace OW { bool RefreshAutoGameMouseSensitivity(bool force = false); }
+namespace OW {
+    struct GameSensitivityRequestStatus {
+        uint64_t requestSeq = 0;
+        uint64_t completedSeq = 0;
+        bool ok = false;
+        bool manualRead = false;
+        float value = 0.0f;
+    };
+    bool RefreshAutoGameMouseSensitivity(bool force = false);
+    uint64_t RequestUrgentGameMouseSensitivityRefresh(bool manualRead = false) noexcept;
+    bool HasUrgentGameMouseSensitivityRequest() noexcept;
+    GameSensitivityRequestStatus SnapshotGameSensitivityRequestStatus() noexcept;
+    bool ServicePendingGameMouseSensitivityRequest();
+}
 namespace AimbotDetail {
     void LogMagneticTriggerQuantizationReset(
         const char* reason,
@@ -67,6 +81,8 @@ namespace AimbotDetail {
         OW::AimStartLimiterState trackingStartLimiter{};
         OW::MouseMoveQuantizationState magneticMoveQuantization{};
         OW::HitboxMotionAssist::State hitboxMotionAssist{};
+        OW::AimControl::ReaperReloadCancelState reaperReloadCancel{};
+        OW::AimControl::AntiAfkState antiAfk{};
     };
     void ResetMagneticTriggerQuantization(
         RuntimeState& state,
@@ -82,6 +98,7 @@ namespace AimbotDetail {
     bool IsInputVkDown(int vk, int keySetting = -1);
     void MoveAimDelta(const OW::Vector3& current_angle, const OW::Vector3& target_angle, int move_time_ms = -1);
     bool IsPrimaryTargetActionable(OW::c_entity& target);
+    bool IsPrimaryTargetSnapshotActionable(const OW::c_entity& target);
     AimData BuildAimData(const OW::Vector3& world_target,
                                 bool accelerated,
                                 float smooth,

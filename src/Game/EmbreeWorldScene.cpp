@@ -135,6 +135,7 @@ struct CompiledScene::Impl {
     }
 };
 
+CompiledScene::CompiledScene() = default;
 CompiledScene::~CompiledScene() = default;
 
 bool CompiledScene::Valid() const noexcept {
@@ -338,10 +339,127 @@ void CompiledScene::OccludedBatch(std::span<const std::pair<Vector3, Vector3>> s
 
 void CompiledScene::TraceBatch(std::span<const std::pair<Vector3, Vector3>> segments,
                                std::span<StaticRayHit> outHits,
-                               float tNearEps) const noexcept {
+                               float tNearEps,
+                               bool coherent) const noexcept {
     const size_t count = (std::min)(segments.size(), outHits.size());
-    for (size_t i = 0; i < count; ++i) {
-        outHits[i] = TraceSegment(segments[i].first, segments[i].second, tNearEps);
+    if (count == 0) return;
+    if (!Valid()) {
+        for (size_t i = 0; i < count; ++i)
+            outHits[i] = StaticRayHit{};
+        return;
+    }
+
+    RTCIntersectArguments args;
+    rtcInitIntersectArguments(&args);
+    args.flags = coherent ? RTC_RAY_QUERY_FLAG_COHERENT : RTC_RAY_QUERY_FLAG_INCOHERENT;
+
+    size_t idx = 0;
+    while (idx + 2 <= count) {
+        const size_t lanes = (std::min)(static_cast<size_t>(8), count - idx);
+        alignas(32) int valid[8]{};
+        alignas(32) RTCRayHit8 rayhit8{};
+        float laneLen[8]{};
+        float laneInvLen[8]{};
+        bool anyActive = false;
+
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            outHits[idx + lane] = StaticRayHit{};
+            const auto& [start, end] = segments[idx + lane];
+            if (!IsFiniteVec3(start) || !IsFiniteVec3(end))
+                continue;
+            const float dx = end.X - start.X;
+            const float dy = end.Y - start.Y;
+            const float dz = end.Z - start.Z;
+            const float lenSq = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(lenSq))
+                continue;
+            if (lenSq <= 1e-10f) {
+                outHits[idx + lane].valid = true;
+                outHits[idx + lane].hit = false;
+                outHits[idx + lane].fraction = 1.0f;
+                continue;
+            }
+            const float len = std::sqrt(lenSq);
+            const float invLen = 1.0f / len;
+            const float clampedNear = std::clamp(
+                std::isfinite(tNearEps) ? tNearEps : 1e-4f, 0.0f, len * 0.25f);
+
+            valid[lane] = -1;
+            anyActive = true;
+            laneLen[lane] = len;
+            laneInvLen[lane] = invLen;
+            rayhit8.ray.org_x[lane] = start.X;
+            rayhit8.ray.org_y[lane] = start.Y;
+            rayhit8.ray.org_z[lane] = start.Z;
+            rayhit8.ray.tnear[lane] = clampedNear;
+            rayhit8.ray.dir_x[lane] = dx * invLen;
+            rayhit8.ray.dir_y[lane] = dy * invLen;
+            rayhit8.ray.dir_z[lane] = dz * invLen;
+            rayhit8.ray.time[lane] = 0.0f;
+            rayhit8.ray.tfar[lane] = len;
+            rayhit8.ray.mask[lane] = 0xFFFFFFFFu;
+            rayhit8.ray.id[lane] = static_cast<unsigned int>(lane);
+            rayhit8.ray.flags[lane] = 0;
+            rayhit8.hit.geomID[lane] = RTC_INVALID_GEOMETRY_ID;
+            rayhit8.hit.primID[lane] = RTC_INVALID_GEOMETRY_ID;
+            rayhit8.hit.instID[0][lane] = RTC_INVALID_GEOMETRY_ID;
+        }
+
+        if (anyActive) {
+            const uint64_t t0 = NowUs();
+            rtcIntersect8(valid, impl_->scene, &rayhit8, &args);
+            const uint64_t t1 = NowUs();
+            const uint32_t packetLatencyUs = t1 >= t0 ? static_cast<uint32_t>(t1 - t0) : 0u;
+
+            for (size_t lane = 0; lane < lanes; ++lane) {
+                if (valid[lane] == 0)
+                    continue;
+                StaticRayHit& out = outHits[idx + lane];
+                out.valid = true;
+                out.latencyUs = packetLatencyUs;
+                const float tfar = rayhit8.ray.tfar[lane];
+                if (rayhit8.hit.geomID[lane] != RTC_INVALID_GEOMETRY_ID &&
+                    std::isfinite(tfar) &&
+                    tfar >= 0.0f && tfar <= laneLen[lane]) {
+                    const Vector3& start = segments[idx + lane].first;
+                    out.hit = true;
+                    out.fraction = std::clamp(tfar * laneInvLen[lane], 0.0f, 1.0f);
+                    out.hitPosition = Vector3(
+                        start.X + rayhit8.ray.dir_x[lane] * tfar,
+                        start.Y + rayhit8.ray.dir_y[lane] * tfar,
+                        start.Z + rayhit8.ray.dir_z[lane] * tfar);
+                    out.primId = rayhit8.hit.primID[lane];
+
+                    const float nx = rayhit8.hit.Ng_x[lane];
+                    const float ny = rayhit8.hit.Ng_y[lane];
+                    const float nz = rayhit8.hit.Ng_z[lane];
+                    const float nLenSq = nx * nx + ny * ny + nz * nz;
+                    if (std::isfinite(nLenSq) && nLenSq > 1e-12f) {
+                        const float invN = 1.0f / std::sqrt(nLenSq);
+                        float unx = nx * invN;
+                        float uny = ny * invN;
+                        float unz = nz * invN;
+                        if (unx * rayhit8.ray.dir_x[lane] +
+                            uny * rayhit8.ray.dir_y[lane] +
+                            unz * rayhit8.ray.dir_z[lane] > 0.0f) {
+                            unx = -unx;
+                            uny = -uny;
+                            unz = -unz;
+                        }
+                        out.hitNormal = Vector3(unx, uny, unz);
+                        out.hasHitNormal = true;
+                    }
+                } else {
+                    out.hit = false;
+                    out.fraction = 1.0f;
+                }
+            }
+        }
+        idx += lanes;
+    }
+
+    for (; idx < count; ++idx) {
+        outHits[idx] = TraceSegment(segments[idx].first, segments[idx].second, tNearEps);
     }
 }
 
@@ -730,13 +848,15 @@ std::string EmbreeWorldScene::ResolveTriPathForMapIndex(uint32_t mapIndex,
             candidateDirs.push_back(root / "assets" / "maps");
         }
         if (const auto exeDir = GetExecutableDirectory(); !exeDir.empty()) {
-            candidateDirs.push_back(exeDir / "assets" / "maps");
-            if (exeDir.has_parent_path()) {
-                const auto parentDir = exeDir.parent_path();
-                candidateDirs.push_back(parentDir / "assets" / "maps");
-                if (parentDir.has_parent_path()) {
-                    candidateDirs.push_back(parentDir.parent_path() / "assets" / "maps");
+            // Probe exeDir plus up to 3 parent levels to cover portable releases (<exe>/assets/maps),
+            // build/Release/ (2 levels), and build/selftests/Release/ (3 levels).
+            std::filesystem::path probe = exeDir;
+            for (int depth = 0; depth <= 3; ++depth) {
+                candidateDirs.push_back(probe / "assets" / "maps");
+                if (!probe.has_parent_path() || probe.parent_path() == probe) {
+                    break;
                 }
+                probe = probe.parent_path();
             }
         }
         candidateDirs.emplace_back(std::filesystem::path("assets") / "maps");

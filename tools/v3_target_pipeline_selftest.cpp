@@ -2085,7 +2085,7 @@ bool TestPublishBusDietAndConsistency()
         for (uint64_t i = 1; i <= kPublishes; ++i) {
             auto next = std::make_shared<OW::ConsumptionFrame>();
             next->sequence = kBaseFrameSeq + i;
-            next->entities.resize(8);
+            next->MutablePayload().entities.resize(8);
             const auto t0 = std::chrono::steady_clock::now();
             OW::StorePublishedFrame(std::move(next));
             OW::NotifyFramePublished();

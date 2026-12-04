@@ -46,6 +46,9 @@ private:
     AbCurvesFullBackend backend_{};
     RawInputTextureCalibrator calibrator_{};
     std::uint32_t initializedCommitmentMs_ = 0u;
+    bool initializedUseGlobalRenderer_ = true;
+    std::uint64_t initializedRngSeed_ = 0u;
+    std::string initializedProfilesDir_;
     std::string initializedDllPath_;
     std::string initializedProfileName_;
     bool attemptedInit_ = false;

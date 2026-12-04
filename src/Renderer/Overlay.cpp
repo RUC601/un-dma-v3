@@ -13,8 +13,12 @@
 #include "Game/Offsets.hpp"
 #include "Game/SDK.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/HeroSkills.hpp"
 #include "Memory/KeyState.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
+#include "output/DeviceConnection.hpp"
+#include "output/MicroTickOutputPacer.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/DisplayWakeLock.hpp"
@@ -526,7 +530,7 @@ bool IsWindowVisibleAndRestored(HWND hWnd) {
     return hWnd && IsWindow(hWnd) && IsWindowVisible(hWnd) && !IsIconic(hWnd);
 }
 
-void ConfigureCanvasFont(ImGuiIO& io) {
+void ConfigureCanvasFont(ImGuiIO& io, std::string* outFontPath = nullptr, std::string* outChineseFontPath = nullptr) {
     if (io.Fonts->Locked)
         return;
 
@@ -538,6 +542,10 @@ void ConfigureCanvasFont(ImGuiIO& io) {
 
     const auto settings=V2::HeroSettings::Snapshot();
     const auto& display=settings->display;
+    if (outFontPath)
+        *outFontPath = display.font;
+    if (outChineseFontPath)
+        *outChineseFontPath = display.chineseFont;
     UI::OverlayFonts::error.clear();
     auto add=[&](const std::string& path,const std::string& fallback,ImFontConfig& config,const ImWchar* ranges=nullptr){
         auto bytes=UI::OverlayFonts::Read(path);
@@ -580,6 +588,11 @@ bool RegisterClassIfNeeded(const WNDCLASSEXW& windowClass) {
 }
 
 LRESULT WINAPI CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const UINT taskbarCreatedMsg = g_Overlay.TaskbarCreatedMessage();
+    if (taskbarCreatedMsg != 0 && msg == taskbarCreatedMsg) {
+        g_Overlay.OnTaskbarCreated();
+        return 0;
+    }
     switch (msg) {
         case WM_NCHITTEST:
             return g_Overlay.IsCanvasTransparentBackground() ? HTTRANSPARENT : HTCLIENT;
@@ -611,6 +624,11 @@ LRESULT WINAPI CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 }
 
 LRESULT WINAPI MenuWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const UINT taskbarCreatedMsg = g_Overlay.TaskbarCreatedMessage();
+    if (taskbarCreatedMsg != 0 && msg == taskbarCreatedMsg) {
+        g_Overlay.OnTaskbarCreated();
+        return 0;
+    }
     static bool dragging = false;
     static POINT dragCursor{};
     static RECT dragWindow{};
@@ -769,8 +787,62 @@ void Overlay::Run(std::function<void()> renderCallback) {
 
     V2::Rendering::FrameSchedule canvasSchedule;
     FrameWaitTimer frameTimer;
+    using StallClock = std::chrono::steady_clock;
+    constexpr double kMainLoopStallThresholdMs = 50.0;
+    constexpr ULONGLONG kMainLoopStallLogIntervalMs = 2000;
+    struct StallLogRateState {
+        ULONGLONG lastLogMs = 0;
+        uint32_t suppressedCount = 0;
+        double suppressedMaxMs = 0.0;
+    };
+    StallLogRateState expectedStallRate{};
+    StallLogRateState unexpectedStallRate{};
+    const auto msBetween = [](StallClock::time_point start, StallClock::time_point end) -> double {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+    const auto reportMainLoopStall = [&](double totalMs,
+                                         double pumpMs,
+                                         double hotkeyMs,
+                                         double autoSaveMs,
+                                         double visMs,
+                                         double resizeMs,
+                                         double canvasMs,
+                                         double menuMs,
+                                         double modeMs,
+                                         bool expectedStall,
+                                         bool minimized) {
+        if (totalMs <= kMainLoopStallThresholdMs)
+            return;
+        StallLogRateState& rate = expectedStall ? expectedStallRate : unexpectedStallRate;
+        const ULONGLONG nowMs = GetTickCount64();
+        if (rate.lastLogMs != 0 && (nowMs - rate.lastLogMs) < kMainLoopStallLogIntervalMs) {
+            ++rate.suppressedCount;
+            if (totalMs > rate.suppressedMaxMs)
+                rate.suppressedMaxMs = totalMs;
+            return;
+        }
+        const uint32_t suppressed = rate.suppressedCount;
+        const double maxSuppressed = rate.suppressedMaxMs;
+        rate.suppressedCount = 0;
+        rate.suppressedMaxMs = 0.0;
+        rate.lastLogMs = nowMs;
+        if (expectedStall) {
+            Diagnostics::Info(
+                "[MAIN_LOOP_STALL] total=%.2fms (pump=%.2f hotkey=%.2f autosave=%.2f vis=%.2f resize=%.2f canvas=%.2f menu=%.2f mode=%.2f) expected=1 minimized=%d suppressed=%u max_suppressed=%.2fms",
+                totalMs, pumpMs, hotkeyMs, autoSaveMs, visMs, resizeMs, canvasMs, menuMs, modeMs,
+                minimized ? 1 : 0, suppressed, maxSuppressed);
+        } else {
+            Diagnostics::Warn(
+                "[MAIN_LOOP_STALL] total=%.2fms (pump=%.2f hotkey=%.2f autosave=%.2f vis=%.2f resize=%.2f canvas=%.2f menu=%.2f mode=%.2f) expected=0 minimized=%d suppressed=%u max_suppressed=%.2fms",
+                totalMs, pumpMs, hotkeyMs, autoSaveMs, visMs, resizeMs, canvasMs, menuMs, modeMs,
+                minimized ? 1 : 0, suppressed, maxSuppressed);
+        }
+    };
+
     bool running = true;
     while (running) {
+        const auto tLoopStart = StallClock::now();
+        bool expectedStall = false;
         V2::Launcher::Poll();
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -781,6 +853,7 @@ void Overlay::Run(std::function<void()> renderCallback) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        const auto tAfterPump = StallClock::now();
 
         if (!running)
             break;
@@ -812,28 +885,54 @@ void Overlay::Run(std::function<void()> renderCallback) {
         if (reconnectHotkey.Update(reconnectKey, localReconnectDown, remoteReconnectKey.available,
                 remoteReconnectKey.down, OW::ProcessConnection::IsRecoveryBusy()))
             OW::ProcessConnection::RequestReconnect();
+        const auto tAfterHotkeys = StallClock::now();
 
         UI::AutoSave();
+        const auto tAfterAutoSave = StallClock::now();
+
         if (!m_canvasModeChangePending &&
             OW::Config::overlayTransparentBackground != m_canvasTransparentBackground) {
             m_desiredCanvasTransparentBackground = OW::Config::overlayTransparentBackground;
             m_canvasModeChangePending = true;
         }
-        if (m_canvasModeChangePending)
+        double preModeMs = 0.0;
+        if (m_canvasModeChangePending) {
+            const auto tModeStart = StallClock::now();
+            expectedStall = true;
             ApplyPendingCanvasModeChange();
+            preModeMs = msBetween(tModeStart, StallClock::now());
+        }
         UpdateWindowVisibility();
         UpdateRemoteCursorActivation(m_menuContext, !m_minimizedToTaskbar && OW::Config::Menu);
         // The canvas cannot activate, so also yield when Home has hidden the menu.
         OnMenuDeactivated(GetForegroundWindow());
+        const auto tAfterVis = StallClock::now();
         if (m_minimizedToTaskbar) {
+            reportMainLoopStall(
+                msBetween(tLoopStart, tAfterVis),
+                msBetween(tLoopStart, tAfterPump),
+                msBetween(tAfterPump, tAfterHotkeys),
+                msBetween(tAfterHotkeys, tAfterAutoSave),
+                (std::max)(0.0, msBetween(tAfterAutoSave, tAfterVis) - preModeMs),
+                0.0, 0.0, 0.0, preModeMs,
+                expectedStall, true);
             // 整层收起时暂停绘制和尺寸刷新，真正把屏幕让给 Codex；继续处理窗口消息并轮询恢复热键。
             // 此时 render_fps 降低是预期行为；后台线程独立运行，不要为了 FPS 取消这里的保护。
             m_lastMenuRenderMs = 0;
             MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             continue;
         }
+        const UINT prevCanvasW = m_canvasWidth;
+        const UINT prevCanvasH = m_canvasHeight;
+        const UINT prevMenuW = m_menuWidth;
+        const UINT prevMenuH = m_menuHeight;
         UpdateCanvasBounds();
         UpdateSwapChainSizes();
+        if (m_canvasWidth != prevCanvasW || m_canvasHeight != prevCanvasH ||
+            m_menuWidth != prevMenuW || m_menuHeight != prevMenuH) {
+            expectedStall = true;
+        }
+        const auto tAfterResize = StallClock::now();
 
         using Clock = V2::Rendering::FrameSchedule::Clock;
         const auto now = Clock::now();
@@ -843,6 +942,8 @@ void Overlay::Run(std::function<void()> renderCallback) {
             canvasSchedule.FrameStarted(now);
             RenderCanvas(renderCallback);
         }
+        const auto tAfterCanvas = StallClock::now();
+
         if (OW::Config::Menu) {
             const ULONGLONG now = GetTickCount64();
             if (m_lastMenuRenderMs == 0 ||
@@ -853,10 +954,31 @@ void Overlay::Run(std::function<void()> renderCallback) {
         } else {
             m_lastMenuRenderMs = 0;
         }
+        const auto tAfterMenu = StallClock::now();
+
+        bool postModeChanged = false;
+        double postModeMs = 0.0;
         if (m_canvasModeChangePending) {
+            const auto tPostModeStart = StallClock::now();
+            expectedStall = true;
             ApplyPendingCanvasModeChange();
-            continue;
+            postModeMs = msBetween(tPostModeStart, StallClock::now());
+            postModeChanged = true;
         }
+        const auto tActiveEnd = StallClock::now();
+        reportMainLoopStall(
+            msBetween(tLoopStart, tActiveEnd),
+            msBetween(tLoopStart, tAfterPump),
+            msBetween(tAfterPump, tAfterHotkeys),
+            msBetween(tAfterHotkeys, tAfterAutoSave),
+            (std::max)(0.0, msBetween(tAfterAutoSave, tAfterVis) - preModeMs),
+            msBetween(tAfterVis, tAfterResize),
+            msBetween(tAfterResize, tAfterCanvas),
+            msBetween(tAfterCanvas, tAfterMenu),
+            preModeMs + postModeMs,
+            expectedStall, false);
+        if (postModeChanged)
+            continue;
         if (OW::Config::overlayFrameLimit > 0) {
             // Keep menu, autosave and Home polling responsive even at a very low canvas FPS.
             auto wake = (std::min)(canvasSchedule.Next(), Clock::now() + std::chrono::milliseconds(8));
@@ -868,6 +990,24 @@ void Overlay::Run(std::function<void()> renderCallback) {
             frameTimer.WaitUntil(wake);
         }
     }
+
+    // Immediately disarm active mouse/button output, cancel active skills/scheduled holds,
+    // and release hardware button/key/mask state as soon as the main message loop exits
+    // so held inputs are never stuck down while Shutdown() and outline restoration run.
+    OW::SetRuntimeOutputSessionEnabled(false);
+    OW::RuntimeMicroTickPacer().EmergencyStop();
+    OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
+        OW::Humanizer::HumanizerTransition::HardReset);
+    {
+        std::lock_guard<std::mutex> producerTransitionLock(
+            OW::RuntimeOutputProducerTransitionMutex());
+        OW::InvalidateRuntimeOutputContinuity();
+        OW::CancelActiveSkill();
+        OW::RuntimeOutputScheduler().CancelAllAndJoin(
+            OW::OutputActionCancelReason::RuntimeChanged);
+    }
+    UI::ShutdownAsyncOutputRuntimeWorker();
+    (void)V2::Output::ReleaseOutputMouseStateForShutdown("overlay_loop_exit");
 
     Shutdown();
 }
@@ -887,6 +1027,9 @@ void Overlay::Shutdown() {
     m_inFrame = false;
     m_recreatingCanvasWindow = false;
     m_forceCanvasRender = false;
+    m_canvasFontsConfigured = false;
+    m_loadedCanvasFontPath.clear();
+    m_loadedCanvasChineseFontPath.clear();
     UI::Vision::ReleasePreviewResources();
     if (m_uiResourcesInitialized) {
         UI::ShutdownResources();
@@ -1604,8 +1747,10 @@ bool Overlay::InitializeImGuiContext(ImGuiContext** context, HWND hWnd) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    if (hWnd == m_canvasHWnd)
-        ConfigureCanvasFont(io);
+    if (hWnd == m_canvasHWnd) {
+        ConfigureCanvasFont(io, &m_loadedCanvasFontPath, &m_loadedCanvasChineseFontPath);
+        m_canvasFontsConfigured = true;
+    }
 
     ImGui::StyleColorsDark();
 
@@ -1787,10 +1932,12 @@ void Overlay::RenderCanvas(std::function<void()> renderCallback) {
 
     ImGui::SetCurrentContext(m_canvasContext);
     const auto fonts=V2::HeroSettings::Snapshot();
-    static std::string fontPath,chinesePath;
-    if(fontPath!=fonts->display.font||chinesePath!=fonts->display.chineseFont) {
-        fontPath=fonts->display.font;chinesePath=fonts->display.chineseFont;
-        ImGui::GetIO().Fonts->Clear();ConfigureCanvasFont(ImGui::GetIO());
+    if(!m_canvasFontsConfigured ||
+       m_loadedCanvasFontPath!=fonts->display.font ||
+       m_loadedCanvasChineseFontPath!=fonts->display.chineseFont) {
+        ImGui::GetIO().Fonts->Clear();
+        ConfigureCanvasFont(ImGui::GetIO(), &m_loadedCanvasFontPath, &m_loadedCanvasChineseFontPath);
+        m_canvasFontsConfigured = true;
     }
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();

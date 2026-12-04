@@ -69,6 +69,12 @@ public:
     // Pure helper evaluating the Static (A->B->C) Initiation-Takeover Gate.
     static bool EvaluateStaticTakeoverGate(const HumanizerMacroCommand& cmd) noexcept;
 
+    // Pure helper resampling variable-dt 300Hz camera-residual history onto a true 1kHz (1ms) grid
+    // in ABCurves common angular coordinates (+X right, +Y up) before calling abc_prepare_history.
+    static std::size_t ResampleInitiationHistoryTo1kHz(
+        const HumanizerMacroCommand& cmd,
+        std::array<Abi::abc_vec2, Abi::kRawHistorySampleCount>& outRawCommon) noexcept;
+
 private:
     bool CreateNativeObjectsLocked(std::uint32_t commitmentMs, std::uint64_t seed);
     void DestroyNativeObjectsLocked() noexcept;
@@ -116,7 +122,6 @@ private:
     std::atomic<bool> rendererReady_{ false };
     std::atomic<bool> staticTakeoverEngaged_{ false };
     std::atomic<bool> textureProfileLoaded_{ false };
-    std::atomic<bool> sessionNeedsReinit_{ false };
     std::atomic<std::uint32_t> activeCommitmentMs_{ Abi::kCommitment16Ms };
 
     // Native 1kHz segment queue (touched exclusively on 1kHz thread).
@@ -127,6 +132,8 @@ private:
     std::int64_t lastSubmittedReceiptUs_ = -1;
     double plannerResidualX_ = 0.0;
     double plannerResidualY_ = 0.0;
+    double microFollowRemX_ = 0.0;
+    double microFollowRemY_ = 0.0;
     bool staticPrefixAppliedForTarget_ = false;
 
     // Deterministic mock/reference 1kHz GRU + Delta-Sigma state (1kHz thread).

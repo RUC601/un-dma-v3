@@ -4,11 +4,14 @@
 
 #include <Windows.h>
 
+#include "Features/aim/ReaperReloadCancel.hpp"
 #include "Features/aim/tactical/TacticalPolicyEngine.hpp"
 #include "Game/EmbreeWorldScene.hpp"
 #include "Game/IntentEngine.hpp"
 #include "Game/PreAimState.hpp"
+#include "Game/TargetHitWindow.hpp"
 #include "Game/TargetSolutionTypes.hpp"
+#include "Game/TrajectoryRayPlanner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -565,30 +568,507 @@ bool TestSessionTelemetryGuard() {
     return true;
 }
 
+// ============================================================================
+// 8. Refinement Edge Cases: Narrow Corridor, Takeover Latch, Reaction Bounds,
+//    Hero-Swap Re-anchor, Yaw-Seam HitWindow, and Micro-Offset Decoupling
+// ============================================================================
+bool TestRefinementEdgeCases() {
+    using namespace OW;
+    using namespace OW::Tactical;
+
+    // 8A. EmbreePeekHoldEngine::ComputeDynamicParkOffset narrow corridor & slider > max
+    {
+        EmbreePeekHoldConfig cfg{};
+        cfg.dynamicParkMarginMinM = 0.25f;
+        cfg.dynamicParkMarginMaxM = 0.85f;
+        cfg.baseParkMarginM = 0.30f;
+        // Narrow doorway (0.10m < min 0.25m) MUST clamp to <= 0.10m (never punch opposite wall)
+        const float narrow = EmbreePeekHoldEngine::ComputeDynamicParkOffset(5.0f, 0.10f, cfg);
+        if (!(narrow >= 0.0f && narrow <= 0.101f)) return false;
+
+        // Inverted min > max from high UI slider must NOT UB and must return valid finite offset
+        cfg.dynamicParkMarginMinM = 1.20f;
+        cfg.dynamicParkMarginMaxM = 0.85f;
+        const float highSlider = EmbreePeekHoldEngine::ComputeDynamicParkOffset(2.0f, 1.50f, cfg);
+        if (!std::isfinite(highSlider) || highSlider < 1.19f || highSlider > 1.50f) return false;
+    }
+
+    // 8B. EmbreePeekHoldEngine staleness reset (>500ms gap clears wasFullSwing)
+    {
+        EmbreePeekHoldEngine engine;
+        EmbreePeekHoldConfig cfg{};
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::Engageable;
+        c.entityKey = 0x7701;
+        c.actorGeneration = 1;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.exposureRatioMeasured = true;
+        c.multipointExposureRatio = 0.80f; // Clearly exposed -> latches wasFullSwing
+        const auto dFull = engine.Evaluate(c, 1000, false, 0.85f, cfg);
+        if (dFull.classification != PeekBehaviorClass::FullSwingRelease) return false;
+
+        // 700ms unobserved gap -> stale latch cleared -> brief low-exposure peek suppressed again
+        c.multipointExposureRatio = 0.15f;
+        const auto dAfterGap = engine.Evaluate(c, 1700, false, 0.85f, cfg);
+        if (dAfterGap.classification != PeekBehaviorClass::ShoulderPeekHold || !dAfterGap.suppressPull) {
+            return false;
+        }
+    }
+
+    // 8C. InitiationTakeoverGate per-target latch survives zero human residual after handoff
+    {
+        IntentEngineConfig iCfg{};
+        iCfg.noiseFloorDeg = 0.01f;
+        IntentEngine intent(iCfg);
+        InitiationTakeoverGate gate;
+        InitiationTakeoverConfig cfg{};
+        cfg.minSpeedDegPerSec = 18.0f;
+        cfg.alignmentThreshold = 0.65f;
+        cfg.takeoverFovDeg = 12.0f;
+
+        uint64_t tUs = 1000000ULL;
+        float yaw = 0.0f;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        for (int i = 1; i <= 10; ++i) {
+            tUs += 10000ULL;
+            yaw += 0.6f;
+            intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        }
+        const auto d1 = gate.Evaluate(intent, 8.0f, 0.0f, 8.0f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8801, 1);
+        if (!d1.engaged || !gate.IsLatchedFor(0x8801, 1)) return false;
+
+        // Player hand stops moving (zero residual) -> latch MUST keep B->C engaged for same target
+        // AND replay cached A->B initiation prefix so fast 300Hz updates never starve the 1kHz backend.
+        intent.Reset();
+        tUs += 50000ULL;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, true);
+        Humanizer::HumanizerMacroCommand latchedCmd{};
+        const auto d2 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs, 1000.0f, 1000.0f, cfg, &latchedCmd, 0x8801, 1);
+        if (!d2.engaged || latchedCmd.initiationSampleCount < 5) return false;
+
+        // Switching target key MUST clear latch and re-evaluate (zero motion -> disengaged)
+        const auto d3 = gate.Evaluate(intent, 4.0f, 0.0f, 4.0f, tUs + 10000ULL, 1000.0f, 1000.0f, cfg, nullptr, 0x8802, 1);
+        if (d3.engaged || gate.IsLatchedFor(0x8801, 1)) return false;
+
+        // Pre-latch tiny target error (< microAdjustThresholdDeg) must stay hands-off
+        // even with fast hand motion (aligned with AbCurvesFullBackend::EvaluateStaticTakeoverGate).
+        intent.Reset();
+        tUs = 2000000ULL;
+        yaw = 0.0f;
+        intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        for (int i = 1; i <= 10; ++i) {
+            tUs += 10000ULL;
+            yaw += 0.6f;
+            intent.ObserveCamera(tUs, yaw, 0.0f, 1, false);
+        }
+        const auto dTinyErr = gate.Evaluate(intent, 0.5f, 0.0f, 0.5f, tUs, 1000.0f, 1000.0f, cfg, nullptr, 0x8803, 1);
+        if (dTinyErr.engaged || !dTinyErr.handsOffMicroAdjust) return false;
+    }
+
+    // 8D. RandomizedReactionGate widens bounds for customized slider means
+    {
+        RandomizedReactionConfig rCfg{};
+        rCfg.enabled = true;
+        rCfg.standardMeanMs = 320.0f;
+        rCfg.standardSigmaMs = 30.0f;
+        const auto preCfg = RandomizedReactionGate::ToPreAimConfig(rCfg);
+        if (!(preCfg.standardMaxMs > 320.0f && preCfg.standardMinMs < 320.0f)) return false;
+    }
+
+    // 8E. SessionTelemetryGuard lobby (heroId=0) -> match entry & hero-swap re-anchor cleanly
+    {
+        SessionTelemetryGuard guard;
+        SessionTuningSnapshot lobby{ 12.0f, 18.0f, 100.0f, 155.0f, 0ULL };
+        SessionTuningSnapshot heroA{ 8.0f, 12.0f, 100.0f, 155.0f, 0x101ULL };
+        SessionTuningSnapshot heroB{ 20.0f, 22.0f, 100.0f, 155.0f, 0x202ULL };
+        if (guard.ObserveTuning(lobby)) return false;
+        if (guard.ObserveTuning(heroA)) return false;
+        if (guard.ObserveTuning(heroB)) return false;
+        if (guard.Status().abruptTuningJumpFlagged) return false;
+    }
+
+    // 8F. HitWindowAngleInside wraps across +/-pi yaw seam cleanly
+    {
+        const Vector3 cam(0.0f, 1.6f, 0.0f);
+        const Vector3 aimPt(0.0f, 1.6f, -10.0f); // yaw ~ +/-pi
+        const Vector3 viewAngle(0.0f, 3.135f, 0.0f);
+        const Vector3 targetAngle(0.0f, -3.135f, 0.0f); // 0.013 rad away across seam
+        if (!OW::HitWindowAngleInside(viewAngle, targetAngle, cam, aimPt, 0.25f)) return false;
+    }
+
+    // 8G. AirborneTacticalPolicy ledge-drop secondary -Y probe re-projects X/Z + pit fallback
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // High takeoff ledge: x in [-2, 1], y = 5.0, z in [8, 12]
+        AppendQuad(verts, indices, {-2.0f, 5.0f, 8.0f}, {1.0f, 5.0f, 8.0f}, {1.0f, 5.0f, 12.0f}, {-2.0f, 5.0f, 12.0f});
+        // Lower destination floor: x in [1, 10], y = 0.0, z in [8, 12]
+        AppendQuad(verts, indices, {1.0f, 0.0f, 8.0f}, {10.0f, 0.0f, 8.0f}, {10.0f, 0.0f, 12.0f}, {1.0f, 0.0f, 12.0f});
+        EmbreeWorld::EmbreeWorldScene world;
+        if (!world.LoadFromTriangles(verts, indices, 0x0688, "ledge_drop_test")) return false;
+        const auto scene = world.Snapshot();
+        if (!scene || !scene->Valid()) return false;
+
+        WeaponSpec hitscanSpec{};
+        hitscanSpec.aimClass = AimClass::HitscanSingle;
+        AirborneTacticalPolicy air(0x1234ULL);
+        AirbornePolicyConfig aCfg{};
+        aCfg.hitscanSingleHoldLandingProb = 1.0f;
+
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::Engageable;
+        c.entityKey = 0x9101;
+        c.actorGeneration = 1;
+        c.weaponSpec = &hitscanSpec;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.entitySnapshot.pos = Vector3(0.0f, 5.2f, 10.0f);
+        c.rawAimPoint = Vector3(0.0f, 6.6f, 10.0f);
+        c.motion.kind = EntityMotionState::Kind::AirborneRising;
+        c.motion.isBallistic = true;
+        c.motion.worldVelocity = Vector3(5.5f, 3.5f, 0.0f);
+
+        const Vector3 cam(0.0f, 6.0f, 0.0f);
+        const auto dec = air.Evaluate(c, 1000, scene.get(), aCfg, nullptr, &cam);
+        if (!dec.active || dec.mode != AirborneTacticalMode::PreHoldLanding || !dec.overrideAimPoint) return false;
+        // Ledge-only tLand (~0.45s) would have stopped X near ~2.5m; re-projected drop to y=0 (~1.0s) must reach >4.5m!
+        if (!Near(dec.groundY, 0.0f, 0.05f) || dec.tacticalAimPoint.X < 4.5f) return false;
+
+        // Jumping in -X direction off the ledge into an open pit (no floor below x < -2) -> NormalTrackFallback
+        TargetCandidate pitCand = c;
+        pitCand.entityKey = 0x9102;
+        pitCand.entitySnapshot.pos = Vector3(-1.5f, 5.2f, 10.0f);
+        pitCand.rawAimPoint = Vector3(-1.5f, 6.6f, 10.0f);
+        pitCand.motion.worldVelocity = Vector3(-5.5f, 3.5f, 0.0f);
+        const auto pitDec = air.Evaluate(pitCand, 1000, scene.get(), aCfg, nullptr, &cam);
+        if (pitDec.mode != AirborneTacticalMode::NormalTrackFallback || pitDec.overrideAimPoint) return false;
+    }
+
+    // 8H. EmbreePeekHoldEngine corridor width probe anchored at exact corner (not bodyMargin-shifted aimPoint)
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // Opposite corridor wall at x = 1.60m (0.60m clear span from exact corner at x = 1.00m)
+        AppendQuad(verts, indices, {1.60f, 0.0f, 8.0f}, {1.60f, 4.0f, 8.0f}, {1.60f, 4.0f, 12.0f}, {1.60f, 0.0f, 12.0f});
+        EmbreeWorld::EmbreeWorldScene world;
+        if (!world.LoadFromTriangles(verts, indices, 0x0688, "corridor_width_test")) return false;
+        const auto scene = world.Snapshot();
+        if (!scene || !scene->Valid()) return false;
+
+        EmbreePeekHoldEngine peek;
+        EmbreePeekHoldConfig pCfg{};
+        pCfg.dynamicParkMarginMinM = 0.25f;
+        pCfg.dynamicParkMarginMaxM = 0.85f;
+        pCfg.baseParkMarginM = 0.30f;
+
+        TargetCandidate c{};
+        c.valid = true;
+        c.tier = VisibilityTier::PreAim;
+        c.preAimPhase = PreAimPhase::Positioning;
+        c.preAimParkPointValid = true;
+        c.entityKey = 0x9201;
+        c.actorGeneration = 1;
+        c.visibilityCapabilities = ResolveModeVisibilityCapabilities(VisibilityPolicy::HybridEmbreeWorld);
+        c.rawAimPoint = Vector3(0.0f, 1.5f, 10.0f);
+        c.peekDistanceMeters = 1.00f; // Exact corner at x = 1.00m
+        c.aimPoint = Vector3(1.40f, 1.5f, 10.0f); // Already shifted by 0.40m bodyMargin!
+        c.motion.worldVelocity = Vector3(3.0f, 0.0f, 0.0f);
+        const Vector3 cam(0.5f, 1.5f, 0.0f);
+        const auto pDec = peek.Evaluate(c, 1000, false, 0.85f, pCfg, scene.get(), &cam);
+        // Free span from x=1.02 to x=1.60 is 0.58m -> minus 0.15m margin = ~0.43m (NOT 0.05m from x=1.40!).
+        if (!pDec.overrideParkPoint || pDec.computedParkOffsetMeters < 0.35f ||
+            pDec.adjustedParkPoint.X > 1.50f) {
+            return false;
+        }
+    }
+
+    // 8I. Non-blocking Reaper reload-cancel state machine (enabled + ammo-refill guards) & Flick2nd Stage-1 in-hitbox stop invariant
+    {
+        OW::AimControl::ReaperReloadCancelState rs{};
+        OW::AimControl::ReaperReloadCancelInput in{};
+        in.workersAndCameraReady = true;
+        in.connected = true;
+        in.isReaper = true;
+        in.isReloading = true;
+        in.connectionEpoch = 10;
+        in.outputTransitionEpoch = 3;
+        in.outputTransitionMatchesPending = true;
+        in.nowMs = 1000;
+
+        // Default enabled == false MUST NEVER arm or pulse Melee even when Reaper is reloading!
+        if (in.enabled || in.delayMs != 550ULL) return false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+        in.nowMs = 1700;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+
+        // Enable AutoSkill: Tick 0 arms 550ms timer, does NOT pulse immediately
+        in.enabled = true;
+        in.nowMs = 1000;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        // Tick +250ms: still waiting
+        in.nowMs = 1250;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        // Reload aborted at 260ms -> cancels cleanly without pulsing
+        in.nowMs = 1260;
+        in.isReloading = false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending || rs.firedForReload) return false;
+
+        // Empty-gun reload (ammoKnown=true, currentAmmo=0): at >=550ms MUST hold pending WITHOUT pulsing
+        // until OW2 refills ammo (currentAmmo > 0), preventing infinite empty-gun reload-cancel loops!
+        in.isReloading = true;
+        in.ammoKnown = true;
+        in.currentAmmo = 0;
+        in.nowMs = 2000;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        in.nowMs = 2550;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending || rs.firedForReload) return false;
+        in.nowMs = 2620;
+        in.currentAmmo = 8; // Ammo refilled!
+        if (!OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.firedForReload || rs.pending) return false;
+        in.nowMs = 2700;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false; // No duplicate!
+
+        // Reload ends and starts again -> epoch mismatch mid-wait cancels cleanly
+        in.isReloading = false;
+        in.ammoKnown = false;
+        in.currentAmmo = -1;
+        in.nowMs = 2800;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in)) return false;
+        in.isReloading = true;
+        in.nowMs = 3000;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || !rs.pending) return false;
+        in.nowMs = 3600;
+        in.outputTransitionMatchesPending = false;
+        if (OW::AimControl::StepReaperReloadCancel(rs, in) || rs.pending) return false;
+
+        // Flick2nd Stage-1 (twoStageActive && !twoStageTriggerOpen) MUST NOT halt inside hitbox
+        if (OW::AimControl::ShouldApplyFlickInHitboxStop(
+                /*twoStageActive=*/true, /*twoStageTriggerOpen=*/false,
+                /*contactBeforeMove=*/true, /*willFireFromContact=*/false,
+                /*stopAssistInsideHitbox=*/true, /*ordinaryFlick=*/false, true)) {
+            return false;
+        }
+        // Flick2nd Stage-2 (twoStageTriggerOpen == true) MUST honor stopAssistInsideHitbox
+        if (!OW::AimControl::ShouldApplyFlickInHitboxStop(
+                /*twoStageActive=*/true, /*twoStageTriggerOpen=*/true,
+                /*contactBeforeMove=*/true, /*willFireFromContact=*/false,
+                /*stopAssistInsideHitbox=*/true, /*ordinaryFlick=*/false, true)) {
+            return false;
+        }
+    }
+
+    // 8J. Delayed-shot timeout & Tracking SingleShot fire-gate invariants
+    {
+        // Delayed timeout MUST NOT blind-fire when crosshair is off target (hitBeforeMove == false)
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, false, true, true, true)) {
+            return false;
+        }
+        // Delayed timeout MUST NOT fire during Flick2nd Stage 1 (stageAllows == false)
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, false, true, true)) {
+            return false;
+        }
+        // Delayed timeout MUST NOT fire when weapon charge/ammo gate fails
+        if (OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, true, false, true)) {
+            return false;
+        }
+        // Delayed timeout fires when ALL gates pass
+        if (!OW::AimControl::ShouldFireDelayedTimeout(false, true, true, true, true, true, true)) {
+            return false;
+        }
+        // Tracking SingleShot MUST respect charge & ammo gate
+        if (OW::AimControl::ShouldFireTrackingSingleShot(true, true, true, false)) {
+            return false;
+        }
+        if (!OW::AimControl::ShouldFireTrackingSingleShot(true, true, true, true)) {
+            return false;
+        }
+    }
+
+    // 8K. Close-Range / AutoMelee gate + debounce, TargetDelay hold-fire gate,
+    //     Secondary Triggerbot cadence action index, and non-blocking AntiAFK state machine
+    {
+        // Tracking hold-fire MUST NOT engage prematurely while waiting on TargetDelayReady
+        if (OW::AimControl::ShouldHoldTrackingFire(true, /*targetDelayReady=*/false, true, true, true)) {
+            return false;
+        }
+        if (!OW::AimControl::ShouldHoldTrackingFire(true, /*targetDelayReady=*/true, true, true, true)) {
+            return false;
+        }
+
+        // Secondary Triggerbot (triggerbot2) always resolves weapon cadence/charge on action 1 (Secondary)
+        if (OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/false, 0) != 0 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/false, 1) != 1 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/true, 0) != 1 ||
+            OW::AimControl::ResolveTriggerAttackAction(/*secondary=*/true, 1) != 1) {
+            return false;
+        }
+
+        // Non-blocking AntiAFK: pulses on session entry, suppresses across 300Hz ticks, pulses at +1000ms
+        OW::AimControl::AntiAfkState afk{};
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/false, true, true, 7, 1000)) return false;
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1000)) return false;
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1003)) return false;
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 1999)) return false;
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 7, 2000)) return false;
+        // Connection epoch change re-initializes cleanly
+        if (!OW::AimControl::StepAntiAfk(afk, /*enabled=*/true, true, true, 8, 2100)) return false;
+        // Disabling clears session state
+        if (OW::AimControl::StepAntiAfk(afk, /*enabled=*/false, true, true, 8, 2200)) return false;
+        if (afk.initializedForSession) return false;
+
+        // Close-Range / AutoMelee safety & 500ms non-blocking debounce
+        OW::AimControl::CloseRangeMeleeState meleeState{};
+        auto makeValidMeleeInput = []() {
+            OW::AimControl::CloseRangeMeleeInput m{};
+            m.autoMeleeEnabled = true;
+            m.workersAndCameraReady = true;
+            m.connected = true;
+            m.connectionEpoch = 42;
+            m.candidateValid = true;
+            m.targetAlive = true;
+            m.targetIsEnemy = true;
+            m.targetIsVentureBurrowed = false;
+            m.candidateEngageable = true;
+            m.reactionRemainingMs = 0.0f;
+            m.autoFireGateAllowed = true;
+            m.targetHealth = 28.0f;
+            m.meleeHealthThreshold = 30.0f;
+            m.trueEnemyDistance = 2.6f;
+            m.meleeDistanceThreshold = 3.0f;
+            m.nowMs = 5000;
+            m.cooldownMs = 500ULL;
+            return m;
+        };
+
+        // 1) Never melee a low-HP teammate (e.g. Support healing ally within 3m)
+        {
+            auto m = makeValidMeleeInput();
+            m.targetIsEnemy = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 2) Never punch walls in PreAim (!candidateEngageable) or ReactionDelayGate (>0ms) or !autoFireGateAllowed
+        {
+            auto m = makeValidMeleeInput();
+            m.candidateEngageable = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.reactionRemainingMs = 45.0f;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.autoFireGateAllowed = false;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 3) Never punch burrowed Venture or dead/0-HP or NaN/out-of-range enemy (e.g. PreHoldLanding floor spot closer than airborne enemy)
+        {
+            auto m = makeValidMeleeInput();
+            m.targetIsVentureBurrowed = true;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.targetHealth = 0.0f;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.trueEnemyDistance = 4.2f; // Airborne enemy at 4.2m even if floor landing point was 2.5m
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m = makeValidMeleeInput();
+            m.trueEnemyDistance = std::numeric_limits<float>::quiet_NaN();
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+        // 4) Valid enemy triggers once, then debounces for 500ms (zero 10ms Sleep spam at 300Hz)
+        {
+            auto m = makeValidMeleeInput();
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5003;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5499;
+            if (OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            m.nowMs = 5500;
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+            // New connectionEpoch clears debounce immediately
+            m.connectionEpoch = 43;
+            m.nowMs = 5510;
+            if (!OW::AimControl::StepCloseRangeMelee(meleeState, m)) return false;
+        }
+    }
+
+    // 8L. Parabolic HeroSkill multi-chord Embree LoS: clears waist-high cover while rejecting indoor ceilings
+    {
+        std::vector<Vector3> verts;
+        std::vector<uint32_t> indices;
+        // Waist-high wall at z = 9.0m, y in [0.0, 1.35m] (blocks straight line from y=1.5 to y=1.0 at z=18m)
+        AppendQuad(verts, indices,
+            {-4.0f, 0.0f, 9.0f}, {4.0f, 0.0f, 9.0f}, {4.0f, 1.35f, 9.0f}, {-4.0f, 1.35f, 9.0f});
+        EmbreeWorld::EmbreeWorldScene lowCoverWorld;
+        if (!lowCoverWorld.LoadFromTriangles(verts, indices, 0x0689, "parabolic_skill_low_cover")) return false;
+        const auto lowCoverScene = lowCoverWorld.Snapshot();
+        if (!lowCoverScene || !lowCoverScene->Valid()) return false;
+
+        const Vector3 source(0.0f, 1.5f, 0.0f);
+        const Vector3 targetPt(0.0f, 1.0f, 18.0f);
+        // Straight-line segment MUST be blocked by the waist-high wall at z=9m (y_line(0.5) = 1.25m < 1.35m)
+        if (!lowCoverScene->IsSegmentOccluded(source, targetPt)) return false;
+
+        // Parabolic grenade (v=25 m/s, g=9.84 m/s^2 -> T ~= 0.73s, arch ~= 0.65m, midpoint y ~= 1.90m > 1.35m)
+        const auto overWallPlan = OW::TrajectoryRay::BuildParabolicChordPlan(
+            source, targetPt, Vector3(0.0f, 0.0f, 0.0f), 25.0f, 9.84f, targetPt);
+        if (overWallPlan.segmentCount < 2) return false;
+        bool overWallOccluded = false;
+        for (uint8_t s = 0; s < overWallPlan.segmentCount; ++s) {
+            if (lowCoverScene->IsSegmentOccluded(overWallPlan.segments[s].first, overWallPlan.segments[s].second)) {
+                overWallOccluded = true;
+                break;
+            }
+        }
+        if (overWallOccluded) return false; // Over-cover parabolic grenade arc MUST pass!
+
+        // Add low indoor ceiling at y = 1.75m across z in [4.0, 14.0]: parabolic arc MUST be blocked!
+        AppendQuad(verts, indices,
+            {-4.0f, 1.75f, 4.0f}, {4.0f, 1.75f, 4.0f}, {4.0f, 1.75f, 14.0f}, {-4.0f, 1.75f, 14.0f});
+        EmbreeWorld::EmbreeWorldScene indoorWorld;
+        if (!indoorWorld.LoadFromTriangles(verts, indices, 0x068A, "parabolic_skill_ceiling")) return false;
+        const auto indoorScene = indoorWorld.Snapshot();
+        if (!indoorScene || !indoorScene->Valid()) return false;
+
+        bool ceilingOccluded = false;
+        for (uint8_t s = 0; s < overWallPlan.segmentCount; ++s) {
+            if (indoorScene->IsSegmentOccluded(overWallPlan.segments[s].first, overWallPlan.segments[s].second)) {
+                ceilingOccluded = true;
+                break;
+            }
+        }
+        if (!ceilingOccluded) return false; // Indoor ceiling MUST block parabolic skill throw!
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    std::cout << "[1/7] Testing AirborneTacticalPolicy (30-jump HitscanSingle mix, !isBallistic, Genji)...\n";
+    std::cout << "[1/8] Testing AirborneTacticalPolicy (30-jump HitscanSingle mix, !isBallistic, Genji)...\n";
     if (!TestAirborneTacticalPolicy()) return Fail("TestAirborneTacticalPolicy");
 
-    std::cout << "[2/7] Testing EmbreePeekHoldEngine (Shoulder Peek vs Full Swing, Dynamic Park, TTV)...\n";
+    std::cout << "[2/8] Testing EmbreePeekHoldEngine (Shoulder Peek vs Full Swing, Dynamic Park, TTV)...\n";
     if (!TestEmbreePeekHoldEngine()) return Fail("TestEmbreePeekHoldEngine");
 
-    std::cout << "[3/7] Testing PostKillInertiaController (90-160ms glide & immediate reverse yield)...\n";
+    std::cout << "[3/8] Testing PostKillInertiaController (90-160ms glide & immediate reverse yield)...\n";
     if (!TestPostKillInertiaController()) return Fail("TestPostKillInertiaController");
 
-    std::cout << "[4/7] Testing RandomizedReactionGate & PreAim::ReactionDelayGate...\n";
+    std::cout << "[4/8] Testing RandomizedReactionGate & PreAim::ReactionDelayGate...\n";
     if (!TestRandomizedReactionGate()) return Fail("TestRandomizedReactionGate");
 
-    std::cout << "[5/7] Testing InitiationTakeoverGate (aligned A->B vs micro-adjust/oscillation)...\n";
+    std::cout << "[5/8] Testing InitiationTakeoverGate (aligned A->B vs micro-adjust/oscillation)...\n";
     if (!TestInitiationTakeoverGate()) return Fail("TestInitiationTakeoverGate");
 
-    std::cout << "[6/7] Testing TargetPointMicroOffset (constant per lock & bounded)...\n";
+    std::cout << "[6/8] Testing TargetPointMicroOffset (constant per lock & bounded)...\n";
     if (!TestTargetPointMicroOffset()) return Fail("TestTargetPointMicroOffset");
 
-    std::cout << "[7/7] Testing SessionTelemetryGuard (rolling baseline & >5% jump flag)...\n";
+    std::cout << "[7/8] Testing SessionTelemetryGuard (rolling baseline & >5% jump flag)...\n";
     if (!TestSessionTelemetryGuard()) return Fail("TestSessionTelemetryGuard");
 
-    std::cout << "PASS V3TacticalEmbreeSelfTest (7/7)\n";
+    std::cout << "[8/8] Testing Refinement Edge Cases (corridor clamp, latch, reaction bounds, hero swap, yaw seam)...\n";
+    if (!TestRefinementEdgeCases()) return Fail("TestRefinementEdgeCases");
+
+    std::cout << "PASS V3TacticalEmbreeSelfTest (8/8)\n";
     return EXIT_SUCCESS;
 }

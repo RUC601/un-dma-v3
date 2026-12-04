@@ -111,6 +111,8 @@ bool CommitAcquisitionCameraSample(const OW::Matrix& camera, const OW::Matrix& p
     const bool published=OW::TryPublishViewMatrices(combined,camera,true,true,epoch,
         state.publication,publishedCamera,reason,startedMs,completedMs);
     if(!published) {
+        const uint64_t rejectedProjection = state.projection;
+        const uint64_t rejectedCamera = state.camera;
         state.camera=0;
         state.projection=0;
         OW::ClearCriticalMatrixReadPlan();
@@ -118,7 +120,7 @@ bool CommitAcquisitionCameraSample(const OW::Matrix& camera, const OW::Matrix& p
         state.nextResolveAllowedAt = state.resolveFailStreak <= 1
             ? 0
             : GetTickCount() + CameraResolveBackoffMs(state.resolveFailStreak - 1);
-        OW::RecordViewMatrixRejected(reason,state.camera,state.projection,state.hasStatus,state.lastValid,state.lastLog);
+        OW::RecordViewMatrixRejected(reason,rejectedProjection,rejectedCamera,state.hasStatus,state.lastValid,state.lastLog);
         return false;
     }
     state.resolveFailStreak = 0;

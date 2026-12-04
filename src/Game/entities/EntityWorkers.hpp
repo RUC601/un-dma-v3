@@ -1,11 +1,14 @@
 #pragma once
 #include <cstdint>
+#include "Game/EntityMaintenance/ColdWorkerBridge.hpp"
 
 // Phase 3 dual-thread acquisition architecture:
 // - entity_thread(): 300 Hz hard-real-time hot thread (Hot scatter + fused camera + lock-free RCU merge + publish).
 // - OW::entity_cold_thread(): dedicated cold discovery & cold metadata maintenance thread (DmaReadClass::Cold).
 // When dual-thread split is disabled, entity_thread() falls back seamlessly to inline single-thread mode.
-void RequestDiscoveryLinkProbe(uint64_t linkParent);
+inline void RequestDiscoveryLinkProbe(uint64_t linkParent) {
+    OW::EntityMaintenance::ColdWorkerBridge::Global().EnqueueUrgentLinkProbe(linkParent);
+}
 void StepAcquisitionDiscovery();
 void StepAcquisitionDiscoveryWithBudget(uint64_t deadlineUs);
 bool LastAcquisitionDiscoveryDidWork() noexcept;
@@ -39,7 +42,9 @@ void SetDualThreadColdSplitEnabled(bool enabled) noexcept;
 bool IsDualThreadColdSplitEnabled() noexcept;
 bool IsDualThreadColdSplitActive() noexcept;
 ColdWorkerTelemetrySnapshot GetColdWorkerTelemetrySnapshot();
-void NotifyColdWorkerWake() noexcept;
+inline void NotifyColdWorkerWake() noexcept {
+    OW::EntityMaintenance::ColdWorkerBridge::Global().NotifyWake();
+}
 void entity_cold_thread();
 
 } // namespace OW
