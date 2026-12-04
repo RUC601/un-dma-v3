@@ -49,6 +49,7 @@ struct Values {
     bool loginGlass = true;
     bool consoleLayers = true;
     bool sidebarCollapsed = false;
+    bool preventDisplaySleep = false;
     int windowWidth = 1160, windowHeight = 800;
     ImVec4 baseDark{17.f / 255.f, 18.f / 255.f, 23.f / 255.f, 1.f};
     ImVec4 accent{228.f / 255.f, 17.f / 255.f, 67.f / 255.f, 1.f};

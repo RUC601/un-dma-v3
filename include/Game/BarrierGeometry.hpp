@@ -205,6 +205,218 @@ namespace OW::BarrierGeometry {
         return exit >= 0.02f && entry <= 0.98000002f;
     }
 
+    struct PreparedBarrier {
+        Vector3 center{};
+        Vector3 axisX{};
+        Vector3 normal{};
+        Vector3 halfExtents{};
+        float radiusSq = 0.0f;
+        bool isSphere = false;
+    };
+
+    // Per-frame pre-baked enemy barrier set (zero heap allocations).
+    // Resolves scene/age/health/team filters, owner shield orientations, and OBB axes
+    // once per evaluation tick instead of repeating O(dynamic * entities) scans + sqrt
+    // for every multipoint, off-guidance bone, and trigger segment.
+    class PreparedEnemyBarriers {
+    public:
+        static constexpr size_t kMaxBarriers = 24;
+
+        void Prepare(const c_entity& local,
+                     const std::vector<c_entity>& entities,
+                     const std::vector<hpanddy>& dynamicObjects,
+                     uint32_t nowTick,
+                     uint64_t sceneGeneration) noexcept
+        {
+            count_ = 0;
+            overflowed_ = false;
+            overflowStartIndex_ = 0;
+            fallbackLocal_ = &local;
+            fallbackEntities_ = &entities;
+            fallbackDynamic_ = &dynamicObjects;
+            fallbackNowTick_ = nowTick;
+            fallbackSceneGeneration_ = sceneGeneration;
+
+            if (dynamicObjects.empty())
+                return;
+
+            constexpr uint32_t kMaxBarrierAgeMs = 250u;
+            for (size_t idx = 0; idx < dynamicObjects.size(); ++idx) {
+                const auto& obj = dynamicObjects[idx];
+                if (obj.entityid == 0)
+                    continue;
+                if (sceneGeneration != 0 && obj.scene_generation != 0 &&
+                    obj.scene_generation != sceneGeneration) {
+                    continue;
+                }
+                if (nowTick != 0 && obj.position_tick_ms != 0 &&
+                    static_cast<uint32_t>(nowTick - obj.position_tick_ms) > kMaxBarrierAgeMs) {
+                    continue;
+                }
+                if (obj.health_known && obj.health_max > 1.0f && obj.health <= 0.0f)
+                    continue;
+                if (obj.team_known && local.team_known &&
+                    !IsDeathmatchTeamKey(obj.team_key) &&
+                    !IsDeathmatchTeamKey(local.team_key) &&
+                    obj.team_key == local.team_key) {
+                    continue;
+                }
+
+                Spec spec{};
+                if (!LookupBarrierSpec(obj.entityid, spec))
+                    continue;
+
+                const Vector3 barrierPos(obj.POS.x, obj.POS.y, obj.POS.z);
+                if (IsZeroVec3(barrierPos) || !IsFiniteVec3(barrierPos))
+                    continue;
+
+                PreparedBarrier baked{};
+                baked.center = barrierPos;
+                if (spec.radius > 0.0f) {
+                    baked.isSphere = true;
+                    baked.radiusSq = spec.radius * spec.radius;
+                } else {
+                    const auto normal = ResolveOrientedBarrierNormal(
+                        obj, barrierPos, local, entities, spec.ownerHero, spec.maxOwnerDistance);
+                    if (!normal)
+                        continue;
+                    const Vector3 cross(-normal->Z, 0.0f, normal->X);
+                    const float crossLen = std::sqrt(DotVec3(cross, cross));
+                    if (crossLen < 0.5f)
+                        continue;
+                    baked.isSphere = false;
+                    baked.axisX = Vector3(cross.X / crossLen, 0.0f, cross.Z / crossLen);
+                    baked.normal = *normal;
+                    baked.halfExtents = spec.halfExtents;
+                }
+
+                if (count_ < kMaxBarriers) {
+                    barriers_[count_++] = baked;
+                } else {
+                    overflowed_ = true;
+                    overflowStartIndex_ = idx;
+                    break;
+                }
+            }
+        }
+
+        size_t Count() const noexcept { return count_; }
+        bool Empty() const noexcept { return count_ == 0 && !overflowed_; }
+        bool Overflowed() const noexcept { return overflowed_; }
+
+        bool IsSegmentBlocked(const Vector3& origin, const Vector3& targetPoint) const noexcept
+        {
+            if (count_ == 0 && !overflowed_)
+                return false;
+            if (IsZeroVec3(origin) || IsZeroVec3(targetPoint) ||
+                !IsFiniteVec3(origin) || !IsFiniteVec3(targetPoint)) {
+                return false;
+            }
+            const Vector3 delta = targetPoint - origin;
+            const float lenSq = DotVec3(delta, delta);
+            if (lenSq < 1e-6f)
+                return false;
+
+            for (size_t i = 0; i < count_; ++i) {
+                const PreparedBarrier& b = barriers_[i];
+                if (b.isSphere) {
+                    const Vector3 start = origin - b.center;
+                    const float startSq = DotVec3(start, start);
+                    if (b.radiusSq >= startSq)
+                        continue;
+                    const float proj = 2.0f * DotVec3(delta, start);
+                    const float disc = proj * proj - 4.0f * lenSq * (startSq - b.radiusSq);
+                    if (disc < 0.0f)
+                        continue;
+                    const float t = (-proj - std::sqrt(disc)) / (2.0f * lenSq);
+                    if (t > 0.02f && t < 0.98000002f)
+                        return true;
+                } else {
+                    if (!(DotVec3(b.normal, delta) < 0.0f))
+                        continue;
+                    const Vector3 start = origin - b.center;
+                    float entry = 0.0f;
+                    float exit = 1.0f;
+                    const auto testSlab = [&](float s, float d, float ext) noexcept -> bool {
+                        if (std::abs(d) >= 1e-5f) {
+                            float low = (-ext - s) / d;
+                            float high = (ext - s) / d;
+                            if (low > high)
+                                std::swap(low, high);
+                            entry = (std::fmax)(low, entry);
+                            exit = (std::fmin)(high, exit);
+                            return entry <= exit;
+                        }
+                        return std::abs(s) <= ext;
+                    };
+                    if (!testSlab(DotVec3(b.axisX, start), DotVec3(b.axisX, delta), b.halfExtents.X))
+                        continue;
+                    if (!testSlab(start.Y, delta.Y, b.halfExtents.Y))
+                        continue;
+                    if (!testSlab(DotVec3(b.normal, start), DotVec3(b.normal, delta), b.halfExtents.Z))
+                        continue;
+                    if (exit >= 0.02f && entry <= 0.98000002f)
+                        return true;
+                }
+            }
+
+            if (overflowed_ && fallbackLocal_ && fallbackEntities_ && fallbackDynamic_) {
+                constexpr uint32_t kMaxBarrierAgeMs = 250u;
+                for (size_t idx = overflowStartIndex_; idx < fallbackDynamic_->size(); ++idx) {
+                    const auto& obj = (*fallbackDynamic_)[idx];
+                    if (obj.entityid == 0)
+                        continue;
+                    if (fallbackSceneGeneration_ != 0 && obj.scene_generation != 0 &&
+                        obj.scene_generation != fallbackSceneGeneration_) {
+                        continue;
+                    }
+                    if (fallbackNowTick_ != 0 && obj.position_tick_ms != 0 &&
+                        static_cast<uint32_t>(fallbackNowTick_ - obj.position_tick_ms) > kMaxBarrierAgeMs) {
+                        continue;
+                    }
+                    if (obj.health_known && obj.health_max > 1.0f && obj.health <= 0.0f)
+                        continue;
+                    if (obj.team_known && fallbackLocal_->team_known &&
+                        !IsDeathmatchTeamKey(obj.team_key) &&
+                        !IsDeathmatchTeamKey(fallbackLocal_->team_key) &&
+                        obj.team_key == fallbackLocal_->team_key) {
+                        continue;
+                    }
+                    Spec spec{};
+                    if (!LookupBarrierSpec(obj.entityid, spec))
+                        continue;
+                    const Vector3 barrierPos(obj.POS.x, obj.POS.y, obj.POS.z);
+                    if (IsZeroVec3(barrierPos) || !IsFiniteVec3(barrierPos))
+                        continue;
+                    if (spec.radius > 0.0f) {
+                        if (SegmentIntersectsSphereBarrier(origin, delta, barrierPos, spec.radius))
+                            return true;
+                        continue;
+                    }
+                    const auto normal = ResolveOrientedBarrierNormal(
+                        obj, barrierPos, *fallbackLocal_, *fallbackEntities_,
+                        spec.ownerHero, spec.maxOwnerDistance);
+                    if (normal && SegmentIntersectsOrientedBarrier(
+                            origin, delta, barrierPos, *normal, spec.halfExtents)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+    private:
+        std::array<PreparedBarrier, kMaxBarriers> barriers_{};
+        size_t count_ = 0;
+        bool overflowed_ = false;
+        size_t overflowStartIndex_ = 0;
+        const c_entity* fallbackLocal_ = nullptr;
+        const std::vector<c_entity>* fallbackEntities_ = nullptr;
+        const std::vector<hpanddy>* fallbackDynamic_ = nullptr;
+        uint32_t fallbackNowTick_ = 0;
+        uint64_t fallbackSceneGeneration_ = 0;
+    };
+
     inline bool IsSegmentBlockedByEnemyBarrier(
         const Vector3& origin,
         const Vector3& targetPoint,

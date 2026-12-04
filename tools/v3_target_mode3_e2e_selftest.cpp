@@ -347,7 +347,8 @@ std::shared_ptr<OW::ConsumptionFrame> PublishTestFrame(uint64_t seq,
                                                        std::vector<OW::c_entity> enemies,
                                                        uint64_t connEpoch,
                                                        uint64_t sceneGen,
-                                                       const OW::EntityRegistry::Snapshot& regSnap) {
+                                                       const OW::EntityRegistry::Snapshot& regSnap,
+                                                       std::vector<OW::hpanddy> dynamicObjects = {}) {
     const DWORD now = GetTickCount();
     AdmitTestBody(local, sceneGen, regSnap, now);
     for (auto& en : enemies) {
@@ -360,8 +361,9 @@ std::shared_ptr<OW::ConsumptionFrame> PublishTestFrame(uint64_t seq,
     frame->cameraSample.connectionEpoch = connEpoch;
     frame->cameraSample.publishSequence = seq;
     frame->cameraSample.lastSuccessfulSampleMs = GetTickCount64();
-    frame->local = local;
-    frame->entities = std::move(enemies);
+    frame->MutablePayload().local = local;
+    frame->MutablePayload().entities = std::move(enemies);
+    frame->MutablePayload().dynamic = std::move(dynamicObjects);
     frame->sampledAt = std::chrono::steady_clock::now();
     OW::PublishFrame(frame);
     return frame;
@@ -894,6 +896,145 @@ int main() {
         }
     }
 
-    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 6 end-to-end Target.hpp Mode 3 orchestration tests passed!\n";
+    // ========================================================================
+    // Test 7: Batch 4 Integrated Mode 3 E2E — AnyValidHitbox + OccludedBatch +
+    //         PreparedEnemyBarriers (oriented Rein shield) + InSolutionHitWindow
+    //         fast path + 4-segment parabolic TraceBatch over low cover
+    // ========================================================================
+    std::cout << "[7/7] Testing Mode 3 AnyValidHitbox + PreparedEnemyBarriers + OccludedBatch + Parabolic TraceBatch...\n";
+    {
+        UI::Preferences::SetActiveVisibilityMode(static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree));
+        SetupDefaultAimConfig();
+        OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::AnyValidHitbox);
+        OW::Config::aimBarrierPolicy = static_cast<int>(OW::BarrierPolicy::WaitBarrierDrop);
+        OW::Config::View_aimbotBoneMask() =
+            OW::kSkeletonBoneHead | OW::kSkeletonBoneNeck |
+            OW::kSkeletonBoneChest | OW::kSkeletonBonePelvis;
+
+        // Low static wall at Z = 5, Y in [0, 1.50] blocks Chest (ray Y@Z=5 is 1.45) &
+        // Pelvis (ray Y@Z=5 is 1.275) while keeping Head (1.65) & Neck (1.565) clear.
+        std::vector<OW::Vector3> verts;
+        std::vector<uint32_t> indices;
+        AppendBox(verts, indices, OW::Vector3(-12.0f, 0.0f, 4.9f), OW::Vector3(12.0f, 1.50f, 5.1f));
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(verts, indices, 0x3020, "batch4-e2e-low-wall"))
+            return Fail("Test 7a: load low wall");
+
+        mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+        mockBackend.ResetStats();
+        ResetTargetState();
+        // Detach Unicorn so Mode 3 runs pure Embree static + analytic PreparedEnemyBarriers
+        // (matching offline / Embree-only Mode 3 where off-guidance OccludedBatch sets slot bits directly).
+        g_testSceneEpoch.store(0, std::memory_order_release);
+        OW::RayRuntime::SetScene(0);
+
+        const OW::Vector3 eye(0.0f, 1.65f, 0.0f);
+        const OW::Vector3 lookAt(0.0f, 1.65f, 10.0f);
+        const DWORD tNow = GetTickCount();
+
+        OW::c_entity loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+        loc.team_known = true;
+        loc.team_key = 0x1111;
+
+        // Enemy A: Reinhardt right in crosshair at (0, 0, 10) behind his own front-facing shield at (0, 1.5, 8.2)
+        OW::c_entity rein = MakeEnemyEntity(1020, OW::Vector3(0.0f, 0.0f, 10.0f), OW::Vector3{}, true, tNow, sceneGen, connEpoch);
+        rein.HeroID = OW::eHero::HERO_REINHARDT;
+        rein.team_known = true;
+        rein.team_key = 0x2222;
+
+        // Enemy B: Unshielded Soldier76 offset to the right at (4.5, 0, 10)
+        OW::c_entity flanker = MakeEnemyEntity(1021, OW::Vector3(4.5f, 0.0f, 10.0f), OW::Vector3{}, true, tNow, sceneGen, connEpoch);
+        flanker.HeroID = OW::eHero::HERO_SOLDIER76;
+        flanker.team_known = true;
+        flanker.team_key = 0x2222;
+
+        OW::hpanddy reinShield{};
+        reinShield.entityid = 0x040000000000011AULL; // Reinhardt Barrier
+        reinShield.POS = {0.0f, 1.5f, 8.2f};
+        reinShield.team_known = true;
+        reinShield.team_key = 0x2222;
+        reinShield.health_known = true;
+        reinShield.health = 1400.0f;
+        reinShield.health_max = 1600.0f;
+        reinShield.position_tick_ms = tNow;
+        reinShield.scene_generation = sceneGen;
+
+        PublishTestFrame(frameSeq++, eye, lookAt, loc, {rein, flanker}, connEpoch, sceneGen, regSnap, {reinShield});
+
+        OW::TargetPipeline::AcquisitionContext ctx{};
+        ctx.useIntentEngine = false;
+        OW::TargetSolution sol{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            sol = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+
+        if (!sol.valid || sol.tier != OW::VisibilityTier::Engageable)
+            return Fail("Test 7a: Expected unshielded flanker to be selected as Engageable!");
+        if (sol.entityKey != OW::TargetingDetail::StableTargetKey(flanker))
+            return Fail("Test 7a: PreparedEnemyBarriers failed to block shielded Reinhardt in favor of unshielded flanker!");
+
+        const uint32_t headBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_HEAD);
+        const uint32_t chestBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_CHEST);
+        const uint32_t pelvisBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_PELVIS);
+        if ((sol.worldClearSlotMask & headBit) == 0u || (sol.barrierClearSlotMask & headBit) == 0u)
+            return Fail("Test 7a: Flanker head must be WorldClear + BarrierClear!");
+        if ((sol.worldClearSlotMask & chestBit) != 0u || (sol.worldClearSlotMask & pelvisBit) != 0u)
+            return Fail("Test 7a: OccludedBatch failed to keep wall-occluded Chest/Pelvis off-guidance bits clear!");
+
+        // Exercise InSolutionHitWindow -> InAllowedAimHitWindow -> AnyAllowedNativeHitWindowFastPath
+        const OW::Vector3 toHead = (flanker.head_pos - eye);
+        const OW::Vector3 headEuler = OW::HitWindowEulerFromDirection(toHead / toHead.Size());
+        const OW::Vector3 toChest = (flanker.chest_pos - eye);
+        const OW::Vector3 chestEuler = OW::HitWindowEulerFromDirection(toChest / toChest.Size());
+        const OW::Vector3 aimDir = (sol.guidanceAimPoint - eye);
+        const OW::Vector3 targetEuler = OW::HitWindowEulerFromDirection(aimDir / aimDir.Size());
+        if (!OW::InSolutionHitWindow(sol, headEuler, targetEuler, eye, sol.guidanceAimPoint))
+            return Fail("Test 7a: InSolutionHitWindow rejected aim on exposed Head!");
+        if (OW::InSolutionHitWindow(sol, chestEuler, targetEuler, eye, sol.guidanceAimPoint))
+            return Fail("Test 7a: InSolutionHitWindow fired at wall-occluded off-guidance Chest!");
+
+        // 7b. Parabolic over-wall weapon (Junkrat: 30 m/s, g=9.81 -> apex y~2.20m at Z=10)
+        //     clears a 1.95m static wall that blocks straight-line LoS (y=1.65) via TraceBatch.
+        OW::Config::View_aimbotPredictionMode() = 1; // ForceOn so Junkrat builds parabolic chord plan
+        OW::Config::View_Fov() = 45.0f;
+        std::vector<OW::Vector3> wallVerts;
+        std::vector<uint32_t> wallIdx;
+        AppendBox(wallVerts, wallIdx, OW::Vector3(-12.0f, 0.0f, 9.9f), OW::Vector3(12.0f, 1.95f, 10.1f));
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(wallVerts, wallIdx, 0x3021, "batch4-e2e-parabolic-wall"))
+            return Fail("Test 7b: load parabolic wall");
+        ResetTargetState();
+
+        const DWORD t7b = GetTickCount();
+        OW::c_entity locJunk = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), t7b, sceneGen, connEpoch);
+        locJunk.address = 0x100500;
+        locJunk.LinkParent = locJunk.address;
+        locJunk.LinkBase = locJunk.address;
+        locJunk.VelocityBase = locJunk.address + 0x40;
+        locJunk.actor_generation = 2;
+        locJunk.HeroID = OW::eHero::HERO_JUNKRAT;
+        OW::c_entity enBehindWall = MakeEnemyEntity(1022, OW::Vector3(0.0f, 0.0f, 20.0f), OW::Vector3{}, false, t7b, sceneGen, connEpoch);
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(0.0f, 3.0f, 20.0f), locJunk, {enBehindWall}, connEpoch, sceneGen, regSnap);
+
+        OW::TargetSolution junkSol{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            junkSol = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!junkSol.valid || junkSol.tier != OW::VisibilityTier::Engageable ||
+            junkSol.trajectorySegments <= 1 || !junkSol.ray.WorldClear()) {
+            std::cerr << "  [diag 7b] valid=" << junkSol.valid
+                      << " tier=" << static_cast<int>(junkSol.tier)
+                      << " segs=" << static_cast<int>(junkSol.trajectorySegments)
+                      << " world=" << static_cast<int>(junkSol.ray.world)
+                      << " hitKind=" << static_cast<int>(junkSol.hitKind)
+                      << " bone=" << junkSol.guidanceBoneId << "\n";
+            return Fail("Test 7b: Parabolic Junkrat over-wall shot failed Mode 3 TraceBatch engagement!");
+        }
+
+        // Restore default config state
+        SetupDefaultAimConfig();
+    }
+
+    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 7 end-to-end Target.hpp Mode 3 orchestration tests passed!\n";
     return EXIT_SUCCESS;
 }

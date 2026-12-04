@@ -89,18 +89,35 @@ public:
             staticAgg.fraction = 1.0f;
             uint8_t blockedSegIdx = 0;
             uint32_t totalLatencyUs = 0;
-            for (uint8_t s = 0; s < segCount; ++s) {
-                const auto segHit = embree.TraceSegment(plan.segments[s].first, plan.segments[s].second);
-                totalLatencyUs += segHit.latencyUs;
+            if (segCount == 1) {
+                const auto segHit = embree.TraceSegment(plan.segments[0].first, plan.segments[0].second);
+                totalLatencyUs = segHit.latencyUs;
                 if (!segHit.valid) {
                     staticAgg.valid = false;
-                    break;
-                }
-                if (segHit.hit) {
+                } else if (segHit.hit) {
                     staticAgg = segHit;
-                    staticAgg.latencyUs = totalLatencyUs;
-                    blockedSegIdx = s;
-                    break;
+                    blockedSegIdx = 0;
+                }
+            } else {
+                std::array<EmbreeWorld::StaticRayHit, TrajectoryRay::kMaxParabolicSegments> segHits{};
+                embree.TraceBatch(
+                    std::span<const std::pair<Vector3, Vector3>>(plan.segments.data(), segCount),
+                    std::span<EmbreeWorld::StaticRayHit>(segHits.data(), segCount),
+                    1e-4f,
+                    /*coherent=*/false);
+                for (uint8_t s = 0; s < segCount; ++s) {
+                    totalLatencyUs = (std::max)(totalLatencyUs, segHits[s].latencyUs);
+                }
+                for (uint8_t s = 0; s < segCount; ++s) {
+                    if (!segHits[s].valid) {
+                        staticAgg.valid = false;
+                        break;
+                    }
+                    if (segHits[s].hit) {
+                        staticAgg = segHits[s];
+                        blockedSegIdx = s;
+                        break;
+                    }
                 }
             }
             staticAgg.latencyUs = totalLatencyUs;

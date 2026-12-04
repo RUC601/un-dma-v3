@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 #include "Game/AimArchitecture.hpp"
 
@@ -64,10 +66,10 @@ bool TryResolveNativeHitboxCenter(const c_entity& entity, int boneId, Vector3& o
 bool NativeHitboxSampleUsable(const c_entity& entity, uint32_t now);
 // Maps canonical Structs.hpp BONE_* IDs to actual live OW2 native hitbox shape.boneId values
 // (e.g. chest on bone=5 for real heroes / bone=83 for training bots, shoulders on 13/54, etc.).
-inline bool NativeShapeMatchesBoneId(int shapeBoneId,
-                                     int requestedBoneId,
-                                     ModelShapes::CriticalState critical,
-                                     bool requireExplicitCritical) noexcept
+inline constexpr bool NativeShapeMatchesBoneId(int shapeBoneId,
+                                               int requestedBoneId,
+                                               ModelShapes::CriticalState critical,
+                                               bool requireExplicitCritical) noexcept
 {
     if (requireExplicitCritical) {
         if (critical != ModelShapes::CriticalState::Critical)
@@ -124,5 +126,46 @@ std::optional<float> NativeHitWindowScore(const c_entity& entity, int boneId, ui
 std::optional<float> NativeHitWindowScore(const c_entity& entity, int boneId, uint32_t now,
     const Vector3& origin, const Vector3& direction, const NativeHitWindowInput& input,
     const Vector3& extraDisplacement = {}, bool requireExplicitCritical = false);
+
+struct AllowedNativeBoneQuery {
+    int boneId = -1;
+    bool requireExplicitCritical = false;
+    float slotDistance = 0.0f;
+};
+
+using SlotStaticBlockedFn = bool(*)(float slotDistance, void* userCtx) noexcept;
+
+// Single-pass multi-bone native hitbox window check for HitAcceptance::AnyValidHitbox.
+// Transforms each matched shape at most once across all eligible bones instead of
+// scanning & transforming entity.native_hitboxes up to 18x per tick.
+bool AnyAllowedNativeHitWindowHit(const c_entity& entity,
+                                  uint32_t now,
+                                  const Vector3& origin,
+                                  const Vector3& direction,
+                                  const NativeHitWindowInput& input,
+                                  const Vector3& extraDisplacement,
+                                  std::span<const AllowedNativeBoneQuery> queries,
+                                  SlotStaticBlockedFn staticBlockedFn = nullptr,
+                                  void* staticBlockedCtx = nullptr);
+
+using AnyAllowedNativeHitWindowFn = bool(*)(
+    const c_entity&,
+    uint32_t,
+    const Vector3&,
+    const Vector3&,
+    const NativeHitWindowInput&,
+    const Vector3&,
+    std::span<const AllowedNativeBoneQuery>,
+    SlotStaticBlockedFn,
+    void*);
+
+// Decoupled fast-path hook automatically registered by HeroGeometrySpec.cpp so
+// header-only stub tests that mock NativeHitWindowScore without linking
+// HeroGeometrySpec.cpp continue linking and running unchanged.
+inline std::atomic<AnyAllowedNativeHitWindowFn>& AllowedNativeHitWindowFastPath() noexcept
+{
+    static std::atomic<AnyAllowedNativeHitWindowFn> fn{nullptr};
+    return fn;
+}
 
 } // namespace OW

@@ -40,6 +40,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +49,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -1077,15 +1079,32 @@ namespace OW { namespace Config {
             return decoded;
         }
 
-        // Reuse the persistence writers to compare only saved settings, without disk I/O.
+        // Reuse the persistence writers to compare or capture saved settings without disk I/O.
+        struct IniWriteOp {
+            std::string section;
+            std::string key;
+            std::string value;
+            bool isDelete = false;
+        };
         thread_local std::string* capturedConfig = nullptr;
+        thread_local std::vector<IniWriteOp>* capturedIniOps = nullptr;
 
         bool WriteValue(const std::string& path, const char* section, const char* key, const char* value)
         {
-            if (capturedConfig) {
-                for (const char* part : {section, key, value}) {
-                    capturedConfig->append(part);
-                    capturedConfig->push_back('\0');
+            if (capturedConfig || capturedIniOps) {
+                if (capturedConfig) {
+                    for (const char* part : {section, key, value}) {
+                        capturedConfig->append(part);
+                        capturedConfig->push_back('\0');
+                    }
+                }
+                if (capturedIniOps) {
+                    capturedIniOps->push_back(IniWriteOp{
+                        section ? section : "",
+                        key ? key : "",
+                        value ? value : "",
+                        false
+                    });
                 }
                 return true;
             }
@@ -1100,7 +1119,17 @@ namespace OW { namespace Config {
 
         bool DeleteValue(const std::string& path, const char* section, const char* key)
         {
-            if (capturedConfig) return true;
+            if (capturedConfig || capturedIniOps) {
+                if (capturedIniOps) {
+                    capturedIniOps->push_back(IniWriteOp{
+                        section ? section : "",
+                        key ? key : "",
+                        {},
+                        true
+                    });
+                }
+                return true;
+            }
             if (!WritePrivateProfileStringA(section, key, nullptr, path.c_str())) {
                 LogConfig(Diagnostics::LogLevel::Warn,
                     "Failed to delete [%s] %s from %s (GetLastError=%lu).",
@@ -3053,6 +3082,7 @@ namespace OW { namespace Config {
             manualScreenWidth = 1920;      // default: 1920 px
             manualScreenHeight = 1080;     // default: 1080 px
             overlayFrameLimit = 0;
+            entityHotRateHz.store(300, std::memory_order_release);
             overlayTransparentBackground = false;
             overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
         }
@@ -3518,13 +3548,22 @@ namespace OW { namespace Config {
         rapidjson::Value HeroPresetStoreToJson(const HeroPresetStore& store, Allocator& allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
-            for (const auto& item : store) {
-                const std::string heroKeyText = ToText(item.first);
+            // Stable key order keeps autosave comparisons and snapshot serialization deterministic.
+            std::vector<uint64_t> heroIds;
+            heroIds.reserve(store.size());
+            for (const auto& item : store)
+                heroIds.push_back(item.first);
+            std::sort(heroIds.begin(), heroIds.end());
+            for (uint64_t heroId : heroIds) {
+                const auto item = store.find(heroId);
+                if (item == store.end())
+                    continue;
+                const std::string heroKeyText = ToText(item->first);
                 rapidjson::Value heroKey;
                 heroKey.SetString(heroKeyText.c_str(),
                                   static_cast<rapidjson::SizeType>(heroKeyText.size()),
                                   allocator);
-                rapidjson::Value heroSlots = HeroSlotsToJson(item.second, allocator);
+                rapidjson::Value heroSlots = HeroSlotsToJson(item->second, allocator);
                 value.AddMember(heroKey, heroSlots, allocator);
             }
             return value;
@@ -3639,15 +3678,23 @@ namespace OW { namespace Config {
                                             Allocator& allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
+            std::vector<std::string> skillIds;
+            skillIds.reserve(skills.size());
             for (const auto& skill : skills) {
-                if (skill.first.empty())
+                if (!skill.first.empty())
+                    skillIds.push_back(skill.first);
+            }
+            std::sort(skillIds.begin(), skillIds.end());
+            for (const std::string& skillId : skillIds) {
+                const auto skill = skills.find(skillId);
+                if (skill == skills.end())
                     continue;
 
                 rapidjson::Value skillKey;
-                skillKey.SetString(skill.first.c_str(),
-                                   static_cast<rapidjson::SizeType>(skill.first.size()),
+                skillKey.SetString(skill->first.c_str(),
+                                   static_cast<rapidjson::SizeType>(skill->first.size()),
                                    allocator);
-                rapidjson::Value settings = HeroSkillSettingsToJson(skill.second, allocator);
+                rapidjson::Value settings = HeroSkillSettingsToJson(skill->second, allocator);
                 value.AddMember(skillKey, settings, allocator);
             }
             return value;
@@ -3657,16 +3704,24 @@ namespace OW { namespace Config {
         rapidjson::Value HeroSkillPresetStoreToJson(const HeroSkillPresetStore& store, Allocator& allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
+            std::vector<uint64_t> heroIds;
+            heroIds.reserve(store.size());
             for (const auto& item : store) {
-                if (item.first == 0 || item.second.empty())
+                if (item.first != 0 && !item.second.empty())
+                    heroIds.push_back(item.first);
+            }
+            std::sort(heroIds.begin(), heroIds.end());
+            for (uint64_t heroId : heroIds) {
+                const auto item = store.find(heroId);
+                if (item == store.end())
                     continue;
 
-                const std::string heroKeyText = ToText(item.first);
+                const std::string heroKeyText = ToText(item->first);
                 rapidjson::Value heroKey;
                 heroKey.SetString(heroKeyText.c_str(),
                                   static_cast<rapidjson::SizeType>(heroKeyText.size()),
                                   allocator);
-                rapidjson::Value heroSkills = HeroSkillMapToJson(item.second, allocator);
+                rapidjson::Value heroSkills = HeroSkillMapToJson(item->second, allocator);
                 value.AddMember(heroKey, heroSkills, allocator);
             }
             return value;
@@ -3683,9 +3738,43 @@ namespace OW { namespace Config {
             return true;
         }
 
-        bool WriteJsonDocument(const std::string& path, const rapidjson::Document& document)
+        // Serializes disk persistence operations independently of Config::mutex.
+        // Lock order: persistenceIoMutex -> Config::mutex (never acquire persistenceIoMutex while holding Config::mutex).
+        std::mutex persistenceIoMutex;
+
+        struct ScopedSnapshotConfigView {
+            std::unique_ptr<ConfigValues> view;
+            ConfigValues* previousView = nullptr;
+            bool previousAuthority = false;
+            explicit ScopedSnapshotConfigView(const std::shared_ptr<const ConfigValues>& snapshot)
+                : view(std::make_unique<ConfigValues>(*snapshot)),
+                  previousView(configView),
+                  previousAuthority(configAuthority)
+            {
+                configAuthority = false;
+                configView = view.get();
+            }
+            ~ScopedSnapshotConfigView()
+            {
+                configView = previousView;
+                configAuthority = previousAuthority;
+            }
+            ScopedSnapshotConfigView(const ScopedSnapshotConfigView&) = delete;
+            ScopedSnapshotConfigView& operator=(const ScopedSnapshotConfigView&) = delete;
+        };
+
+        std::shared_ptr<const ConfigValues> EnsurePublishedSnapshotUnlocked()
         {
-            if (!HeroSaveAllowed(path)) return false;
+            auto published = publishedConfigValues.load();
+            if (!published || published->version != configValuesVersion) {
+                published = std::make_shared<const ConfigValues>(CaptureConfigValuesUnlocked());
+                publishedConfigValues.store(published);
+            }
+            return published;
+        }
+
+        bool WriteJsonDocumentBody(const std::string& path, const rapidjson::Document& document)
+        {
             rapidjson::StringBuffer buffer;
             rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
             writer.SetIndent(' ', 2);
@@ -3695,6 +3784,12 @@ namespace OW { namespace Config {
                 return PersistenceFailure(path, "Serialize hero config", ERROR_INVALID_DATA);
             }
             return WriteAtomicBytes(path, buffer.GetString(), buffer.GetSize());
+        }
+
+        bool WriteJsonDocument(const std::string& path, const rapidjson::Document& document)
+        {
+            if (!HeroSaveAllowed(path)) return false;
+            return WriteJsonDocumentBody(path, document);
         }
 
         bool LoadJsonDocument(const std::string& path, rapidjson::Document& document)
@@ -3784,7 +3879,9 @@ namespace OW { namespace Config {
             object.AddMember(key, value, allocator);
         }
 
-        void AddHeroConfigMetadata(rapidjson::Document& document, const std::string& heroConfigPath)
+        void AddHeroConfigMetadataWithFallback(rapidjson::Document& document,
+                                               const std::string& heroConfigPath,
+                                               const std::string& fallbackProfileName)
         {
             auto& allocator = document.GetAllocator();
             const size_t slash = heroConfigPath.find_last_of("\\/");
@@ -3794,7 +3891,7 @@ namespace OW { namespace Config {
                 profileName.compare(profileName.size() - std::strlen(suffix), std::strlen(suffix), suffix) == 0)
                 profileName = profileName.substr(0, profileName.size() - std::strlen(suffix)) + ".ini";
             else
-                profileName = configFileName;
+                profileName = fallbackProfileName;
             auto version = document.FindMember("version");
             if (version != document.MemberEnd())
                 version->value.SetInt(kCurrentHeroConfigVersion);
@@ -3809,6 +3906,189 @@ namespace OW { namespace Config {
             } else {
                 AddJsonString(document, "profile", profileName, allocator);
             }
+        }
+
+        void AddHeroConfigMetadata(rapidjson::Document& document, const std::string& heroConfigPath)
+        {
+            AddHeroConfigMetadataWithFallback(document, heroConfigPath, configFileName);
+        }
+
+        rapidjson::Document HeroPresetsDocumentFromSnapshot(
+            const std::string& heroConfigPath,
+            const std::string& fallbackProfileName,
+            const std::shared_ptr<const ConfigValues>& snapshot,
+            const std::shared_ptr<const V2::HeroSettings::Store>& heroSettings)
+        {
+            ScopedSnapshotConfigView viewScope(snapshot);
+            rapidjson::Document document;
+            document.SetObject();
+            auto& allocator = document.GetAllocator();
+            AddHeroConfigMetadataWithFallback(document, heroConfigPath, fallbackProfileName);
+
+            rapidjson::Value aimStore = HeroPresetStoreToJson(snapshot->heroAimPresets.Read(), allocator);
+            rapidjson::Value triggerStore = HeroPresetStoreToJson(snapshot->heroTriggerPresets.Read(), allocator);
+            rapidjson::Value skillStore = HeroSkillPresetStoreToJson(snapshot->heroSkillPresets.Read(), allocator);
+            rapidjson::Value aimKey;
+            aimKey.SetString("heroAimPresets", allocator);
+            rapidjson::Value triggerKey;
+            triggerKey.SetString("heroTriggerPresets", allocator);
+            rapidjson::Value skillKey;
+            skillKey.SetString("heroSkillPresets", allocator);
+            rapidjson::Value predictionKey;
+            predictionKey.SetString("predictionProfiles", allocator);
+            document.AddMember(aimKey, aimStore, allocator);
+            document.AddMember(triggerKey, triggerStore, allocator);
+            document.AddMember(skillKey, skillStore, allocator);
+            float instantHitRadius = kDefaultInstantHitRadius;
+            auto predictionProfilesValue = PredictionProfilesToJson(allocator, instantHitRadius);
+            document.AddMember(predictionKey, predictionProfilesValue, allocator);
+            AddJsonFloat(document, "instantHitDefaultRadius", instantHitRadius, allocator);
+            rapidjson::Document runtimeSettings;
+            runtimeSettings.Parse(V2::HeroSettings::EncodeSnapshot(heroSettings).c_str());
+            rapidjson::Value runtimeCopy; runtimeCopy.CopyFrom(runtimeSettings, allocator);
+            document.AddMember("heroSettings", runtimeCopy, allocator);
+
+            return document;
+        }
+
+        std::shared_ptr<const std::string> SerializeCompactJsonDocument(const rapidjson::Document& document)
+        {
+            rapidjson::StringBuffer buffer;
+            rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+            document.Accept(writer);
+            return std::make_shared<const std::string>(buffer.GetString(), buffer.GetSize());
+        }
+
+        bool SaveHeroPresetsFromSnapshot(
+            const std::string& heroConfigPath,
+            const std::string& fallbackProfileName,
+            const std::shared_ptr<const ConfigValues>& snapshot,
+            const std::shared_ptr<const V2::HeroSettings::Store>& heroSettings,
+            std::shared_ptr<const std::string>* outCompactJson = nullptr)
+        {
+            rapidjson::Document document = HeroPresetsDocumentFromSnapshot(
+                heroConfigPath, fallbackProfileName, snapshot, heroSettings);
+            if (!WriteJsonDocumentBody(heroConfigPath, document))
+                return false;
+            if (outCompactJson)
+                *outCompactJson = SerializeCompactJsonDocument(document);
+            return true;
+        }
+
+        bool SaveHeroConfigForHeroFromSnapshot(
+            const std::string& heroConfigPath,
+            const std::string& fallbackProfileName,
+            uint64_t heroId,
+            const std::shared_ptr<const ConfigValues>& snapshot,
+            const std::shared_ptr<const V2::HeroSettings::Store>& heroSettings)
+        {
+            if (heroId == 0) {
+                return SaveHeroPresetsFromSnapshot(heroConfigPath, fallbackProfileName, snapshot, heroSettings);
+            }
+
+            ScopedSnapshotConfigView viewScope(snapshot);
+            rapidjson::Document document;
+            if (!LoadJsonDocument(heroConfigPath, document)) {
+                if (PathIsRegularFile(heroConfigPath))
+                    return PersistenceFailure(heroConfigPath, "Read existing hero config", ERROR_INVALID_DATA);
+                document.SetObject();
+            }
+            AddHeroConfigMetadataWithFallback(document, heroConfigPath, fallbackProfileName);
+
+            auto& allocator = document.GetAllocator();
+            rapidjson::Value* aimObject = FindOrAddObjectMember(document, "heroAimPresets");
+            rapidjson::Value* triggerObject = FindOrAddObjectMember(document, "heroTriggerPresets");
+            rapidjson::Value* skillObject = FindOrAddObjectMember(document, "heroSkillPresets");
+            const std::string heroKey = ToText(heroId);
+
+            const auto& aimPresets = snapshot->heroAimPresets.Read();
+            if (aimObject) {
+                const auto item = aimPresets.find(heroId);
+                if (item != aimPresets.end()) {
+                    rapidjson::Value heroSlots = HeroSlotsToJson(item->second, allocator);
+                    UpsertJsonMember(*aimObject, heroKey, std::move(heroSlots), allocator);
+                }
+            }
+
+            const auto& triggerPresets = snapshot->heroTriggerPresets.Read();
+            if (triggerObject) {
+                const auto item = triggerPresets.find(heroId);
+                if (item != triggerPresets.end()) {
+                    rapidjson::Value heroSlots = HeroSlotsToJson(item->second, allocator);
+                    UpsertJsonMember(*triggerObject, heroKey, std::move(heroSlots), allocator);
+                }
+            }
+
+            const auto& skillPresets = snapshot->heroSkillPresets.Read();
+            if (skillObject) {
+                const auto item = skillPresets.find(heroId);
+                if (item != skillPresets.end()) {
+                    rapidjson::Value heroSkills = HeroSkillMapToJson(item->second, allocator);
+                    UpsertJsonMember(*skillObject, heroKey, std::move(heroSkills), allocator);
+                }
+            }
+
+            float instantHitRadius = kDefaultInstantHitRadius;
+            UpsertJsonMember(
+                document,
+                "predictionProfiles",
+                PredictionProfilesToJson(allocator, instantHitRadius),
+                allocator);
+            UpsertJsonMember(document, "instantHitDefaultRadius", rapidjson::Value(instantHitRadius), allocator);
+
+            const std::string runtimeHeroKey = std::to_string(heroId);
+            rapidjson::Document currentUi;
+            currentUi.Parse(V2::HeroSettings::EncodeSnapshot(heroSettings).c_str());
+            auto* savedUi = FindOrAddObjectMember(document, "heroSettings");
+            if (savedUi->ObjectEmpty()) {
+                rapidjson::Value copy; copy.CopyFrom(currentUi, allocator); savedUi->Swap(copy);
+            } else if (currentUi["heroes"].HasMember(runtimeHeroKey.c_str())) {
+                rapidjson::Value* savedHeroes = nullptr;
+                if (savedUi->HasMember("heroes") && (*savedUi)["heroes"].IsObject())
+                    savedHeroes = &(*savedUi)["heroes"];
+                else {
+                    rapidjson::Value heroes(rapidjson::kObjectType);
+                    if (savedUi->HasMember("heroes")) savedUi->RemoveMember("heroes");
+                    savedUi->AddMember("heroes", heroes, allocator);
+                    savedHeroes = &(*savedUi)["heroes"];
+                }
+                rapidjson::Value heroValue;
+                heroValue.CopyFrom(currentUi["heroes"][runtimeHeroKey.c_str()], allocator);
+                UpsertJsonMember(*savedHeroes, runtimeHeroKey, std::move(heroValue), allocator);
+            }
+            return WriteJsonDocumentBody(heroConfigPath, document);
+        }
+
+        bool SaveHeroSkillConfigFromSnapshot(
+            const std::string& heroConfigPath,
+            const std::string& fallbackProfileName,
+            const std::shared_ptr<const ConfigValues>& snapshot)
+        {
+            ScopedSnapshotConfigView viewScope(snapshot);
+            rapidjson::Document document;
+            if (!LoadJsonDocument(heroConfigPath, document)) {
+                if (PathIsRegularFile(heroConfigPath))
+                    return PersistenceFailure(heroConfigPath, "Read existing hero config", ERROR_INVALID_DATA);
+                document.SetObject();
+            }
+            AddHeroConfigMetadataWithFallback(document, heroConfigPath, fallbackProfileName);
+
+            auto& allocator = document.GetAllocator();
+            rapidjson::Value* skillObject = FindOrAddObjectMember(document, "heroSkillPresets");
+            if (skillObject) {
+                rapidjson::Value skillStore = HeroSkillPresetStoreToJson(snapshot->heroSkillPresets.Read(), allocator);
+                skillObject->Swap(skillStore);
+            }
+
+            float instantHitRadius = kDefaultInstantHitRadius;
+            UpsertJsonMember(
+                document,
+                "predictionProfiles",
+                PredictionProfilesToJson(allocator, instantHitRadius),
+                allocator);
+            UpsertJsonMember(document, "instantHitDefaultRadius", rapidjson::Value(instantHitRadius), allocator);
+
+            return WriteJsonDocumentBody(heroConfigPath, document);
         }
 
         rapidjson::Document HeroPresetsDocumentUnlocked(const std::string& heroConfigPath)
@@ -6379,6 +6659,10 @@ namespace OW { namespace Config {
             remoteCursorHostHeight = ReadInt(ini, section, "remoteCursorHostHeight", remoteCursorHostHeight);
             uiLanguage = ReadInt(ini, section, "uiLanguage", uiLanguage);
             overlayFrameLimit = ReadInt(ini, section, "overlayFrameLimit", overlayFrameLimit);
+            entityHotRateHz.store(
+                NormalizeEntityHotRateHz(
+                    ReadInt(ini, section, "entityHotRateHz", entityHotRateHz.load(std::memory_order_acquire))),
+                std::memory_order_release);
             overlayTransparentBackground = ReadBool(ini, section, "overlayTransparentBackground", overlayTransparentBackground);
             LoadColor(ini, section, "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
             overlaySolidBackgroundColor.w = 1.0f;
@@ -6732,6 +7016,9 @@ namespace OW { namespace Config {
             AimPlan::Normalize(aimPlan);
             ClampSetting("uiLanguage", uiLanguage, 0, kUiLanguageCount - 1, kUiLanguageEnglish);
             ClampSetting("overlayFrameLimit", overlayFrameLimit, 0, 2000, 0);
+            entityHotRateHz.store(
+                NormalizeEntityHotRateHz(entityHotRateHz.load(std::memory_order_acquire)),
+                std::memory_order_release);
             ClampSetting("catBoxPort", catBoxPort, V2::Output::CatBoxConfig::kMinimumPort,
                 V2::Output::CatBoxConfig::kMaximumPort, 0);
             ClampSetting("catBoxMonitorPort", catBoxMonitorPort, V2::Output::CatBoxConfig::kMinimumPort,
@@ -7156,6 +7443,8 @@ namespace OW { namespace Config {
             DeleteValue(path, "Global", "lastConfigProfile");
             WriteIntValue(path, "Global", "uiLanguage", ClampUiLanguage(uiLanguage));
             WriteIntValue(path, "Global", "overlayFrameLimit", std::clamp(overlayFrameLimit, 0, 2000));
+            WriteIntValue(path, "Global", "entityHotRateHz",
+                NormalizeEntityHotRateHz(entityHotRateHz.load(std::memory_order_acquire)));
             WriteBoolValue(path, "Global", "overlayTransparentBackground", overlayTransparentBackground);
             WriteColor(path, "Global", "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
             WriteIntValue(path, "Global", "manualScreenWidth", manualScreenWidth);
@@ -7251,7 +7540,30 @@ namespace OW { namespace Config {
             autoSave.observed = autoSave.saved = CapturePersistedConfigUnlocked(path);
         }
 
-        bool SaveSystemConfigUnlocked(const std::string& path)
+        void CaptureSystemOpsUnlocked(const std::string& path,
+                                      std::string& outComparable,
+                                      std::vector<IniWriteOp>& outOps)
+        {
+            outComparable.clear();
+            outOps.clear();
+            struct CaptureOpsScope {
+                std::string* prevConfig = capturedConfig;
+                std::vector<IniWriteOp>* prevOps = capturedIniOps;
+                CaptureOpsScope(std::string& cfg, std::vector<IniWriteOp>& ops)
+                {
+                    capturedConfig = &cfg;
+                    capturedIniOps = &ops;
+                }
+                ~CaptureOpsScope()
+                {
+                    capturedConfig = prevConfig;
+                    capturedIniOps = prevOps;
+                }
+            } scope(outComparable, outOps);
+            SaveSystemConfigContentsUnlocked(path);
+        }
+
+        bool WriteSystemConfigFromOps(const std::string& path, const std::vector<IniWriteOp>& ops)
         {
             std::string temporary;
             if (!MakeSiblingTemporaryFile(path, temporary))
@@ -7267,7 +7579,25 @@ namespace OW { namespace Config {
                 DeleteFileA(temporary.c_str());
                 return PersistenceFailure(path, "Prepare temporary INI", error);
             }
-            SaveSystemConfigContentsUnlocked(temporary);
+            for (const IniWriteOp& op : ops) {
+                if (op.isDelete) {
+                    if (!WritePrivateProfileStringA(op.section.c_str(), op.key.c_str(), nullptr, temporary.c_str())) {
+                        LogConfig(Diagnostics::LogLevel::Warn,
+                            "Failed to delete [%s] %s from %s (GetLastError=%lu).",
+                            op.section.c_str(), op.key.c_str(), temporary.c_str(),
+                            static_cast<unsigned long>(GetLastError()));
+                        PersistenceFailure(temporary, "Delete INI value");
+                    }
+                } else {
+                    if (!WritePrivateProfileStringA(op.section.c_str(), op.key.c_str(), op.value.c_str(), temporary.c_str())) {
+                        LogConfig(Diagnostics::LogLevel::Warn,
+                            "Failed to write [%s] %s to %s (GetLastError=%lu).",
+                            op.section.c_str(), op.key.c_str(), temporary.c_str(),
+                            static_cast<unsigned long>(GetLastError()));
+                        PersistenceFailure(temporary, "Write INI value");
+                    }
+                }
+            }
             // This special cache-flush call can return zero on success and
             // leave an internal cache/registry lookup error in LastError.
             // Individual key writes above report real write failures; flush
@@ -7290,6 +7620,14 @@ namespace OW { namespace Config {
                 return false;
             }
             return CommitTemporaryFile(temporary, path);
+        }
+
+        bool SaveSystemConfigUnlocked(const std::string& path)
+        {
+            std::string comparable;
+            std::vector<IniWriteOp> ops;
+            CaptureSystemOpsUnlocked(path, comparable, ops);
+            return WriteSystemConfigFromOps(path, ops);
         }
 
         void LoadSystemConfigUnlocked(const IniFile& ini)
@@ -7375,22 +7713,62 @@ namespace OW { namespace Config {
 
     bool SaveHeroConfig(const std::string& path)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
-        return SaveHeroPresetsUnlocked(ResolveHeroConfigPath(path));
+        const std::string heroPath = ResolveHeroConfigPath(path);
+        std::shared_ptr<const ConfigValues> snapshot;
+        std::shared_ptr<const V2::HeroSettings::Store> heroSettings;
+        std::string fallbackProfileName;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority;
+                if (!HeroSaveAllowed(heroPath)) return false;
+                ValidateHeroPresetsUnlocked();
+                ValidateHeroSkillPresetsUnlocked();
+                fallbackProfileName = configFileName;
+                heroSettings = V2::HeroSettings::Snapshot();
+            }
+            snapshot = EnsurePublishedSnapshotUnlocked();
+        }
+        return SaveHeroPresetsFromSnapshot(heroPath, fallbackProfileName, snapshot, heroSettings);
     }
 
     bool SaveHeroConfigForHero(const std::string& path, uint64_t heroId)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
-        return SaveHeroConfigForHeroUnlocked(ResolveHeroConfigPath(path), heroId);
+        const std::string heroPath = ResolveHeroConfigPath(path);
+        std::shared_ptr<const ConfigValues> snapshot;
+        std::shared_ptr<const V2::HeroSettings::Store> heroSettings;
+        std::string fallbackProfileName;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority;
+                if (!HeroSaveAllowed(heroPath)) return false;
+                if (heroId != 0 && !OW::GameData::IsKnownHeroId(heroId)) {
+                    LogConfig(
+                        Diagnostics::LogLevel::Warn,
+                        "Rejected hero config save for unknown hero id 0x%llX.",
+                        static_cast<unsigned long long>(heroId));
+                    return PersistenceFailure(heroPath, "Save unknown hero", ERROR_INVALID_DATA);
+                }
+                if (heroId != 0)
+                    EnsureCurrentHeroEntryForSaveUnlocked(heroId);
+                ValidateHeroPresetsUnlocked();
+                ValidateHeroSkillPresetsUnlocked();
+                fallbackProfileName = configFileName;
+                heroSettings = V2::HeroSettings::Snapshot();
+            }
+            snapshot = EnsurePublishedSnapshotUnlocked();
+        }
+        return SaveHeroConfigForHeroFromSnapshot(heroPath, fallbackProfileName, heroId, snapshot, heroSettings);
     }
 
     void LoadHeroConfig(const std::string& path)
     {
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
         if (!LoadHeroConfigOrMigrateUnlocked(ResolveHeroConfigPath(path), nullptr)) {
@@ -7402,6 +7780,7 @@ namespace OW { namespace Config {
 
     void LoadHeroSkillConfig(const std::string& path)
     {
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
         heroSkillPresets.clear();
@@ -7414,14 +7793,38 @@ namespace OW { namespace Config {
 
     bool SaveHeroSkillConfig(const std::string& path)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
-        return SaveHeroSkillConfigUnlocked(ResolveHeroConfigPath(path));
+        const std::string heroPath = ResolveHeroConfigPath(path);
+        std::shared_ptr<const ConfigValues> snapshot;
+        std::string fallbackProfileName;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority;
+                if (!HeroSaveAllowed(heroPath)) return false;
+                ValidateHeroSkillPresetsUnlocked();
+                fallbackProfileName = configFileName;
+            }
+            snapshot = EnsurePublishedSnapshotUnlocked();
+        }
+        return SaveHeroSkillConfigFromSnapshot(heroPath, fallbackProfileName, snapshot);
     }
 
     bool TryGetHeroSkillSettings(uint64_t heroId, const std::string& skillId, HeroSkillSettings& outSettings)
     {
+        if (configView && !configAuthority) {
+            const auto& store = configView->heroSkillPresets.Read();
+            const auto hero = store.find(heroId);
+            if (hero == store.end())
+                return false;
+            const auto skill = hero->second.find(skillId);
+            if (skill == hero->second.end())
+                return false;
+            outSettings = ValidateHeroSkillSettingsValue(skill->second);
+            return true;
+        }
+
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority(false);
         const auto hero = heroSkillPresets.find(heroId);
@@ -7445,6 +7848,22 @@ namespace OW { namespace Config {
                                            const std::string& skillId,
                                            const HeroSkillSettings& defaultSettings)
     {
+        if (configView && !configAuthority) {
+            HeroSkillSettings fallback = defaultSettings;
+            if ((heroId & 0xffff) == 0x029 && skillId == "auto-swift-strike")
+                fallback.enabled = AutoShiftGenji;
+            if ((heroId & 0xffff) == 0x029 && skillId == "dragonblade")
+                fallback.enabled = GenjiBlade;
+            const auto& store = configView->heroSkillPresets.Read();
+            const auto hero = store.find(heroId);
+            if (hero == store.end())
+                return ValidateHeroSkillSettingsValue(fallback);
+            const auto skill = hero->second.find(skillId);
+            if (skill == hero->second.end())
+                return ValidateHeroSkillSettingsValue(fallback);
+            return ValidateHeroSkillSettingsValue(skill->second);
+        }
+
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority(false);
         // The explicit skill card wins, including enabled=false. Old INI-only
@@ -7477,17 +7896,23 @@ namespace OW { namespace Config {
 
     bool SaveConfigForHero(const std::string& path, uint64_t heroId, uint64_t linkBase)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
-        ValidateUnlocked();
         if (heroId == 0) {
-            const bool saved = SaveSystemConfigUnlocked(path);
+            std::string comparable;
+            std::vector<IniWriteOp> iniOps;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ScopedConfigAuthority authority;
+                ValidateUnlocked();
+                CaptureSystemOpsUnlocked(path, comparable, iniOps);
+            }
+            const bool saved = WriteSystemConfigFromOps(path, iniOps);
             LogConfig(saved ? Diagnostics::LogLevel::Info : Diagnostics::LogLevel::Warn,
                 "System config save at %s without a current hero: saved=%d.", path.c_str(), saved ? 1 : 0);
             return saved;
         }
-        if (heroId != 0 && !OW::GameData::IsKnownHeroId(heroId)) {
+        if (!OW::GameData::IsKnownHeroId(heroId)) {
             LogConfig(
                 Diagnostics::LogLevel::Warn,
                 "Rejected config save for unknown hero id 0x%llX.",
@@ -7495,17 +7920,36 @@ namespace OW { namespace Config {
             return PersistenceFailure(path, "Save unknown hero", ERROR_INVALID_DATA);
         }
 
+        const std::string heroPath = HeroConfigPath(path);
         const std::string heroName = HeroSectionName(heroId, linkBase);
-        if (!SaveHeroConfigForHeroUnlocked(HeroConfigPath(path), heroId))
+        std::shared_ptr<const ConfigValues> snapshot;
+        std::shared_ptr<const V2::HeroSettings::Store> heroSettings;
+        std::string fallbackProfileName;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority;
+                if (!HeroSaveAllowed(heroPath)) return false;
+                ValidateUnlocked();
+                EnsureCurrentHeroEntryForSaveUnlocked(heroId);
+                ValidateHeroPresetsUnlocked();
+                ValidateHeroSkillPresetsUnlocked();
+                fallbackProfileName = configFileName;
+                heroSettings = V2::HeroSettings::Snapshot();
+            }
+            snapshot = EnsurePublishedSnapshotUnlocked();
+        }
+        if (!SaveHeroConfigForHeroFromSnapshot(heroPath, fallbackProfileName, heroId, snapshot, heroSettings))
             return false;
 
         LogConfig(Diagnostics::LogLevel::Info,
-            "Saved hero config for %s to %s.", heroName.c_str(), HeroConfigPath(path).c_str());
+            "Saved hero config for %s to %s.", heroName.c_str(), heroPath.c_str());
         return true;
     }
 
     static ConfigLoadResult LoadFullConfigForHero(const std::string& path, uint64_t heroId, uint64_t linkBase)
     {
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
         BeginPersistenceOperation();
@@ -7647,66 +8091,416 @@ namespace OW { namespace Config {
 
     bool SaveConfig(const std::string& path)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
-        ValidateUnlocked();
-        if (!SaveSystemConfigUnlocked(path))
+        std::string comparable;
+        std::vector<IniWriteOp> iniOps;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ScopedConfigAuthority authority;
+            ValidateUnlocked();
+            CaptureSystemOpsUnlocked(path, comparable, iniOps);
+        }
+        if (!WriteSystemConfigFromOps(path, iniOps))
             return false;
         LogConfig(Diagnostics::LogLevel::Info,
             "Saved system config to %s.", path.c_str());
         return true;
     }
 
-    static bool SaveAllConfigUnlocked(const std::string& path)
-    {
-        BeginPersistenceOperation();
-        if (!HeroSaveAllowed(HeroConfigPath(path))) return false;
-        ValidateUnlocked();
-        if (!SaveSystemConfigUnlocked(path))
-            return false;
-        if (!SaveHeroPresetsUnlocked(HeroConfigPath(path))) {
-            PersistenceError() = "System settings saved; hero settings were not saved. " + PersistenceError();
-            return false;
+    namespace {
+        struct AllConfigSaveSnapshot {
+            std::string path;
+            std::string heroPath;
+            std::string fallbackProfileName;
+            std::string systemComparable;
+            std::vector<IniWriteOp> iniOps;
+            std::shared_ptr<const ConfigValues> configSnapshot;
+            std::shared_ptr<const V2::HeroSettings::Store> heroSettings;
+            uint64_t configVersion = 0;
+            uint64_t profilesVersion = 0;
+        };
+
+        bool PrepareAllConfigSaveSnapshotLocked(const std::string& path, AllConfigSaveSnapshot& out)
+        {
+            const std::string heroPath = HeroConfigPath(path);
+            {
+                ScopedConfigAuthority authority(true);
+                if (!HeroSaveAllowed(heroPath)) return false;
+                ValidateUnlocked();
+                CaptureSystemOpsUnlocked(path, out.systemComparable, out.iniOps);
+                out.fallbackProfileName = configFileName;
+                out.heroSettings = V2::HeroSettings::Snapshot();
+                out.profilesVersion = predictionProfilesVersion.load(std::memory_order_acquire);
+            }
+            out.path = path;
+            out.heroPath = heroPath;
+            out.configSnapshot = EnsurePublishedSnapshotUnlocked();
+            out.configVersion = configValuesVersion;
+            return true;
         }
-        if (autoSave.path == path) ResetAutoSaveUnlocked(path);
-        return true;
+
+        bool WriteAllConfigSnapshotUnlockedIo(const AllConfigSaveSnapshot& snap,
+                                              std::shared_ptr<const std::string>& outCompactHero)
+        {
+            if (!WriteSystemConfigFromOps(snap.path, snap.iniOps))
+                return false;
+            if (!SaveHeroPresetsFromSnapshot(
+                    snap.heroPath,
+                    snap.fallbackProfileName,
+                    snap.configSnapshot,
+                    snap.heroSettings,
+                    &outCompactHero)) {
+                PersistenceError() = "System settings saved; hero settings were not saved. " + PersistenceError();
+                return false;
+            }
+            return true;
+        }
+
+        void CommitSavedAllConfigAutoSaveLocked(const AllConfigSaveSnapshot& snap,
+                                                std::shared_ptr<const std::string> savedCompactHero)
+        {
+            if (heroDocumentCache.contents && savedCompactHero && *heroDocumentCache.contents == *savedCompactHero)
+                savedCompactHero = heroDocumentCache.contents;
+            if (configValuesVersion == snap.configVersion &&
+                predictionProfilesVersion.load(std::memory_order_acquire) == snap.profilesVersion &&
+                V2::HeroSettings::Snapshot() == snap.heroSettings) {
+                heroDocumentCache = {
+                    snap.path,
+                    snap.configVersion,
+                    snap.profilesVersion,
+                    snap.heroSettings,
+                    savedCompactHero
+                };
+            }
+            if (autoSave.path == snap.path) {
+                autoSave.saved = PersistedConfigContents{ snap.systemComparable, savedCompactHero };
+                std::string currentSystem;
+                std::vector<IniWriteOp> unusedOps;
+                {
+                    ScopedConfigAuthority authority(false);
+                    CaptureSystemOpsUnlocked(snap.path, currentSystem, unusedOps);
+                }
+                const bool unchangedDuringIo =
+                    currentSystem == snap.systemComparable &&
+                    configValuesVersion == snap.configVersion &&
+                    predictionProfilesVersion.load(std::memory_order_acquire) == snap.profilesVersion &&
+                    V2::HeroSettings::Snapshot() == snap.heroSettings;
+                if (unchangedDuringIo) {
+                    autoSave.observed = autoSave.saved;
+                    autoSave.pending = false;
+                    autoSave.retryMs = 0;
+                } else {
+                    autoSave.pending = autoSave.observed != autoSave.saved;
+                }
+            }
+        }
     }
 
     bool SaveAllConfig(const std::string& path)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
-        return SaveAllConfigUnlocked(path);
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
+        BeginPersistenceOperation();
+        AllConfigSaveSnapshot snap;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!PrepareAllConfigSaveSnapshotLocked(path, snap))
+                return false;
+        }
+        std::shared_ptr<const std::string> savedCompactHero;
+        if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero))
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero));
+        }
+        return true;
     }
 
     AutoSaveResult PollAutoSave(const std::string& path, uint64_t nowMs, bool flush)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority(false);
-        if (!HeroSaveAllowed(HeroConfigPath(path))) return AutoSaveResult::Failed;
-        if (autoSave.path != path) ResetAutoSaveUnlocked(path);
-        const auto current = CapturePersistedConfigUnlocked(path, true);
-        if (current != autoSave.observed) {
-            autoSave.observed = current;
-            autoSave.pending = current != autoSave.saved;
-            autoSave.changedMs = nowMs;
-            autoSave.retryMs = 0;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
+        const std::string heroPath = HeroConfigPath(path);
+
+        // Phase 1: briefly hold Config::mutex to capture comparable system text and decide
+        // whether the hero JSON comparison cache must be rebuilt outside Config::mutex.
+        std::string currentSystem;
+        std::shared_ptr<const std::string> cachedHeroContents;
+        std::shared_ptr<const ConfigValues> heroBuildSnapshot;
+        std::shared_ptr<const V2::HeroSettings::Store> heroBuildSettings;
+        std::string heroBuildFallbackName;
+        uint64_t heroBuildConfigVersion = 0;
+        uint64_t heroBuildProfilesVersion = 0;
+        bool needsReset = false;
+        bool needsHeroBuild = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority(false);
+                if (!HeroSaveAllowed(heroPath)) return AutoSaveResult::Failed;
+                needsReset = (autoSave.path != path);
+                std::vector<IniWriteOp> unusedOps;
+                CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
+                heroBuildSettings = V2::HeroSettings::Snapshot();
+                heroBuildProfilesVersion = predictionProfilesVersion.load(std::memory_order_acquire);
+                heroBuildConfigVersion = configValuesVersion;
+                needsHeroBuild = needsReset || !heroDocumentCache.contents ||
+                    heroDocumentCache.path != path ||
+                    heroDocumentCache.configVersion != heroBuildConfigVersion ||
+                    heroDocumentCache.predictionProfilesVersion != heroBuildProfilesVersion ||
+                    heroDocumentCache.settings != heroBuildSettings;
+                if (needsHeroBuild) {
+                    heroBuildFallbackName = configFileName;
+                } else {
+                    cachedHeroContents = heroDocumentCache.contents;
+                }
+            }
+            if (needsHeroBuild)
+                heroBuildSnapshot = EnsurePublishedSnapshotUnlocked();
         }
-        if (!autoSave.pending || (!flush &&
-            (nowMs - autoSave.changedMs < kAutoSaveDelayMs || nowMs < autoSave.retryMs)))
+
+        // Phase 2: build compact hero JSON outside Config::mutex so readers/UI never block.
+        std::shared_ptr<const std::string> builtHeroContents;
+        if (needsHeroBuild) {
+            rapidjson::Document doc = HeroPresetsDocumentFromSnapshot(
+                heroPath, heroBuildFallbackName, heroBuildSnapshot, heroBuildSettings);
+            builtHeroContents = SerializeCompactJsonDocument(doc);
+        }
+
+        // Phase 3: briefly hold Config::mutex to update observation state and capture save snapshot if due.
+        AllConfigSaveSnapshot saveSnap;
+        bool shouldSave = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            std::shared_ptr<const std::string> currentHeroContents;
+            if (needsHeroBuild) {
+                auto next = std::move(builtHeroContents);
+                if (heroDocumentCache.contents && *heroDocumentCache.contents == *next)
+                    next = heroDocumentCache.contents;
+                heroDocumentCache = {
+                    path,
+                    heroBuildConfigVersion,
+                    heroBuildProfilesVersion,
+                    heroBuildSettings,
+                    std::move(next)
+                };
+#ifdef UNLEASHED_SELF_TESTS
+                ++autoSaveHeroDocumentBuilds;
+#endif
+                currentHeroContents = heroDocumentCache.contents;
+            } else {
+                currentHeroContents = std::move(cachedHeroContents);
+            }
+
+            PersistedConfigContents current{ std::move(currentSystem), std::move(currentHeroContents) };
+            if (autoSave.path != path) {
+                autoSave = {};
+                autoSave.path = path;
+                autoSave.observed = autoSave.saved = current;
+            }
+            if (current != autoSave.observed) {
+                autoSave.observed = current;
+                autoSave.pending = current != autoSave.saved;
+                autoSave.changedMs = nowMs;
+                autoSave.retryMs = 0;
+            }
+            if (!autoSave.pending || (!flush &&
+                (nowMs - autoSave.changedMs < kAutoSaveDelayMs || nowMs < autoSave.retryMs))) {
+                return AutoSaveResult::Idle;
+            }
+            BeginPersistenceOperation();
+            if (!PrepareAllConfigSaveSnapshotLocked(path, saveSnap)) {
+                autoSave.retryMs = nowMs + kAutoSaveDelayMs;
+                LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
+                return AutoSaveResult::Failed;
+            }
+            shouldSave = true;
+        }
+
+        if (!shouldSave)
             return AutoSaveResult::Idle;
-        authority.publish = true; // Saving validates/normalizes live values. Idle polling does not.
-        if (SaveAllConfigUnlocked(path)) return AutoSaveResult::Saved;
-        autoSave.retryMs = nowMs + kAutoSaveDelayMs;
+
+        // Phase 4: perform disk I/O completely outside Config::mutex.
+        std::shared_ptr<const std::string> savedCompactHero;
+        const bool saved = WriteAllConfigSnapshotUnlockedIo(saveSnap, savedCompactHero);
+
+        // Phase 5: commit auto-save state under Config::mutex.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (saved) {
+                CommitSavedAllConfigAutoSaveLocked(saveSnap, std::move(savedCompactHero));
+                return AutoSaveResult::Saved;
+            }
+            autoSave.retryMs = nowMs + kAutoSaveDelayMs;
+        }
         LogConfig(Diagnostics::LogLevel::Warn, "Auto-save failed: %s", PersistenceError().c_str());
         return AutoSaveResult::Failed;
     }
 
+    namespace {
+        class AsyncConfigPersistenceWorker {
+        public:
+            ~AsyncConfigPersistenceWorker()
+            {
+                StopAndJoin();
+            }
+
+            void RequestAutoSavePoll(const std::string& path, uint64_t nowMs)
+            {
+                std::lock_guard<std::mutex> lock(workerMutex_);
+                pendingPoll_ = true;
+                pendingPollPath_ = path;
+                pendingPollNowMs_ = nowMs;
+                EnsureStartedLocked();
+                cv_.notify_one();
+            }
+
+            void RequestSaveAll(const std::string& path)
+            {
+                std::lock_guard<std::mutex> lock(workerMutex_);
+                pendingManualSave_ = true;
+                pendingManualPath_ = path;
+                EnsureStartedLocked();
+                cv_.notify_one();
+            }
+
+            bool ConsumeCompletion(AsyncPersistenceCompletion& out)
+            {
+                std::lock_guard<std::mutex> lock(workerMutex_);
+                if (!hasCompletion_)
+                    return false;
+                out = std::move(latestCompletion_);
+                latestCompletion_ = {};
+                hasCompletion_ = false;
+                return true;
+            }
+
+            void StopAndJoin()
+            {
+                std::thread toJoin;
+                {
+                    std::lock_guard<std::mutex> lock(workerMutex_);
+                    if (!worker_.joinable()) {
+                        pendingPoll_ = false;
+                        return;
+                    }
+                    stopRequested_ = true;
+                    pendingPoll_ = false;
+                    cv_.notify_one();
+                    toJoin = std::move(worker_);
+                }
+                if (toJoin.joinable())
+                    toJoin.join();
+                std::lock_guard<std::mutex> lock(workerMutex_);
+                stopRequested_ = false;
+            }
+
+        private:
+            void EnsureStartedLocked()
+            {
+                if (worker_.joinable())
+                    return;
+                stopRequested_ = false;
+                worker_ = std::thread([this]() { WorkerLoop(); });
+            }
+
+            void WorkerLoop()
+            {
+                for (;;) {
+                    bool doManual = false;
+                    bool doPoll = false;
+                    std::string path;
+                    uint64_t nowMs = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(workerMutex_);
+                        cv_.wait(lock, [this]() {
+                            return stopRequested_ || pendingManualSave_ || pendingPoll_;
+                        });
+                        if (pendingManualSave_) {
+                            doManual = true;
+                            pendingManualSave_ = false;
+                            path = pendingManualPath_;
+                        } else if (stopRequested_) {
+                            break;
+                        } else if (pendingPoll_) {
+                            doPoll = true;
+                            pendingPoll_ = false;
+                            path = pendingPollPath_;
+                            nowMs = pendingPollNowMs_;
+                        }
+                    }
+
+                    if (doManual) {
+                        const bool ok = SaveAllConfig(path);
+                        const std::string err = ok ? std::string() : LastPersistenceError();
+                        std::lock_guard<std::mutex> lock(workerMutex_);
+                        latestCompletion_.result = ok ? AutoSaveResult::Saved : AutoSaveResult::Failed;
+                        latestCompletion_.isManual = true;
+                        latestCompletion_.error = err;
+                        hasCompletion_ = true;
+                    } else if (doPoll) {
+                        const AutoSaveResult res = PollAutoSave(path, nowMs, false);
+                        if (res != AutoSaveResult::Idle) {
+                            const std::string err = (res == AutoSaveResult::Saved)
+                                ? std::string()
+                                : LastPersistenceError();
+                            std::lock_guard<std::mutex> lock(workerMutex_);
+                            // Do not overwrite an unconsumed manual completion with an auto-save status.
+                            if (!hasCompletion_ || !latestCompletion_.isManual) {
+                                latestCompletion_.result = res;
+                                latestCompletion_.isManual = false;
+                                latestCompletion_.error = err;
+                                hasCompletion_ = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::mutex workerMutex_;
+            std::condition_variable cv_;
+            std::thread worker_;
+            bool stopRequested_ = false;
+            bool pendingPoll_ = false;
+            std::string pendingPollPath_;
+            uint64_t pendingPollNowMs_ = 0;
+            bool pendingManualSave_ = false;
+            std::string pendingManualPath_;
+            bool hasCompletion_ = false;
+            AsyncPersistenceCompletion latestCompletion_;
+        };
+
+        AsyncConfigPersistenceWorker& AsyncPersistence()
+        {
+            static AsyncConfigPersistenceWorker worker;
+            return worker;
+        }
+    }
+
+    void RequestAsyncAutoSavePoll(const std::string& path, uint64_t nowMs)
+    {
+        AsyncPersistence().RequestAutoSavePoll(path, nowMs);
+    }
+
+    void RequestAsyncSaveAllConfig(const std::string& path)
+    {
+        AsyncPersistence().RequestSaveAll(path);
+    }
+
+    bool ConsumeAsyncPersistenceCompletion(AsyncPersistenceCompletion& out)
+    {
+        return AsyncPersistence().ConsumeCompletion(out);
+    }
+
+    AutoSaveResult FlushAndShutdownAsyncPersistence(const std::string& path, uint64_t nowMs)
+    {
+        AsyncPersistence().StopAndJoin();
+        return PollAutoSave(path, nowMs, true);
+    }
+
     bool CreateConfigProfileFromCurrent(const std::string& path)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
         const size_t slash = path.find_last_of("\\/");
         if (!IsProfileFileName(path.substr(slash == std::string::npos ? 0 : slash + 1)))
@@ -7715,10 +8509,26 @@ namespace OW { namespace Config {
         if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES ||
             GetFileAttributesA(heroPath.c_str()) != INVALID_FILE_ATTRIBUTES)
             return PersistenceFailure(path, "Create profile: already exists", ERROR_ALREADY_EXISTS);
-        ValidateUnlocked();
-        if (!SaveSystemConfigUnlocked(path))
+
+        AllConfigSaveSnapshot snap;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            {
+                ScopedConfigAuthority authority;
+                ValidateUnlocked();
+                CaptureSystemOpsUnlocked(path, snap.systemComparable, snap.iniOps);
+                snap.fallbackProfileName = configFileName;
+                snap.heroSettings = V2::HeroSettings::Snapshot();
+                snap.profilesVersion = predictionProfilesVersion.load(std::memory_order_acquire);
+            }
+            snap.path = path;
+            snap.heroPath = heroPath;
+            snap.configSnapshot = EnsurePublishedSnapshotUnlocked();
+            snap.configVersion = configValuesVersion;
+        }
+        if (!WriteSystemConfigFromOps(path, snap.iniOps))
             return false;
-        if (!SaveHeroPresetsUnlocked(heroPath)) {
+        if (!SaveHeroPresetsFromSnapshot(heroPath, snap.fallbackProfileName, snap.configSnapshot, snap.heroSettings)) {
             // This operation owns only its newly created INI. Never remove a
             // source profile or a pre-existing hero sidecar on failure.
             DeleteFileA(path.c_str());
@@ -7767,8 +8577,7 @@ namespace OW { namespace Config {
 
     bool PersistActiveConfigProfile(const std::string& profileName, const std::string& requestedDirectory)
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        ScopedConfigAuthority authority;
+        std::lock_guard<std::mutex> ioLock(persistenceIoMutex);
         BeginPersistenceOperation();
         const std::string directory = requestedDirectory.empty() ? ConfigDirectoryPath() : requestedDirectory;
         if (!IsProfileFileName(profileName) || !PathIsRegularFile(JoinPathRaw(directory, profileName)))
@@ -7777,6 +8586,8 @@ namespace OW { namespace Config {
         const std::string contents = "[Application]\r\nactiveProfile=" + profileName + "\r\n";
         if (!WriteAtomicBytes(path, contents.data(), contents.size()))
             return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
         lastConfigProfile = profileName;
         return true;
     }

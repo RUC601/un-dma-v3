@@ -95,6 +95,7 @@ inline constexpr Entry entries[]{
     {"Predict FOV Entry",0},
     {"Prediction",0},
     {"Prediction",2},
+    {"Prevent display sleep",14},
     {"Projectile Gravity",2},
     {"Projectile Radius",2},
     {"Projectile Speed",2},

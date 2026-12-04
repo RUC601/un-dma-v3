@@ -66,26 +66,33 @@ namespace {
 
         Render::DrawCanvasText(ImVec2(placement.originX, placement.originY), IM_COL32_WHITE, title, placement.titleFont);
         const float titleWidth = ImGui::GetFont()->CalcTextSizeA(placement.titleFont, FLT_MAX, 0, title).x;
-        char text[96]{};
+        char text[256]{};
         std::snprintf(text, sizeof(text), "[%.0f]", Diagnostics::RenderFps());
         Render::DrawCanvasText(ImVec2(placement.originX + titleWidth, placement.originY), IM_COL32(100,240,115,255), text, placement.titleFont);
         float y = placement.originY + placement.titleGap;
-        auto line = [&](const std::string& value) {
-            Render::DrawCanvasText(ImVec2(placement.originX, y), IM_COL32(225,230,239,240), value.c_str(), placement.bodyFont);
+        auto line = [&](const char* value) {
+            Render::DrawCanvasText(ImVec2(placement.originX, y), IM_COL32(225,230,239,240), value, placement.bodyFont);
             y += placement.lineHeight;
         };
-        line("Players: " + std::to_string(entities.size()));
+        std::snprintf(text, sizeof(text), "Players: %zu", entities.size());
+        line(text);
         std::snprintf(text, sizeof(text), "Reads: %.0f/s", readsPerSecond);
         line(text);
-        line("Config: " + OW::Config::lastConfigProfile);
-        line("Map: " + OW::MapData::DisplayName(V2::Maps::Snapshot().id));
-        line("Hero: " + OverlayRenderDetail::CurrentLocalHeroName(OW::SnapshotLocalHeroIdForStatus()));
+        std::snprintf(text, sizeof(text), "Config: %s", OW::Config::lastConfigProfile.c_str());
+        line(text);
+        std::snprintf(text, sizeof(text), "Map: %s", OW::MapData::DisplayName(V2::Maps::Snapshot().id).c_str());
+        line(text);
+        const std::string heroName = OverlayRenderDetail::CurrentLocalHeroName(OW::SnapshotLocalHeroIdForStatus());
+        std::snprintf(text, sizeof(text), "Hero: %s", heroName.c_str());
+        line(text);
         line("Damage boost: --");
         line("Nano boost: --");
         line("Kitsune: --");
         line("Orbital: --");
-        line("Actors: " + std::to_string(entities.size() + objects));
-        line("Objects: " + std::to_string(objects));
+        std::snprintf(text, sizeof(text), "Actors: %zu", entities.size() + objects);
+        line(text);
+        std::snprintf(text, sizeof(text), "Objects: %zu", objects);
+        line(text);
         ImGui::GetForegroundDrawList()->PopClipRect();
     }
 
@@ -580,6 +587,22 @@ namespace {
             projection.inverseFinite ? 1 : 0);
     }
 
+    struct LazyFovProjection {
+        bool initialized = false;
+        FovProjectionContext projection{};
+        OW::TargetingDetail::FovRuntimeContext fovContext{};
+
+        void Ensure() {
+            if (initialized)
+                return;
+            OW::Matrix renderViewMatrix{}, renderViewMatrixXor{};
+            OW::GetLiveViewMatricesSnapshot(renderViewMatrix, renderViewMatrixXor);
+            projection = BuildFovProjectionContext(renderViewMatrix);
+            fovContext = BuildFovRuntimeContext(renderViewMatrixXor);
+            initialized = true;
+        }
+    };
+
     static void DrawDashedCircle(const OW::Vector2& center,
                                  float radius,
                                  const Render::Color& color,
@@ -590,26 +613,52 @@ namespace {
         constexpr int kDashSegments = 3;
         constexpr int kGapSegments = 2;
 
+        struct UnitCircleLut {
+            float cosTable[kSegments + 1]{};
+            float sinTable[kSegments + 1]{};
+            UnitCircleLut() {
+                for (int i = 0; i <= kSegments; ++i) {
+                    const float angle = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kSegments);
+                    cosTable[i] = std::cos(angle);
+                    sinTable[i] = std::sin(angle);
+                }
+            }
+        };
+        static const UnitCircleLut kLut{};
+
+        ImDrawList* draw = ImGui::GetForegroundDrawList();
+        if (!draw)
+            return;
+        const float sx = Render::ScaleX();
+        const float sy = Render::ScaleY();
+        const float cx = center.X * sx;
+        const float cy = center.Y * sy;
+        const float rx = radius * sx;
+        const float ry = radius * sy;
+        const ImU32 col32 = color.ToImU32();
+        const float scaledThickness = thickness * ((sx + sy) * 0.5f);
+
+        uint64_t lineCount = 0;
         for (int start = 0; start < kSegments; start += kDashSegments + kGapSegments) {
             const int end = (std::min)(start + kDashSegments, kSegments);
             for (int segment = start; segment < end; ++segment) {
-                const float a0 = (2.0f * kPi * static_cast<float>(segment)) / static_cast<float>(kSegments);
-                const float a1 = (2.0f * kPi * static_cast<float>(segment + 1)) / static_cast<float>(kSegments);
-                Render::DrawLine(
-                    OW::Vector2(center.X + std::cos(a0) * radius, center.Y + std::sin(a0) * radius),
-                    OW::Vector2(center.X + std::cos(a1) * radius, center.Y + std::sin(a1) * radius),
-                    color,
-                    thickness);
+                draw->AddLine(
+                    ImVec2(cx + kLut.cosTable[segment] * rx, cy + kLut.sinTable[segment] * ry),
+                    ImVec2(cx + kLut.cosTable[segment + 1] * rx, cy + kLut.sinTable[segment + 1] * ry),
+                    col32,
+                    scaledThickness);
+                ++lineCount;
             }
         }
+        if (lineCount > 0)
+            Diagnostics::RecordRenderPrimitive(Diagnostics::RenderPrimitiveKind::Line, lineCount);
     }
 
     static bool DrawStyledFovRing(const OW::Vector2& center,
                                   float width,
                                   float height,
                                   float fovDeg,
-                                  const FovProjectionContext& projection,
-                                  const OW::TargetingDetail::FovRuntimeContext& fovContext,
+                                  LazyFovProjection& lazyProjection,
                                   const OW::Config::FovRingSlotStyle& rawStyle,
                                   bool active,
                                   int diagnosticKey,
@@ -619,9 +668,10 @@ namespace {
         if (!style.visible)
             return false;
 
+        lazyProjection.Ensure();
         const OW::FovGeometry::RingProjectionResult ringProjection =
-            FovRadiusForViewport(width, height, fovDeg, projection, fovContext);
-        LogFovRingProjectionTransition(diagnosticKey, fovDeg, projection, ringProjection);
+            FovRadiusForViewport(width, height, fovDeg, lazyProjection.projection, lazyProjection.fovContext);
+        LogFovRingProjectionTransition(diagnosticKey, fovDeg, lazyProjection.projection, ringProjection);
         if (!ringProjection.IsDrawable())
             return false;
         const float radius = ringProjection.radius;
@@ -656,8 +706,7 @@ namespace {
                                     const OW::Vector2& center,
                                     float width,
                                     float height,
-                                    const FovProjectionContext& projection,
-                                    const OW::TargetingDetail::FovRuntimeContext& fovContext,
+                                    LazyFovProjection& lazyProjection,
                                     const OW::Config::RuntimeDrawFovState& activeState)
     {
         OW::Config::ScopedConfigRead configRead;
@@ -691,8 +740,7 @@ namespace {
                                          width,
                                          height,
                                          ringFovDeg,
-                                         projection,
-                                         fovContext,
+                                         lazyProjection,
                                          style,
                                          active,
                                          slotIndex,
@@ -707,6 +755,7 @@ namespace {
         if (!OW::Config::drawTrackingDeadzones)
             return false;
 
+        OW::Config::ScopedConfigRead configRead;
         bool drewAny = false;
         for (int slotIndex = 0; slotIndex < OW::Config::kMaxHeroPresetSlots; ++slotIndex) {
             OW::Config::HeroSlotPreset slot{};
@@ -737,12 +786,9 @@ namespace {
         if (width <= 0.0f || height <= 0.0f)
             return;
 
+        OW::Config::ScopedConfigRead configRead;
         const OW::Vector2 center(width * 0.5f, height * 0.5f);
-        OW::Matrix renderViewMatrix{}, renderViewMatrixXor{};
-        OW::GetLiveViewMatricesSnapshot(renderViewMatrix, renderViewMatrixXor);
-        const FovProjectionContext projection = BuildFovProjectionContext(renderViewMatrix);
-        const OW::TargetingDetail::FovRuntimeContext fovContext =
-            BuildFovRuntimeContext(renderViewMatrixXor);
+        LazyFovProjection lazyProjection{};
 
         // Skill circles have their own switch and do not enable the global Aim circle.
         int skillDiagnosticKey = 1000;
@@ -757,7 +803,7 @@ namespace {
             style.color = settings.skillFovColor;
             style.thickness = 1.5f;
             style.showLabel = false;
-            DrawStyledFovRing(center, width, height, settings.tracking.fov, projection, fovContext,
+            DrawStyledFovRing(center, width, height, settings.tracking.fov, lazyProjection,
                              style, false, skillDiagnosticKey, nullptr);
         }
         // Aim ring visibility is controlled per fixed-FOV slot in Theme.FovRings.
@@ -768,8 +814,7 @@ namespace {
                                            center,
                                            width,
                                            height,
-                                           projection,
-                                           fovContext,
+                                           lazyProjection,
                                            activeState);
         }
         if (drewAny)
@@ -790,8 +835,7 @@ namespace {
                           width,
                           height,
                           OW::Config::RuntimeDrawFovOrDefault(OW::Config::View_Fov()),
-                          projection,
-                          fovContext,
+                          lazyProjection,
                           fallbackStyle,
                           false,
                           OW::Config::kMaxHeroPresetSlots,

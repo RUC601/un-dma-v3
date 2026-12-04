@@ -160,17 +160,33 @@ namespace V2::Output {
     {
     }
 
+    void OutputRuntimeController::PublishAppliedSnapshot(
+        const OutputRuntimeDescriptor& descriptor,
+        std::uint64_t generation)
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        publishedApplied_ = { descriptor, generation };
+    }
+
+    void OutputRuntimeController::PublishDesiredSnapshot(
+        const OutputRuntimeDescriptor& descriptor)
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        publishedDesired_ = descriptor;
+    }
+
     int OutputRuntimeController::Reconcile(
         const OutputRuntimeDescriptor& desired,
         std::chrono::milliseconds timeout)
     {
         std::lock_guard<std::mutex> lock(reconcileMutex_);
         desired_ = desired;
+        PublishDesiredSnapshot(desired_);
 
         if (desired == active_ &&
             (active_.backend == OutputRuntimeBackend::None ||
              (outputGateOpen_.load(std::memory_order_acquire) && backendOps_.IsTransportReady()))) {
-            lastError_ = success;
+            lastError_.store(success, std::memory_order_release);
             return success;
         }
 
@@ -186,10 +202,11 @@ namespace V2::Output {
                 transitionStatus,
                 backendOps_.Shutdown(previous.backend, timeout));
             active_ = OutputRuntimeDescriptor::Disabled();
+            PublishAppliedSnapshot(active_, generation_.load(std::memory_order_acquire));
         }
 
         if (transitionStatus != success) {
-            lastError_ = transitionStatus;
+            lastError_.store(transitionStatus, std::memory_order_release);
             return transitionStatus;
         }
 
@@ -197,11 +214,12 @@ namespace V2::Output {
             active_ = OutputRuntimeDescriptor::Disabled();
             const std::uint64_t nextGen =
                 generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            PublishAppliedSnapshot(active_, nextGen);
             const auto hooks = OW::GetOutputRuntimeLifecycleHooks();
             if (hooks.onGateOrGenerationChanged) {
                 hooks.onGateOrGenerationChanged(false, nextGen);
             }
-            lastError_ = success;
+            lastError_.store(success, std::memory_order_release);
             return success;
         }
 
@@ -211,13 +229,16 @@ namespace V2::Output {
             // before publishing the safe, gated-off None state.
             (void)backendOps_.Shutdown(desired.backend, timeout);
             active_ = OutputRuntimeDescriptor::Disabled();
-            lastError_ = initializeStatus;
+            PublishAppliedSnapshot(active_, generation_.load(std::memory_order_acquire));
+            lastError_.store(initializeStatus, std::memory_order_release);
             return initializeStatus;
         }
 
         active_ = desired;
-        generation_.fetch_add(1, std::memory_order_acq_rel);
-        lastError_ = success;
+        const std::uint64_t nextGen =
+            generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        PublishAppliedSnapshot(active_, nextGen);
+        lastError_.store(success, std::memory_order_release);
         SetOutputGate(true);
         return success;
     }
@@ -230,12 +251,14 @@ namespace V2::Output {
 
         SetOutputGate(false);
         const int status = backendOps_.ReleaseAll(active_.backend, timeout);
-        lastError_ = status;
+        lastError_.store(status, std::memory_order_release);
         if (status == success) {
             // A successful all-up is an output-session boundary even though
             // the transport remains initialized. Invalidate every producer
             // token captured before the cleanup before reopening dispatch.
-            generation_.fetch_add(1, std::memory_order_acq_rel);
+            const std::uint64_t nextGen =
+                generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            PublishAppliedSnapshot(active_, nextGen);
             SetOutputGate(true);
         }
         return status;
@@ -258,6 +281,9 @@ namespace V2::Output {
         if (!dispatch)
             return err_net_cmd;
 
+        if (!outputGateOpen_.load(std::memory_order_acquire))
+            return err_queue_stopped;
+
         std::lock_guard<std::mutex> lock(reconcileMutex_);
         const std::uint64_t generation = generation_.load(std::memory_order_acquire);
         if (active_.backend == OutputRuntimeBackend::None ||
@@ -271,14 +297,14 @@ namespace V2::Output {
 
     OutputRuntimeDescriptor OutputRuntimeController::Desired() const
     {
-        std::lock_guard<std::mutex> lock(reconcileMutex_);
-        return desired_;
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        return publishedDesired_;
     }
 
     OutputRuntimeAppliedState OutputRuntimeController::Applied() const
     {
-        std::lock_guard<std::mutex> lock(reconcileMutex_);
-        return { active_, generation_.load(std::memory_order_acquire) };
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        return publishedApplied_;
     }
 
     bool OutputRuntimeController::IsOutputGateOpen() const noexcept
@@ -295,8 +321,7 @@ namespace V2::Output {
 
     int OutputRuntimeController::LastError() const
     {
-        std::lock_guard<std::mutex> lock(reconcileMutex_);
-        return lastError_;
+        return lastError_.load(std::memory_order_acquire);
     }
 
     void OutputRuntimeController::SetOutputGate(bool open) noexcept

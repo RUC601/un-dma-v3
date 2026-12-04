@@ -566,14 +566,15 @@ namespace OW {
 
             const size_t count = nextEntities.size();
             auto frame = std::make_shared<ConsumptionFrame>();
+            auto& payload = frame->MutablePayload();
             uint64_t sampleUs = 0;
             for (const auto& entity : nextEntities)
                 sampleUs = (std::max)(sampleUs, entity.sample_time_us);
             frame->sampledAt = sampleUs
                 ? std::chrono::steady_clock::time_point(std::chrono::microseconds(sampleUs))
                 : std::chrono::steady_clock::now();
-            frame->entities = std::move(nextEntities);
-            frame->dynamic = std::move(nextDynamicEntities);
+            payload.entities = std::move(nextEntities);
+            payload.dynamic = std::move(nextDynamicEntities);
 
             // Standalone leaf snapshots (never nested with authority locks).
             // Capture sceneBeforeLeaf beforehand so Stage 2 rejects any ClearEntityScene()
@@ -581,7 +582,7 @@ namespace OW {
             const uint64_t sceneBeforeLeaf = EntitySceneGeneration();
             {
                 std::lock_guard<std::mutex> localLock(::g_mutex);
-                frame->local = local_entity;
+                payload.local = local_entity;
             }
             {
                 std::lock_guard<std::mutex> cameraLock(g_viewMatrixMutex);
@@ -662,7 +663,7 @@ namespace OW {
                 }
 
                 activeEntityBodies.clear();
-                for (auto& value : frame->entities) {
+                for (auto& value : payload.entities) {
                     if (value.body_valid && value.roster_state == EntityRosterState::Fresh &&
                         value.Alive && value.HasFreshLifeState(tick()) && value.scene_generation == currentScene &&
                         PresentationTiming::Fresh(value.anchor_sample_tick_ms, tick())) {
@@ -682,17 +683,17 @@ namespace OW {
 
                 // Only verified local observations populate local_entity. Its confirmed affiliation
                 // belongs to this scene, not to the current body's life/death authority revision.
-                const bool localTeamKnown = frame->local.team_known && frame->local.address &&
-                    frame->local.actor_generation &&
-                    frame->local.connection_epoch == ProcessConnection::ConnectionEpoch() &&
-                    frame->local.scene_generation == currentScene;
-                frame->local.team_known = localTeamKnown;
-                for (auto& value : frame->entities) {
+                const bool localTeamKnown = payload.local.team_known && payload.local.address &&
+                    payload.local.actor_generation &&
+                    payload.local.connection_epoch == ProcessConnection::ConnectionEpoch() &&
+                    payload.local.scene_generation == currentScene;
+                payload.local.team_known = localTeamKnown;
+                for (auto& value : payload.entities) {
                     value.team_known = value.team_known && localTeamKnown;
-                    value.Team = value.team_known && value.address != frame->local.address &&
+                    value.Team = value.team_known && value.address != payload.local.address &&
                         (c_entity::IsDeathmatchTeamKey(value.team_key) ||
-                         c_entity::IsDeathmatchTeamKey(frame->local.team_key) ||
-                         value.team_key != frame->local.team_key);
+                         c_entity::IsDeathmatchTeamKey(payload.local.team_key) ||
+                         value.team_key != payload.local.team_key);
                     if (GameData::IsFriendlyTrainingBotHeroId(value.HeroID))
                         value.Team = false;
                 }
@@ -713,6 +714,66 @@ namespace OW {
             SetPublishedEntityCount(count);
             Diagnostics::SetEntityCount(count);
             publishedCount = count;
+            return true;
+        }
+
+        // Publishes a camera-only tick (300 Hz ViewMatrix interleaved with lower-rate entity hot reads)
+        // by cloning the latest immutable ConsumptionFrame with fresh camera matrices and broadcasting
+        // NotifyFramePublished() strictly outside authority locks so aimbot / 1kHz humanizer keep 300 Hz feedback.
+        inline bool TryPublishCameraOnlyFrame(
+            uint64_t expectedConnectionEpoch,
+            uint64_t expectedScene)
+        {
+            if (expectedScene && expectedScene != EntitySceneGeneration())
+                return false;
+            if (expectedConnectionEpoch != 0 &&
+                (!RuntimeWorkersRunning() || !ProcessConnection::IsConnected() ||
+                 ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch)) {
+                return false;
+            }
+
+            // Capture sceneBeforeLeaf before reading the standalone camera leaf so Stage 2
+            // rejects any interleaved ClearEntityScene() even when expectedScene == 0.
+            const uint64_t sceneBeforeLeaf = EntitySceneGeneration();
+            Matrix nextView{};
+            Matrix nextCamera{};
+            ViewMatrixSampleState nextSample{};
+            {
+                std::lock_guard<std::mutex> cameraLock(g_viewMatrixMutex);
+                nextView = viewMatrix;
+                nextCamera = viewMatrix_xor;
+                nextSample = viewMatrixSampleState;
+            }
+            if (!nextSample.valid)
+                return false;
+            if (expectedConnectionEpoch != 0 &&
+                nextSample.connectionEpoch != expectedConnectionEpoch) {
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> registryLock(entityRegistryMonitor.mutex);
+                const uint64_t currentScene = EntitySceneGeneration();
+                if (expectedScene && expectedScene != currentScene)
+                    return false;
+                if (currentScene != sceneBeforeLeaf)
+                    return false;
+                if (expectedConnectionEpoch != 0 &&
+                    (!RuntimeWorkersRunning() || !ProcessConnection::IsConnected() ||
+                     ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch)) {
+                    return false;
+                }
+                const auto previousFrame = SnapshotFrame();
+                auto frame = ConsumptionFrame::WithUpdatedCamera(
+                    *previousFrame,
+                    nextView,
+                    nextCamera,
+                    nextSample,
+                    previousFrame->sequence + 1);
+                StorePublishedFrame(std::move(frame));
+            }
+
+            NotifyFramePublished();
             return true;
         }
 
@@ -1961,8 +2022,14 @@ namespace OW {
                         ? RayDecisionStatus::Hit
                         : RayDecisionStatus::Miss;
                 } else {
-                    const Vector3 launchDirection = rayDirection + Vector3(0.0f, input.launchUpBias, 0.0f);
-                    const float distance = launchDirection.Size();
+                    const float rayLen = rayDirection.Size();
+                    const Vector3 unitRayDir = (std::isfinite(rayLen) && rayLen > 0.0001f)
+                        ? (rayDirection / rayLen)
+                        : rayDirection;
+                    const Vector3 launchDirection = unitRayDir + Vector3(0.0f, input.launchUpBias, 0.0f);
+                    const float distance = (std::isfinite(rayLen) && rayLen > 0.0001f)
+                        ? rayLen
+                        : launchDirection.Size();
                     const float safeProjectileRadius = std::isfinite(input.projectileRadius)
                         ? (std::max)(0.0f, input.projectileRadius)
                         : 0.0f;
@@ -2027,20 +2094,39 @@ namespace OW {
                 staticAgg.fraction = 1.0f;
                 uint8_t blockedSegIndex = 0;
                 uint32_t totalLatencyUs = 0;
-                for (uint8_t s = 0; s < segCount; ++s) {
-                    const Vector3 segStart = (chordPlan != nullptr) ? chordPlan->segments[s].first : origin;
-                    const Vector3 segEnd = (chordPlan != nullptr) ? chordPlan->segments[s].second : worldTargetPoint;
+                if (segCount == 1 || chordPlan == nullptr) {
+                    const Vector3 segStart = (chordPlan != nullptr) ? chordPlan->segments[0].first : origin;
+                    const Vector3 segEnd = (chordPlan != nullptr) ? chordPlan->segments[0].second : worldTargetPoint;
                     const auto segHit = embreeSnap->TraceSegment(segStart, segEnd);
-                    totalLatencyUs += segHit.latencyUs;
+                    totalLatencyUs = segHit.latencyUs;
                     if (!segHit.valid) {
                         staticAgg.valid = false;
-                        break;
-                    }
-                    if (segHit.hit) {
+                    } else if (segHit.hit) {
                         staticAgg = segHit;
                         staticAgg.latencyUs = totalLatencyUs;
-                        blockedSegIndex = s;
-                        break;
+                        blockedSegIndex = 0;
+                    }
+                } else {
+                    std::array<EmbreeWorld::StaticRayHit, TrajectoryRay::kMaxParabolicSegments> segHits{};
+                    embreeSnap->TraceBatch(
+                        std::span<const std::pair<Vector3, Vector3>>(chordPlan->segments.data(), segCount),
+                        std::span<EmbreeWorld::StaticRayHit>(segHits.data(), segCount),
+                        1e-4f,
+                        /*coherent=*/false);
+                    for (uint8_t s = 0; s < segCount; ++s) {
+                        totalLatencyUs = (std::max)(totalLatencyUs, segHits[s].latencyUs);
+                    }
+                    for (uint8_t s = 0; s < segCount; ++s) {
+                        if (!segHits[s].valid) {
+                            staticAgg.valid = false;
+                            break;
+                        }
+                        if (segHits[s].hit) {
+                            staticAgg = segHits[s];
+                            staticAgg.latencyUs = totalLatencyUs;
+                            blockedSegIndex = s;
+                            break;
+                        }
                     }
                 }
                 if (staticAgg.valid) {
@@ -2330,11 +2416,15 @@ namespace OW {
         visCtx.cameraValid = fovContext.valid;
         visCtx.ignoreInvisible = ignoreInvisible;
         visCtx.broker = &RayRuntime::Broker();
-        visCtx.analyticBarrierBlockedFn = [&](const Vector3& a, const Vector3& b) {
-            return BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
-                a, b, frame.local, entities, frame.dynamic,
-                now, EntitySceneGeneration());
-        };
+        BarrierGeometry::PreparedEnemyBarriers preparedBarriers{};
+        if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop && !frame.dynamic.empty()) {
+            preparedBarriers.Prepare(frame.local, entities, frame.dynamic, now, EntitySceneGeneration());
+        }
+        if (!preparedBarriers.Empty()) {
+            visCtx.analyticBarrierBlockedFn = [&](const Vector3& a, const Vector3& b) {
+                return preparedBarriers.IsSegmentBlocked(a, b);
+            };
+        }
         const VisibilityCapabilities visCaps = visProvider.Capabilities(visCtx);
         const bool hybridLiveWorldGate = visCaps.perBoneOcclusion;
         WarnIfHybridServiceUnbound(activeRayBackend, now);
@@ -3500,6 +3590,20 @@ namespace OW {
                     const bool checkOffGuidanceEngineBarrier =
                         IsEngineBarrierPolicy(slotVisibilityPolicy) &&
                         barrierRayMask != 0 && liveRayScene != 0;
+
+                    // Gather all pending off-guidance render slots on the stack and batch static
+                    // Embree checks through a single coherent 8-wide SIMD rtcOccluded8 packet
+                    // instead of up to 17 serial rtcOccluded1 calls per candidate.
+                    struct OffGuidanceSlotProbe {
+                        uint32_t slotBit = 0;
+                        int boneId = Plexies20260609::kUnusedRenderSkeletonBone;
+                        Vector3 predictedPoint{};
+                    };
+                    std::array<OffGuidanceSlotProbe, Plexies20260609::kSkeletonSlotCount> slotProbes{};
+                    std::array<std::pair<Vector3, Vector3>, Plexies20260609::kSkeletonSlotCount> slotSegments{};
+                    std::array<uint8_t, Plexies20260609::kSkeletonSlotCount> slotStaticOccluded{};
+                    size_t probeCount = 0;
+
                     for (std::size_t slot = 0; slot < Plexies20260609::kSkeletonSlotCount; ++slot) {
                         const SkeletonBoneMask grpBit = kSkeletonBoneGroupForRenderSlot[slot];
                         const uint32_t slotBit = slot < 32 ? (1u << static_cast<uint32_t>(slot)) : 0u;
@@ -3513,6 +3617,24 @@ namespace OW {
                             continue;
                         const Vector3 predictedSlotPoint = TargetPipeline::ComputeAcceptanceRayEndpoint(
                             slotPoint, rootPosition, centerPredictedAimPoint, nativeHitWindow);
+                        slotProbes[probeCount] = OffGuidanceSlotProbe{slotBit, slotBoneId, predictedSlotPoint};
+                        slotSegments[probeCount] = {fovContext.camera, predictedSlotPoint};
+                        slotStaticOccluded[probeCount] = 0u;
+                        ++probeCount;
+                    }
+
+                    if (embreeStaticReady && probeCount > 0) {
+                        embreeSnap->OccludedBatch(
+                            std::span<const std::pair<Vector3, Vector3>>(slotSegments.data(), probeCount),
+                            std::span<uint8_t>(slotStaticOccluded.data(), probeCount),
+                            1e-4f,
+                            /*coherent=*/true);
+                    }
+
+                    for (size_t p = 0; p < probeCount; ++p) {
+                        const uint32_t slotBit = slotProbes[p].slotBit;
+                        const int slotBoneId = slotProbes[p].boneId;
+                        const Vector3& predictedSlotPoint = slotProbes[p].predictedPoint;
                         bool slotWorldClear = false;
                         EngineTrace::Request slotReq{};
                         slotReq.start = {fovContext.camera.X, fovContext.camera.Y, fovContext.camera.Z};
@@ -3520,8 +3642,7 @@ namespace OW {
                         slotReq.mask = worldRayMask;
                         slotReq.sceneEpoch = liveRayScene;
                         if (embreeStaticReady) {
-                            const bool staticBlocked = embreeSnap->IsSegmentOccluded(
-                                fovContext.camera, predictedSlotPoint);
+                            const bool staticBlocked = slotStaticOccluded[p] != 0u;
                             if (!staticBlocked) {
                                 // Respect Unicorn dynamic verdict: fresh Occluded blocks (door/payload/Mei wall),
                                 // fresh Clear confirms even if native entity.Vis lags behind.
@@ -3578,14 +3699,9 @@ namespace OW {
                                     }
                                 }
                                 if (slotBarrierClear &&
-                                    !BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                                    !preparedBarriers.IsSegmentBlocked(
                                         fovContext.camera,
-                                        predictedSlotPoint,
-                                        frame.local,
-                                        entities,
-                                        frame.dynamic,
-                                        now,
-                                        EntitySceneGeneration())) {
+                                        predictedSlotPoint)) {
                                     next.barrierClearSlotMask |= slotBit;
                                 }
                             }
@@ -4383,6 +4499,10 @@ namespace OW {
             slotVisibilityPolicy, embreeStaticReady, unicornServiceReady);
         const bool hybridLiveWorldGate = trigVisCaps.perBoneOcclusion;
         const uint64_t liveTriggerRayScene = hybridLiveWorldGate ? RayRuntime::SceneEpoch() : 0;
+        BarrierGeometry::PreparedEnemyBarriers triggerBarriers{};
+        if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop && !frame.dynamic.empty()) {
+            triggerBarriers.Prepare(localEntity, entities, frame.dynamic, now, EntitySceneGeneration());
+        }
         WarnIfHybridServiceUnbound(activeRayBackend, now);
         float bestNormalizedScore = (std::numeric_limits<float>::max)();
         size_t rayRejectedCandidates = 0;
@@ -4625,14 +4745,9 @@ namespace OW {
                             (!hybridLiveWorldGate || candidateRay.WorldClear()) &&
                             !candidateRay.BarrierOccluded();
                         if (shouldCheckGeoBarrier) {
-                            const bool geoBarrierBlocked = BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
+                            const bool geoBarrierBlocked = triggerBarriers.IsSegmentBlocked(
                                 fovContext.camera,
-                                trigChordPlan.impactPoint,
-                                localEntity,
-                                entities,
-                                frame.dynamic,
-                                now,
-                                EntitySceneGeneration());
+                                trigChordPlan.impactPoint);
                             if (geoBarrierBlocked) {
                                 candidateRay.barrierCheckRequired = true;
                                 candidateRay.barrier = RayDecisionStatus::Occluded;
@@ -4684,11 +4799,10 @@ namespace OW {
                                 ScaleBoneWorldShapes(trigShapes, trigScaleFactor);
                             if (!scaledTrigShapes.Empty()) {
                                 HybridRay::DynamicBarrierCheckFn trigBarrierFn{};
-                                if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop) {
+                                if (slotBarrierPolicy == BarrierPolicy::WaitBarrierDrop &&
+                                    !triggerBarriers.Empty()) {
                                     trigBarrierFn = [&](const Vector3& a, const Vector3& b) {
-                                        return BarrierGeometry::IsSegmentBlockedByEnemyBarrier(
-                                            a, b, localEntity, entities, frame.dynamic,
-                                            now, EntitySceneGeneration());
+                                        return triggerBarriers.IsSegmentBlocked(a, b);
                                     };
                                 }
                                 const auto trigMp = HybridRay::ProbeBoneMultipoints(

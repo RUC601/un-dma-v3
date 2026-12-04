@@ -315,6 +315,7 @@ const char* Label(const char* text, bool chinese) {
 
     { "Overlay frame limit", "绘制帧率上限" },
     { "Actual overlay FPS", "实际绘制帧率" },
+    { "Prevent display sleep", "防止熄屏" },
     { "Unlimited", "不限帧" },
     { "0 = unlimited. Changes apply immediately. Only limits canvas drawing; data acquisition stays at 300 Hz and the menu at about 60 FPS.", "0 表示不限帧，修改立即生效。仅限制画布绘制，数据采集保持 300 Hz，菜单约 60 FPS。" },
     { "No verified active layout. Open Diagnostics to choose or retry.", "尚无已核验的运行布局。可在诊断页选择或重新连接。" },

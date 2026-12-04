@@ -37,10 +37,10 @@ struct HotFieldBatchItem {
     size_t boneRangeCount = 0;
     bool botChestRequested = false;
     bool skeletonPrepared = false;
+    bool geometrySkipped = false;
     uint64_t skeletonRevision = 0;
     uint64_t rotationLeaf = 0;
     OW::Skeleton::LayoutGuard skeletonBefore{};
-    OW::Skeleton::LayoutGuard skeletonAfter{};
     std::vector<int> guardedBoneIndices;
     OW::Skeleton::PointerGuard rotationGuard{};
     std::vector<uint8_t> shapeBoneData;
@@ -89,7 +89,7 @@ struct HotFieldBatchItem {
     }
 
     bool RotationGuarded() const {
-        return rotationGuard.Matches(rotationLeaf);
+        return rotationGuard.MatchesBefore(rotationLeaf);
     }
 };
 
@@ -118,17 +118,14 @@ struct NativeHitboxLogSignature {
 template <typename RosterEntryT>
 struct HotBatchContext {
     ScatterOwner hotScatterOwner{};
-    ScatterOwner hotGuardScatterOwner{};
     std::vector<HotFieldBatchItem> storage{};
     std::unordered_map<uint64_t, size_t> index{};
     std::unordered_map<uint64_t, uint64_t> successfulSamples{};
     std::unordered_map<uint64_t, NativeHitboxLogSignature> nativeHitboxLogSignatures{};
     std::unordered_set<uint64_t> hotScatterPages{};
-    std::unordered_set<uint64_t> guardScatterPages{};
     std::unordered_map<uint64_t, RosterEntryT*> rosterByAddress{};
 
     VMMDLL_SCATTER_HANDLE HotScatter() const noexcept { return hotScatterOwner.value; }
-    VMMDLL_SCATTER_HANDLE GuardScatter() const noexcept { return hotGuardScatterOwner.value; }
 
     void ClearLogSignatures() { nativeHitboxLogSignatures.clear(); }
 
@@ -137,7 +134,6 @@ struct HotBatchContext {
         successfulSamples.clear();
         nativeHitboxLogSignatures.clear();
         hotScatterPages.clear();
-        guardScatterPages.clear();
         rosterByAddress.clear();
     }
 };

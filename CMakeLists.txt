@@ -117,6 +117,7 @@ set(GAME_HEADERS
     include/Utils/Config.hpp
     include/Utils/CrashDump.hpp
     include/Utils/Diagnostics.hpp
+    include/Utils/DisplayWakeLock.hpp
     include/Utils/InputLabels.hpp
     include/Utils/TestServer.hpp
     include/Utils/Types.hpp
@@ -650,6 +651,108 @@ add_custom_command(TARGET V3TacticalEmbreeSelfTest POST_BUILD
         "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3TacticalEmbreeSelfTest>"
     COMMENT "V3TacticalEmbreeSelfTest: stage Embree 4 CPU DLLs")
 add_test(NAME V3TacticalEmbreeSelfTest COMMAND V3TacticalEmbreeSelfTest)
+
+# V3 Batch 1 & Batch 2 refinement regression: non-blocking OutputRuntimeController snapshot,
+# single-pass LayoutGuard (0 idTable reads) + zero-DMA geometric sanity checks, ally skip
+# standing-height synthesis, and 300 Hz ViewMatrix x configurable entity hot interleave.
+add_executable(V3Batch12RefineSelfTest
+    tools/v3_batch12_refine_selftest.cpp
+    ${UNLEASHED_OUTPUT_BACKEND_SOURCES}
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3Batch12RefineSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(V3Batch12RefineSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Batch12RefineSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3Batch12RefineSelfTest PRIVATE ws2_32 winmm setupapi bcrypt)
+add_test(NAME V3Batch12RefineSelfTest COMMAND V3Batch12RefineSelfTest)
+
+# V3 Batch 3 refinement regression: zero-copy ConsumptionFrame camera-only payload sharing,
+# zero-copy SkeletonIdentityWithOverrides parity, Embree 4 SIMD8 rtcIntersect8 TraceBatch
+# parity/edge cases, and HitboxContour fast SDF grid + scanline fill-span coalescing.
+add_executable(V3Batch3PerfRefineSelfTest
+    tools/v3_batch3_perf_refine_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3Batch3PerfRefineSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3Batch3PerfRefineSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Batch3PerfRefineSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3Batch3PerfRefineSelfTest PRIVATE
+    "${EMBREE_DIR}/lib/embree4.lib" ws2_32 winmm)
+add_custom_command(TARGET V3Batch3PerfRefineSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3Batch3PerfRefineSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3Batch3PerfRefineSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3Batch3PerfRefineSelfTest>"
+    COMMENT "V3Batch3PerfRefineSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3Batch3PerfRefineSelfTest COMMAND V3Batch3PerfRefineSelfTest)
+
+# V3 Batch 4 refinement regression: PreparedEnemyBarriers pre-bake + >24 overflow parity,
+# closed-form quadratic + safeguarded Newton-Raphson BallisticSolver, single-pass multi-bone
+# NativeHitWindow + trajectory recursion reuse, Vision SSE2 DetectContours + ROI-scoped reuse
+# + 40-bit reciprocal NearestMatch + shared DetectHudAmmo, and Embree SIMD parabolic/slot batching.
+add_executable(V3Batch4PerfRefineSelfTest
+    tools/v3_batch4_perf_refine_selftest.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3Batch4PerfRefineSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3Batch4PerfRefineSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3Batch4PerfRefineSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3Batch4PerfRefineSelfTest PRIVATE
+    UnContourVision
+    "${EMBREE_DIR}/lib/embree4.lib" ws2_32 winmm)
+add_custom_command(TARGET V3Batch4PerfRefineSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3Batch4PerfRefineSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3Batch4PerfRefineSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3Batch4PerfRefineSelfTest>"
+    COMMENT "V3Batch4PerfRefineSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3Batch4PerfRefineSelfTest COMMAND V3Batch4PerfRefineSelfTest)
+
+# V3 Config persistence stall regression: non-blocking async AutoSave/manual SaveAll,
+# Config::mutex released during disk I/O + JSON serialization, and lock-free heroSkillPresets reads.
+add_executable(V3ConfigPersistenceStallSelfTest
+    tools/v3_config_persistence_stall_selftest.cpp
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(V3ConfigPersistenceStallSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(V3ConfigPersistenceStallSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3ConfigPersistenceStallSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3ConfigPersistenceStallSelfTest PRIVATE UnContourVision winmm)
+add_test(NAME V3ConfigPersistenceStallSelfTest COMMAND V3ConfigPersistenceStallSelfTest)
 
 # ============================================================================
 # Optional: UniCore trace bench (experimental, not part of the product binary)

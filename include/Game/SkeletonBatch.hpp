@@ -11,6 +11,12 @@ struct PointerGuard {
     uint64_t before=0,after=0;
     unsigned long beforeBytes=0,afterBytes=0;
     bool beforePrepared=false,afterPrepared=false,executed=false;
+    bool BeforeValid() const {
+        return executed && beforePrepared && beforeBytes==sizeof(before) && before!=0;
+    }
+    bool MatchesBefore(uint64_t expected) const {
+        return expected && BeforeValid() && before==expected;
+    }
     bool Stable() const {
         return executed && beforePrepared && afterPrepared &&
             beforeBytes==sizeof(before) && afterBytes==sizeof(after) && before && before==after;
@@ -31,17 +37,16 @@ struct GuardFailureSeries {
         return repeated && uint32_t(now-first)>=freshnessMs;
     }
 };
-// Stable mapping stays in the owner cache. A frame validates only metadata and
-// the ID slots whose poses it will actually consume, never another full ID map.
-// All requests use cached addresses and can be prepared for every actor before
-// one scatter execution. A second guard batch fences the pose batch at commit.
+// Stable mapping stays in the owner cache. A hot frame validates only
+// lightweight metadata (root, boneData header, bonePtr+0x38 descriptor+count,
+// and D.Va form) in the first-pass scatter—never per-frame per-slot idTable
+// re-reads or a second-pass guard scatter. Zero-DMA CPU geometric sanity checks
+// guard against torn poses or in-place memory reuse.
 struct LayoutGuard {
     uint64_t root = 0;
     std::array<uint8_t, 0x28> header{};
     std::array<uint8_t, 0x30> descriptor{}; // descriptor + 0x38 .. +0x67
     std::array<uint8_t, 8> form{};
-    std::array<uint32_t, MaxBones> ids{};
-    std::array<unsigned long, MaxBones> idBytes{};
     std::vector<uint16_t> indices;
     unsigned long rootBytes = 0, headerBytes = 0, descriptorBytes = 0, formBytes = 0;
     bool prepared = false, executed = false, dva = false;
@@ -70,9 +75,6 @@ struct LayoutGuard {
         request(expected.boneData, header.data(), header.size(), headerBytes);
         request(AddressOffset(expected.bonePtr, 0x38), descriptor.data(), descriptor.size(), descriptorBytes);
         if (dva) request(AddressOffset(body.link, 0xD4), form.data(), form.size(), formBytes);
-        for (const auto index : indices)
-            request(AddressOffset(expected.idTable, uint64_t(index) * sizeof(uint32_t)),
-                &ids[index], sizeof(uint32_t), idBytes[index]);
         return prepared;
     }
 
@@ -93,8 +95,6 @@ struct LayoutGuard {
         }
         for (const auto index : indices) {
             if(index>=expected.count || index>=MaxBones)return GuardResult::Changed;
-            complete=complete && idBytes[index]==sizeof(uint32_t);
-            if(idBytes[index]==sizeof(uint32_t) && ids[index]!=expected.ids[index])return GuardResult::Changed;
         }
         return complete?GuardResult::Same:GuardResult::Unavailable;
     }

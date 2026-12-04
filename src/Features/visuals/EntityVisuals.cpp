@@ -43,10 +43,14 @@ namespace OverlayRenderDetail {
                std::isfinite(point.X) && std::isfinite(point.Y);
     }
 
-    inline bool IsReasonableProjectedPoint(const Vector2& point) {
+    inline bool IsReasonableProjectedPoint(const Vector2& point, const Vector2& screenSize) {
         return std::isfinite(point.X) && std::isfinite(point.Y) &&
-               point.X > -OW::ScreenWidth() && point.X < OW::ScreenWidth() * 2.0f &&
-               point.Y > -OW::ScreenHeight() && point.Y < OW::ScreenHeight() * 2.0f;
+               point.X > -screenSize.X && point.X < screenSize.X * 2.0f &&
+               point.Y > -screenSize.Y && point.Y < screenSize.Y * 2.0f;
+    }
+
+    inline bool IsReasonableProjectedPoint(const Vector2& point) {
+        return IsReasonableProjectedPoint(point, OW::ScreenSizeSnapshot());
     }
 
     struct ProjectedEntityBounds {
@@ -66,24 +70,29 @@ namespace OverlayRenderDetail {
         DWORD tick = 0;
     };
 
-    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm = nullptr) {
+    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm, const Vector2& screenSize) {
         if (!IsFiniteVector(world) || !IsNonZeroVector(world))
             return false;
         OW::Matrix snapshot{}, camera{};
         if (!vm && !OW::TryGetViewMatricesSnapshot(snapshot, camera))
             return false;
         const OW::Matrix& proj = vm ? *vm : snapshot;
-        if (!proj.WorldToScreen(world, &screen, OW::ScreenSizeSnapshot()))
+        if (!proj.WorldToScreen(world, &screen, screenSize))
             return false;
-        return IsReasonableProjectedPoint(screen);
+        return IsReasonableProjectedPoint(screen, screenSize);
     }
 
-    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+    inline bool TryProjectPoint(const Vector3& world, Vector2& screen, const OW::Matrix* vm = nullptr) {
+        return TryProjectPoint(world, screen, vm, OW::ScreenSizeSnapshot());
+    }
+
+    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds,
+                                         const OW::Matrix* vm, const Vector2& screenSize) {
         Vector2 low{}, high{};
         const Vector3 head = entity.head_pos;
-        if (!TryProjectPoint(Vector3(head.X, head.Y - 1.5f, head.Z), low, vm))
+        if (!TryProjectPoint(Vector3(head.X, head.Y - 1.5f, head.Z), low, vm, screenSize))
             return false;
-        if (!TryProjectPoint(Vector3(head.X, head.Y + 1.0f, head.Z), high, vm))
+        if (!TryProjectPoint(Vector3(head.X, head.Y + 1.0f, head.Z), high, vm, screenSize))
             return false;
 
         const float height = std::fabs(low.Y - high.Y);
@@ -100,7 +109,12 @@ namespace OverlayRenderDetail {
         return true;
     }
 
+    inline bool TryBuildHeadOffsetBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+        return TryBuildHeadOffsetBounds(entity, bounds, vm, OW::ScreenSizeSnapshot());
+    }
+
     inline bool TryBuildProjectedBounds(const OW::c_entity& entity, ProjectedEntityBounds& bounds, const OW::Matrix* vm = nullptr) {
+        const Vector2 screenSize = OW::ScreenSizeSnapshot();
         float minX = 0.0f;
         float maxX = 0.0f;
         float minY = 0.0f;
@@ -120,34 +134,37 @@ namespace OverlayRenderDetail {
             ++projectedCount;
         };
 
-        auto includeWorldPoint = [&](const Vector3& world) {
+        auto includeWorldPoint = [&](const Vector3& world, Vector2* outScreen = nullptr) -> bool {
             Vector2 screen{};
-            if (TryProjectPoint(world, screen, vm))
+            if (TryProjectPoint(world, screen, vm, screenSize)) {
                 includeScreenPoint(screen);
+                if (outScreen)
+                    *outScreen = screen;
+                return true;
+            }
+            return false;
         };
 
         for (size_t i = 0; i < entity.skeleton_bones.size(); ++i) {
             if (entity.skeleton_bone_valid[i])
                 includeWorldPoint(entity.skeleton_bones[i]);
         }
-        includeWorldPoint(entity.head_pos);
+        Vector2 headScreen{};
+        Vector2 posScreen{};
+        const bool hasHead = includeWorldPoint(entity.head_pos, &headScreen);
         includeWorldPoint(entity.neck_pos);
         includeWorldPoint(entity.chest_pos);
-        includeWorldPoint(entity.pos);
+        const bool hasPos = includeWorldPoint(entity.pos, &posScreen);
         if (entity.cached_bot_chest_bone_valid)
             includeWorldPoint(entity.cached_bot_chest_bone);
 
         if (projectedCount < 3)
-            return TryBuildHeadOffsetBounds(entity, bounds, vm);
+            return TryBuildHeadOffsetBounds(entity, bounds, vm, screenSize);
 
         float height = maxY - minY;
         if (height <= 8.0f || !std::isfinite(height))
-            return TryBuildHeadOffsetBounds(entity, bounds, vm);
+            return TryBuildHeadOffsetBounds(entity, bounds, vm, screenSize);
 
-        Vector2 headScreen{};
-        Vector2 posScreen{};
-        const bool hasHead = TryProjectPoint(entity.head_pos, headScreen, vm);
-        const bool hasPos = TryProjectPoint(entity.pos, posScreen, vm);
         float centerX = (minX + maxX) * 0.5f;
         if (hasHead && hasPos)
             centerX = (headScreen.X + posScreen.X) * 0.5f;
@@ -1062,9 +1079,12 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         OW::TargetingDetail::SnapshotTargetLockRuntime();
     const uint64_t selectedTargetKey = targetLock.active ? targetLock.entityKey : 0;
     const int selectedTargetIndex = OW::Config::Targetenemyi;
-    std::vector<float> projectionJumpDx;
-    std::vector<float> projectionJumpDy;
-    std::vector<float> projectionJumpDelta;
+    thread_local std::vector<float> projectionJumpDx;
+    thread_local std::vector<float> projectionJumpDy;
+    thread_local std::vector<float> projectionJumpDelta;
+    projectionJumpDx.clear();
+    projectionJumpDy.clear();
+    projectionJumpDelta.clear();
 
     OW::Matrix renderViewMatrix{}, renderViewMatrixXor{};
     uint64_t renderCameraSequence=0;
@@ -1253,6 +1273,14 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         offscreenBasisValid = true;
     }
 
+    const float uiScale = Render::SourceUiScale();
+    const float canvasScale = Render::CanvasUiScale();
+    const ImVec2 canvasSize = Render::CanvasSize();
+    const float screenW = OW::ScreenWidth();
+    const float screenH = OW::ScreenHeight();
+    const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : screenW;
+    const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : screenH;
+
     for (size_t index = 0; index < entity_snapshot.size(); ++index) {
         const OW::c_entity& entity = entity_snapshot[index];
         auto [generationIt,inserted]=renderedActorGenerations.try_emplace(entity.address,entity.actor_generation);
@@ -1261,7 +1289,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             generationIt->second=entity.actor_generation;
         }
         if(renderedActorGenerations.size()>1024)renderedActorGenerations.clear();
-        if (!entity.team_known || !entity.HasUsableBody(renderTick,OW::EntitySceneGeneration()) ||
+        if (!entity.team_known || !entity.HasUsableBody(renderTick,scene) ||
             !OW::PresentationTiming::Fresh(entity.anchor_sample_tick_ms, renderTick)) {
             RuntimeTrace::Emit(RuntimeTrace::RenderSkip, 2, entity.address,entity.anchor_sample_tick_ms,renderTick);
             renderStats.skippedDead++;
@@ -1305,11 +1333,6 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             return OverlayRenderDetail::ToImU32(OverlayRenderDetail::ApplyVisualState(V2::VisualSettings::Color(style,entity.Team,entity.Vis,selected),entity,distanceOpacity));
         };
         auto elementStyle=[&](VisualElement element)->const V2::VisualSettings::Style& {return display.elements[int(element)];};
-        const float uiScale = Render::SourceUiScale();
-        const float canvasScale = Render::CanvasUiScale();
-        const ImVec2 canvasSize = Render::CanvasSize();
-        const float canvasW = canvasSize.x > 0.0f ? canvasSize.x : OW::ScreenWidth();
-        const float canvasH = canvasSize.y > 0.0f ? canvasSize.y : OW::ScreenHeight();
         auto drawDirectionIndicator = [&](bool isOnScreen, float screenX, float screenY) -> bool {
             const bool indicatorEnabled = display.offscreen || display.centerArrow;
             if (!indicatorEnabled) return false;
@@ -1466,7 +1489,7 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         }
         renderStats.projected++;
 
-        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>OW::ScreenWidth()||bounds.bottom<0||bounds.top>OW::ScreenHeight()){drawDirectionIndicator(false,0.0f,0.0f);continue;}
+        if(bounds.centerX+bounds.width*.5f<0||bounds.centerX-bounds.width*.5f>screenW||bounds.bottom<0||bounds.top>screenH){drawDirectionIndicator(false,0.0f,0.0f);continue;}
         float top = bounds.top;
         float bottom = bounds.bottom;
         float centerX = bounds.centerX;

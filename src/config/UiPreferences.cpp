@@ -257,6 +257,7 @@ bool Load(int legacyLanguage) {
     boolean("loginGlass", values.loginGlass);
     boolean("consoleLayers", values.consoleLayers);
     boolean("sidebarCollapsed", values.sidebarCollapsed);
+    boolean("preventDisplaySleep", values.preventDisplaySleep);
     boolean("customAccent", values.customAccent);
 
     // Custom theme presets (v3+).
@@ -334,6 +335,7 @@ bool Save() {
     w.Key("loginGlass"); w.Bool(values.loginGlass);
     w.Key("consoleLayers"); w.Bool(values.consoleLayers);
     w.Key("sidebarCollapsed"); w.Bool(values.sidebarCollapsed);
+    w.Key("preventDisplaySleep"); w.Bool(values.preventDisplaySleep);
     w.Key("windowWidth"); w.Int(values.windowWidth);
     w.Key("windowHeight"); w.Int(values.windowHeight);
     w.Key("customAccent"); w.Bool(values.customAccent);

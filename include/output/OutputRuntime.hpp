@@ -156,14 +156,19 @@ namespace V2::Output
 
     private:
         void SetOutputGate(bool open) noexcept;
+        void PublishAppliedSnapshot(const OutputRuntimeDescriptor& descriptor, std::uint64_t generation);
+        void PublishDesiredSnapshot(const OutputRuntimeDescriptor& descriptor);
 
         IOutputRuntimeBackendOps& backendOps_;
         mutable std::mutex reconcileMutex_;
+        mutable std::mutex snapshotMutex_;
         OutputRuntimeDescriptor desired_{};
         OutputRuntimeDescriptor active_{};
+        OutputRuntimeDescriptor publishedDesired_{};
+        OutputRuntimeAppliedState publishedApplied_{};
         std::atomic<std::uint64_t> generation_{ 0 };
         std::atomic<bool> outputGateOpen_{ false };
-        int lastError_ = success;
+        std::atomic<int> lastError_{ success };
     };
 
     OutputRuntimeController& RuntimeController();

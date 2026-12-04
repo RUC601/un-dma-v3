@@ -3,6 +3,8 @@
 #include "vision/ContourDetection.hpp"
 #include "vision/AsheAmmo.hpp"
 #include "vision/ZaryaAmmo.hpp"
+#include "FramePool.hpp"
+#include "HudAmmoDetail.hpp"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -11,6 +13,7 @@
 #include <utility>
 
 namespace V2::Vision {
+
 struct Service::Impl {
     mutable std::mutex mutex;
     std::mutex lifecycle;
@@ -19,6 +22,7 @@ struct Service::Impl {
     std::uint64_t revision = 1, nextEpoch = 0;
     double lastArrivalMs = 0.0;
     std::shared_ptr<const Frame> latest;
+    std::shared_ptr<FramePool> framePool = std::make_shared<FramePool>();
     std::thread worker;
     std::atomic<bool> stop{false}, active{false};
 
@@ -32,6 +36,7 @@ struct Service::Impl {
     void Run() {
         // All DirectShow lifetime, including error cleanup, belongs to this
         // thread. The game/aim/UI threads only consume immutable snapshots.
+        framePool->Enable();
         try {
             CaptureCard capture;
             bool opened = false;
@@ -70,15 +75,15 @@ struct Service::Impl {
                 }
                 if (stop.load(std::memory_order_acquire)) break;
                 const auto stats = capture.stats();
-                auto frame = std::make_shared<Frame>();
+                bool recycledFrame = false;
+                auto frame = framePool->Acquire(recycledFrame);
                 frame->sequence = stats.sequence; frame->epoch = epoch;
                 frame->settingsRevision = currentRevision;
                 frame->arrivalMs = stats.arrivalMs;
                 frame->sampleTimeSeconds = stats.sampleTimeSeconds;
                 frame->sampleTimeValid = stats.sampleTimeValid;
-                if (!DetectContours(capture.view(), current, *frame, &error)) { Fault(error); break; }
-                DetectAsheAmmo(*frame);
-                DetectZaryaAmmo(*frame);
+                if (!DetectContoursReuse(capture.view(), current, *frame, recycledFrame, &error)) { Fault(error); break; }
+                HudAmmoDetail::DetectHudAmmo(*frame);
                 {
                     std::lock_guard lock(mutex);
                     if (stop.load(std::memory_order_acquire) || !settings.enabled) break;
@@ -105,6 +110,7 @@ struct Service::Impl {
             InvalidateLocked();
             if (status.state != ServiceState::Faulted) status.state = ServiceState::Stopped;
         }
+        framePool->DisableAndClear();
         active.store(false, std::memory_order_release);
     }
 };

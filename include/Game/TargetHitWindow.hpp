@@ -191,6 +191,8 @@ inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
         if (!std::isfinite(distance) || distance <= 0.0001f)
             return false;
         const Vector3 direction = HitWindowDirectionFromEuler(viewAngle) * distance;
+        std::array<AllowedNativeBoneQuery, Plexies20260609::kSkeletonSlotCount + 1> queries{};
+        std::size_t queryCount = 0;
         bool checkedSelectedBone = false;
         for (std::size_t slot = 0; slot < Plexies20260609::kSkeletonSlotCount; ++slot) {
             if (!SkeletonBoneMaskIncludesRenderSlot(allowedBoneMask, slot))
@@ -213,29 +215,52 @@ inline bool InAllowedAimHitWindow(const TargetCandidate& candidate,
             const bool slotCriticalOnly =
                 (boneId == candidate.boneId) && candidate.requireExplicitCritical &&
                 candidate.hitAcceptance == HitAcceptance::SelectedOnly;
-            const auto score = NativeHitWindowScore(candidate.entitySnapshot, boneId,
-                now, camera, direction, candidate.nativeHitWindow, sampleDisplacement,
-                slotCriticalOnly);
-            if (score && *score <= 1.0f) {
-                float slotDist = distance;
-                if (boneId != candidate.boneId &&
-                    slot < candidate.entitySnapshot.skeleton_bone_valid.size() &&
-                    candidate.entitySnapshot.skeleton_bone_valid[slot]) {
-                    const float d = camera.DistTo(
-                        candidate.entitySnapshot.skeleton_bones[slot] + sampleDisplacement);
-                    if (std::isfinite(d) && d > 0.10f)
-                        slotDist = d;
-                }
-                if (!HitWindowStaticRayBlocked(candidate, viewAngle, camera, slotDist))
-                    return true;
+            float slotDist = distance;
+            if (boneId != candidate.boneId &&
+                slot < candidate.entitySnapshot.skeleton_bone_valid.size() &&
+                candidate.entitySnapshot.skeleton_bone_valid[slot]) {
+                const float d = camera.DistTo(
+                    candidate.entitySnapshot.skeleton_bones[slot] + sampleDisplacement);
+                if (std::isfinite(d) && d > 0.10f)
+                    slotDist = d;
             }
+            queries[queryCount++] = AllowedNativeBoneQuery{boneId, slotCriticalOnly, slotDist};
         }
         if (!checkedSelectedBone) {
-            const auto score = NativeHitWindowScore(candidate.entitySnapshot, candidate.boneId,
+            queries[queryCount++] = AllowedNativeBoneQuery{
+                candidate.boneId,
+                candidate.requireExplicitCritical && candidate.hitAcceptance == HitAcceptance::SelectedOnly,
+                distance
+            };
+        }
+        struct StaticRayCheckContext {
+            const TargetCandidate* candidate;
+            const Vector3* viewAngle;
+            const Vector3* camera;
+        };
+        StaticRayCheckContext staticCtx{&candidate, &viewAngle, &camera};
+        const auto staticCheck = [](float slotDist, void* ctx) noexcept -> bool {
+            const auto* s = static_cast<const StaticRayCheckContext*>(ctx);
+            return HitWindowStaticRayBlocked(*s->candidate, *s->viewAngle, *s->camera, slotDist);
+        };
+        if (const auto fastPath = AllowedNativeHitWindowFastPath().load(std::memory_order_acquire);
+            fastPath && !candidate.entitySnapshot.native_hitboxes.shapes.empty()) {
+            return fastPath(
+                candidate.entitySnapshot,
+                now,
+                camera,
+                direction,
+                candidate.nativeHitWindow,
+                sampleDisplacement,
+                std::span<const AllowedNativeBoneQuery>(queries.data(), queryCount),
+                staticCheck,
+                &staticCtx);
+        }
+        for (std::size_t q = 0; q < queryCount; ++q) {
+            const auto score = NativeHitWindowScore(candidate.entitySnapshot, queries[q].boneId,
                 now, camera, direction, candidate.nativeHitWindow, sampleDisplacement,
-                candidate.requireExplicitCritical && candidate.hitAcceptance == HitAcceptance::SelectedOnly);
-            if (score && *score <= 1.0f &&
-                !HitWindowStaticRayBlocked(candidate, viewAngle, camera, distance))
+                queries[q].requireExplicitCritical);
+            if (score && *score <= 1.0f && !staticCheck(queries[q].slotDistance, &staticCtx))
                 return true;
         }
         return false;

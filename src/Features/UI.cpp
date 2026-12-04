@@ -42,6 +42,7 @@ using namespace UI::ValueFormat;
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cctype>
 #include <cfloat>
@@ -378,19 +379,28 @@ OutputConnectionTestResult ApplyOutputRuntimeFromCurrentConfig(
         const int status = V2::Output::ApplyOutputConfiguration(timeout);
         const V2::Output::OutputRuntimeAppliedState applied =
             V2::Output::RuntimeController().Applied();
+        bool outputEnabledSnap = false;
+        bool outputAutoDetectSnap = false;
+        int outputDeviceTypeSnap = 0;
+        {
+            std::lock_guard<std::mutex> configLock(OW::Config::mutex);
+            outputEnabledSnap = OW::Config::outputEnabled;
+            outputAutoDetectSnap = OW::Config::outputAutoDetect;
+            outputDeviceTypeSnap = OW::Config::outputDeviceType;
+        }
 
         Diagnostics::Info(
             "Output UI runtime reconcile completed. status=%d enabled=%d desiredType=%d activeBackend=%d generation=%llu",
             status,
-            OW::Config::outputEnabled ? 1 : 0,
-            OW::Config::outputDeviceType,
+            outputEnabledSnap ? 1 : 0,
+            outputDeviceTypeSnap,
             static_cast<int>(applied.descriptor.backend),
             static_cast<unsigned long long>(applied.generation));
         Diagnostics::Aim(
             "output.ui_reconcile status=%d enabled=%d desiredType=%d activeBackend=%d generation=%llu",
             status,
-            OW::Config::outputEnabled ? 1 : 0,
-            OW::Config::outputDeviceType,
+            outputEnabledSnap ? 1 : 0,
+            outputDeviceTypeSnap,
             static_cast<int>(applied.descriptor.backend),
             static_cast<unsigned long long>(applied.generation));
 
@@ -399,17 +409,171 @@ OutputConnectionTestResult ApplyOutputRuntimeFromCurrentConfig(
             std::snprintf(message, sizeof(message), "Apply failed: %d", status);
             return { false, message };
         }
-        if (!OW::Config::outputEnabled)
+        if (!outputEnabledSnap)
             return { true, "Disabled" };
-        if (OW::Config::outputAutoDetect &&
-            (OW::Config::outputDeviceType == 0 || OW::Config::outputDeviceType == 3 ||
-             OW::Config::outputDeviceType == 4 || OW::Config::outputDeviceType == 5))
+        if (outputAutoDetectSnap &&
+            (outputDeviceTypeSnap == 0 || outputDeviceTypeSnap == 3 ||
+             outputDeviceTypeSnap == 4 || outputDeviceTypeSnap == 5))
             return { true, "Detecting connected devices..." };
         if (!V2::Output::RuntimeController().IsOutputGateOpen() ||
             applied.descriptor.backend == V2::Output::OutputRuntimeBackend::None) {
             return { false, "Runtime inactive" };
         }
         return TestOutputConnection();
+    }
+
+namespace {
+class OutputRuntimeAsyncWorker {
+public:
+    ~OutputRuntimeAsyncWorker() {
+        Shutdown();
+    }
+
+    uint64_t RequestApply(std::chrono::milliseconds timeout, std::string profileLogName) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopRequested_)
+            return 0;
+        const uint64_t seq = ++latestApplySeq_;
+        pendingTimeout_ = timeout;
+        pendingProfileLogName_ = std::move(profileLogName);
+        EnsureStartedLocked();
+        lock.unlock();
+        cv_.notify_one();
+        return seq;
+    }
+
+    void RequestAutoPoll() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopRequested_)
+            return;
+        pendingAutoPoll_ = true;
+        EnsureStartedLocked();
+        lock.unlock();
+        cv_.notify_one();
+    }
+
+    AsyncOutputRuntimeApplyStatus SnapshotStatus() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        AsyncOutputRuntimeApplyStatus out{};
+        out.latestRequestSeq = latestApplySeq_;
+        out.completedSeq = completedSeq_;
+        out.pending = (latestApplySeq_ != completedSeq_);
+        out.ok = lastOk_;
+        out.message = lastMessage_;
+        return out;
+    }
+
+    void Shutdown() {
+        std::thread workerToJoin;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopRequested_ = true;
+            pendingAutoPoll_ = false;
+            workerToJoin = std::move(worker_);
+            started_ = false;
+        }
+        cv_.notify_all();
+        if (workerToJoin.joinable()) {
+            workerToJoin.join();
+        }
+    }
+
+private:
+    void EnsureStartedLocked() {
+        if (started_)
+            return;
+        started_ = true;
+        worker_ = std::thread([this]() { Run(); });
+    }
+
+    void Run() {
+        for (;;) {
+            uint64_t seq = 0;
+            std::chrono::milliseconds timeout(500);
+            std::string profileLogName;
+            bool runApply = false;
+            bool runPoll = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() {
+                    return stopRequested_ ||
+                        latestApplySeq_ != processedApplySeq_ ||
+                        pendingAutoPoll_;
+                });
+                if (stopRequested_)
+                    break;
+                if (latestApplySeq_ != processedApplySeq_) {
+                    seq = latestApplySeq_;
+                    processedApplySeq_ = seq;
+                    timeout = pendingTimeout_;
+                    profileLogName = std::move(pendingProfileLogName_);
+                    pendingProfileLogName_.clear();
+                    runApply = true;
+                } else if (pendingAutoPoll_) {
+                    pendingAutoPoll_ = false;
+                    runPoll = true;
+                }
+            }
+
+            if (runApply) {
+                const OutputConnectionTestResult result =
+                    ApplyOutputRuntimeFromCurrentConfig(timeout);
+                if (!profileLogName.empty() && !result.ok) {
+                    Diagnostics::Warn(
+                        "KMBox profile reconcile failed. profile=%s result=%s",
+                        profileLogName.c_str(),
+                        result.message.c_str());
+                }
+                std::lock_guard<std::mutex> lock(mutex_);
+                // Discard stale status write-backs if a newer request already superseded this one.
+                if (seq == latestApplySeq_) {
+                    completedSeq_ = seq;
+                    lastOk_ = result.ok;
+                    lastMessage_ = result.message;
+                }
+            } else if (runPoll) {
+                V2::Output::PollAutomaticDeviceSelection();
+            }
+        }
+    }
+
+    mutable std::mutex mutex_{};
+    std::condition_variable cv_{};
+    std::thread worker_{};
+    bool started_ = false;
+    bool stopRequested_ = false;
+    uint64_t latestApplySeq_ = 0;
+    uint64_t processedApplySeq_ = 0;
+    uint64_t completedSeq_ = 0;
+    std::chrono::milliseconds pendingTimeout_{500};
+    std::string pendingProfileLogName_{};
+    bool pendingAutoPoll_ = false;
+    bool lastOk_ = false;
+    std::string lastMessage_{};
+};
+
+OutputRuntimeAsyncWorker& SharedOutputRuntimeAsyncWorker() {
+    static OutputRuntimeAsyncWorker worker;
+    return worker;
+}
+} // namespace
+
+uint64_t RequestAsyncOutputRuntimeApply(
+        std::chrono::milliseconds timeout,
+        std::string profileLogName) {
+        return SharedOutputRuntimeAsyncWorker().RequestApply(timeout, std::move(profileLogName));
+    }
+
+AsyncOutputRuntimeApplyStatus SnapshotAsyncOutputRuntimeApplyStatus() {
+        return SharedOutputRuntimeAsyncWorker().SnapshotStatus();
+    }
+
+void RequestAsyncAutomaticDevicePoll() {
+        SharedOutputRuntimeAsyncWorker().RequestAutoPoll();
+    }
+
+void ShutdownAsyncOutputRuntimeWorkerImpl() {
+        SharedOutputRuntimeAsyncWorker().Shutdown();
     }
 
 void CopyConfigProfileName(char (&destination)[kConfigProfileNameBufferSize], const std::string& name) {
@@ -457,14 +621,7 @@ std::string NormalizeProfileFileName(const char* rawName) {
         if (loadResult == OW::Config::ConfigLoadResult::Failed) return loadResult;
         OW::Config::configFileName = savedName;
         OW::RefreshScreenSizeFromConfig();
-        const OutputConnectionTestResult runtimeResult =
-            ApplyOutputRuntimeFromCurrentConfig();
-        if (!runtimeResult.ok) {
-            Diagnostics::Warn(
-                "KMBox profile reconcile failed. profile=%s result=%s",
-                savedName.c_str(),
-                runtimeResult.message.c_str());
-        }
+        (void)RequestAsyncOutputRuntimeApply(std::chrono::milliseconds(500), savedName);
         return loadResult;
     }
 
@@ -763,25 +920,48 @@ static double s_configSaveStatusUntil = 0.0;
 static double s_configSaveStatusStarted = 0.0;
 static bool s_configSaveFailed = false;
 
-void SetPersistenceStatus(bool saved, const char* successText) {
+static void SetPersistenceStatusWithError(bool saved, const char* successText, const std::string& errorText) {
     s_configSaveFailed = !saved;
-    s_configSaveStatus = saved ? std::string(successText) : OW::Config::LastPersistenceError();
+    s_configSaveStatus = saved ? std::string(successText) : errorText;
     s_configSaveStatusStarted = ImGui::GetTime();
     s_configSaveStatusUntil = saved ? s_configSaveStatusStarted + 4.0 : 0.0;
+}
+
+void SetPersistenceStatus(bool saved, const char* successText) {
+    SetPersistenceStatusWithError(saved, successText, OW::Config::LastPersistenceError());
 }
 
 void UI::AutoSave(bool flush) {
     static uint64_t lastPollMs = 0;
     const uint64_t nowMs = GetTickCount64();
-    if (!flush && nowMs - lastPollMs < 100) return;
-    lastPollMs = nowMs;
-    if (!flush) V2::Output::PollAutomaticDeviceSelection();
-    const auto result = OW::Config::PollAutoSave(OW::Config::ConfigPath(), nowMs, flush);
-    if (result != OW::Config::AutoSaveResult::Idle && ImGui::GetCurrentContext()) {
-        const bool chinese = OW::Config::uiLanguage == OW::Config::kUiLanguageChineseSimplified;
-        SetPersistenceStatus(result == OW::Config::AutoSaveResult::Saved,
-            chinese ? "已自动保存" : "Changes saved automatically");
+    if (flush) {
+        const auto result = OW::Config::FlushAndShutdownAsyncPersistence(OW::Config::ConfigPath(), nowMs);
+        if (result != OW::Config::AutoSaveResult::Idle && ImGui::GetCurrentContext()) {
+            const bool chinese = OW::Config::uiLanguage == OW::Config::kUiLanguageChineseSimplified;
+            SetPersistenceStatus(result == OW::Config::AutoSaveResult::Saved,
+                chinese ? "已自动保存" : "Changes saved automatically");
+        }
+        return;
     }
+
+    OW::Config::AsyncPersistenceCompletion completion;
+    if (OW::Config::ConsumeAsyncPersistenceCompletion(completion) &&
+        completion.result != OW::Config::AutoSaveResult::Idle &&
+        ImGui::GetCurrentContext()) {
+        const bool chinese = OW::Config::uiLanguage == OW::Config::kUiLanguageChineseSimplified;
+        const char* successLabel = completion.isManual
+            ? T(UiText::SavedAllChanges)
+            : (chinese ? "已自动保存" : "Changes saved automatically");
+        SetPersistenceStatusWithError(
+            completion.result == OW::Config::AutoSaveResult::Saved,
+            successLabel,
+            completion.error);
+    }
+
+    if (nowMs - lastPollMs < 100) return;
+    lastPollMs = nowMs;
+    RequestAsyncAutomaticDevicePoll();
+    OW::Config::RequestAsyncAutoSavePoll(OW::Config::ConfigPath(), nowMs);
 }
 
 using namespace UI::Theme;
@@ -2648,7 +2828,12 @@ void UI::InitializeResources(ID3D11Device* device) {
     CreateTextureFromIconResource(device, IDI_UNLEASHED, kLogoTextureSize, &s_logoTexture);
 }
 
+void UI::ShutdownAsyncOutputRuntimeWorker() {
+    UI::EditorCommands::ShutdownAsyncOutputRuntimeWorkerImpl();
+}
+
 void UI::ShutdownResources() {
+    ShutdownAsyncOutputRuntimeWorker();
     StopFirePatternRecorder();
     AutoSave(true);
     Preferences::Save();
@@ -3421,6 +3606,8 @@ static void DrawEditingContext() {
 //                 Draws the top bar, sub-tabs, and page body.
 // =====================================================================
 void UI::Render() {
+    bool requestAsyncSaveAll = false;
+    {
     OW::Config::ScopedConfigEdit configEdit;
     EnsurePreNewFrameInitHook();
     if (!state.initialized) InitStyle();
@@ -3491,8 +3678,9 @@ void UI::Render() {
         else if (page<8) { state.activeTab=TAB_THEME; state.themeSubTab=page-6; }
         else { state.activeTab=TAB_MISC; const int mapping[]={2,3,4,5,6,7,0,1}; state.miscSubTab=mapping[page-8]; }
     };
-    Workspace::Render(model, [] {
-        SetPersistenceStatus(OW::Config::SaveAllConfig(OW::Config::ConfigPath()), T(UiText::SavedAllChanges));
+    Workspace::Render(model, [&] {
+        requestAsyncSaveAll = true;
+        SetPersistenceStatusWithError(true, chinese ? "正在保存..." : "Saving...", {});
     }, [&](int selected) {
         routePage(selected);
         DrawEditingContext();
@@ -3512,4 +3700,8 @@ void UI::Render() {
         DrawNeverloseAccountPopup(model, routePage, popupPos, popupSize, scale, zh);
     });
     page=model.selected;
+    }
+    if (requestAsyncSaveAll) {
+        OW::Config::RequestAsyncSaveAllConfig(OW::Config::ConfigPath());
+    }
 }

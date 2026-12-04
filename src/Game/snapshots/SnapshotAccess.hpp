@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include "Game/RuntimeState.hpp"
 #include "Utils/ProcessConnection.hpp"
 extern std::mutex g_mutex;
@@ -19,14 +20,108 @@ namespace OW {
     extern c_entity local_entity;
     extern std::vector<hpanddy> hp_dy_entities;
 
-    struct ConsumptionFrame {
-        uint64_t sequence=0;
-        Matrix view{}, camera{};
-        ViewMatrixSampleState cameraSample{};
+    struct ConsumptionFramePayload {
         c_entity local{};
         std::vector<c_entity> entities;
         std::vector<hpanddy> dynamic;
+    };
+
+    struct ConsumptionFrame {
+    private:
+        struct SharedPayloadTag { explicit SharedPayloadTag() = default; };
+        std::shared_ptr<ConsumptionFramePayload> ownedPayload_;
+        std::shared_ptr<const ConsumptionFramePayload> payload_;
+
+    public:
+        uint64_t sequence=0;
+        Matrix view{}, camera{};
+        ViewMatrixSampleState cameraSample{};
+        const c_entity& local;
+        const std::vector<c_entity>& entities;
+        const std::vector<hpanddy>& dynamic;
         std::chrono::steady_clock::time_point sampledAt{};
+
+        ConsumptionFrame()
+            : ownedPayload_(std::make_shared<ConsumptionFramePayload>())
+            , payload_(ownedPayload_)
+            , local(payload_->local)
+            , entities(payload_->entities)
+            , dynamic(payload_->dynamic)
+        {}
+
+        ConsumptionFrame(SharedPayloadTag,
+                         std::shared_ptr<const ConsumptionFramePayload> sharedPayload,
+                         uint64_t nextSequence,
+                         const Matrix& nextView,
+                         const Matrix& nextCamera,
+                         const ViewMatrixSampleState& nextCameraSample,
+                         std::chrono::steady_clock::time_point nextSampledAt)
+            : ownedPayload_(nullptr)
+            , payload_(sharedPayload ? std::move(sharedPayload) : std::make_shared<const ConsumptionFramePayload>())
+            , sequence(nextSequence)
+            , view(nextView)
+            , camera(nextCamera)
+            , cameraSample(nextCameraSample)
+            , local(payload_->local)
+            , entities(payload_->entities)
+            , dynamic(payload_->dynamic)
+            , sampledAt(nextSampledAt)
+        {}
+
+        ConsumptionFrame(const ConsumptionFrame& other)
+            : ownedPayload_(other.payload_
+                ? std::make_shared<ConsumptionFramePayload>(*other.payload_)
+                : std::make_shared<ConsumptionFramePayload>())
+            , payload_(ownedPayload_)
+            , sequence(other.sequence)
+            , view(other.view)
+            , camera(other.camera)
+            , cameraSample(other.cameraSample)
+            , local(payload_->local)
+            , entities(payload_->entities)
+            , dynamic(payload_->dynamic)
+            , sampledAt(other.sampledAt)
+        {}
+
+        ConsumptionFrame& operator=(const ConsumptionFrame&) = delete;
+        ConsumptionFrame(ConsumptionFrame&&) = delete;
+        ConsumptionFrame& operator=(ConsumptionFrame&&) = delete;
+
+        bool HasMutablePayload() const noexcept {
+            return ownedPayload_ != nullptr && payload_.use_count() <= 2;
+        }
+
+        // Mutable access is permitted ONLY on an exclusively-owned, unpublished frame.
+        // Shared camera-only frames and any base frame whose payload has already been
+        // shared via WithUpdatedCamera() reject mutation fail-closed.
+        ConsumptionFramePayload& MutablePayload() {
+            if (!HasMutablePayload())
+                throw std::logic_error("ConsumptionFrame payload is shared/read-only");
+            return *ownedPayload_;
+        }
+
+        const ConsumptionFramePayload* SharedPayloadPtr() const noexcept {
+            return payload_.get();
+        }
+
+        // Zero-copy camera-only frame update: shares the immutable published entity/local/dynamic
+        // payload via refcount increment instead of deep-copying vectors/hitboxes/strings under lock.
+        static std::shared_ptr<const ConsumptionFrame> WithUpdatedCamera(
+            const ConsumptionFrame& base,
+            const Matrix& nextView,
+            const Matrix& nextCamera,
+            const ViewMatrixSampleState& nextCameraSample,
+            uint64_t nextSequence)
+        {
+            return std::make_shared<ConsumptionFrame>(
+                SharedPayloadTag{},
+                base.payload_,
+                nextSequence,
+                nextView,
+                nextCamera,
+                nextCameraSample,
+                base.sampledAt);
+        }
     };
     inline std::mutex consumptionFrameWaitMutex;
     inline std::condition_variable consumptionFrameWaitCondition;

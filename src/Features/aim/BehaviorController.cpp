@@ -9,6 +9,7 @@
 #include "Features/aim/tactical/TacticalPolicyEngine.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/entities/EntityWorkers.hpp"
 #include "output/MicroTickOutputPacer.hpp"
 
 // =========================================================================
@@ -23,8 +24,45 @@ static uint64_t g_flickFires = 0;
 
 namespace OW {
 
+namespace {
+std::mutex g_urgentSensMutex;
+std::atomic<uint64_t> g_urgentSensRequestSeq{0};
+std::atomic<uint64_t> g_urgentSensCompletedSeq{0};
+bool g_urgentSensManualRead = false;
+bool g_urgentSensLastOk = false;
+bool g_urgentSensLastManual = false;
+float g_urgentSensLastValue = 0.0f;
+}
+
+uint64_t RequestUrgentGameMouseSensitivityRefresh(bool manualRead) noexcept {
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_urgentSensMutex);
+        g_urgentSensManualRead = manualRead;
+        seq = g_urgentSensRequestSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    OW::NotifyColdWorkerWake();
+    return seq;
+}
+
+bool HasUrgentGameMouseSensitivityRequest() noexcept {
+    return g_urgentSensRequestSeq.load(std::memory_order_acquire) >
+        g_urgentSensCompletedSeq.load(std::memory_order_acquire);
+}
+
+GameSensitivityRequestStatus SnapshotGameSensitivityRequestStatus() noexcept {
+    std::lock_guard<std::mutex> lock(g_urgentSensMutex);
+    GameSensitivityRequestStatus out{};
+    out.requestSeq = g_urgentSensRequestSeq.load(std::memory_order_acquire);
+    out.completedSeq = g_urgentSensCompletedSeq.load(std::memory_order_acquire);
+    out.ok = g_urgentSensLastOk;
+    out.manualRead = g_urgentSensLastManual;
+    out.value = g_urgentSensLastValue;
+    return out;
+}
+
 bool RefreshAutoGameMouseSensitivity(bool force) {
-    static DWORD lastRefreshTick = 0;
+    static std::atomic<DWORD> lastRefreshTick{0};
 
     const auto prev = OW::Config::ReadOutputConversionSnapshot();
     if (!prev.autoReadGameMouseSensitivity) {
@@ -35,9 +73,10 @@ bool RefreshAutoGameMouseSensitivity(bool force) {
     }
 
     const DWORD now = GetTickCount();
-    if (!force && lastRefreshTick != 0 && now - lastRefreshTick < 1000)
+    const DWORD previousTick = lastRefreshTick.load(std::memory_order_acquire);
+    if (!force && previousTick != 0 && static_cast<DWORD>(now - previousTick) < 1000u)
         return prev.gameMouseSensitivityAutoDetected;
-    lastRefreshTick = now;
+    lastRefreshTick.store(now, std::memory_order_release);
 
     float sensitivity = 0.0f;
     uint64_t sourceObject = 0;
@@ -61,6 +100,56 @@ bool RefreshAutoGameMouseSensitivity(bool force) {
             static_cast<unsigned long long>(sourceObject));
     }
     return true;
+}
+
+bool ServicePendingGameMouseSensitivityRequest() {
+    uint64_t pendingSeq = 0;
+    bool manualRead = false;
+    {
+        std::lock_guard<std::mutex> lock(g_urgentSensMutex);
+        pendingSeq = g_urgentSensRequestSeq.load(std::memory_order_acquire);
+        const uint64_t completedSeq = g_urgentSensCompletedSeq.load(std::memory_order_acquire);
+        if (pendingSeq <= completedSeq) {
+            pendingSeq = 0;
+        } else {
+            manualRead = g_urgentSensManualRead;
+        }
+    }
+    if (pendingSeq == 0) {
+        return RefreshAutoGameMouseSensitivity(false);
+    }
+
+    bool ok = false;
+    float value = 0.0f;
+    if (manualRead) {
+        uint64_t sourceObject = 0;
+        ok = OW::TryReadGameMouseSensitivity(value, &sourceObject);
+        const auto snap = OW::Config::ReadOutputConversionSnapshot();
+        if (ok) {
+            if (snap.autoReadGameMouseSensitivity) {
+                OW::Config::SetAutoDetectedGameMouseSensitivity(value, true);
+            } else {
+                OW::Config::SetManualGameMouseSensitivity(value);
+                OW::Config::SetAutoDetectedGameMouseSensitivity(0.0f, false);
+            }
+            Diagnostics::Aim("game_sens.manual_read value=%.6f object=0x%llX autoRead=%d",
+                value,
+                static_cast<unsigned long long>(sourceObject),
+                snap.autoReadGameMouseSensitivity ? 1 : 0);
+        }
+    } else {
+        ok = RefreshAutoGameMouseSensitivity(true);
+        value = OW::Config::ReadOutputConversionSnapshot().detectedGameSensitivity;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_urgentSensMutex);
+        g_urgentSensLastOk = ok;
+        g_urgentSensLastManual = manualRead;
+        g_urgentSensLastValue = value;
+        g_urgentSensCompletedSeq.store(pendingSeq, std::memory_order_release);
+    }
+    return ok;
 }
 
 } // namespace OW

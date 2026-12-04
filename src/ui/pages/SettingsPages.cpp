@@ -31,6 +31,7 @@ using namespace UI::ValueFormat;
 #include "Renderer/Renderer.hpp"
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Utils/Diagnostics.hpp"
+#include "Utils/DisplayWakeLock.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Utils/ProcessConnection.hpp"
 #include "resource.h"
@@ -342,6 +343,40 @@ void DrawMiscGeneralPage() {
         SettingRow(L("Actual overlay FPS"));
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%.0f FPS", Diagnostics::RenderFps());
+
+        {
+            static constexpr int kHotRateValues[] = { 150, 200, 240, 300 };
+            const char* hotRateLabelsZh[] = { "150 Hz (2:1 省流)", "200 Hz", "240 Hz", "300 Hz (全速)" };
+            const char* hotRateLabelsEn[] = { "150 Hz (2:1 Eco)", "200 Hz", "240 Hz", "300 Hz (Full)" };
+            const int currentHz = OW::Config::NormalizeEntityHotRateHz(
+                OW::Config::entityHotRateHz.load(std::memory_order_acquire));
+            int rateIndex = 3;
+            for (int idx = 0; idx < 4; ++idx) {
+                if (kHotRateValues[idx] == currentHz) {
+                    rateIndex = idx;
+                    break;
+                }
+            }
+            SettingRow(zh ? "实体热读频率" : "Entity hot read rate");
+            PushControlWidth();
+            if (UISelect("##entityHotRateHz", &rateIndex, zh ? hotRateLabelsZh : hotRateLabelsEn, 4, false)) {
+                rateIndex = std::clamp(rateIndex, 0, 3);
+                OW::Config::entityHotRateHz.store(kHotRateValues[rateIndex], std::memory_order_release);
+            }
+            ImGui::PopItemWidth();
+            SettingTooltip(zh
+                ? "保持 ViewMatrix 固定 300 Hz（瞄准与 1kHz 拟人相机反馈不变），实体热读按设定频率在单线程内交错执行。150 Hz 与 300 Hz 严格 2:1 锁相，可大幅降低 DMA 带宽占空比。"
+                : "Keeps ViewMatrix locked at 300 Hz for aimbot/1kHz humanizer camera feedback while interleaving entity hot scatter at the selected rate inside entity_thread. 150 Hz is cleanly 2:1 phase-locked with 300 Hz.");
+        }
+
+        SettingRow(L("Prevent display sleep"));
+        if (UICheckbox("##preventDisplaySleep", &UI::Preferences::values.preventDisplaySleep)) {
+            OW::DisplayWakeLock::Apply(UI::Preferences::values.preventDisplaySleep);
+            UI::Preferences::Save();
+        }
+        SettingTooltip(zh
+            ? "阻止当前运行 V3 的电脑（副机）因空闲自动熄屏或休眠，适合双机融合器长期挂机。不影响手动 Win+L 锁屏。"
+            : "Prevents this PC running V3 from turning off the display or sleeping while idle. Ideal for dual-PC fuser setups; does not block manual Win+L lock.");
 
         const bool reconnectBusy = OW::ProcessConnection::IsRecoveryBusy();
         SettingRow("DMA");

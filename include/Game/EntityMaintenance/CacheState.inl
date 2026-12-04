@@ -62,6 +62,7 @@
         bool cachedBotChestBoneValid = false;
         bool cachedSkeletonValid = false;
         DWORD skeletonUpdateTick = 0;
+        uint8_t skeletonJumpRejectCount = 0;
         bool retainedAcrossLinkChange = false;
         DWORD linkRetainTick = 0;
         size_t linkRetainCount = 0;
@@ -70,6 +71,13 @@
             entity.VelocityBase=velocity;entity.HeroBase=hero;entity.BoneBase=bone;
             entity.RotationBase=rotation;entity.SkillBase=skill;entity.VisBase=visibility;
             entity.AngleBase=angle;entity.EnemyAngleBase=enemyAngle;entity.statcombase=stat;
+        }
+        OW::Skeleton::BodyIdentity ExpectedSkeletonIdentity(
+            const OW::c_entity& entity,
+            uint64_t connectionEpoch,
+            uint64_t sceneGeneration) const noexcept {
+            return entity.SkeletonIdentityWithOverrides(
+                connectionEpoch, sceneGeneration, velocity, bone, link, alive, playerHealth);
         }
     };
     struct BaseDecryptCycleKey {

@@ -2015,7 +2015,7 @@ void TestSteadyStateVsUrgentUnifiedSweepCadence() {
             ent.body_absence_revision = obs.absence;
             ent.body_authority_revision = authRev;
             Check(ent.HasUsableBody(tickNow, scene), "fixture healthy entity satisfies HasUsableBody");
-            frame->entities.push_back(ent);
+            frame->MutablePayload().entities.push_back(ent);
         }
         OW::PublishFrame(std::move(frame));
     };

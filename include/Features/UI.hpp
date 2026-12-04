@@ -35,6 +35,7 @@ namespace UI {
     void InitStyle();
     void InitializeResources(ID3D11Device* device);
     void ShutdownResources();
+    void ShutdownAsyncOutputRuntimeWorker();
     void AutoSave(bool flush = false);
     bool UIKeyBinding(const char* id,
                       int* value,

@@ -7,6 +7,10 @@ namespace V2::Vision {
 // clears pixel evidence. The source image must be a complete zero-origin frame.
 bool DetectContours(const PixelView& image, const Settings& settings, Frame& frame,
                     std::wstring* error = nullptr);
+// Buffer-recycling variant for exclusive frame-pool owners that guarantee frame.mask
+// and frame.componentIds are already zero outside frame.detectionRoi from a prior call.
+bool DetectContoursReuse(const PixelView& image, const Settings& settings, Frame& frame,
+                         bool cleanOutsidePrevRoi, std::wstring* error = nullptr);
 struct Match {
     bool found = false;
     Point pixel;
