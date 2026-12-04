@@ -169,6 +169,12 @@ namespace OW {
         // Render interpolation samples. The processing thread writes the current
         // positions and carries the previous published positions for the renderer.
         uint64_t sample_time_us = 0, previous_sample_time_us = 0;
+        // High-precision position/tick change timestamp (0.5mm or sim-tick advance)
+        // replacing the coarse 0.03m / 1ms position_sample_tick_ms sawtooth for extrapolation.
+        uint64_t position_changed_time_us = 0;
+        uint32_t sim_tick = 0;
+        uint32_t sim_subtick_us = 0;
+        bool sim_clock_valid = false;
         uint32_t render_sample_tick_ms = 0;
         uint32_t previous_render_sample_tick_ms = 0;
         uint32_t position_sample_tick_ms = 0;

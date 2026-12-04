@@ -430,6 +430,29 @@ void UI::AimbotPage() {
                     &activePreset.predictionAlgorithm);
             }
 
+            {
+                const bool zh = OW::Config::uiLanguage == 1;
+                OW::Config::ExtrapolationSettings ext = OW::Config::ReadExtrapolationSettings();
+                SettingRow(zh ? "只读运动外推" : "Kinematic Extrapolation");
+                bool extEnabled = ext.enabled && ext.mode != OW::Config::kExtrapolationModeOff;
+                if (UICheckbox("##aimQuickExtrapolation", &extEnabled)) {
+                    ext.enabled = extEnabled;
+                    if (extEnabled && ext.mode == OW::Config::kExtrapolationModeOff)
+                        ext.mode = OW::Config::kExtrapolationModeAdaptiveKinematic;
+                    OW::Config::ApplyExtrapolationSettings(ext);
+                }
+                ImGui::SameLine();
+                const char* modeShort =
+                    !extEnabled ? (zh ? "已关闭" : "Off")
+                    : ext.mode == OW::Config::kExtrapolationModeSampleAgeOnly ? (zh ? "仅采样年龄" : "SampleAge")
+                    : ext.mode == OW::Config::kExtrapolationModeBallisticOnly ? (zh ? "仅滞空弹道" : "Ballistic")
+                    : (zh ? "自适应运动学" : "Adaptive");
+                ImGui::TextDisabled("%s (%.0f ms) · %s",
+                    modeShort,
+                    ext.pipelineLatencyMs,
+                    zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+            }
+
         }, "Target Switching", [&]() {
             const char* const kTraceLabels[] = { L("Strict"), L("Relaxed"), L("Off") };
             const char* const kUnlockLabels[] = { L("Anytime"), L("On Release"), L("Never") };

@@ -79,6 +79,9 @@ set(GAME_HEADERS
     include/Game/IntentEngine.hpp
     include/output/InputOrchestrator.hpp
     include/Game/LeadPrediction.hpp
+    include/Game/SimulationClock.hpp
+    include/Game/Extrapolation.hpp
+    include/Game/ExtrapolationRuntime.hpp
     include/Game/Offsets.hpp
     include/Game/EngineTrace.hpp
     include/Game/EmbreeWorldScene.hpp
@@ -765,6 +768,24 @@ if(MSVC)
 endif()
 target_link_libraries(V3ConfigPersistenceStallSelfTest PRIVATE UnContourVision winmm)
 add_test(NAME V3ConfigPersistenceStallSelfTest COMMAND V3ConfigPersistenceStallSelfTest)
+
+# V3 Read-Only Kinematic Extrapolation & SimulationClock regression:
+# interp_context parsing/fail-closed fallback, 300Hz-vs-62.5Hz tick deduplication,
+# damped accel, reversal & AD-strafe-spam guard, wall-push suppression, teleport reset,
+# empirical 17.5 m/s^2 ballistic gravity, Embree world wall/floor clipping, projectile vs
+# hitscan non-overlapping budgets, HitboxMotionAssist deconfliction, INI persistence, and
+# 100k hot-path micro-benchmark.
+add_executable(V3ExtrapolationSelfTest
+    tools/v3_extrapolation_selftest.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3ExtrapolationSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3ExtrapolationSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3ExtrapolationSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+add_test(NAME V3ExtrapolationSelfTest COMMAND V3ExtrapolationSelfTest)
 
 endif()
 

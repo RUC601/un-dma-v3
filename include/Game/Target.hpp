@@ -42,6 +42,8 @@
 #include "output/InputOrchestrator.hpp"
 #include "Game/LeadPrediction.hpp"
 #include "Game/Motion.hpp"
+#include "Game/Extrapolation.hpp"
+#include "Game/ExtrapolationRuntime.hpp"
 #include "Game/RuntimeState.hpp"
 #include "Game/TrackingContinuityPolicy.hpp"
 #include "Game/TriggerBoneSelection.hpp"
@@ -138,6 +140,43 @@ namespace OW {
         static const bool enabled =
             ReadPresentEnvFlagState("UN_DMA_HOT_VISIBILITY_EVERY_CYCLE", 1) == 1;
         return enabled;
+    }
+
+    inline Extrapolation::Config ReadRuntimeExtrapolationConfig() noexcept
+    {
+        const Config::ExtrapolationSettings s = Config::ReadExtrapolationSettings();
+        Extrapolation::Config cfg{};
+        cfg.enabled = s.enabled;
+        cfg.mode = Extrapolation::ClampMode(s.mode);
+        cfg.pipelineLatencyMs = s.pipelineLatencyMs;
+        cfg.maxHorizonMs = s.maxHorizonMs;
+        cfg.maxDisplacementMeters = s.maxDisplacementM;
+        cfg.accelWeight = s.accelWeight;
+        cfg.reversalDampMs = s.reversalDampMs;
+        cfg.stationaryDeadbandMps = s.stationaryDeadbandMps;
+        cfg.useBallisticGravity = s.ballisticGravity;
+        cfg.useEmbreeWorldClip = s.embreeWorldClip;
+        cfg.useSimClockSync = s.simClockSync;
+        cfg.applyToTriggerbot = s.applyToTriggerbot;
+        cfg.visualDebugOverlay = s.visualDebugOverlay;
+        return Extrapolation::NormalizeConfig(cfg);
+    }
+
+    inline ExtrapolationCandidateState ToCandidateExtrapolationState(const Extrapolation::Result& res) noexcept
+    {
+        ExtrapolationCandidateState out{};
+        out.active = res.active;
+        out.regime = static_cast<uint8_t>(res.regime);
+        out.displacement = res.displacement;
+        out.sampleAgeMs = res.sampleAgeMs;
+        out.pipelineLeadMs = res.pipelineLeadMs;
+        out.appliedHorizonMs = res.appliedHorizonMs;
+        out.confidence = res.confidence;
+        out.reversalScale = res.reversalScale;
+        out.usedSimClock = res.usedSimClock;
+        out.clippedByWorld = res.clippedByWorld;
+        out.reversalDetected = res.reversalDetected;
+        return out;
     }
 
     // Compensate triggerbot hit tests for short DMA-to-consume sample age using live velocity.
@@ -3018,6 +3057,13 @@ namespace OW {
             RayDecision preAimSeedRay{};
             TraceHitKind preAimSeedHitKind = TraceHitKind::World;
             uint8_t preAimSeedSegments = 1;
+            const Extrapolation::Config activeExtrapCfg = ReadRuntimeExtrapolationConfig();
+            const bool extrapFeatureEnabled =
+                activeExtrapCfg.enabled && activeExtrapCfg.mode != Extrapolation::Mode::Off;
+            const uint64_t extrapEvalNowUs = extrapFeatureEnabled ? TargetingDetail::MonotonicNowUs() : 0ull;
+            const EntityMotionState candidateEntityMotion = extrapFeatureEnabled
+                ? TargetingDetail::EstimateMotionState(entity, Vector2{})
+                : EntityMotionState{};
 
             for (size_t step = 0; step < attemptCount; ++step) {
                 int candidateBoneId = BONE_HEAD;
@@ -3069,14 +3115,61 @@ namespace OW {
                     }
                 }
 
+                const bool stepPredictionEnabled = !contourFallback && ResolvePredictionEnabled(
+                    ClampPredictionOverride(Config::View_aimbotPredictionMode()),
+                    weaponSpec, predit);
+                const bool stepIsProjectile = stepPredictionEnabled && projectileSpec.projectileSpeed > 0.0f;
+
+                Extrapolation::Result stepExtrapResult{};
+                Vector3 leadInputPoint = rootPosition;
+                if (extrapFeatureEnabled && !contourFallback) {
+                    Extrapolation::Input extIn{};
+                    extIn.actorKey = candidateKey;
+                    extIn.actorGeneration = entity.actor_generation;
+                    extIn.bodyAuthorityRevision = entity.body_authority_revision;
+                    extIn.nowUs = extrapEvalNowUs;
+                    extIn.sampleTimeUs = entity.sample_time_us;
+                    extIn.positionChangedTimeUs = entity.position_changed_time_us;
+                    extIn.simTick = entity.sim_tick;
+                    extIn.simSubtickUs = entity.sim_subtick_us;
+                    extIn.simClockValid = entity.sim_clock_valid;
+                    extIn.rootPos = !TargetingDetail::IsZeroVector(entity.pos) ? entity.pos : rootPosition;
+                    extIn.aimBonePos = rootPosition;
+                    extIn.reportedVelocity = entity.velocity;
+                    extIn.motionState = candidateEntityMotion;
+                    extIn.horizonKind = stepIsProjectile
+                        ? Extrapolation::WeaponHorizonKind::ProjectilePreFire
+                        : Extrapolation::WeaponHorizonKind::HitscanOrBeam;
+                    extIn.allowWorldClip = embreeStaticReady;
+                    {
+                        auto& extHub = ExtrapolationRuntime::Global();
+                        std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
+                        stepExtrapResult = extHub.Engine().Evaluate(
+                            extIn,
+                            activeExtrapCfg,
+                            embreeStaticReady ? &ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr,
+                            embreeSnap.get());
+                    }
+                    if (stepIsProjectile && stepExtrapResult.active) {
+                        // Projectile path: pre-shift only by non-overlapping observation freshness;
+                        // ResolveLeadPrediction handles outputInputDelayMs + settleMs + flight intercept.
+                        leadInputPoint = stepExtrapResult.extrapolatedPoint;
+                    }
+                }
+
                 LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
                     entity,
-                    rootPosition,
+                    leadInputPoint,
                     projectileSpec,
-                    !contourFallback && ResolvePredictionEnabled(
-                        ClampPredictionOverride(Config::View_aimbotPredictionMode()),
-                        weaponSpec, predit),
+                    stepPredictionEnabled,
                     secondary);
+                // Keep rawAimPoint anchored to the observed bone so MakeNativeHitWindowInput
+                // derives total displacement (extrap + ballistic pre-fire) coherently.
+                lead.rawAimPoint = rootPosition;
+                if (!stepIsProjectile && stepExtrapResult.active) {
+                    lead.preFireAimPoint = stepExtrapResult.extrapolatedPoint;
+                    lead.finalAimPoint = stepExtrapResult.extrapolatedPoint;
+                }
                 const float fovEntryHorizonMs =
                     Config::ClampFovEntryPredictionMs(Config::View_aimbotFovEntryPredictionMs());
 
@@ -3763,7 +3856,10 @@ namespace OW {
                 next.currentFovScore = fovEvaluation.currentScoreDeg;
                 next.projectedFovScore = fovEvaluation.projectedScoreDeg;
                 next.lockPolicy = lockPolicy;
-                next.motion = TargetingDetail::EstimateMotionState(entity, screenPt);
+                next.motion = extrapFeatureEnabled
+                    ? candidateEntityMotion
+                    : TargetingDetail::EstimateMotionState(entity, screenPt);
+                next.extrapolation = ToCandidateExtrapolationState(stepExtrapResult);
                 next.weaponSpec = weaponSpec;
 
                 // F3 fix: when a later fallback bone (step > 0, e.g. Chest after Head & Neck are
@@ -4248,6 +4344,42 @@ namespace OW {
 
         Config::Targetenemyi = best.valid ? best.entityIndex : -1;
         if (best.valid) {
+            if (best.tier == VisibilityTier::Engageable && best.extrapolation.active) {
+                const Extrapolation::Config teleCfg = ReadRuntimeExtrapolationConfig();
+                Extrapolation::Result teleRes{};
+                teleRes.active = best.extrapolation.active;
+                teleRes.regime = static_cast<Extrapolation::Regime>(best.extrapolation.regime);
+                teleRes.displacement = best.extrapolation.displacement;
+                teleRes.extrapolatedPoint = best.rawGuidancePoint + best.extrapolation.displacement;
+                teleRes.sampleAgeMs = best.extrapolation.sampleAgeMs;
+                teleRes.pipelineLeadMs = best.extrapolation.pipelineLeadMs;
+                teleRes.appliedHorizonMs = best.extrapolation.appliedHorizonMs;
+                teleRes.confidence = best.extrapolation.confidence;
+                teleRes.reversalScale = best.extrapolation.reversalScale;
+                teleRes.usedSimClock = best.extrapolation.usedSimClock;
+                teleRes.clippedByWorld = best.extrapolation.clippedByWorld;
+                teleRes.reversalDetected = best.extrapolation.reversalDetected;
+                auto& extHub = ExtrapolationRuntime::Global();
+                Extrapolation::OnlineValidationStats statsSnap{};
+                {
+                    std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
+                    statsSnap = extHub.Engine().Stats();
+                }
+                ExtrapolationRuntime::PublishFromResult(teleRes, teleCfg, statsSnap);
+                if (teleCfg.visualDebugOverlay) {
+                    ExtrapolationRuntime::VisualDebugSample dbg{};
+                    dbg.valid = true;
+                    dbg.actorKey = best.entityKey;
+                    dbg.timestampUs = TargetingDetail::MonotonicNowUs();
+                    dbg.rawPoint = best.rawGuidancePoint;
+                    dbg.extrapolatedPoint = best.rawGuidancePoint + best.extrapolation.displacement;
+                    dbg.appliedHorizonMs = best.extrapolation.appliedHorizonMs;
+                    dbg.confidence = best.extrapolation.confidence;
+                    dbg.regime = teleRes.regime;
+                    dbg.clippedByWorld = best.extrapolation.clippedByWorld;
+                    extHub.RecordVisualDebugSample(dbg);
+                }
+            }
             AimCandidateConfig selectedConfig(best.entitySnapshot.HeroID);
             if (best.effectiveFovDeg <= 0.0f) {
                 best.effectiveFovDeg = Config::ResolveDynamicAimFovForDistance(
@@ -4536,7 +4668,45 @@ namespace OW {
                     !entity.SameTeamAs(localEntity)) {
                     continue;
                 }
-                const Vector3 sampleDisplacement = TriggerSampleAgeDisplacement(entity, triggerNowUs);
+                Vector3 sampleDisplacement{};
+                const Extrapolation::Config trigExtrapCfg = ReadRuntimeExtrapolationConfig();
+                if (trigExtrapCfg.enabled &&
+                    trigExtrapCfg.mode != Extrapolation::Mode::Off &&
+                    trigExtrapCfg.applyToTriggerbot &&
+                    !contourFallback) {
+                    const EntityMotionState trigMotion = TargetingDetail::EstimateMotionState(entity, Vector2{});
+                    Extrapolation::Input extIn{};
+                    extIn.actorKey = TargetingDetail::StableTargetKey(entity);
+                    extIn.actorGeneration = entity.actor_generation;
+                    extIn.bodyAuthorityRevision = entity.body_authority_revision;
+                    extIn.nowUs = triggerNowUs;
+                    extIn.sampleTimeUs = entity.sample_time_us;
+                    extIn.positionChangedTimeUs = entity.position_changed_time_us;
+                    extIn.simTick = entity.sim_tick;
+                    extIn.simSubtickUs = entity.sim_subtick_us;
+                    extIn.simClockValid = entity.sim_clock_valid;
+                    extIn.rootPos = !TargetingDetail::IsZeroVector(entity.pos) ? entity.pos : entity.chest_pos;
+                    extIn.aimBonePos = !TargetingDetail::IsZeroVector(entity.head_pos) ? entity.head_pos : extIn.rootPos;
+                    extIn.reportedVelocity = entity.velocity;
+                    extIn.motionState = trigMotion;
+                    extIn.horizonKind = (resolvedPrediction && projectileSpec.projectileSpeed > 0.0f)
+                        ? Extrapolation::WeaponHorizonKind::ProjectilePreFire
+                        : Extrapolation::WeaponHorizonKind::HitscanOrBeam;
+                    extIn.allowWorldClip = embreeStaticReady;
+                    auto& extHub = ExtrapolationRuntime::Global();
+                    Extrapolation::Result trigExtRes{};
+                    {
+                        std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
+                        trigExtRes = extHub.Engine().Evaluate(
+                            extIn,
+                            trigExtrapCfg,
+                            embreeStaticReady ? &ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr,
+                            embreeSnap.get());
+                    }
+                    sampleDisplacement = trigExtRes.active ? trigExtRes.displacement : Vector3{};
+                } else {
+                    sampleDisplacement = TriggerSampleAgeDisplacement(entity, triggerNowUs);
+                }
 
                 const Vector3 distanceAnchor = !TargetingDetail::IsZeroVector(entity.chest_pos)
                     ? entity.chest_pos

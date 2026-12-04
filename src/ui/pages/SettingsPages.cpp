@@ -26,6 +26,8 @@ using namespace UI::ValueFormat;
 #include "Game/OutlineBrightness.hpp"
 #include "Game/Overwatch.hpp"
 #include "Game/Target.hpp"
+#include "Game/ExtrapolationRuntime.hpp"
+#include "Game/SimulationClock.hpp"
 #include "Game/Structs.hpp"
 #include "Game/WeaponSpec.hpp"
 #include "Renderer/Overlay.hpp"
@@ -905,6 +907,177 @@ void DrawMiscBehaviorPage() {
         ImGui::EndDisabled();
         if (tacticalChanged)
             ApplyTacticalPolicyConfig(ReadTacticalPolicyConfig());
+    }
+    CloseGroupBox();
+
+    // ---- Read-Only Kinematic Extrapolation (Experimental Branch) ----
+    UIGroupBox(OW::Config::uiLanguage == 1 ? "只读运动外推 (Extrapolation)" : "Kinematic Extrapolation (Read-Only)");
+    {
+        const bool zh = OW::Config::uiLanguage == 1;
+        const bool embreeActive = UI::Preferences::ActiveUsesEmbree();
+        OW::Config::ExtrapolationSettings ext = OW::Config::ReadExtrapolationSettings();
+        bool extChanged = false;
+
+        SettingRow(zh ? "启用运动外推" : "Enable Extrapolation");
+        extChanged |= UICheckbox("##extrapEnabled", &ext.enabled);
+        ImGui::SameLine();
+        if (UIActionButton(zh ? "恢复默认" : "Reset defaults", 108.0f)) {
+            ext = OW::Config::ExtrapolationSettings{};
+            extChanged = true;
+        }
+        SettingTooltip(zh
+            ? "纯只读运动学外推，仅补偿本地 DMA/处理/输出管线延迟（绝不补偿网络 RTT/IND）。开启时自动替代旧版 TrackingSampleAge 0.03m 偏移与 TriggerSampleAge，并协调衰减 HitboxMotionAssist 防双重提前。"
+            : "Strictly read-only kinematic extrapolation compensating local DMA/processing/output latency (never network RTT/IND). Automatically supersedes legacy TrackingSampleAge/TriggerSampleAge and deconflicts HitboxMotionAssist.");
+
+        ImGui::BeginDisabled(!ext.enabled);
+
+        const char* modeLabelsZh[] = {
+            "关闭 (沿用旧管线)",
+            "仅补偿采样年龄 (保守)",
+            "自适应运动学 (推荐)",
+            "仅滞空弹道"
+        };
+        const char* modeLabelsEn[] = {
+            "Off (Legacy Pipeline)",
+            "Sample Age Only (Conservative)",
+            "Adaptive Kinematic (Recommended)",
+            "Ballistic Airborne Only"
+        };
+        SettingRow(zh ? "外推模式" : "Extrapolation Mode");
+        PushControlWidth();
+        extChanged |= UISelect("##extrapMode", &ext.mode,
+            zh ? modeLabelsZh : modeLabelsEn, OW::Config::kExtrapolationModeCount, false);
+        ImGui::PopItemWidth();
+
+        ImGui::BeginDisabled(ext.mode == OW::Config::kExtrapolationModeOff);
+
+        if (ext.mode != OW::Config::kExtrapolationModeSampleAgeOnly) {
+            extChanged |= UI::AimPlanEditor::Float(
+                zh ? "本地管线延迟" : "Local Pipeline Latency",
+                "##extrapPipeMs", ext.pipelineLatencyMs, 0.0f, 35.0f, " ms");
+            SettingTooltip(zh
+                ? "仅补偿副机本地 DMA 采集 + 计算 + 键鼠硬件传输延迟（默认 8 ms）。弹道武器自动扣除 outputInputDelayMs 避免与弹道解算重复计入。"
+                : "Local external DMA + processing + output transport latency budget (default 8 ms). Projectile weapons automatically exclude outputInputDelayMs to avoid double-counting.");
+        }
+
+        extChanged |= UI::AimPlanEditor::Float(
+            zh ? "最大外推时窗" : "Max Horizon Cap",
+            "##extrapMaxHorizonMs", ext.maxHorizonMs, 0.0f, 80.0f, " ms");
+        extChanged |= UI::AimPlanEditor::Float(
+            zh ? "最大位移限幅" : "Max Displacement Clamp",
+            "##extrapMaxDispM", ext.maxDisplacementM, 0.05f, 1.50f, " m");
+
+        if (ImGui::TreeNode("##extrapAdvancedTuning", "%s",
+                zh ? "高级动力学与协调参数" : "Advanced Kinematic & Deconfliction Tuning")) {
+            extChanged |= UI::AimPlanEditor::Float(
+                zh ? "水平加速度权重" : "Horizontal Accel Weight",
+                "##extrapAccelWeight", ext.accelWeight, 0.0f, 1.0f);
+            extChanged |= UI::AimPlanEditor::Float(
+                zh ? "变向/急停阻尼窗口" : "Reversal Damping Window",
+                "##extrapRevDampMs", ext.reversalDampMs, 20.0f, 250.0f, " ms");
+            extChanged |= UI::AimPlanEditor::Float(
+                zh ? "静止死区速度" : "Stationary Deadband",
+                "##extrapDeadband", ext.stationaryDeadbandMps, 0.0f, 2.0f, " m/s");
+
+            SettingRow(zh ? "滞空实测重力 (17.5 m/s²)" : "Ballistic Gravity (17.5 m/s²)");
+            extChanged |= UICheckbox("##extrapGravity", &ext.ballisticGravity);
+
+            ImGui::BeginDisabled(!embreeActive);
+            SettingRow(zh ? "Embree 墙体/地面裁剪" : "Embree Wall & Floor Clip");
+            extChanged |= UICheckbox("##extrapEmbreeClip", &ext.embreeWorldClip);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", embreeActive
+                ? (zh ? "(Mode 3 已就绪)" : "(Mode 3 Ready)")
+                : (zh ? "(需 Mode 3 Embree)" : "(Requires Mode 3 Embree)"));
+            ImGui::EndDisabled();
+
+            SettingRow(zh ? "游戏时钟同步 (只读)" : "Game SimClock Sync (Read-Only)");
+            extChanged |= UICheckbox("##extrapSimClock", &ext.simClockSync);
+            SettingTooltip(zh
+                ? "从只读 ClientGame->+0x30->+0x2E0->+0x50 读取游戏仿真 tick/subtick 消除 300Hz 采样的 62.5Hz 混叠；不可用时自动无感回落 QPC 单调时钟。"
+                : "Reads game simulation tick/subtick from read-only interp_context to deduplicate 300Hz vs 62.5Hz ticks; falls back seamlessly to QPC monotonic clock when unavailable.");
+
+            SettingRow(zh ? "统一接入扳机 (Triggerbot)" : "Apply to Triggerbot");
+            extChanged |= UICheckbox("##extrapTriggerbot", &ext.applyToTriggerbot);
+
+            SettingRow(zh ? "覆盖层外推矢量调试" : "Visual Lead Vector Overlay");
+            extChanged |= UICheckbox("##extrapVisualDebug", &ext.visualDebugOverlay);
+            ImGui::TreePop();
+        }
+
+        // Live SimulationClock & Extrapolation Telemetry Strip
+        ImGui::Spacing();
+        const auto simSnap = OW::SimulationClock::Global().Read();
+        SettingRow(zh ? "游戏仿真时钟" : "Simulation Clock");
+        ImGui::AlignTextToFramePadding();
+        if (simSnap.valid) {
+            ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.48f, 1.0f),
+                "Live tick=%u (%.1f Hz | subtick=%u us | delay=%.1f ms | IND=%.1f ms [RO])",
+                simSnap.currentTick,
+                simSnap.measuredTickHz,
+                simSnap.subtickUs,
+                simSnap.baseDelayMs,
+                simSnap.cachedIndMs);
+        } else {
+            ImGui::TextDisabled(zh ? "QPC 单调时钟回落 (%s)" : "QPC Monotonic Fallback (%s)",
+                OW::SimulationClock::StatusName(simSnap.status));
+        }
+
+        const auto extTele = OW::ExtrapolationRuntime::Global().ReadTelemetry();
+        SettingRow(zh ? "实时外推状态" : "Live Extrapolation");
+        ImGui::AlignTextToFramePadding();
+        if (extTele.evalCount == 0u) {
+            ImGui::TextDisabled("%s", zh ? "等待目标评估..." : "Waiting for target evaluation...");
+        } else {
+            ImGui::Text("%s | %.1f ms (age %.1f + pipe %.1f) | %.1f cm | conf %.0f%%",
+                OW::Extrapolation::RegimeName(extTele.lastRegime),
+                extTele.lastAppliedHorizonMs,
+                extTele.lastSampleAgeMs,
+                extTele.lastPipelineLeadMs,
+                extTele.lastDisplacementCm,
+                extTele.lastConfidence * 100.0f);
+        }
+
+        SettingRow(zh ? "在线误差自检" : "Online MAE Validation");
+        ImGui::AlignTextToFramePadding();
+        if (extTele.validationSamples == 0u) {
+            ImGui::TextDisabled("%s", zh ? "等待运动目标闭环对比..." : "Waiting for moving-target validation...");
+        } else {
+            const float gainPct = extTele.rawMaeCm > 0.05f
+                ? ((extTele.rawMaeCm - extTele.extrapMaeCm) / extTele.rawMaeCm) * 100.0f
+                : 0.0f;
+            const ImVec4 maeColor = gainPct >= 0.0f
+                ? ImVec4(0.30f, 0.92f, 0.52f, 1.0f)
+                : ImVec4(1.00f, 0.55f, 0.30f, 1.0f);
+            ImGui::TextColored(maeColor,
+                "Raw %.1f cm -> Extrap %.1f cm (%+.1f%% | N=%llu)",
+                extTele.rawMaeCm,
+                extTele.extrapMaeCm,
+                -gainPct,
+                static_cast<unsigned long long>(extTele.validationSamples));
+            ImGui::SameLine();
+            if (ImGui::SmallButton(zh ? "清零##extStatsReset" : "Reset##extStatsReset")) {
+                auto& hub = OW::ExtrapolationRuntime::Global();
+                std::lock_guard<std::mutex> lock(hub.EngineMutex());
+                hub.Engine().ResetValidationStats();
+            }
+            ImGui::Indent(kDefaultLabelWidth);
+            ImGui::TextDisabled(
+                "Rev %llu | Strafe %llu | Clip %llu | WallPush %llu | Air %llu | TP %llu",
+                static_cast<unsigned long long>(extTele.reversalDampCount),
+                static_cast<unsigned long long>(extTele.strafeDampCount),
+                static_cast<unsigned long long>(extTele.worldClipCount),
+                static_cast<unsigned long long>(extTele.wallPushSuppressedCount),
+                static_cast<unsigned long long>(extTele.airborneBallisticCount),
+                static_cast<unsigned long long>(extTele.teleportResetCount));
+            ImGui::Unindent(kDefaultLabelWidth);
+        }
+
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+
+        if (extChanged)
+            OW::Config::ApplyExtrapolationSettings(ext);
     }
     CloseGroupBox();
     if(ImGui::CollapsingHeader(OW::Config::uiLanguage==1?"兼容方法库":"Legacy methods"))

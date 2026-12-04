@@ -59,6 +59,7 @@
 
     auto resetRenderHistory = [](OW::c_entity& entity, DWORD now) {
         entity.previous_sample_time_us = 0;
+        entity.position_changed_time_us = entity.sample_time_us;
         entity.render_sample_tick_ms = now;
         entity.previous_render_sample_tick_ms = now;
         entity.position_sample_tick_ms = now;

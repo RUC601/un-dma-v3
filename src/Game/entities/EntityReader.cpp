@@ -27,6 +27,8 @@
 #include "Game/WorldObjectRead.hpp"
 #include "Game/ProjectileThreat.hpp"
 #include "Game/HeroSettings.hpp"
+#include "Game/SimulationClock.hpp"
+#include "Game/ExtrapolationRuntime.hpp"
 #include "vision/ContourService.hpp"
 
 namespace {
@@ -92,6 +94,143 @@ void SampleGameResolutionCold(DWORD& lastSampleTick) {
     }
 
     OW::SetDetectedScreenSize(static_cast<int>(width), static_cast<int>(height));
+}
+
+struct SimClockAcqState {
+    uint64_t epoch = 0;
+    uint64_t scene = 0;
+    uint64_t levelContext = 0;
+    uint64_t serverSysMgr = 0;
+    uint64_t interpContext = 0;
+    DWORD resolvedAt = 0;
+    DWORD nextResolveAllowedAt = 0;
+    uint32_t failStreak = 0;
+    bool loggedFirstSample = false;
+    OW::SimulationClock::Tracker tracker{};
+};
+
+SimClockAcqState& ThreadSimClockState() {
+    thread_local SimClockAcqState state;
+    return state;
+}
+
+DWORD SimClockResolveBackoffMs(uint32_t failStreak) {
+    if (failStreak == 0) return 0;
+    const uint32_t shift = failStreak > 4 ? 4u : (failStreak - 1u);
+    const DWORD ms = 250u << shift;
+    return ms > 2000u ? 2000u : ms;
+}
+
+bool PrepareSimulationClockPointer(uint64_t epoch, uint64_t scene, uint64_t& outInterpAddr) {
+    outInterpAddr = 0;
+    auto& st = ThreadSimClockState();
+    const DWORD now = GetTickCount();
+    const bool contextChanged = (epoch != st.epoch || scene != st.scene);
+    if (contextChanged) {
+        st.epoch = epoch;
+        st.scene = scene;
+        st.levelContext = 0;
+        st.serverSysMgr = 0;
+        st.interpContext = 0;
+        st.resolvedAt = 0;
+        st.nextResolveAllowedAt = 0;
+        st.failStreak = 0;
+        st.loggedFirstSample = false;
+        st.tracker.Reset(epoch, scene);
+        OW::SimulationClock::Global().Publish(st.tracker.Current());
+    }
+
+    if (!OW::Config::extrapolationEnabled || !OW::Config::extrapolationSimClockSync) {
+        return false;
+    }
+
+    const bool unresolved = (st.interpContext == 0);
+    if (unresolved && st.nextResolveAllowedAt != 0 &&
+        static_cast<int32_t>(now - st.nextResolveAllowedAt) < 0) {
+        return false;
+    }
+
+    if (contextChanged || unresolved || (now - st.resolvedAt) >= 1000u) {
+        st.resolvedAt = now;
+        uint64_t levelCtx = 0;
+        if (!OW::TryGetRayContext(levelCtx)) {
+            st.levelContext = 0;
+            st.serverSysMgr = 0;
+            st.interpContext = 0;
+            if (st.failStreak < 16) ++st.failStreak;
+            st.nextResolveAllowedAt = now + SimClockResolveBackoffMs(st.failStreak);
+            st.tracker.SetPointerResolution(
+                OW::SimulationClock::Status::PointerUnresolved, epoch, scene, 0, 0, 0);
+            OW::SimulationClock::Global().Publish(st.tracker.Current());
+            return false;
+        }
+
+        const uint64_t rawSysMgr = OW::SDK->RPM<uint64_t>(
+            levelCtx + OW::SimulationClock::kLevelContextServerSystemManagerOffset);
+        uint64_t sysMgr = rawSysMgr;
+        const auto& activeOffsets = OW::offset::Active();
+        if (activeOffsets.gameAdminMode == OW::offset::GameAdminMode::Cn155284) {
+            sysMgr = OW::RegionalLayout::Cn155284::DecodeServerSystemManager(rawSysMgr);
+        } else if (!OW::IsPlausibleUserPointer(sysMgr)) {
+            // World 155284 +0x2E0 transform is not yet live-verified; fail closed to QPC fallback.
+            sysMgr = 0;
+        }
+        if (!OW::IsPlausibleUserPointer(sysMgr)) {
+            st.levelContext = levelCtx;
+            st.serverSysMgr = sysMgr;
+            st.interpContext = 0;
+            if (st.failStreak < 16) ++st.failStreak;
+            st.nextResolveAllowedAt = now + SimClockResolveBackoffMs(st.failStreak);
+            st.tracker.SetPointerResolution(
+                OW::SimulationClock::Status::PointerUnresolved, epoch, scene, levelCtx, rawSysMgr, 0);
+            OW::SimulationClock::Global().Publish(st.tracker.Current());
+            return false;
+        }
+
+        // interp_context is an inline embedded struct at serverSysMgr + 0x50
+        // (verified live on CN 155284N: *(uint32_t*)(sysMgr + 0x50) = subtick_us in [0..16000]).
+        const uint64_t interpCtx =
+            sysMgr + OW::SimulationClock::kServerSystemManagerInterpContextOffset;
+
+        const bool changed = (interpCtx != st.interpContext);
+        st.levelContext = levelCtx;
+        st.serverSysMgr = sysMgr;
+        st.interpContext = interpCtx;
+        st.failStreak = 0;
+        st.nextResolveAllowedAt = 0;
+        if (changed) {
+            st.loggedFirstSample = false;
+            st.tracker.SetPointerResolution(
+                OW::SimulationClock::Status::Inactive, epoch, scene, levelCtx, sysMgr, interpCtx);
+        }
+    }
+
+    outInterpAddr = st.interpContext;
+    return outInterpAddr != 0;
+}
+
+void CommitSimulationClockSample(const OW::SimulationClock::RawBlock& block,
+                                 bool readOk,
+                                 uint64_t sampleQpcUs) {
+    auto& st = ThreadSimClockState();
+    const auto& snap = st.tracker.IngestSample(block, readOk, sampleQpcUs);
+    OW::SimulationClock::Global().Publish(snap);
+    if (readOk && !st.loggedFirstSample) {
+        st.loggedFirstSample = true;
+        const uint32_t u00 = OW::SimulationClock::ReadU32(block, 0x00);
+        const float    f00 = OW::SimulationClock::ReadF32(block, 0x00);
+        const uint32_t u10 = OW::SimulationClock::ReadU32(block, 0x10);
+        const float    f78 = OW::SimulationClock::ReadF32(block, 0x78);
+        const float    f7C = OW::SimulationClock::ReadF32(block, 0x7C);
+        Diagnostics::Info(
+            "[SIMCLOCK] chain levelCtx=0x%llX sysMgr=0x%llX interpCtx=0x%llX "
+            "raw00=0x%08X(%.6f) raw10=%u(0x%08X) raw78=%.5f raw7C=%.5f status=%s",
+            static_cast<unsigned long long>(st.levelContext),
+            static_cast<unsigned long long>(st.serverSysMgr),
+            static_cast<unsigned long long>(st.interpContext),
+            u00, f00, u10, u10, f78, f7C,
+            OW::SimulationClock::StatusName(snap.status));
+    }
 }
 } // namespace
 
@@ -2457,6 +2596,12 @@ void entity_thread() {
             cached.vis = next.Vis;
             next.read_started_tick_ms=item.readStartedTick;next.read_completed_tick_ms=item.readCompletedTick;
             next.sample_time_us=item.sampleTimeUs;
+            {
+                const auto& simSnap = ThreadSimClockState().tracker.Current();
+                next.sim_clock_valid = simSnap.valid;
+                next.sim_tick = simSnap.valid ? simSnap.currentTick : 0u;
+                next.sim_subtick_us = simSnap.valid ? simSnap.subtickUs : 0u;
+            }
             next.anchor_sample_tick_ms=item.readStartedTick;next.last_seen_tick_ms=item.readStartedTick;
             next.connection_epoch=connectionEpoch;
             next.body_observation_fence=item.bodyObservation.fence;
@@ -2518,6 +2663,10 @@ void entity_thread() {
             OW::Matrix fusedCamera{}, fusedProjection{};
             DWORD fusedCameraBytes = 0, fusedProjectionBytes = 0;
             bool fusedCameraPrepared = false, fusedProjectionPrepared = false;
+            uint64_t fusedSimClockAddr = 0;
+            OW::SimulationClock::RawBlock fusedSimClockBlock{};
+            DWORD fusedSimClockBytes = 0;
+            bool fusedSimClockPrepared = false;
             const auto camPrepStarted = std::chrono::steady_clock::now();
             if (hotFieldScatter && PrepareAcquisitionCameraPointers(fusedCameraAddr, fusedProjectionAddr)) {
                 fusedCameraPrepared = mem.AddScatterReadRequest(
@@ -2527,6 +2676,14 @@ void entity_thread() {
                 recordHotScatterPrepare(fusedCameraAddr, sizeof(fusedCamera), fusedCameraPrepared);
                 recordHotScatterPrepare(fusedProjectionAddr, sizeof(fusedProjection), fusedProjectionPrepared);
                 cycleTelemetry.fieldScatterReqs += (fusedCameraPrepared ? 1 : 0) + (fusedProjectionPrepared ? 1 : 0);
+                cycleTelemetry.fieldDistinctPages = hotScatterPages.size();
+            }
+            if (hotFieldScatter && PrepareSimulationClockPointer(connectionEpoch, processSceneGeneration, fusedSimClockAddr)) {
+                fusedSimClockPrepared = mem.AddScatterReadRequest(
+                    hotFieldScatter, fusedSimClockAddr, fusedSimClockBlock.bytes.data(),
+                    static_cast<DWORD>(fusedSimClockBlock.bytes.size()), &fusedSimClockBytes);
+                recordHotScatterPrepare(fusedSimClockAddr, fusedSimClockBlock.bytes.size(), fusedSimClockPrepared);
+                cycleTelemetry.fieldScatterReqs += (fusedSimClockPrepared ? 1 : 0);
                 cycleTelemetry.fieldDistinctPages = hotScatterPages.size();
             }
             cycleTelemetry.cameraPrepareMs = std::chrono::duration<double, std::milli>(
@@ -2546,6 +2703,12 @@ void entity_thread() {
                 std::chrono::steady_clock::now() - fieldExecStarted).count();
             const uint64_t hotCameraCompletedMs = GetTickCount64();
             const DWORD hotFieldsCompleted=GetTickCount();
+            if (fusedSimClockPrepared) {
+                CommitSimulationClockSample(
+                    fusedSimClockBlock,
+                    ok && fusedSimClockBytes == static_cast<DWORD>(fusedSimClockBlock.bytes.size()),
+                    RuntimeTrace::NowUs());
+            }
             const bool fusedCameraOk =
                 fusedCameraPrepared && fusedProjectionPrepared &&
                 CommitAcquisitionCameraSample(

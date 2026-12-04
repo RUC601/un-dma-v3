@@ -6,6 +6,7 @@
 #include "ShapeWire.hpp"
 #include "Renderer/HitboxFillRenderer.hpp"
 #include "Features/visuals/HitboxContour.hpp"
+#include "Game/ExtrapolationRuntime.hpp"
 #include "Game/snapshots/Interpolation.hpp"
 #include <cfloat>
 #include <unordered_map>
@@ -1701,6 +1702,42 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
         if (drewAny) {
             captureDrawnSample(entity, left, top, width, height, centerX, bottom, dist);
             renderStats.drawn++;
+        }
+    }
+    if (OW::Config::extrapolationEnabled && OW::Config::extrapolationVisualDebugOverlay) {
+        std::array<OW::ExtrapolationRuntime::VisualDebugSample,
+                   OW::ExtrapolationRuntime::RuntimeHub::kVisualDebugCapacity> dbgSamples{};
+        const size_t dbgCount = OW::ExtrapolationRuntime::Global().CopyVisualDebugSamples(
+            dbgSamples, OW::TargetingDetail::MonotonicNowUs(), 200'000ull);
+        if (dbgCount > 0) {
+            ImDrawList* drawList = ImGui::GetForegroundDrawList();
+            const Vector2 screenSize = OW::ScreenSizeSnapshot();
+            for (size_t i = 0; i < dbgCount; ++i) {
+                const auto& s = dbgSamples[i];
+                Vector2 rawScr{}, extScr{};
+                if (!renderViewMatrix.WorldToScreen(s.rawPoint, &rawScr, screenSize) ||
+                    !renderViewMatrix.WorldToScreen(s.extrapolatedPoint, &extScr, screenSize)) {
+                    continue;
+                }
+                const ImVec2 p0 = Render::ToCanvas(rawScr);
+                const ImVec2 p1 = Render::ToCanvas(extScr);
+                ImU32 col = IM_COL32(56, 230, 255, 220); // Cyan: steady/accelerating
+                if (s.clippedByWorld)
+                    col = IM_COL32(255, 110, 220, 230);  // Magenta: Embree world-clipped
+                else if (s.regime == OW::Extrapolation::Regime::ReversalDamped ||
+                         s.regime == OW::Extrapolation::Regime::StrafeDamped)
+                    col = IM_COL32(255, 188, 66, 225);   // Amber: reversal/strafe damped
+                else if (s.regime == OW::Extrapolation::Regime::AirborneBallistic)
+                    col = IM_COL32(95, 255, 145, 230);   // Mint: empirical ballistic gravity
+                drawList->AddLine(p0, p1, col, 1.8f);
+                const float r = 4.0f;
+                drawList->AddQuad(
+                    ImVec2(p1.x, p1.y - r),
+                    ImVec2(p1.x + r, p1.y),
+                    ImVec2(p1.x, p1.y + r),
+                    ImVec2(p1.x - r, p1.y),
+                    col, 1.6f);
+            }
         }
     }
     OverlayRenderDetail::PruneProjectionJumpTracks(projectionJumpTracks, renderTick);

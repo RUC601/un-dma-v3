@@ -38,6 +38,8 @@
 #include "Game/entities/EntityWorkers.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
 #include "Game/Target.hpp"
+#include "Game/ExtrapolationRuntime.hpp"
+#include "Game/SimulationClock.hpp"
 #include "Memory/DmaAdmission.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
@@ -4169,6 +4171,166 @@ std::string BuildOutputMotionHistoryJson(const RequestTarget& target, int& statu
     return out.str();
 }
 
+std::string BuildExtrapolationJson()
+{
+    const OW::Config::ExtrapolationSettings cfg = OW::Config::ReadExtrapolationSettings();
+    const OW::Extrapolation::Config extCfg = OW::ReadRuntimeExtrapolationConfig();
+    const OW::SimulationClock::Snapshot sim = OW::SimulationClock::Global().Read();
+    const OW::ExtrapolationRuntime::TelemetryReadout tele = OW::ExtrapolationRuntime::Global().ReadTelemetry();
+
+    // Also run a read-only probe evaluation across live entities in a dedicated observer engine
+    // (never touches aimbot's runtime engine) so automated live verification can inspect
+    // per-entity extrapolation & online MAE even while no aim key is held.
+    static std::mutex probeMutex;
+    static OW::Extrapolation::KinematicEngine probeEngine;
+    const auto frame = OW::SnapshotFrame();
+    const uint64_t nowUs = OW::TargetingDetail::MonotonicNowUs();
+    const bool useEmbree = UI::Preferences::ActiveUsesEmbree();
+    const auto embreeSnap = useEmbree ? OW::RayRuntime::SnapshotEmbreeScene() : OW::EmbreeWorld::CompiledScenePtr{};
+    const bool embreeReady = embreeSnap && embreeSnap->Valid();
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    AppendCommonStart(out);
+    out << ",\"config\":{"
+        << "\"enabled\":" << (cfg.enabled ? "true" : "false")
+        << ",\"mode\":" << cfg.mode
+        << ",\"mode_name\":";
+    AppendJsonString(out, OW::Extrapolation::ModeName(extCfg.mode));
+    out << ",\"pipeline_latency_ms\":";
+    AppendNumberOrNull(out, cfg.pipelineLatencyMs);
+    out << ",\"max_horizon_ms\":";
+    AppendNumberOrNull(out, cfg.maxHorizonMs);
+    out << ",\"max_displacement_m\":";
+    AppendNumberOrNull(out, cfg.maxDisplacementM);
+    out << ",\"accel_weight\":";
+    AppendNumberOrNull(out, cfg.accelWeight);
+    out << ",\"reversal_damp_ms\":";
+    AppendNumberOrNull(out, cfg.reversalDampMs);
+    out << ",\"stationary_deadband_mps\":";
+    AppendNumberOrNull(out, cfg.stationaryDeadbandMps);
+    out << ",\"ballistic_gravity\":" << (cfg.ballisticGravity ? "true" : "false")
+        << ",\"embree_world_clip\":" << (cfg.embreeWorldClip ? "true" : "false")
+        << ",\"sim_clock_sync\":" << (cfg.simClockSync ? "true" : "false")
+        << ",\"apply_to_triggerbot\":" << (cfg.applyToTriggerbot ? "true" : "false")
+        << ",\"visual_debug_overlay\":" << (cfg.visualDebugOverlay ? "true" : "false")
+        << "},\"simulation_clock\":{"
+        << "\"status\":";
+    AppendJsonString(out, OW::SimulationClock::StatusName(sim.status));
+    out << ",\"valid\":" << (sim.valid ? "true" : "false")
+        << ",\"level_context\":";
+    AppendHexOrNull(out, sim.levelContext);
+    out << ",\"server_system_manager\":";
+    AppendHexOrNull(out, sim.serverSystemManager);
+    out << ",\"interp_context\":";
+    AppendHexOrNull(out, sim.interpContext);
+    out << ",\"current_tick\":" << sim.currentTick
+        << ",\"subtick_us\":" << sim.subtickUs
+        << ",\"base_delay_ms\":";
+    AppendNumberOrNull(out, sim.baseDelayMs);
+    out << ",\"cached_ind_ms\":";
+    AppendNumberOrNull(out, sim.cachedIndMs);
+    out << ",\"measured_tick_hz\":";
+    AppendNumberOrNull(out, sim.measuredTickHz);
+    out << ",\"tick_advance_count\":" << sim.tickAdvanceCount
+        << ",\"read_count\":" << sim.readCount
+        << ",\"reject_count\":" << sim.rejectCount
+        << "},\"runtime_telemetry\":{"
+        << "\"active\":" << (tele.active ? "true" : "false")
+        << ",\"regime\":";
+    AppendJsonString(out, OW::Extrapolation::RegimeName(tele.lastRegime));
+    out << ",\"sample_age_ms\":";
+    AppendNumberOrNull(out, tele.lastSampleAgeMs);
+    out << ",\"pipeline_lead_ms\":";
+    AppendNumberOrNull(out, tele.lastPipelineLeadMs);
+    out << ",\"applied_horizon_ms\":";
+    AppendNumberOrNull(out, tele.lastAppliedHorizonMs);
+    out << ",\"displacement_cm\":";
+    AppendNumberOrNull(out, tele.lastDisplacementCm);
+    out << ",\"confidence\":";
+    AppendNumberOrNull(out, tele.lastConfidence);
+    out << ",\"eval_count\":" << tele.evalCount
+        << ",\"validation_samples\":" << tele.validationSamples
+        << ",\"raw_mae_cm\":";
+    AppendNumberOrNull(out, tele.rawMaeCm);
+    out << ",\"extrap_mae_cm\":";
+    AppendNumberOrNull(out, tele.extrapMaeCm);
+    out << "},\"probe_entities\":[";
+
+    OW::Extrapolation::OnlineValidationStats probeStats{};
+    {
+        std::lock_guard<std::mutex> lock(probeMutex);
+        bool first = true;
+        for (const auto& entity : frame->entities) {
+            if (!entity.Alive || entity.address == 0 || !entity.body_valid)
+                continue;
+            const OW::Vector3 root = entity.pos;
+            const OW::Vector3 bone = (entity.head_pos != OW::Vector3{}) ? entity.head_pos : entity.chest_pos;
+            if (root == OW::Vector3{} || bone == OW::Vector3{})
+                continue;
+            OW::Extrapolation::Input in{};
+            in.actorKey = OW::TargetingDetail::StableTargetKey(entity);
+            in.actorGeneration = entity.actor_generation;
+            in.bodyAuthorityRevision = entity.body_authority_revision;
+            in.nowUs = nowUs;
+            in.sampleTimeUs = entity.sample_time_us;
+            in.positionChangedTimeUs = entity.position_changed_time_us;
+            in.simTick = entity.sim_tick;
+            in.simSubtickUs = entity.sim_subtick_us;
+            in.simClockValid = entity.sim_clock_valid;
+            in.rootPos = root;
+            in.aimBonePos = bone;
+            in.reportedVelocity = entity.velocity;
+            in.motionState = OW::TargetingDetail::EstimateMotionState(entity, OW::Vector2{});
+            in.horizonKind = OW::Extrapolation::WeaponHorizonKind::HitscanOrBeam;
+            in.allowWorldClip = embreeReady;
+            const auto res = probeEngine.Evaluate(
+                in,
+                extCfg,
+                embreeReady ? &OW::ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr,
+                embreeSnap.get());
+            if (!first) out << ',';
+            first = false;
+            out << "{\"key\":";
+            AppendHexOrNull(out, in.actorKey);
+            out << ",\"hero_name\":";
+            AppendJsonString(out, HeroName(entity.HeroID, entity.LinkBase));
+            out << ",\"regime\":";
+            AppendJsonString(out, OW::Extrapolation::RegimeName(res.regime));
+            out << ",\"speed_mps\":";
+            AppendNumberOrNull(out, res.filteredVelocity.Size());
+            out << ",\"sample_age_ms\":";
+            AppendNumberOrNull(out, res.sampleAgeMs);
+            out << ",\"applied_horizon_ms\":";
+            AppendNumberOrNull(out, res.appliedHorizonMs);
+            out << ",\"displacement_cm\":";
+            AppendNumberOrNull(out, res.displacement.Size() * 100.0f);
+            out << ",\"confidence\":";
+            AppendNumberOrNull(out, res.confidence);
+            out << ",\"used_sim_clock\":" << (res.usedSimClock ? "true" : "false")
+                << ",\"clipped_by_world\":" << (res.clippedByWorld ? "true" : "false")
+                << ",\"reversal\":" << (res.reversalDetected ? "true" : "false")
+                << '}';
+        }
+        probeStats = probeEngine.Stats();
+    }
+    out << "],\"probe_validation\":{"
+        << "\"eval_count\":" << probeStats.evalCount
+        << ",\"validation_samples\":" << probeStats.validationSamples
+        << ",\"raw_mae_cm\":";
+    AppendNumberOrNull(out, probeStats.rawMaeMeters * 100.0f);
+    out << ",\"extrap_mae_cm\":";
+    AppendNumberOrNull(out, probeStats.extrapMaeMeters * 100.0f);
+    out << ",\"reversal_damp_count\":" << probeStats.reversalDampCount
+        << ",\"strafe_damp_count\":" << probeStats.strafeDampCount
+        << ",\"world_clip_count\":" << probeStats.worldClipCount
+        << ",\"wall_push_suppressed_count\":" << probeStats.wallPushSuppressedCount
+        << ",\"airborne_ballistic_count\":" << probeStats.airborneBallisticCount
+        << ",\"teleport_reset_count\":" << probeStats.teleportResetCount
+        << "}}";
+    return out.str();
+}
+
 std::string BuildJsonForTarget(const RequestTarget& target, int& statusCode)
 {
     statusCode = 200;
@@ -4196,6 +4358,8 @@ std::string BuildJsonForTarget(const RequestTarget& target, int& statusCode)
         return BuildOutputMotionHistoryJson(target, statusCode);
     if (target.path == "/api/target/history")
         return BuildTargetHistoryJson(target.query);
+    if (target.path == "/api/extrapolation")
+        return BuildExtrapolationJson();
 
     statusCode = 404;
     std::ostringstream out;

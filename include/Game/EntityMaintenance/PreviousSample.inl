@@ -23,6 +23,7 @@
                 previousEntity = nullptr;
             if (!previousEntity) {
                 entity.previous_sample_time_us = 0;
+                entity.position_changed_time_us = entity.sample_time_us;
                 entity.previous_render_sample_tick_ms = sampleTick;
                 entity.position_sample_tick_ms = sampleTick;
                 entity.has_previous_render_sample = false;
@@ -51,6 +52,14 @@
                 isUsableVector(entity.pos) &&
                 isUsableVector(previous.pos) &&
                 entity.pos.DistTo(previous.pos) > 0.03f;
+            const bool finePositionOrTickChanged =
+                (entity.sim_clock_valid && previous.sim_clock_valid && entity.sim_tick != previous.sim_tick) ||
+                (isUsableVector(entity.pos) &&
+                 isUsableVector(previous.pos) &&
+                 entity.pos.DistTo(previous.pos) > 0.0005f);
+            entity.position_changed_time_us = finePositionOrTickChanged
+                ? entity.sample_time_us
+                : (previous.position_changed_time_us ? previous.position_changed_time_us : entity.sample_time_us);
             entity.position_sample_tick_ms = positionChanged
                 ? sampleTick
                 : (previous.position_sample_tick_ms ? previous.position_sample_tick_ms : sampleTick);

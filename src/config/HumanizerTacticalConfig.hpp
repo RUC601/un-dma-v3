@@ -11,6 +11,7 @@ namespace OW::Config::HumanizerTacticalIni {
 
 constexpr const char* kHumanizerSection = "Humanizer";
 constexpr const char* kTacticalSection = "Tactical";
+constexpr const char* kExtrapolationSection = "Extrapolation";
 
 template <typename ReadIntFn, typename ReadBoolFn, typename ReadFloatFn, typename ReadStringFn>
 inline void LoadUnlocked(ReadIntFn&& readInt,
@@ -82,6 +83,23 @@ inline void LoadUnlocked(ReadIntFn&& readInt,
     tac.tacticalTargetMicroOffset = readBool(kTacticalSection, "targetMicroOffset", tac.tacticalTargetMicroOffset);
     tac.tacticalTelemetryGuard = readBool(kTacticalSection, "telemetryGuard", tac.tacticalTelemetryGuard);
     OW::Config::ApplyTacticalPolicyConfig(tac);
+
+    // [Extrapolation]
+    OW::Config::ExtrapolationSettings ext = OW::Config::ReadExtrapolationSettings();
+    ext.enabled = readBool(kExtrapolationSection, "enabled", ext.enabled);
+    ext.mode = readInt(kExtrapolationSection, "mode", ext.mode);
+    ext.pipelineLatencyMs = readFloat(kExtrapolationSection, "pipelineLatencyMs", ext.pipelineLatencyMs);
+    ext.maxHorizonMs = readFloat(kExtrapolationSection, "maxHorizonMs", ext.maxHorizonMs);
+    ext.maxDisplacementM = readFloat(kExtrapolationSection, "maxDisplacementM", ext.maxDisplacementM);
+    ext.accelWeight = readFloat(kExtrapolationSection, "accelWeight", ext.accelWeight);
+    ext.reversalDampMs = readFloat(kExtrapolationSection, "reversalDampMs", ext.reversalDampMs);
+    ext.stationaryDeadbandMps = readFloat(kExtrapolationSection, "stationaryDeadbandMps", ext.stationaryDeadbandMps);
+    ext.ballisticGravity = readBool(kExtrapolationSection, "ballisticGravity", ext.ballisticGravity);
+    ext.embreeWorldClip = readBool(kExtrapolationSection, "embreeWorldClip", ext.embreeWorldClip);
+    ext.simClockSync = readBool(kExtrapolationSection, "simClockSync", ext.simClockSync);
+    ext.applyToTriggerbot = readBool(kExtrapolationSection, "applyToTriggerbot", ext.applyToTriggerbot);
+    ext.visualDebugOverlay = readBool(kExtrapolationSection, "visualDebugOverlay", ext.visualDebugOverlay);
+    OW::Config::ApplyExtrapolationSettings(ext);
 }
 
 template <typename WriteIntFn, typename WriteBoolFn, typename WriteFloatFn, typename WriteStringFn>
@@ -132,6 +150,22 @@ inline void SaveUnlocked(WriteIntFn&& writeInt,
     writeFloat(kTacticalSection, "reactionPreparedMeanMs", tac.tacticalReactionPreparedMeanMs);
     writeBool(kTacticalSection, "targetMicroOffset", tac.tacticalTargetMicroOffset);
     writeBool(kTacticalSection, "telemetryGuard", tac.tacticalTelemetryGuard);
+
+    // [Extrapolation]
+    const OW::Config::ExtrapolationSettings ext = OW::Config::ReadExtrapolationSettings();
+    writeBool(kExtrapolationSection, "enabled", ext.enabled);
+    writeInt(kExtrapolationSection, "mode", ext.mode);
+    writeFloat(kExtrapolationSection, "pipelineLatencyMs", ext.pipelineLatencyMs);
+    writeFloat(kExtrapolationSection, "maxHorizonMs", ext.maxHorizonMs);
+    writeFloat(kExtrapolationSection, "maxDisplacementM", ext.maxDisplacementM);
+    writeFloat(kExtrapolationSection, "accelWeight", ext.accelWeight);
+    writeFloat(kExtrapolationSection, "reversalDampMs", ext.reversalDampMs);
+    writeFloat(kExtrapolationSection, "stationaryDeadbandMps", ext.stationaryDeadbandMps);
+    writeBool(kExtrapolationSection, "ballisticGravity", ext.ballisticGravity);
+    writeBool(kExtrapolationSection, "embreeWorldClip", ext.embreeWorldClip);
+    writeBool(kExtrapolationSection, "simClockSync", ext.simClockSync);
+    writeBool(kExtrapolationSection, "applyToTriggerbot", ext.applyToTriggerbot);
+    writeBool(kExtrapolationSection, "visualDebugOverlay", ext.visualDebugOverlay);
 }
 
 } // namespace OW::Config::HumanizerTacticalIni

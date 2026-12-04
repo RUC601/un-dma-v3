@@ -2107,6 +2107,12 @@ namespace AimbotDetail {
         const OW::TargetCandidate& candidate,
         DWORD nowTick) {
         Vector3 target = candidate.aimPoint;
+        // Deconfliction: when the unified read-only Extrapolation engine already compensated
+        // sample age + local pipeline latency coherently with NativeHitWindowInput, bypass
+        // the legacy 0.03m / GetTickCount() ad-hoc offset to prevent double-extrapolation.
+        if (candidate.extrapolation.active) {
+            return target;
+        }
         if (!candidate.valid || IsZeroVector(target) ||
             candidate.motion.kind == OW::EntityMotionState::Kind::TeleportOrInvalid) {
             return target;
@@ -2829,8 +2835,17 @@ namespace AimbotDetail {
             std::isfinite(candidate.motion.worldVelocity.Y) &&
             std::isfinite(candidate.motion.worldVelocity.Z);
         sample.bodyVelocity = candidateVelFinite ? candidate.motion.worldVelocity : target.velocity;
+        OW::HitboxMotionAssist::Params params = ResolveHitboxMotionAssistParams();
+        if (candidate.extrapolation.active) {
+            const auto scale = OW::Extrapolation::ComputeDeconflictedHitboxAssistScale(
+                candidate.extrapolation.active,
+                candidate.extrapolation.confidence,
+                candidate.targetReversalActive || candidate.extrapolation.reversalDetected);
+            params.motionGain *= scale.motionGainScale;
+            params.suddenBoost = 1.0f + (params.suddenBoost - 1.0f) * scale.suddenBoostScale;
+        }
         return OW::HitboxMotionAssist::Advance(
-            state.hitboxMotionAssist, sample, ResolveHitboxMotionAssistParams());
+            state.hitboxMotionAssist, sample, params);
     }
 
     inline bool SlotChargeAndAmmoAllowsFire(const c_entity& local,

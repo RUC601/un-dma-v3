@@ -2837,5 +2837,98 @@ namespace OW { namespace Config {
         return r;
     }
 
+    // ---- Read-Only Kinematic Extrapolation (append-only section) ----
+    // Compensates local external pipeline latency (DMA + processing + output transport)
+    // using strictly read-only kinematics and optional read-only game SimulationClock sync.
+    // NEVER adds network RTT / IND to hitscan aim.
+    inline constexpr int kExtrapolationModeOff = 0;
+    inline constexpr int kExtrapolationModeSampleAgeOnly = 1;
+    inline constexpr int kExtrapolationModeAdaptiveKinematic = 2;
+    inline constexpr int kExtrapolationModeBallisticOnly = 3;
+    inline constexpr int kExtrapolationModeCount = 4;
+
+    inline bool  extrapolationEnabled = true;
+    inline int   extrapolationMode = kExtrapolationModeAdaptiveKinematic;
+    inline float extrapolationPipelineLatencyMs = 8.0f;    // [0.0, 35.0] ms local pipeline delay
+    inline float extrapolationMaxHorizonMs = 45.0f;        // [0.0, 80.0] ms hard cap
+    inline float extrapolationMaxDisplacementM = 0.65f;    // [0.05, 1.50] m hard spatial clamp
+    inline float extrapolationAccelWeight = 0.35f;         // [0.0, 1.0] damped horizontal accel weight
+    inline float extrapolationReversalDampMs = 110.0f;     // [20.0, 250.0] ms reversal cubic recovery
+    inline float extrapolationStationaryDeadbandMps = 0.30f; // [0.0, 2.0] m/s deadband
+    inline bool  extrapolationBallisticGravity = true;     // Empirical g0=17.5, v_term=30.0
+    inline bool  extrapolationEmbreeWorldClip = true;      // Clip against static Embree world
+    inline bool  extrapolationSimClockSync = true;         // Read-only interp_context tick sync
+    inline bool  extrapolationApplyToTriggerbot = true;    // Unify triggerbot hit-window extrapolation
+    inline bool  extrapolationVisualDebugOverlay = false;  // Draw raw->extrapolated lead marker on ESP
+
+    struct ExtrapolationSettings {
+        bool  enabled = true;
+        int   mode = kExtrapolationModeAdaptiveKinematic;
+        float pipelineLatencyMs = 8.0f;
+        float maxHorizonMs = 45.0f;
+        float maxDisplacementM = 0.65f;
+        float accelWeight = 0.35f;
+        float reversalDampMs = 110.0f;
+        float stationaryDeadbandMps = 0.30f;
+        bool  ballisticGravity = true;
+        bool  embreeWorldClip = true;
+        bool  simClockSync = true;
+        bool  applyToTriggerbot = true;
+        bool  visualDebugOverlay = false;
+
+        bool operator==(const ExtrapolationSettings&) const = default;
+    };
+
+    inline ExtrapolationSettings NormalizeExtrapolationSettings(ExtrapolationSettings cfg) noexcept
+    {
+        auto clampFinite = [](float v, float fallback, float lo, float hi) noexcept {
+            return std::clamp(std::isfinite(v) ? v : fallback, lo, hi);
+        };
+        cfg.mode = std::clamp(cfg.mode, 0, kExtrapolationModeCount - 1);
+        cfg.pipelineLatencyMs = clampFinite(cfg.pipelineLatencyMs, 8.0f, 0.0f, 35.0f);
+        cfg.maxHorizonMs = clampFinite(cfg.maxHorizonMs, 45.0f, 0.0f, 80.0f);
+        cfg.maxDisplacementM = clampFinite(cfg.maxDisplacementM, 0.65f, 0.05f, 1.50f);
+        cfg.accelWeight = clampFinite(cfg.accelWeight, 0.35f, 0.0f, 1.0f);
+        cfg.reversalDampMs = clampFinite(cfg.reversalDampMs, 110.0f, 20.0f, 250.0f);
+        cfg.stationaryDeadbandMps = clampFinite(cfg.stationaryDeadbandMps, 0.30f, 0.0f, 2.0f);
+        return cfg;
+    }
+
+    inline ExtrapolationSettings ReadExtrapolationSettings() noexcept
+    {
+        ExtrapolationSettings cfg{};
+        cfg.enabled = extrapolationEnabled;
+        cfg.mode = extrapolationMode;
+        cfg.pipelineLatencyMs = extrapolationPipelineLatencyMs;
+        cfg.maxHorizonMs = extrapolationMaxHorizonMs;
+        cfg.maxDisplacementM = extrapolationMaxDisplacementM;
+        cfg.accelWeight = extrapolationAccelWeight;
+        cfg.reversalDampMs = extrapolationReversalDampMs;
+        cfg.stationaryDeadbandMps = extrapolationStationaryDeadbandMps;
+        cfg.ballisticGravity = extrapolationBallisticGravity;
+        cfg.embreeWorldClip = extrapolationEmbreeWorldClip;
+        cfg.simClockSync = extrapolationSimClockSync;
+        cfg.applyToTriggerbot = extrapolationApplyToTriggerbot;
+        cfg.visualDebugOverlay = extrapolationVisualDebugOverlay;
+        return NormalizeExtrapolationSettings(cfg);
+    }
+
+    inline void ApplyExtrapolationSettings(const ExtrapolationSettings& rawCfg) noexcept
+    {
+        const ExtrapolationSettings cfg = NormalizeExtrapolationSettings(rawCfg);
+        extrapolationEnabled = cfg.enabled;
+        extrapolationMode = cfg.mode;
+        extrapolationPipelineLatencyMs = cfg.pipelineLatencyMs;
+        extrapolationMaxHorizonMs = cfg.maxHorizonMs;
+        extrapolationMaxDisplacementM = cfg.maxDisplacementM;
+        extrapolationAccelWeight = cfg.accelWeight;
+        extrapolationReversalDampMs = cfg.reversalDampMs;
+        extrapolationStationaryDeadbandMps = cfg.stationaryDeadbandMps;
+        extrapolationBallisticGravity = cfg.ballisticGravity;
+        extrapolationEmbreeWorldClip = cfg.embreeWorldClip;
+        extrapolationSimClockSync = cfg.simClockSync;
+        extrapolationApplyToTriggerbot = cfg.applyToTriggerbot;
+        extrapolationVisualDebugOverlay = cfg.visualDebugOverlay;
+    }
 
 }} // namespace OW::Config
