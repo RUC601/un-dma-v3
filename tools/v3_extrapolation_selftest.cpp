@@ -645,6 +645,216 @@ void TestOnlineValidationAndPerformance() {
     CHECK(meanUs < 2.5); // Well under 2.5 us/eval (typical ~0.1-0.4 us)
 }
 
+// 11. Adversarial review regressions:
+//   - Mid-tick reportedVelocity jitter must NOT reset lastStateAdvanceUs, drop sampleAgeMs,
+//     false-trigger WallPushSuppressed, or cause a 4x worldDeltaVel spike / false TeleportReset.
+//   - Online MAE validation targetTimeUs must NOT double-count sampleAgeMs (verify SampleAgeOnly
+//     and AdaptiveKinematic on constant-velocity targets with 12ms mid-tick sample age).
+//   - Mode::BallisticOnly must NOT extrapolate grounded targets (active=false, disp=0), while
+//     activating immediately upon ballistic jump with zero warmup lag.
+//   - SimulationClock single-step DMA jitter tolerance vs consecutive out-of-band fail-closed.
+//   - RuntimeHub::ResetValidationStatsAndTelemetry() clears published MAE readout immediately.
+void TestReviewRegressions() {
+    // (a) Mid-tick velocity jitter on steady 6 m/s and fast 22 m/s targets.
+    {
+        OW::Extrapolation::KinematicEngine eng;
+        OW::Extrapolation::Config cfg{};
+        cfg.pipelineLatencyMs = 8.0f;
+        cfg.accelWeight = 0.0f;
+
+        uint64_t tUs = 30'000'000ull;
+        uint32_t tick = 2000u;
+        for (int k = 0; k < 6; ++k) {
+            const float x = 6.0f * (k * 0.016f);
+            // Tick boundary sample
+            OW::Extrapolation::Input in{};
+            in.actorKey = 0x9001ull;
+            in.actorGeneration = 1;
+            in.nowUs = tUs;
+            in.sampleTimeUs = tUs;
+            in.positionChangedTimeUs = tUs;
+            in.simTick = tick + static_cast<uint32_t>(k);
+            in.simSubtickUs = 0u;
+            in.simClockValid = true;
+            in.rootPos = { x, 0.0f, 0.0f };
+            in.aimBonePos = { x, 1.5f, 0.0f };
+            in.reportedVelocity = { 6.0f, 0.0f, 0.0f };
+            in.motionState.kind = OW::EntityMotionState::Kind::Strafing;
+            const auto rTick = eng.Evaluate(in, cfg);
+            CHECK(rTick.active);
+            CHECK(rTick.regime != OW::Extrapolation::Regime::TeleportReset);
+            CHECK(rTick.regime != OW::Extrapolation::Regime::WallPushSuppressed);
+            CHECK(std::fabs(rTick.filteredVelocity.X - 6.0f) < 0.35f);
+
+            // Mid-tick poll at +12ms with +/-0.05 m/s velocity jitter (> kMinVelAdvanceMps=0.02),
+            // while rootPos and simTick have NOT changed yet.
+            in.nowUs = tUs + 12'000ull;
+            in.sampleTimeUs = tUs + 12'000ull;
+            in.reportedVelocity = { 6.05f, 0.0f, 0.0f };
+            const auto rMid = eng.Evaluate(in, cfg);
+            CHECK(rMid.active);
+            CHECK(rMid.regime != OW::Extrapolation::Regime::WallPushSuppressed);
+            // sampleAgeMs MUST NOT collapse to 0 on mid-tick velocity jitter!
+            CHECK(rMid.sampleAgeMs >= 11.5f && rMid.sampleAgeMs <= 12.5f);
+            CHECK(std::fabs(rMid.filteredVelocity.X - 6.0f) < 0.35f);
+
+            tUs += 16'000ull;
+        }
+
+        // Fast 22 m/s target with mid-tick velocity jitter must never false-trigger TeleportReset.
+        tUs = 40'000'000ull;
+        for (int k = 0; k < 5; ++k) {
+            const float x = 22.0f * (k * 0.016f);
+            OW::Extrapolation::Input fast{};
+            fast.actorKey = 0x9002ull;
+            fast.actorGeneration = 1;
+            fast.nowUs = tUs;
+            fast.sampleTimeUs = tUs;
+            fast.positionChangedTimeUs = tUs;
+            fast.simTick = 3000u + static_cast<uint32_t>(k);
+            fast.simClockValid = true;
+            fast.rootPos = { x, 0.0f, 0.0f };
+            fast.aimBonePos = { x, 1.5f, 0.0f };
+            fast.reportedVelocity = { 22.0f, 0.0f, 0.0f };
+            fast.motionState.kind = OW::EntityMotionState::Kind::Strafing;
+            const auto r0 = eng.Evaluate(fast, cfg);
+            CHECK(r0.regime != OW::Extrapolation::Regime::TeleportReset);
+
+            fast.nowUs = tUs + 12'000ull;
+            fast.sampleTimeUs = tUs + 12'000ull;
+            fast.reportedVelocity = { 22.08f, 0.0f, 0.0f };
+            const auto r1 = eng.Evaluate(fast, cfg);
+            CHECK(r1.regime != OW::Extrapolation::Regime::TeleportReset);
+            tUs += 16'000ull;
+        }
+    }
+
+    // (b) Online MAE validation ground-truth timestamp accuracy in SampleAgeOnly & AdaptiveKinematic.
+    {
+        OW::Extrapolation::KinematicEngine eng;
+        OW::Extrapolation::Config cfg{};
+        cfg.mode = OW::Extrapolation::Mode::SampleAgeOnly;
+        cfg.pipelineLatencyMs = 0.0f;
+        cfg.accelWeight = 0.0f;
+
+        uint64_t tUs = 50'000'000ull;
+        for (int k = 0; k < 25; ++k) {
+            const float x = 6.0f * (k * 0.016f);
+            OW::Extrapolation::Input in{};
+            in.actorKey = 0x9010ull;
+            in.actorGeneration = 1;
+            in.simTick = 4000u + static_cast<uint32_t>(k);
+            in.simClockValid = true;
+            in.rootPos = { x, 0.0f, 0.0f };
+            in.aimBonePos = { x, 1.5f, 0.0f };
+            in.reportedVelocity = { 6.0f, 0.0f, 0.0f };
+            in.motionState.kind = OW::EntityMotionState::Kind::Strafing;
+
+            // Tick arrival
+            in.nowUs = tUs;
+            in.sampleTimeUs = tUs;
+            in.positionChangedTimeUs = tUs;
+            (void)eng.Evaluate(in, cfg);
+
+            // Mid-tick query at +12ms (SampleAgeOnly predicts exact position at nowUs = tUs + 12ms)
+            in.nowUs = tUs + 12'000ull;
+            in.sampleTimeUs = tUs + 12'000ull;
+            (void)eng.Evaluate(in, cfg);
+
+            tUs += 16'000ull;
+        }
+        const auto st = eng.Stats();
+        CHECK(st.validationSamples >= 15u);
+        // Raw MAE is ~7.2 cm (12ms * 6 m/s); exact SampleAgeOnly MAE must be < 1.0 cm!
+        CHECK(st.rawMaeMeters > 0.05f);
+        CHECK(st.extrapMaeMeters < 0.01f);
+    }
+
+    // (c) Mode::BallisticOnly strictly ignores grounded targets and engages immediately when jumping.
+    {
+        OW::Extrapolation::KinematicEngine eng;
+        OW::Extrapolation::Config cfg{};
+        cfg.mode = OW::Extrapolation::Mode::BallisticOnly;
+        cfg.pipelineLatencyMs = 15.0f;
+        cfg.useBallisticGravity = true;
+
+        OW::Extrapolation::Input in{};
+        in.actorKey = 0x9020ull;
+        in.actorGeneration = 1;
+        in.nowUs = 60'012'000ull;
+        in.sampleTimeUs = 60'000'000ull;
+        in.positionChangedTimeUs = 60'000'000ull;
+        in.rootPos = { 1.0f, 0.0f, 0.0f };
+        in.aimBonePos = { 1.0f, 1.5f, 0.0f };
+        in.reportedVelocity = { 6.0f, 0.0f, 0.0f };
+        in.motionState.kind = OW::EntityMotionState::Kind::Strafing;
+        in.motionState.isBallistic = false;
+        const auto grounded = eng.Evaluate(in, cfg);
+        CHECK(!grounded.active);
+        CHECK(grounded.regime == OW::Extrapolation::Regime::Off);
+        CHECK(grounded.displacement.Size() == 0.0f);
+
+        // Immediately jump -> BallisticOnly activates on the very first airborne tick!
+        in.nowUs += 16'000ull;
+        in.sampleTimeUs = in.nowUs;
+        in.positionChangedTimeUs = in.nowUs;
+        in.rootPos = { 1.096f, 0.10f, 0.0f };
+        in.aimBonePos = { 1.096f, 1.60f, 0.0f };
+        in.reportedVelocity = { 6.0f, 5.5f, 0.0f };
+        in.motionState.kind = OW::EntityMotionState::Kind::AirborneRising;
+        in.motionState.isBallistic = true;
+        const auto airborne = eng.Evaluate(in, cfg);
+        CHECK(airborne.active);
+        CHECK(airborne.regime == OW::Extrapolation::Regime::AirborneBallistic);
+        CHECK(airborne.displacement.Y > 0.01f);
+    }
+
+    // (d) SimulationClock single DMA jitter step resilience vs 2 consecutive out-of-band steps.
+    {
+        OW::SimulationClock::Tracker tracker;
+        tracker.SetPointerResolution(OW::SimulationClock::Status::Inactive, 1, 1, 0x1000, 0x2000, 0x3000);
+        OW::SimulationClock::RawBlock blk{};
+        WriteU32(blk, OW::SimulationClock::kOffsetSubtickUs, 1000u);
+        WriteU32(blk, OW::SimulationClock::kOffsetCurrentTick, 500u);
+        (void)tracker.IngestSample(blk, true, 1'000'000ull);
+        WriteU32(blk, OW::SimulationClock::kOffsetCurrentTick, 501u);
+        (void)tracker.IngestSample(blk, true, 1'016'000ull);
+        WriteU32(blk, OW::SimulationClock::kOffsetCurrentTick, 502u);
+        const auto verified = tracker.IngestSample(blk, true, 1'032'000ull);
+        CHECK(verified.valid && verified.rejectCount == 0u);
+
+        // Single short jittered step (4ms after late observation) keeps LiveVerified intact.
+        WriteU32(blk, OW::SimulationClock::kOffsetCurrentTick, 503u);
+        const auto jitter1 = tracker.IngestSample(blk, true, 1'036'000ull);
+        CHECK(jitter1.valid && jitter1.rejectCount == 0u);
+
+        // Consecutive second out-of-band step (3ms) fails closed!
+        WriteU32(blk, OW::SimulationClock::kOffsetCurrentTick, 504u);
+        const auto jitter2 = tracker.IngestSample(blk, true, 1'039'000ull);
+        CHECK(!jitter2.valid && jitter2.rejectCount == 1u);
+    }
+
+    // (e) RuntimeHub::ResetValidationStatsAndTelemetry clears published MAE readout immediately.
+    {
+        auto& hub = OW::ExtrapolationRuntime::Global();
+        OW::ExtrapolationRuntime::TelemetryReadout t{};
+        t.active = true;
+        t.evalCount = 500;
+        t.validationSamples = 123;
+        t.rawMaeCm = 6.5f;
+        t.extrapMaeCm = 1.9f;
+        hub.PublishTelemetry(t);
+        CHECK(hub.ReadTelemetry().validationSamples == 123u);
+        hub.ResetValidationStatsAndTelemetry();
+        const auto after = hub.ReadTelemetry();
+        CHECK(after.validationSamples == 0u);
+        CHECK(after.evalCount == 0u);
+        CHECK(after.rawMaeCm == 0.0f && after.extrapMaeCm == 0.0f);
+    }
+
+    std::printf("[PASS] Review regressions (mid-tick vel jitter, MAE timestamp, BallisticOnly, SimClock jitter, telemetry reset)\n");
+}
+
 } // namespace
 
 int main() {
@@ -658,6 +868,7 @@ int main() {
     TestDeconflictionContracts();
     TestConfigPersistenceRoundTrip();
     TestOnlineValidationAndPerformance();
+    TestReviewRegressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "V3ExtrapolationSelfTest FAILED (%d failures)\n", g_failures);

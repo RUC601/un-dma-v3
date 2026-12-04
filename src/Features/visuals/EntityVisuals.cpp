@@ -1704,7 +1704,9 @@ void PlayerInfoFromSnapshot(const std::vector<OW::c_entity>& entity_snapshot,
             renderStats.drawn++;
         }
     }
-    if (OW::Config::extrapolationEnabled && OW::Config::extrapolationVisualDebugOverlay) {
+    if (OW::Config::extrapolationEnabled &&
+        OW::Config::extrapolationMode != OW::Config::kExtrapolationModeOff &&
+        OW::Config::extrapolationVisualDebugOverlay) {
         std::array<OW::ExtrapolationRuntime::VisualDebugSample,
                    OW::ExtrapolationRuntime::RuntimeHub::kVisualDebugCapacity> dbgSamples{};
         const size_t dbgCount = OW::ExtrapolationRuntime::Global().CopyVisualDebugSamples(

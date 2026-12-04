@@ -1005,7 +1005,10 @@ void DrawMiscBehaviorPage() {
             ImGui::TreePop();
         }
 
-        // Live SimulationClock & Extrapolation Telemetry Strip
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+
+        // Live SimulationClock & Extrapolation Telemetry Strip (always readable & resettable)
         ImGui::Spacing();
         const auto simSnap = OW::SimulationClock::Global().Read();
         SettingRow(zh ? "游戏仿真时钟" : "Simulation Clock");
@@ -1057,9 +1060,7 @@ void DrawMiscBehaviorPage() {
                 static_cast<unsigned long long>(extTele.validationSamples));
             ImGui::SameLine();
             if (ImGui::SmallButton(zh ? "清零##extStatsReset" : "Reset##extStatsReset")) {
-                auto& hub = OW::ExtrapolationRuntime::Global();
-                std::lock_guard<std::mutex> lock(hub.EngineMutex());
-                hub.Engine().ResetValidationStats();
+                OW::ExtrapolationRuntime::Global().ResetValidationStatsAndTelemetry();
             }
             ImGui::Indent(kDefaultLabelWidth);
             ImGui::TextDisabled(
@@ -1072,9 +1073,6 @@ void DrawMiscBehaviorPage() {
                 static_cast<unsigned long long>(extTele.teleportResetCount));
             ImGui::Unindent(kDefaultLabelWidth);
         }
-
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
 
         if (extChanged)
             OW::Config::ApplyExtrapolationSettings(ext);

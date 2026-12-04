@@ -86,11 +86,29 @@ public:
         PublishTelemetry(TelemetryReadout{});
     }
 
+    void ResetValidationStatsAndTelemetry() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            engine_.ResetValidationStats();
+        }
+        std::lock_guard<std::mutex> wlock(telemetryWriteMutex_);
+        TelemetryReadout cleared = telemetry_;
+        cleared.evalCount = 0;
+        cleared.reversalDampCount = 0;
+        cleared.strafeDampCount = 0;
+        cleared.teleportResetCount = 0;
+        cleared.worldClipCount = 0;
+        cleared.airborneBallisticCount = 0;
+        cleared.wallPushSuppressedCount = 0;
+        cleared.validationSamples = 0;
+        cleared.rawMaeCm = 0.0f;
+        cleared.extrapMaeCm = 0.0f;
+        PublishTelemetryLocked(cleared);
+    }
+
     void PublishTelemetry(const TelemetryReadout& readout) noexcept {
-        const uint64_t seq = telemetrySeq_.load(std::memory_order_relaxed);
-        telemetrySeq_.store(seq + 1u, std::memory_order_release);
-        telemetry_ = readout;
-        telemetrySeq_.store(seq + 2u, std::memory_order_release);
+        std::lock_guard<std::mutex> wlock(telemetryWriteMutex_);
+        PublishTelemetryLocked(readout);
     }
 
     TelemetryReadout ReadTelemetry() const noexcept {
@@ -99,7 +117,8 @@ public:
             if ((s1 & 1u) != 0u)
                 continue;
             const TelemetryReadout copy = telemetry_;
-            const uint64_t s2 = telemetrySeq_.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t s2 = telemetrySeq_.load(std::memory_order_relaxed);
             if (s1 == s2)
                 return copy;
         }
@@ -148,9 +167,18 @@ public:
     }
 
 private:
+    void PublishTelemetryLocked(const TelemetryReadout& readout) noexcept {
+        const uint64_t seq = telemetrySeq_.load(std::memory_order_relaxed);
+        telemetrySeq_.store(seq + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        telemetry_ = readout;
+        telemetrySeq_.store(seq + 2u, std::memory_order_release);
+    }
+
     std::mutex engineMutex_;
     Extrapolation::KinematicEngine engine_{};
 
+    std::mutex telemetryWriteMutex_;
     std::atomic<uint64_t> telemetrySeq_{ 0u };
     TelemetryReadout telemetry_{};
 

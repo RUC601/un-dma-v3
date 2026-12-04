@@ -212,6 +212,58 @@ inline bool IsZeroVec(const Vector3& v) noexcept {
     return v.X == 0.0f && v.Y == 0.0f && v.Z == 0.0f;
 }
 
+// Pure, lock-free static world collision clipping (walls + floor) for an extrapolated
+// displacement vector. Returns true if the displacement was clipped by wall or floor.
+inline bool ApplyWorldClip(const Vector3& rootPos,
+                           const Vector3& aimBonePos,
+                           Vector3& inOutDisp,
+                           WorldClipFn worldClipFn,
+                           const void* worldClipCtx) noexcept {
+    if (worldClipFn == nullptr)
+        return false;
+    const float dispLen = inOutDisp.Size();
+    if (!std::isfinite(dispLen) || dispLen <= 0.04f)
+        return false;
+
+    bool clipped = false;
+    const Vector3 traceStart = aimBonePos;
+    const Vector3 traceEnd = aimBonePos + inOutDisp;
+    const WorldClipHit wallHit = worldClipFn(traceStart, traceEnd, worldClipCtx);
+    if (wallHit.hit && std::isfinite(wallHit.fraction) &&
+        wallHit.fraction >= 0.0f && wallHit.fraction < 1.0f) {
+        const float safeFrac = std::clamp(wallHit.fraction - 0.06f, 0.0f, 1.0f);
+        Vector3 nextDisp = inOutDisp * safeFrac;
+        // Tangent wall-slide projection for remaining displacement if normal is valid.
+        const float nLen = wallHit.hitNormal.Size();
+        if (IsFiniteVec(wallHit.hitNormal) && nLen > 0.5f && nLen < 1.5f) {
+            const Vector3 n = wallHit.hitNormal / nLen;
+            const Vector3 rem = inOutDisp * (1.0f - safeFrac);
+            const float intoWall = rem.X * n.X + rem.Y * n.Y + rem.Z * n.Z;
+            if (intoWall < 0.0f) {
+                const Vector3 tangent = rem - n * intoWall;
+                nextDisp += tangent * 0.45f;
+            }
+        }
+        inOutDisp = nextDisp;
+        clipped = true;
+    }
+
+    // Floor clamp when moving downward so airborne targets never sink underground.
+    if (inOutDisp.Y < -0.02f) {
+        const Vector3 floorStart(rootPos.X + inOutDisp.X, rootPos.Y + 0.25f, rootPos.Z + inOutDisp.Z);
+        const Vector3 floorEnd(rootPos.X + inOutDisp.X, rootPos.Y + inOutDisp.Y - 0.05f, rootPos.Z + inOutDisp.Z);
+        const WorldClipHit floorHit = worldClipFn(floorStart, floorEnd, worldClipCtx);
+        if (floorHit.hit && std::isfinite(floorHit.hitPosition.Y)) {
+            const float minDy = floorHit.hitPosition.Y - rootPos.Y;
+            if (inOutDisp.Y < minDy) {
+                inOutDisp.Y = (std::min)(0.0f, minDy);
+                clipped = true;
+            }
+        }
+    }
+    return clipped;
+}
+
 // Pure, deterministic, zero-heap-allocation kinematic extrapolation engine.
 // Safe for 300 Hz production execution and offline unit/replay testing.
 class KinematicEngine {
@@ -251,6 +303,8 @@ public:
     OnlineValidationStats Stats() const noexcept { return stats_; }
 
     void ResetValidationStats() noexcept { stats_ = OnlineValidationStats{}; }
+
+    void RecordWorldClipEvent() noexcept { ++stats_.worldClipCount; }
 
     Result Evaluate(const Input& in,
                     const Config& rawCfg,
@@ -309,8 +363,11 @@ public:
                 return out;
             }
         } else {
-            // Tick-boundary deduplication: only advance kinematic state when a real
-            // game tick or spatial/velocity update has occurred.
+            // Tick-boundary deduplication: only advance position/world-delta state when a
+            // real game tick or spatial displacement (or >=40ms heartbeat) has occurred.
+            // Mid-tick reported-velocity jitter alone must NEVER reset lastStateAdvanceUs
+            // or synthesize a fake zero worldDeltaVel (which would collapse sampleAgeMs and
+            // cause a 4x worldDeltaVel spike on the next tick).
             const float posDelta = (in.rootPos - slot.lastObsPos).Size();
             const float velDelta = (safeReportedVel - slot.lastObsVel).Size();
             const bool simTickAdvanced = useSimClock && (in.simTick != slot.lastSimTick);
@@ -319,9 +376,9 @@ public:
             const uint64_t sinceAdvanceUs = obsSampleUs > slot.lastStateAdvanceUs
                 ? (obsSampleUs - slot.lastStateAdvanceUs)
                 : 0ull;
-            const bool heartbeatAdvance = sinceAdvanceUs >= 25'000ull;
+            const bool heartbeatAdvance = sinceAdvanceUs >= 40'000ull;
 
-            if (simTickAdvanced || spatialAdvanced || velAdvanced || heartbeatAdvance) {
+            if (simTickAdvanced || spatialAdvanced || heartbeatAdvance) {
                 const float dtSec = static_cast<float>(sinceAdvanceUs) * 1e-6f;
                 const bool validDt = dtSec >= 0.002f && dtSec <= 0.120f;
 
@@ -473,6 +530,31 @@ public:
                 }
                 if (slot.warmupTicksRemaining > 0 && (simTickAdvanced || spatialAdvanced))
                     --slot.warmupTicksRemaining;
+            } else if (velAdvanced) {
+                // Mid-tick velocity-only update: catch immediate sharp reversals/stops from
+                // reported velocity without touching lastObsPos / lastStateAdvanceUs.
+                const bool midReversal = TargetPipeline::DetectTargetVelocityReversal(
+                    slot.filteredVelocity, safeReportedVel, 1.4f);
+                bool midAngleFlip = false;
+                {
+                    const float prevH = std::hypot(slot.filteredVelocity.X, slot.filteredVelocity.Z);
+                    const float currH = std::hypot(safeReportedVel.X, safeReportedVel.Z);
+                    if (prevH >= 1.4f && currH >= 0.8f) {
+                        const float cosTheta =
+                            (slot.filteredVelocity.X * safeReportedVel.X +
+                             slot.filteredVelocity.Z * safeReportedVel.Z) /
+                            (prevH * currH);
+                        midAngleFlip = cosTheta < -0.25f;
+                    }
+                }
+                if (midReversal || midAngleFlip) {
+                    slot.horizAccel = {};
+                    slot.filteredVelocity = safeReportedVel;
+                    slot.reversalLatchUs = obsSampleUs;
+                    slot.reversalActive = true;
+                    PushReversalTimestamp(slot, obsSampleUs);
+                }
+                slot.lastObsVel = safeReportedVel;
             }
             slot.lastSampleUs = obsSampleUs;
             slot.bodyAuthorityRevision = in.bodyAuthorityRevision;
@@ -539,6 +621,14 @@ public:
             in.motionState.kind == EntityMotionState::Kind::AirborneFalling;
         const bool isBallisticAirborne = cfg.useBallisticGravity && isAirborne && in.motionState.isBallistic;
 
+        // BallisticOnly mode strictly extrapolates ballistic airborne targets;
+        // grounded and gliding targets stay untouched (while keeping filter state warm).
+        if (cfg.mode == Mode::BallisticOnly && !isBallisticAirborne) {
+            out.regime = Regime::Off;
+            out.active = false;
+            return out;
+        }
+
         // Stationary deadband: output exact zero so standing targets stay rock-steady.
         if (totalSpeed < cfg.stationaryDeadbandMps && !isBallisticAirborne) {
             out.regime = Regime::Stationary;
@@ -564,10 +654,8 @@ public:
                 horizonCapMs = (std::min)(cfg.maxHorizonMs, kMaxSampleAgeMs);
                 break;
             case Mode::BallisticOnly:
-                pipelineMs = isBallisticAirborne ? cfg.pipelineLatencyMs : 0.0f;
-                horizonCapMs = isBallisticAirborne
-                    ? cfg.maxHorizonMs
-                    : (std::min)(cfg.maxHorizonMs, 16.0f);
+                pipelineMs = cfg.pipelineLatencyMs;
+                horizonCapMs = cfg.maxHorizonMs;
                 break;
             case Mode::AdaptiveKinematic:
             default:
@@ -671,45 +759,9 @@ public:
 
         // Optional Embree static world collision clipping (walls & floor).
         if (cfg.useEmbreeWorldClip && in.allowWorldClip && worldClipFn != nullptr) {
-            const float dispLen = disp.Size();
-            if (dispLen > 0.04f) {
-                const Vector3 traceStart = in.aimBonePos;
-                const Vector3 traceEnd = in.aimBonePos + disp;
-                const WorldClipHit wallHit = worldClipFn(traceStart, traceEnd, worldClipCtx);
-                if (wallHit.hit && std::isfinite(wallHit.fraction) &&
-                    wallHit.fraction >= 0.0f && wallHit.fraction < 1.0f) {
-                    const float safeFrac = std::clamp(wallHit.fraction - 0.06f, 0.0f, 1.0f);
-                    Vector3 clipped = disp * safeFrac;
-                    // Tangent wall-slide projection for remaining displacement if normal is valid.
-                    const float nLen = wallHit.hitNormal.Size();
-                    if (IsFiniteVec(wallHit.hitNormal) && nLen > 0.5f && nLen < 1.5f) {
-                        const Vector3 n = wallHit.hitNormal / nLen;
-                        const Vector3 rem = disp * (1.0f - safeFrac);
-                        const float intoWall = rem.X * n.X + rem.Y * n.Y + rem.Z * n.Z;
-                        if (intoWall < 0.0f) {
-                            const Vector3 tangent = rem - n * intoWall;
-                            clipped += tangent * 0.45f;
-                        }
-                    }
-                    disp = clipped;
-                    out.clippedByWorld = true;
-                    ++stats_.worldClipCount;
-                }
-
-                // Floor clamp when moving downward so airborne targets never sink underground.
-                if (disp.Y < -0.02f) {
-                    const Vector3 floorStart(in.rootPos.X + disp.X, in.rootPos.Y + 0.25f, in.rootPos.Z + disp.Z);
-                    const Vector3 floorEnd(in.rootPos.X + disp.X, in.rootPos.Y + disp.Y - 0.05f, in.rootPos.Z + disp.Z);
-                    const WorldClipHit floorHit = worldClipFn(floorStart, floorEnd, worldClipCtx);
-                    if (floorHit.hit && std::isfinite(floorHit.hitPosition.Y)) {
-                        const float minDy = floorHit.hitPosition.Y - in.rootPos.Y;
-                        if (disp.Y < minDy) {
-                            disp.Y = (std::min)(0.0f, minDy);
-                            out.clippedByWorld = true;
-                            ++stats_.worldClipCount;
-                        }
-                    }
-                }
+            if (ApplyWorldClip(in.rootPos, in.aimBonePos, disp, worldClipFn, worldClipCtx)) {
+                out.clippedByWorld = true;
+                ++stats_.worldClipCount;
             }
         }
 
@@ -735,14 +787,18 @@ public:
         out.active = true;
 
         // Record online self-validation checkpoint (throttled to ~1 every 12ms per actor).
+        // disp advances rootPos (observed at anchorUs = nowUs - effectiveSampleAgeMs) to the
+        // delivery instant nowUs + effectiveDeliveryLeadMs (NOT nowUs + appliedHorizonMs, which
+        // would double-count effectiveSampleAgeMs!).
         if (in.horizonKind == WeaponHorizonKind::HitscanOrBeam &&
             out.appliedHorizonMs >= 4.0f &&
             disp.Size() >= 0.01f &&
             (slot.lastValidationRecordUs == 0 ||
              (nowUs > slot.lastValidationRecordUs && (nowUs - slot.lastValidationRecordUs) >= 12'000ull))) {
+            const float deliveryLeadMs = (std::max)(0.0f, baseHorizonMs - effectiveSampleAgeMs);
             RecordValidationCheckpoint(
                 slot,
-                nowUs + static_cast<uint64_t>(out.appliedHorizonMs * 1000.0f),
+                nowUs + static_cast<uint64_t>(deliveryLeadMs * 1000.0f),
                 in.rootPos,
                 in.rootPos + disp);
             slot.lastValidationRecordUs = nowUs;

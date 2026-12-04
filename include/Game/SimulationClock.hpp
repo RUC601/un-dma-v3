@@ -180,6 +180,7 @@ public:
         lastTickAdvanceUs_ = 0;
         monotonicConfirmations_ = 0;
         nonAdvanceStreak_ = 0;
+        outOfBandStepStreak_ = 0;
         tickPeriodEmaUs_ = static_cast<float>(kDefaultTickPeriodUs);
     }
 
@@ -263,7 +264,7 @@ public:
         const bool plausibleStep =
             forward &&
             tickDelta >= 1u && tickDelta <= 16u &&
-            qpcDeltaUs >= 2000ull && qpcDeltaUs <= 500'000ull;
+            qpcDeltaUs >= 500ull && qpcDeltaUs <= 500'000ull;
 
         lastObservedTick_ = parsed.currentTick;
         state_.currentTick = parsed.currentTick;
@@ -274,6 +275,7 @@ public:
             lastTickAdvanceUs_ = sampleQpcUs;
             state_.lastTickAdvanceQpcUs = sampleQpcUs;
             monotonicConfirmations_ = 0;
+            outOfBandStepStreak_ = 0;
             state_.status = Status::ImplausibleData;
             state_.valid = false;
             ++state_.rejectCount;
@@ -285,13 +287,24 @@ public:
         if (perTickUs < 6000.0f || perTickUs > 40000.0f) {
             lastTickAdvanceUs_ = sampleQpcUs;
             state_.lastTickAdvanceQpcUs = sampleQpcUs;
+            // Once already LiveVerified, a single DMA frame stall can delay observing tick N
+            // so tick N+1 arrives < 6ms later. Tolerate a single jittered forward step without
+            // dropping LiveVerified (skip EMA update), and fail closed on >= 2 consecutive
+            // out-of-band steps or during initial verification.
+            if (state_.valid && monotonicConfirmations_ >= 2u && outOfBandStepStreak_ == 0u) {
+                ++outOfBandStepStreak_;
+                ++state_.tickAdvanceCount;
+                return state_;
+            }
             monotonicConfirmations_ = 0;
+            outOfBandStepStreak_ = 0;
             state_.status = Status::ImplausibleData;
             state_.valid = false;
             ++state_.rejectCount;
             return state_;
         }
 
+        outOfBandStepStreak_ = 0;
         lastTickAdvanceUs_ = sampleQpcUs;
         state_.lastTickAdvanceQpcUs = sampleQpcUs;
         ++state_.tickAdvanceCount;
@@ -325,6 +338,7 @@ private:
     uint64_t lastTickAdvanceUs_ = 0;
     uint32_t monotonicConfirmations_ = 0;
     uint32_t nonAdvanceStreak_ = 0;
+    uint32_t outOfBandStepStreak_ = 0;
     float tickPeriodEmaUs_ = static_cast<float>(kDefaultTickPeriodUs);
 };
 
@@ -334,7 +348,8 @@ class PublishedClock {
 public:
     void Publish(const Snapshot& snap) noexcept {
         const uint64_t seq = seq_.load(std::memory_order_relaxed);
-        seq_.store(seq + 1u, std::memory_order_release);
+        seq_.store(seq + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         snapshot_ = snap;
         seq_.store(seq + 2u, std::memory_order_release);
     }
@@ -345,7 +360,8 @@ public:
             if ((s1 & 1u) != 0u)
                 continue;
             const Snapshot copy = snapshot_;
-            const uint64_t s2 = seq_.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t s2 = seq_.load(std::memory_order_relaxed);
             if (s1 == s2)
                 return copy;
         }

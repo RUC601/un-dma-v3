@@ -447,10 +447,16 @@ void UI::AimbotPage() {
                     : ext.mode == OW::Config::kExtrapolationModeSampleAgeOnly ? (zh ? "仅采样年龄" : "SampleAge")
                     : ext.mode == OW::Config::kExtrapolationModeBallisticOnly ? (zh ? "仅滞空弹道" : "Ballistic")
                     : (zh ? "自适应运动学" : "Adaptive");
-                ImGui::TextDisabled("%s (%.0f ms) · %s",
-                    modeShort,
-                    ext.pipelineLatencyMs,
-                    zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+                if (!extEnabled || ext.mode == OW::Config::kExtrapolationModeSampleAgeOnly) {
+                    ImGui::TextDisabled("%s · %s",
+                        modeShort,
+                        zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+                } else {
+                    ImGui::TextDisabled("%s (%.0f ms) · %s",
+                        modeShort,
+                        ext.pipelineLatencyMs,
+                        zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+                }
             }
 
         }, "Target Switching", [&]() {

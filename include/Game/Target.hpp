@@ -3064,6 +3064,43 @@ namespace OW {
             const EntityMotionState candidateEntityMotion = extrapFeatureEnabled
                 ? TargetingDetail::EstimateMotionState(entity, Vector2{})
                 : EntityMotionState{};
+            const bool candPredictionEnabled = !contourFallback && ResolvePredictionEnabled(
+                ClampPredictionOverride(Config::View_aimbotPredictionMode()),
+                weaponSpec, predit);
+            const bool candHasLeadSolver = candPredictionEnabled &&
+                (projectileSpec.projectileSpeed > 0.0f || projectileSpec.castDelayMs > 0.0f);
+            const Vector3 candRootPos = !TargetingDetail::IsZeroVector(entity.pos)
+                ? entity.pos
+                : (!TargetingDetail::IsZeroVector(entity.chest_pos) ? entity.chest_pos : entity.head_pos);
+            Extrapolation::Result candExtrapResult{};
+            if (extrapFeatureEnabled && !contourFallback && !TargetingDetail::IsZeroVector(candRootPos)) {
+                // Evaluate actor kinematics ONCE per candidate (single lock, single stat update,
+                // single online validation sample). Per-bone Embree world-clipping runs lock-free
+                // inside the bone ladder via Extrapolation::ApplyWorldClip.
+                Extrapolation::Input extIn{};
+                extIn.actorKey = candidateKey;
+                extIn.actorGeneration = entity.actor_generation;
+                extIn.bodyAuthorityRevision = entity.body_authority_revision;
+                extIn.nowUs = extrapEvalNowUs;
+                extIn.sampleTimeUs = entity.sample_time_us;
+                extIn.positionChangedTimeUs = entity.position_changed_time_us;
+                extIn.simTick = entity.sim_tick;
+                extIn.simSubtickUs = entity.sim_subtick_us;
+                extIn.simClockValid = entity.sim_clock_valid;
+                extIn.rootPos = candRootPos;
+                extIn.aimBonePos = candRootPos;
+                extIn.reportedVelocity = entity.velocity;
+                extIn.motionState = candidateEntityMotion;
+                extIn.horizonKind = candHasLeadSolver
+                    ? Extrapolation::WeaponHorizonKind::ProjectilePreFire
+                    : Extrapolation::WeaponHorizonKind::HitscanOrBeam;
+                extIn.allowWorldClip = false;
+                {
+                    auto& extHub = ExtrapolationRuntime::Global();
+                    std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
+                    candExtrapResult = extHub.Engine().Evaluate(extIn, activeExtrapCfg);
+                }
+            }
 
             for (size_t step = 0; step < attemptCount; ++step) {
                 int candidateBoneId = BONE_HEAD;
@@ -3115,44 +3152,27 @@ namespace OW {
                     }
                 }
 
-                const bool stepPredictionEnabled = !contourFallback && ResolvePredictionEnabled(
-                    ClampPredictionOverride(Config::View_aimbotPredictionMode()),
-                    weaponSpec, predit);
-                const bool stepIsProjectile = stepPredictionEnabled && projectileSpec.projectileSpeed > 0.0f;
-
-                Extrapolation::Result stepExtrapResult{};
+                Extrapolation::Result stepExtrapResult = candExtrapResult;
                 Vector3 leadInputPoint = rootPosition;
-                if (extrapFeatureEnabled && !contourFallback) {
-                    Extrapolation::Input extIn{};
-                    extIn.actorKey = candidateKey;
-                    extIn.actorGeneration = entity.actor_generation;
-                    extIn.bodyAuthorityRevision = entity.body_authority_revision;
-                    extIn.nowUs = extrapEvalNowUs;
-                    extIn.sampleTimeUs = entity.sample_time_us;
-                    extIn.positionChangedTimeUs = entity.position_changed_time_us;
-                    extIn.simTick = entity.sim_tick;
-                    extIn.simSubtickUs = entity.sim_subtick_us;
-                    extIn.simClockValid = entity.sim_clock_valid;
-                    extIn.rootPos = !TargetingDetail::IsZeroVector(entity.pos) ? entity.pos : rootPosition;
-                    extIn.aimBonePos = rootPosition;
-                    extIn.reportedVelocity = entity.velocity;
-                    extIn.motionState = candidateEntityMotion;
-                    extIn.horizonKind = stepIsProjectile
-                        ? Extrapolation::WeaponHorizonKind::ProjectilePreFire
-                        : Extrapolation::WeaponHorizonKind::HitscanOrBeam;
-                    extIn.allowWorldClip = embreeStaticReady;
-                    {
-                        auto& extHub = ExtrapolationRuntime::Global();
-                        std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
-                        stepExtrapResult = extHub.Engine().Evaluate(
-                            extIn,
-                            activeExtrapCfg,
-                            embreeStaticReady ? &ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr,
-                            embreeSnap.get());
+                if (extrapFeatureEnabled && !contourFallback && stepExtrapResult.active) {
+                    if (activeExtrapCfg.useEmbreeWorldClip && embreeStaticReady) {
+                        const Vector3 clipRoot = !TargetingDetail::IsZeroVector(entity.pos)
+                            ? entity.pos
+                            : rootPosition;
+                        if (Extrapolation::ApplyWorldClip(
+                                clipRoot,
+                                rootPosition,
+                                stepExtrapResult.displacement,
+                                &ExtrapolationRuntime::EmbreeWorldClipTrampoline,
+                                embreeSnap.get())) {
+                            stepExtrapResult.clippedByWorld = true;
+                        }
                     }
-                    if (stepIsProjectile && stepExtrapResult.active) {
-                        // Projectile path: pre-shift only by non-overlapping observation freshness;
-                        // ResolveLeadPrediction handles outputInputDelayMs + settleMs + flight intercept.
+                    stepExtrapResult.extrapolatedPoint = rootPosition + stepExtrapResult.displacement;
+                    if (candHasLeadSolver) {
+                        // Projectile / cast-delay path: pre-shift only by non-overlapping observation
+                        // freshness; ResolveLeadPrediction handles outputInputDelayMs + settleMs +
+                        // castDelayMs + flight intercept.
                         leadInputPoint = stepExtrapResult.extrapolatedPoint;
                     }
                 }
@@ -3161,12 +3181,12 @@ namespace OW {
                     entity,
                     leadInputPoint,
                     projectileSpec,
-                    stepPredictionEnabled,
+                    candPredictionEnabled,
                     secondary);
                 // Keep rawAimPoint anchored to the observed bone so MakeNativeHitWindowInput
                 // derives total displacement (extrap + ballistic pre-fire) coherently.
                 lead.rawAimPoint = rootPosition;
-                if (!stepIsProjectile && stepExtrapResult.active) {
+                if (!candHasLeadSolver && stepExtrapResult.active) {
                     lead.preFireAimPoint = stepExtrapResult.extrapolatedPoint;
                     lead.finalAimPoint = stepExtrapResult.extrapolatedPoint;
                 }
@@ -3274,9 +3294,15 @@ namespace OW {
                     hasPreAimSeed = true;
                     preAimSeedBoneId = candidateBoneId;
                     preAimSeedRoot = rootPosition;
-                    preAimSeedAim = resolvedAimPoint;
+                    // Deconfliction: keep PreAim wall-edge anchor un-extrapolated on hitscan so
+                    // moving enemies behind cover never push the parked edge point off the corner.
+                    preAimSeedAim = (!candHasLeadSolver && stepExtrapResult.active)
+                        ? rootPosition
+                        : resolvedAimPoint;
                     preAimSeedDistance = boneDistance;
-                    preAimSeedAngleDeg = boneAngleDeg;
+                    preAimSeedAngleDeg = (fovContext.valid && !candHasLeadSolver && stepExtrapResult.active)
+                        ? TargetingDetail::FovScoreDeg(fovContext, preAimSeedAim)
+                        : boneAngleDeg;
                     preAimSeedFovBaseDeg = rawDynamicFovDeg;
                     preAimSeedPeekGateDeg = bonePeekGateDeg;
                     preAimSeedSegments = chordPlan.segmentCount;
@@ -4363,6 +4389,8 @@ namespace OW {
                 Extrapolation::OnlineValidationStats statsSnap{};
                 {
                     std::lock_guard<std::mutex> extLock(extHub.EngineMutex());
+                    if (best.extrapolation.clippedByWorld)
+                        extHub.Engine().RecordWorldClipEvent();
                     statsSnap = extHub.Engine().Stats();
                 }
                 ExtrapolationRuntime::PublishFromResult(teleRes, teleCfg, statsSnap);
@@ -4670,10 +4698,14 @@ namespace OW {
                 }
                 Vector3 sampleDisplacement{};
                 const Extrapolation::Config trigExtrapCfg = ReadRuntimeExtrapolationConfig();
-                if (trigExtrapCfg.enabled &&
+                const bool trigHasLeadSolver = resolvedPrediction &&
+                    (projectileSpec.projectileSpeed > 0.0f || projectileSpec.castDelayMs > 0.0f);
+                const bool trigUseUnifiedExtrap =
+                    trigExtrapCfg.enabled &&
                     trigExtrapCfg.mode != Extrapolation::Mode::Off &&
                     trigExtrapCfg.applyToTriggerbot &&
-                    !contourFallback) {
+                    !contourFallback;
+                if (trigUseUnifiedExtrap) {
                     const EntityMotionState trigMotion = TargetingDetail::EstimateMotionState(entity, Vector2{});
                     Extrapolation::Input extIn{};
                     extIn.actorKey = TargetingDetail::StableTargetKey(entity);
@@ -4689,7 +4721,7 @@ namespace OW {
                     extIn.aimBonePos = !TargetingDetail::IsZeroVector(entity.head_pos) ? entity.head_pos : extIn.rootPos;
                     extIn.reportedVelocity = entity.velocity;
                     extIn.motionState = trigMotion;
-                    extIn.horizonKind = (resolvedPrediction && projectileSpec.projectileSpeed > 0.0f)
+                    extIn.horizonKind = trigHasLeadSolver
                         ? Extrapolation::WeaponHorizonKind::ProjectilePreFire
                         : Extrapolation::WeaponHorizonKind::HitscanOrBeam;
                     extIn.allowWorldClip = embreeStaticReady;
@@ -4750,13 +4782,28 @@ namespace OW {
                         continue;
                     }
 
-                    const LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
+                    const bool trigPreShiftLead = trigUseUnifiedExtrap && trigHasLeadSolver;
+                    const Vector3 trigLeadInputPoint = trigPreShiftLead
+                        ? (rawAimPoint + sampleDisplacement)
+                        : rawAimPoint;
+                    LeadPredictionResult lead = TargetingDetail::ResolveLeadPrediction(
                         entity,
-                        rawAimPoint,
+                        trigLeadInputPoint,
                         projectileSpec,
                         resolvedPrediction,
                         secondary);
-                    const Vector3 aimPoint = lead.finalAimPoint + sampleDisplacement;
+                    if (trigPreShiftLead) {
+                        // Keep rawAimPoint anchored to the observed bone so MakeNativeHitWindowInput
+                        // derives total displacement (freshness + ballistic pre-fire) coherently
+                        // without double-adding sampleDisplacement in NativeHitWindowScore.
+                        lead.rawAimPoint = rawAimPoint;
+                    }
+                    const Vector3 aimPoint = trigPreShiftLead
+                        ? lead.finalAimPoint
+                        : (lead.finalAimPoint + sampleDisplacement);
+                    const Vector3 trigExtraHitboxDisp = trigPreShiftLead
+                        ? Vector3{}
+                        : sampleDisplacement;
                     if (TargetingDetail::IsZeroVector(aimPoint) ||
                         !TargetingDetail::IsFiniteVector(aimPoint))
                         continue;
@@ -4795,7 +4842,7 @@ namespace OW {
                         if (nativeInputUsable) {
                             // Use the crosshair direction and preserve range for projectile flight time.
                             nativeScore = NativeHitWindowScore(entity, boneId, now, fovContext.camera,
-                                fovContext.forward * distance, nativeInput, sampleDisplacement);
+                                fovContext.forward * distance, nativeInput, trigExtraHitboxDisp);
                         }
                     }
                     if (nativeInputUsable && !nativeScore)

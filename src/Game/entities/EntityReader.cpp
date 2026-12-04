@@ -140,7 +140,24 @@ bool PrepareSimulationClockPointer(uint64_t epoch, uint64_t scene, uint64_t& out
         OW::SimulationClock::Global().Publish(st.tracker.Current());
     }
 
-    if (!OW::Config::extrapolationEnabled || !OW::Config::extrapolationSimClockSync) {
+    const bool simClockActive =
+        OW::Config::extrapolationEnabled &&
+        OW::Config::extrapolationMode != OW::Config::kExtrapolationModeOff &&
+        OW::Config::extrapolationSimClockSync;
+    if (!simClockActive) {
+        if (st.interpContext != 0 ||
+            st.tracker.Current().valid ||
+            st.tracker.Current().status != OW::SimulationClock::Status::Inactive) {
+            st.levelContext = 0;
+            st.serverSysMgr = 0;
+            st.interpContext = 0;
+            st.resolvedAt = 0;
+            st.nextResolveAllowedAt = 0;
+            st.failStreak = 0;
+            st.loggedFirstSample = false;
+            st.tracker.Reset(epoch, scene);
+            OW::SimulationClock::Global().Publish(st.tracker.Current());
+        }
         return false;
     }
 
