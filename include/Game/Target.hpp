@@ -1956,6 +1956,17 @@ namespace OW {
     // Main target selection (GetVector3)
     // =========================================================================
 
+    inline constexpr AimPriority DeriveAimPriorityForBoneMaskOverride(SkeletonBoneMask rawMask) noexcept {
+        const SkeletonBoneMask mask = NormalizeSkeletonBoneMask(rawMask);
+        if (mask == kSkeletonBoneHead)
+            return AimPriority::HeadOnly;
+        if (mask == kSkeletonBoneNeck || mask == (kSkeletonBoneNeck | kSkeletonBoneChest))
+            return AimPriority::NeckSpread;
+        if ((mask & ~(kSkeletonBoneChest | kSkeletonBonePelvis)) == 0)
+            return AimPriority::BodyCenter;
+        return AimPriority::NearestHitbox;
+    }
+
     // Candidate evaluation changes only a bounded set of worker-local scalar views.
     // No controller state, global config, or per-candidate configuration copy is involved.
     struct AimCandidateConfig {
@@ -1965,6 +1976,9 @@ namespace OW {
         int mode=Config::View_aimbotFovMode(), prediction=Config::View_aimbotPredictionMode();
         bool legacyPrediction=Config::View_Prediction();
         SkeletonBoneMask mask=Config::View_aimbotBoneMask();
+        bool savedSlotRulesActive = Config::slotTargetRules.active;
+        int savedSlotAimPriority = Config::slotTargetRules.aimPriority;
+        std::optional<AimPriority> aimPriorityOverride{};
         explicit AimCandidateConfig(uint64_t hero) {
             if(!active) return;
             value=AimPlan::Resolve(Config::View_aimPlan(),hero);
@@ -1973,7 +1987,12 @@ namespace OW {
                 Config::View_aimbotMinDist()=value.limits.minDistance; Config::View_aimbotMaxDist()=value.limits.maxDistance;
             }
             if(value.overrideAimPoint) {
-                Config::View_aimbotBoneMask()=value.point.boneMask; Config::View_aimbotPredictionMode()=value.point.predictionMode;
+                const SkeletonBoneMask overrideMask = NormalizeSkeletonBoneMask(value.point.boneMask);
+                Config::View_aimbotBoneMask()=overrideMask; Config::View_aimbotPredictionMode()=value.point.predictionMode;
+                aimPriorityOverride = DeriveAimPriorityForBoneMaskOverride(overrideMask);
+                if (savedSlotRulesActive) {
+                    Config::slotTargetRules.aimPriority = static_cast<int>(*aimPriorityOverride);
+                }
                 const auto local=TargetingDetail::SnapshotLocalEntity();
                 Config::View_Prediction()=ResolvePredictionEnabled(ClampPredictionOverride(value.point.predictionMode),
                     ResolveWeaponSpec(local.HeroID,Config::View_aimbotAttack()),legacyPrediction);
@@ -1983,6 +2002,12 @@ namespace OW {
             if(!active) return;
             Config::View_Fov()=fov; Config::View_aimbotMinDist()=lo; Config::View_aimbotMaxDist()=hi;
             Config::View_aimbotFovMode()=mode; Config::View_aimbotPredictionMode()=prediction; Config::View_aimbotBoneMask()=mask; Config::View_Prediction()=legacyPrediction;
+            if (savedSlotRulesActive) {
+                Config::slotTargetRules.aimPriority = savedSlotAimPriority;
+            }
+        }
+        AimPriority ResolveAimPriority(AimPriority fallback) const noexcept {
+            return aimPriorityOverride.value_or(fallback);
         }
         bool PassesStage0(const c_entity& e) const {
             if(!active) return true;
@@ -2307,15 +2332,28 @@ namespace OW {
     }
 
     inline float AimRankingFovScale() {
-        float upper = Config::View_Fov();
+        Config::ScopedConfigRead configRead;
+        float upper = Config::ClampFovDeg(Config::View_Fov());
         if (Config::IsDynamicAimFovActive()) {
-            const auto* dynamic = Config::FindDynamicFovPreset(Config::View_aimbotDynamicFovPresetId());
-            for (int i = 0; i < dynamic->pointCount; ++i)
-                upper = (std::max)(upper, dynamic->points[static_cast<size_t>(i)].fovDeg);
+            if (const auto* dynamic = Config::FindDynamicFovPreset(Config::View_aimbotDynamicFovPresetId())) {
+                const Config::DynamicFovPreset validated = Config::ValidateDynamicFovPresetValue(*dynamic);
+                if (validated.worldDiameterM > 0.0f) {
+                    const float minDistance = std::isfinite(Config::View_aimbotMinDist())
+                        ? (std::max)(0.0f, Config::View_aimbotMinDist())
+                        : 0.0f;
+                    upper = Config::EvaluateDynamicFovPreset(validated, minDistance, upper);
+                } else {
+                    float dynamicUpper = 0.0f;
+                    for (int i = 0; i < validated.pointCount; ++i)
+                        dynamicUpper = (std::max)(dynamicUpper, validated.points[static_cast<size_t>(i)].fovDeg);
+                    if (dynamicUpper > 0.0f)
+                        upper = dynamicUpper;
+                }
+            }
         }
         if (Config::targetAimPlanEnabled)
             for (const auto& group : Config::View_aimPlan().groups)
-                if (group.overrideLimits) upper = (std::max)(upper, group.limits.fov);
+                if (group.overrideLimits) upper = (std::max)(upper, Config::ClampFovDeg(group.limits.fov));
         return upper;
     }
 
@@ -2554,7 +2592,7 @@ namespace OW {
                 hasCoarseAngle = TargetingDetail::ComputeAngularErrorDeg(
                     fovContext, anchor, errYawDeg, errPitchDeg);
                 const float activeFovDeg = TrackingContinuityPolicy::EffectiveFovDeg(
-                    Config::ResolveDynamicAimFovForDistance(baseFovDeg, initialDistance),
+                    Config::ResolveDynamicAimFovForDistance(Config::View_Fov(), initialDistance),
                     applyTrackingExitMargin);
                 const float peekGateCoarseDeg = PreAim::ComputeDynamicPeekAngleDeg(
                     initialDistance,
@@ -2632,7 +2670,12 @@ namespace OW {
                     lockedTargetReversalActive,
                     velYawRate,
                     velPitchRate);
-                if (intentSnapshot.reverseBreakTriggered && !intentSnapshot.reverseExemptByTargetReversal) {
+                const bool allowReverseLockBreak =
+                    !Config::IsFlickBehavior(Config::View_aimBehavior()) ||
+                    Config::IsHumanizerMotionActive();
+                if (allowReverseLockBreak &&
+                    intentSnapshot.reverseBreakTriggered &&
+                    !intentSnapshot.reverseExemptByTargetReversal) {
                     reverseBrokenEntityKey = activeLock.entityKey;
                     reverseBrokenActorGeneration = activeLock.actorGeneration;
                     activeLock.active = false;
@@ -2689,7 +2732,7 @@ namespace OW {
 
             AimCandidateConfig candidateConfig(entity.HeroID);
             const float dynamicFovDeg = Config::ResolveDynamicAimFovForDistance(
-                baseFovDeg, entry.coarseDistance);
+                Config::View_Fov(), entry.coarseDistance);
             const float peekGateDeg = PreAim::ComputeDynamicPeekAngleDeg(
                 entry.coarseDistance,
                 dynamicFovDeg,
@@ -2970,7 +3013,9 @@ namespace OW {
             }
             ++selectableCandidates;
 
-            SkeletonBoneMask rawCandidateMask = Config::slotTargetRules.active && !entity.Team
+            const bool useAllyBoneMask = Config::slotTargetRules.active && !entity.Team &&
+                !candidateConfig.aimPriorityOverride.has_value();
+            SkeletonBoneMask rawCandidateMask = useAllyBoneMask
                 ? Config::slotTargetRules.allyBoneMask
                 : Config::View_aimbotBoneMask();
             const int boneSelectionMode = Config::slotTargetRules.active
@@ -2978,8 +3023,9 @@ namespace OW {
             const int preferredBone = Config::slotTargetRules.active
                 ? Config::slotTargetRules.preferredBone
                 : Config::aimPreferredBone;
-            AimPriority aimPriority = ClampAimPriority(Config::slotTargetRules.active
-                ? Config::slotTargetRules.aimPriority : Config::aimPriority);
+            AimPriority aimPriority = candidateConfig.ResolveAimPriority(
+                ClampAimPriority(Config::slotTargetRules.active
+                    ? Config::slotTargetRules.aimPriority : Config::aimPriority));
             const HitAcceptance hitAcceptance = ClampHitAcceptance(Config::slotTargetRules.active
                 ? Config::slotTargetRules.hitAcceptance : Config::aimHitAcceptance);
             const bool allowLimbExecute = (aimPriority == AimPriority::HeadThenBody) &&
@@ -3018,7 +3064,7 @@ namespace OW {
                     CrossHair,
                     rayNearestBones,
                     AimBoneToSkeletonBoneId(preferredBone),
-                    boneSelectionMode == 1 && entity.velocity.Size() > 2.0f ? 1 : 2,
+                    !candidateConfig.aimPriorityOverride.has_value() && boneSelectionMode == 1 && entity.velocity.Size() > 2.0f ? 1 : 2,
                     retainedBoneId);
                 if (rayNearestBoneCount == 0)
                     continue;
@@ -3131,7 +3177,7 @@ namespace OW {
                             candidateBoneId,
                             rootPosition,
                             AimBoneToSkeletonBoneId(preferredBone),
-                            boneSelectionMode == 1 && entity.velocity.Size() > 2.0f ? 1 : 2,
+                            !candidateConfig.aimPriorityOverride.has_value() && boneSelectionMode == 1 && entity.velocity.Size() > 2.0f ? 1 : 2,
                             nullptr,
                             retainedBoneId)) {
                         break;
@@ -3280,7 +3326,7 @@ namespace OW {
                     ? fovContext.camera.DistTo(rootPosition)
                     : ranked.s0.coarseDistance;
                 const float rawDynamicFovDeg = Config::ResolveDynamicAimFovForDistance(
-                    baseFovDeg, boneDistance);
+                    Config::View_Fov(), boneDistance);
                 const float bonePeekGateDeg = PreAim::ComputeDynamicPeekAngleDeg(
                     boneDistance, rawDynamicFovDeg, projectileSpec.projectileSpeed,
                     PreAim::DefaultPeekSpeedMps(entity.HeroID));
@@ -4411,7 +4457,7 @@ namespace OW {
             AimCandidateConfig selectedConfig(best.entitySnapshot.HeroID);
             if (best.effectiveFovDeg <= 0.0f) {
                 best.effectiveFovDeg = Config::ResolveDynamicAimFovForDistance(
-                    baseFovDeg, best.distance);
+                    Config::View_Fov(), best.distance);
             }
             best.dynamicFov = Config::IsDynamicAimFovActive();
             best.dynamicFovPresetId = best.dynamicFov ? Config::View_aimbotDynamicFovPresetId() : -1;

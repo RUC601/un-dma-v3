@@ -454,6 +454,157 @@ int main() {
         spammer.join();
     }
 
+    // 12. Dynamic FOV presets (curve id=1 + worldDiameterM=3.75m id=5) and hero slot bindings
+    //     persist cleanly across SaveAllConfig -> clear -> LoadConfig, and invalid/empty preset
+    //     references coerce safely back to Fixed mode without corrupting state.
+    {
+        const std::string dynCfgPath = (tempDir / "dynamic_fov_roundtrip.ini").string();
+        {
+            OW::Config::ScopedConfigEdit edit;
+            OW::Config::DynamicFovPreset curve{};
+            curve.id = 1;
+            curve.name = "ssz dynamic fov";
+            curve.smooth = true;
+            curve.worldDiameterM = 0.0f;
+            curve.pointCount = 5;
+            curve.points[0] = { 0.0f, 180.0f };
+            curve.points[1] = { 5.0588f, 112.0f };
+            curve.points[2] = { 10.0f, 30.0f };
+            curve.points[3] = { 20.0f, 8.0f };
+            curve.points[4] = { 30.0f, 5.0f };
+
+            OW::Config::DynamicFovPreset fiveWidths{};
+            fiveWidths.id = 5;
+            fiveWidths.name = "ssz five body widths";
+            fiveWidths.smooth = true;
+            fiveWidths.worldDiameterM = 3.75f;
+            fiveWidths.pointCount = 5;
+            fiveWidths.points[0] = { 0.0f, 90.0f };
+            fiveWidths.points[1] = { 5.0f, 90.0f };
+            fiveWidths.points[2] = { 10.0f, 90.0f };
+            fiveWidths.points[3] = { 30.0f, 90.0f };
+            fiveWidths.points[4] = { 500.0f, 90.0f };
+
+            OW::Config::View_dynamicFovPresets() = { curve, fiveWidths };
+            OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+            OW::Config::View_aimbotDynamicFovPresetId() = 1;
+        }
+        {
+            OW::Config::HeroPreset sysPreset = OW::Config::GetSystemHeroPreset();
+            sysPreset.fovMode = OW::Config::kFovModeDynamicPreset;
+            sysPreset.dynamicFovPresetId = 1;
+            OW::Config::SetSystemAimPreset(sysPreset);
+
+            OW::Config::HeroPreset cassidy = OW::Config::GetHeroAimPresetOrDefault(OW::eHero::HERO_CASSIDY, 0);
+            cassidy.fovMode = OW::Config::kFovModeDynamicPreset;
+            cassidy.dynamicFovPresetId = 5;
+            OW::Config::SetHeroAimPreset(OW::eHero::HERO_CASSIDY, 0, cassidy);
+
+            OW::Config::HeroPreset ana = OW::Config::GetHeroAimPresetOrDefault(OW::eHero::HERO_ANA, 0);
+            ana.fovMode = OW::Config::kFovModeDynamicPreset;
+            ana.dynamicFovPresetId = 1;
+            OW::Config::SetHeroAimPreset(OW::eHero::HERO_ANA, 0, ana);
+        }
+        Check(OW::Config::SaveAllConfig(dynCfgPath), "Dynamic FOV SaveAllConfig succeeds");
+
+        {
+            OW::Config::ScopedConfigEdit edit;
+            OW::Config::View_dynamicFovPresets().clear();
+            OW::Config::View_aimbotFovMode() = OW::Config::kFovModeFixed;
+            OW::Config::View_aimbotDynamicFovPresetId() = -1;
+        }
+        Check(OW::Config::LoadConfig(dynCfgPath) == OW::Config::ConfigLoadResult::Loaded,
+              "Dynamic FOV LoadConfig succeeds");
+        {
+            OW::Config::ScopedConfigRead readScope;
+            const auto& presets = OW::Config::Read_dynamicFovPresets();
+            Check(presets.size() == 2, "Reloaded dynamicFovPresets has 2 entries");
+            const auto* p1 = OW::Config::FindDynamicFovPreset(1);
+            const auto* p5 = OW::Config::FindDynamicFovPreset(5);
+            Check(p1 != nullptr && p1->name == "ssz dynamic fov" && std::abs(p1->worldDiameterM) < 0.001f,
+                  "Reloaded preset id=1 matches ssz dynamic fov");
+            Check(p5 != nullptr && p5->name == "ssz five body widths" && std::abs(p5->worldDiameterM - 3.75f) < 0.001f,
+                  "Reloaded preset id=5 matches ssz five body widths (3.75m)");
+            Check(OW::Config::View_aimbotFovMode() == OW::Config::kFovModeDynamicPreset &&
+                  OW::Config::View_aimbotDynamicFovPresetId() == 1,
+                  "Reloaded active global FOV mode retains dynamic preset id=1");
+            OW::Config::HeroSlotPreset cassidySlot{};
+            OW::Config::HeroSlotPreset anaSlot{};
+            Check(OW::Config::TryGetHeroAimSlot(OW::eHero::HERO_CASSIDY, 0, cassidySlot) &&
+                  cassidySlot.preset.fovMode == OW::Config::kFovModeDynamicPreset &&
+                  cassidySlot.preset.dynamicFovPresetId == 5,
+                  "Cassidy slot 0 retains dynamic preset id=5 after reload");
+            Check(OW::Config::TryGetHeroAimSlot(OW::eHero::HERO_ANA, 0, anaSlot) &&
+                  anaSlot.preset.fovMode == OW::Config::kFovModeDynamicPreset &&
+                  anaSlot.preset.dynamicFovPresetId == 1,
+                  "Ana slot 0 retains dynamic preset id=1 after reload");
+        }
+        {
+            const OW::Config::HeroPreset sysReloaded = OW::Config::GetSystemHeroPreset();
+            Check(sysReloaded.fovMode == OW::Config::kFovModeDynamicPreset &&
+                  sysReloaded.dynamicFovPresetId == 1,
+                  "GetSystemHeroPreset retains dynamic preset id=1 after reload");
+        }
+
+        // Delete preset id=1 (matching DrawMiscDynamicFovPage Delete path) and verify
+        // gSystemHeroFallback, active globals, Ana slot, and persisted globalDefaultsJson
+        // all coerce back to Fixed (-1) while Cassidy's id=5 binding stays intact.
+        {
+            OW::Config::ScopedConfigEdit edit;
+            auto& presets = OW::Config::View_dynamicFovPresets();
+            presets.erase(
+                std::remove_if(presets.begin(), presets.end(),
+                               [](const OW::Config::DynamicFovPreset& p) { return p.id == 1; }),
+                presets.end());
+        }
+        {
+            const OW::Config::HeroPreset sysAfterDelete = OW::Config::GetSystemHeroPreset();
+            Check(sysAfterDelete.fovMode == OW::Config::kFovModeFixed &&
+                  sysAfterDelete.dynamicFovPresetId == -1,
+                  "GetSystemHeroPreset coerces dangling deleted preset id=1 to Fixed (-1)");
+            OW::Config::ScopedConfigRead readScope;
+            Check(OW::Config::View_aimbotFovMode() == OW::Config::kFovModeFixed &&
+                  OW::Config::View_aimbotDynamicFovPresetId() == -1,
+                  "Active aimbotFovMode coerces to Fixed (-1) after preset id=1 deletion");
+            OW::Config::HeroSlotPreset cassidySlot{};
+            OW::Config::HeroSlotPreset anaSlot{};
+            Check(OW::Config::TryGetHeroAimSlot(OW::eHero::HERO_ANA, 0, anaSlot) &&
+                  anaSlot.preset.fovMode == OW::Config::kFovModeFixed &&
+                  anaSlot.preset.dynamicFovPresetId == -1,
+                  "Ana slot 0 coerces to Fixed (-1) after preset id=1 deletion");
+            Check(OW::Config::TryGetHeroAimSlot(OW::eHero::HERO_CASSIDY, 0, cassidySlot) &&
+                  cassidySlot.preset.fovMode == OW::Config::kFovModeDynamicPreset &&
+                  cassidySlot.preset.dynamicFovPresetId == 5,
+                  "Cassidy slot 0 keeps preset id=5 after preset id=1 deletion");
+        }
+        // Also verify ValidateAimCustomPresetsUnlocked coerces dangling aimbotFovMode=1/id=999
+        // back to Fixed (0) during SaveAllConfig -> reload.
+        {
+            OW::Config::ScopedConfigEdit edit;
+            OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+            OW::Config::View_aimbotDynamicFovPresetId() = 999;
+        }
+        Check(OW::Config::SaveAllConfig(dynCfgPath), "SaveAllConfig after preset id=1 deletion succeeds");
+        {
+            OW::Config::ScopedConfigRead readScope;
+            Check(OW::Config::View_aimbotFovMode() == OW::Config::kFovModeFixed &&
+                  OW::Config::View_aimbotDynamicFovPresetId() == -1,
+                  "ValidateAimCustomPresetsUnlocked coerces dangling id=999 to Fixed (-1)");
+        }
+        Check(OW::Config::LoadConfig(dynCfgPath) == OW::Config::ConfigLoadResult::Loaded,
+              "Reload after preset id=1 deletion succeeds");
+        {
+            const OW::Config::HeroPreset sysReloadedAfterDelete = OW::Config::GetSystemHeroPreset();
+            Check(sysReloadedAfterDelete.fovMode == OW::Config::kFovModeFixed &&
+                  sysReloadedAfterDelete.dynamicFovPresetId == -1,
+                  "Persisted globalDefaultsJson reloads as Fixed (-1) after preset id=1 deletion");
+            OW::Config::ScopedConfigRead readScope;
+            Check(OW::Config::Read_dynamicFovPresets().size() == 1 &&
+                  OW::Config::FindDynamicFovPreset(5) != nullptr,
+                  "Only preset id=5 remains after deletion roundtrip");
+        }
+    }
+
     // Final clean shutdown before temp dir removal.
     (void)OW::Config::FlushAndShutdownAsyncPersistence(cfgPath, 90000);
     fs::remove_all(tempDir, ec);

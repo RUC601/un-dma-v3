@@ -354,6 +354,47 @@ namespace AimbotDetail {
                static_cast<int>(UI::Preferences::VisibilityMode::Vision);
     }
 
+    inline constexpr OW::AimPriority DeriveAimPriorityForBoneMaskOverride(
+        OW::SkeletonBoneMask rawMask) noexcept {
+        const OW::SkeletonBoneMask mask = OW::NormalizeSkeletonBoneMask(rawMask);
+        if (mask == OW::kSkeletonBoneHead)
+            return OW::AimPriority::HeadOnly;
+        if ((mask & ~(OW::kSkeletonBoneChest | OW::kSkeletonBonePelvis)) == 0)
+            return OW::AimPriority::BodyCenter;
+        if (mask == OW::kSkeletonBoneNeck)
+            return OW::AimPriority::NeckSpread;
+        return OW::AimPriority::NearestHitbox;
+    }
+
+    inline OW::SkeletonBoneMask GuidanceLadderBoneMask(
+        const OW::TargetPipeline::GuidanceBoneLadder& ladder) noexcept {
+        if (ladder.nearestMode)
+            return ladder.nearestMask;
+        OW::SkeletonBoneMask mask = 0;
+        for (std::size_t i = 0; i < ladder.count; ++i)
+            mask |= ladder.groups[i];
+        return mask;
+    }
+
+    inline OW::Config::SlotTargetRules BuildSlotTargetRulesForPreset(
+        const OW::Config::HeroPreset& preset) noexcept {
+        OW::Config::SlotTargetRules rules{};
+        rules.active = true;
+        rules.ignoreSombraStealth = preset.ignoreInvisible || preset.ignoreSombraStealth;
+        rules.requireTargetable = preset.requireTargetable;
+        rules.allyHealthMaxPercent = preset.allyHealthMaxPercent;
+        rules.maxTargetSpeedMps = preset.maxTargetSpeedMps;
+        rules.allyBoneMask = preset.allyBoneMask;
+        rules.predictionAlgorithm = preset.predictionAlgorithm;
+        rules.boneSelectionMode = preset.boneSelectionMode;
+        rules.preferredBone = preset.preferredBone;
+        rules.aimPriority = static_cast<int>(OW::ClampAimPriority(preset.aimPriority));
+        rules.hitAcceptance = static_cast<int>(OW::ClampHitAcceptance(preset.hitAcceptance));
+        rules.barrierPolicy = static_cast<int>(OW::ClampBarrierPolicy(preset.barrierPolicy));
+        rules.roleUtilityMode = static_cast<int>(OW::ClampRoleUtilityMode(preset.roleUtilityMode));
+        return rules;
+    }
+
     inline bool AimPresetHasSelectableEntityInDistanceRange(const OW::Config::HeroPreset& preset) {
         const auto frame=OW::consumerFrame?OW::consumerFrame:OW::SnapshotFrame();
         const auto& entities=frame->entities;
@@ -374,6 +415,7 @@ namespace AimbotDetail {
 
         const bool globalRayMode = UI::Preferences::IsRayVisibilityMode(
             UI::Preferences::ActiveVisibilityMode());
+        const OW::Config::SlotTargetRules candidateRules = BuildSlotTargetRulesForPreset(preset);
         for (std::size_t entityIndex=0;entityIndex<entities.size();++entityIndex) {
             const auto& entity=entities[entityIndex];
             const bool contourFallback = contour.enabled && !entity.Vis;
@@ -384,14 +426,6 @@ namespace AimbotDetail {
                 (effective.limits.maxDistance<=0 || d<=effective.limits.maxDistance) : DistancePassesAimPresetRange(d,preset); };
             if (!OW::TargetingDetail::IsRuntimeTargetValid(entity, false))
                 continue;
-            const OW::Config::SlotTargetRules candidateRules{
-                true,
-                preset.ignoreSombraStealth,
-                preset.requireTargetable,
-                preset.allyHealthMaxPercent,
-                preset.maxTargetSpeedMps,
-                preset.allyBoneMask,
-                preset.predictionAlgorithm};
             if (!OW::TargetingDetail::TargetTeamMatches(
                     entity, preset.targetTeam, local, &candidateRules))
                 continue;
@@ -402,44 +436,86 @@ namespace AimbotDetail {
             if (!inRange(chestDistance))
                 continue;
 
-            const auto rawMask = !entity.Team ? preset.allyBoneMask :
+            const OW::SkeletonBoneMask rawMask = !entity.Team ? preset.allyBoneMask :
                 effective.overrideAimPoint ? effective.point.boneMask : preset.aimBoneMask;
-            const auto mask = OW::AimMaskForDistance(rawMask, chestDistance, preset.maxHeadDistance,
-                preset.boneSelectionMode == 0);
-            if (mask == 0)
+            const OW::AimPriority aimPriority = (entity.Team && effective.overrideAimPoint)
+                ? DeriveAimPriorityForBoneMaskOverride(rawMask)
+                : OW::ClampAimPriority(preset.aimPriority);
+            const bool allowLimbExecute = (aimPriority == OW::AimPriority::HeadThenBody) &&
+                entity.Team && std::isfinite(entity.PlayerHealth) &&
+                entity.PlayerHealth > 0.0f && entity.PlayerHealth <= 45.0f;
+            const OW::TargetPipeline::GuidanceBoneLadder ladder =
+                OW::TargetPipeline::BuildGuidanceBoneLadder(
+                    aimPriority,
+                    rawMask,
+                    chestDistance,
+                    preset.maxHeadDistance,
+                    allowLimbExecute);
+            if (ladder.Empty())
                 continue;
-            Vector3 aimPoint{};
-            if(contourFallback) {
-                const auto observation = contour.ResolveMask(entityIndex, mask);
-                if(!observation.evidence.exposed || !observation.evidence.fresh) continue;
-                aimPoint=observation.aimWorld;
-            } else {
-                int boneId = 0;
-                if (!OW::TargetingDetail::TrySelectClosestSelectedSkeletonPoint(entity, mask,
-                        fovContext, frame->view, OW::TargetingDetail::CrosshairCenter(), boneId, aimPoint,
-                        OW::AimBoneToSkeletonBoneId(preset.preferredBone),
-                        preset.boneSelectionMode == 1 && entity.velocity.Size() > 2.0f ? 1 : 2))
+
+            const bool preferExplicitCritical =
+                aimPriority == OW::AimPriority::HeadOnly || aimPriority == OW::AimPriority::HeadThenBody;
+            const std::size_t attemptCount = ladder.nearestMode ? 1u : ladder.count;
+            for (std::size_t step = 0; step < attemptCount; ++step) {
+                Vector3 aimPoint{};
+                if (contourFallback) {
+                    const OW::SkeletonBoneMask stepMask = ladder.nearestMode
+                        ? ladder.nearestMask
+                        : ladder.groups[step];
+                    const auto observation = contour.ResolveMask(entityIndex, stepMask);
+                    if (!observation.evidence.exposed || !observation.evidence.fresh)
+                        continue;
+                    aimPoint = observation.aimWorld;
+                } else if (ladder.nearestMode) {
+                    int boneId = 0;
+                    if (!OW::TargetingDetail::TrySelectClosestSelectedSkeletonPoint(
+                            entity,
+                            ladder.nearestMask,
+                            fovContext,
+                            frame->view,
+                            OW::TargetingDetail::CrosshairCenter(),
+                            boneId,
+                            aimPoint,
+                            OW::AimBoneToSkeletonBoneId(preset.preferredBone),
+                            2)) {
+                        break;
+                    }
+                } else {
+                    int boneId = 0;
+                    if (!OW::TargetingDetail::TryResolveBoneGroupPoint(
+                            entity,
+                            ladder.groups[step],
+                            preferExplicitCritical,
+                            fovContext,
+                            frame->view,
+                            OW::TargetingDetail::CrosshairCenter(),
+                            boneId,
+                            aimPoint)) {
+                        continue;
+                    }
+                }
+                if (!OW::TargetingDetail::IsFiniteVector(aimPoint) ||
+                    OW::TargetingDetail::IsZeroVector(aimPoint)) {
                     continue;
+                }
+
+                const float aimDistance = camera.DistTo(aimPoint);
+                if (!inRange(aimDistance))
+                    continue;
+
+                const float effectiveFovDeg =
+                    effective.overrideLimits ? effective.limits.fov : OW::Config::ResolveRuntimeHeroPresetFovForDistance(preset, aimDistance);
+                const float aimAngleDeg = OW::TargetingDetail::FovScoreDeg(fovContext, aimPoint);
+                if (!OW::TargetingDetail::IsWithinFovDeg(fovContext, aimPoint, effectiveFovDeg))
+                    continue;
+                const OW::AimPlan::RuleObservation postGeoObs{
+                    entity.HeroID, entity.PlayerHealth, entity.PlayerHealthMax,
+                    selectionVisible, aimDistance, aimAngleDeg};
+                if (!OW::AimPlan::Eligible(preset.aimPlan.selection, effective, postGeoObs))
+                    continue;
+                return true;
             }
-            if (!OW::TargetingDetail::IsFiniteVector(aimPoint) ||
-                OW::TargetingDetail::IsZeroVector(aimPoint))
-                continue;
-
-            const float aimDistance = camera.DistTo(aimPoint);
-            if (!inRange(aimDistance))
-                continue;
-
-            const float effectiveFovDeg =
-                effective.overrideLimits?effective.limits.fov:OW::Config::ResolveRuntimeHeroPresetFovForDistance(preset, aimDistance);
-            const float aimAngleDeg = OW::TargetingDetail::FovScoreDeg(fovContext, aimPoint);
-            if (!OW::TargetingDetail::IsWithinFovDeg(fovContext, aimPoint, effectiveFovDeg))
-                continue;
-            const OW::AimPlan::RuleObservation postGeoObs{
-                entity.HeroID, entity.PlayerHealth, entity.PlayerHealthMax,
-                selectionVisible, aimDistance, aimAngleDeg};
-            if (!OW::AimPlan::Eligible(preset.aimPlan.selection, effective, postGeoObs))
-                continue;
-            return true;
         }
 
         return false;
@@ -452,6 +528,7 @@ namespace AimbotDetail {
         if (entities.empty())
             return false;
 
+        const OW::c_entity local = OW::TargetingDetail::SnapshotLocalEntity();
         const Vector3 camera = OW::TargetingDetail::CameraPosition();
         if (!OW::TargetingDetail::IsFiniteVector(camera) ||
             OW::TargetingDetail::IsZeroVector(camera))
@@ -459,6 +536,7 @@ namespace AimbotDetail {
 
         const bool globalRayMode = UI::Preferences::IsRayVisibilityMode(
             UI::Preferences::ActiveVisibilityMode());
+        const OW::Config::SlotTargetRules candidateRules = BuildSlotTargetRulesForPreset(preset);
         for (std::size_t entityIndex=0;entityIndex<entities.size();++entityIndex) {
             const auto& entity=entities[entityIndex];
             const bool contourFallback = contour.enabled && !entity.Vis;
@@ -468,9 +546,12 @@ namespace AimbotDetail {
             if(!OW::AimPlan::Eligible(preset.aimPlan.selection,effective,entity.HeroID,entity.PlayerHealth,entity.PlayerHealthMax,selectionVisible)) continue;
             if (!OW::TargetingDetail::IsRuntimeTargetValid(entity, false))
                 continue;
+            if (!OW::TargetingDetail::TargetTeamMatches(
+                    entity, preset.targetTeam, local, &candidateRules))
+                continue;
 
             const float chestDistance = camera.DistTo(entity.chest_pos);
-            if (effective.overrideLimits ? chestDistance>=effective.limits.minDistance && (effective.limits.maxDistance<=0 || chestDistance<=effective.limits.maxDistance) : DistancePassesAimPresetRange(chestDistance,preset))
+            if (effective.overrideLimits ? std::isfinite(chestDistance) && chestDistance>=effective.limits.minDistance && (effective.limits.maxDistance<=0 || chestDistance<=effective.limits.maxDistance) : DistancePassesAimPresetRange(chestDistance,preset))
                 return true;
         }
 
@@ -906,9 +987,14 @@ namespace AimbotDetail {
         OW::Config::ScopedLocalConfigOverride configOverride;
         ScopedHeroTriggerPresetOverride() {
             OW::Config::targetAimPlanEnabled=false; OW::Config::selectedAimPlan={}; OW::Config::selectedAimHero=0;
-            // Trigger owns preference/HP filtering, never Aim-only hero exceptions.
+            // Trigger owns preference/HP filtering, never Aim-only hero exceptions or Aim-slot gates.
             OW::Config::View_aimPlan().groups.clear();
             OW::Config::View_aimPlan().overrideMotion=false;
+            OW::Config::View_aimBehavior() = OW::Config::kAimBehaviorTracking;
+            OW::Config::View_aimbotFlick2ndTriggerGate() = false;
+            OW::Config::View_aimbotMinDist() = 0.0f;
+            OW::Config::View_aimbotMaxDist() = 0.0f;
+            OW::Config::View_aimbotPredictionMode() = 0;
             const auto local = LocalEntity();
             RuntimePresetSelection selection{};
             if (!local.HeroID || !TrySelectRuntimeTriggerPreset(local.HeroID, selection)) { OW::Config::targetAimPlanEnabled=true; return; }
@@ -1149,13 +1235,18 @@ namespace AimbotDetail {
             delta.Size(),
             effective_move_time_ms);
         OW::MouseMoveQuantizationOptions options{};
+        const uint64_t sendStartUs = OW::TargetingDetail::MonotonicNowUs();
         const auto sent=OW::SendMouseMove(delta,effective_move_time_ms,options);
+        const uint64_t sendEndUs = OW::TargetingDetail::MonotonicNowUs();
+        const uint64_t sendMidUs = sendEndUs >= sendStartUs
+            ? (sendStartUs + (sendEndUs - sendStartUs) / 2ULL)
+            : sendStartUs;
         const float yaw=OW::Config::OutputYawCountsPerRadian(), pitch=OW::Config::OutputPitchCountsPerRadian();
         const bool accepted=sent.dispatched && sent.status==0 && yaw>0 && pitch>0;
         const Vector3 acceptedAngular = accepted ? Vector3(sent.countY/pitch,-sent.countX/yaw,0) : Vector3{};
         OW::CommitAimMotionCommand(acceptedAngular);
         if (accepted)
-            OW::TargetingDetail::RecordIntentProgramSent(acceptedAngular);
+            OW::TargetingDetail::RecordIntentProgramSent(acceptedAngular, sendMidUs);
     }
 
     inline OW::MouseMoveQuantizationResult MoveMagneticTriggerAimDelta(
@@ -1194,12 +1285,17 @@ namespace AimbotDetail {
         quantization.fallbackDirectionDelta = rawDelta;
         quantization.forceNonZero = forceNonZero &&
             std::isfinite(requestedCounts) && requestedCounts >= 0.75f;
+        const uint64_t sendStartUs = OW::TargetingDetail::MonotonicNowUs();
         const auto sent=OW::SendMouseMove(delta,effectiveMoveTimeMs,quantization);
+        const uint64_t sendEndUs = OW::TargetingDetail::MonotonicNowUs();
+        const uint64_t sendMidUs = sendEndUs >= sendStartUs
+            ? (sendStartUs + (sendEndUs - sendStartUs) / 2ULL)
+            : sendStartUs;
         const bool accepted=sent.dispatched && sent.status==0 && yaw>0 && pitch>0;
         const Vector3 acceptedAngular = accepted ? Vector3(sent.countY/pitch,-sent.countX/yaw,0) : Vector3{};
         OW::CommitAimMotionCommand(acceptedAngular);
         if (accepted)
-            OW::TargetingDetail::RecordIntentProgramSent(acceptedAngular);
+            OW::TargetingDetail::RecordIntentProgramSent(acceptedAngular, sendMidUs);
         return sent;
     }
 
@@ -2808,15 +2904,33 @@ namespace AimbotDetail {
     }
 
     inline OW::SkeletonBoneMask ResolveAllowedBoneMaskForCandidate(const c_entity& target, float distance) {
+        const bool useExceptionAimPoint = OW::Config::targetAimPlanEnabled &&
+            target.Team &&
+            OW::Config::selectedAimPlan.overrideAimPoint &&
+            (OW::Config::selectedAimHero == 0 || OW::Config::selectedAimHero == target.HeroID);
         const OW::SkeletonBoneMask rawMask =
             OW::Config::slotTargetRules.active && !target.Team
                 ? OW::Config::slotTargetRules.allyBoneMask
-                : OW::Config::View_aimbotBoneMask();
-        const int boneSelectionMode = OW::Config::slotTargetRules.active
-            ? OW::Config::slotTargetRules.boneSelectionMode
-            : OW::Config::aimBoneSelectionMode;
-        return OW::AimMaskForDistance(
-            rawMask, distance, OW::Config::View_aimbotMaxHead(), boneSelectionMode == 0);
+                : (useExceptionAimPoint
+                    ? OW::Config::selectedAimPlan.point.boneMask
+                    : OW::Config::View_aimbotBoneMask());
+        const OW::AimPriority aimPriority = useExceptionAimPoint
+            ? DeriveAimPriorityForBoneMaskOverride(rawMask)
+            : OW::ClampAimPriority(
+                OW::Config::slotTargetRules.active
+                    ? OW::Config::slotTargetRules.aimPriority
+                    : OW::Config::aimPriority);
+        const bool allowLimbExecute = (aimPriority == OW::AimPriority::HeadThenBody) &&
+            target.Team && std::isfinite(target.PlayerHealth) &&
+            target.PlayerHealth > 0.0f && target.PlayerHealth <= 45.0f;
+        const OW::TargetPipeline::GuidanceBoneLadder ladder =
+            OW::TargetPipeline::BuildGuidanceBoneLadder(
+                aimPriority,
+                rawMask,
+                distance,
+                OW::Config::View_aimbotMaxHead(),
+                allowLimbExecute);
+        return GuidanceLadderBoneMask(ladder);
     }
 
     inline OW::HitboxMotionAssist::Response AdvanceHitboxMotionAssist(
@@ -3125,15 +3239,9 @@ namespace AimbotDetail {
             false);
         if (!triggerTarget.valid)
             return;
-        const c_entity target = triggerTarget.entitySnapshot;
 
-        // 5. The direct skeleton intersection already passed; Flick2nd keeps
-        // its additional stage gate on top of that hit.
-        const bool triggerReady = OW::Config::IsFlick2ndBehavior(OW::Config::View_aimBehavior())
-            ? TwoStageTriggerOpenForTarget(target)
-            : true;
-        if (!triggerReady)
-            return;
+        // 5. Direct skeleton intersection passed; standalone Triggerbot is isolated from
+        // outer Aim-slot Flick2nd stage gating (Flick2nd enforces its own gate in RunFlick).
 
         if (InputSequenceBlocksAim("triggerbot_fire", ExecutionSource::Trigger))
             return;
@@ -3221,10 +3329,10 @@ namespace AimbotDetail {
     }
 
     inline void RunConfiguredTriggerbots() {
-        if (!OW::Config::View_triggerbot())
-            return;
         ScopedIndependentAimSelection independentSelection;
         ScopedHeroTriggerPresetOverride triggerPresetOverride;
+        if (!OW::Config::View_triggerbot())
+            return;
         RunTriggerbot();
     }
 
@@ -4776,7 +4884,11 @@ namespace AimbotDetail {
 
                     if (ordinaryFlick && CurrentOrdinaryFlickIdentity() != state.ordinaryFlick.identity)
                         break;
-                    const float flickIntentGain = std::clamp(candidate.intentGain * flickTactical.gainScale, 0.0f, 1.0f);
+                    const float flickHumanizerGain = std::clamp(candidate.intentGain * flickTactical.gainScale, 0.0f, 1.0f);
+                    // Traditional Flick is a brief ballistic snap: do not attenuate its turn speed
+                    // by IntentEngine's 12ms-decay / 100ms-recovery co-driving residual gain, which
+                    // mis-triggers under fixed 8ms delay mismatch or uncalibrated countsPerRadian.
+                    const float flickIntentGain = std::clamp(flickTactical.gainScale, 0.0f, 1.0f);
                     Vector3 flickOutputAngle = aim.smoothed_angle;
                     if (flickIntentGain < 0.999f) {
                         flickOutputAngle = aim.local_angle +
@@ -4784,7 +4896,7 @@ namespace AimbotDetail {
                     }
                     static int consecutiveFlickZeroSteps = 0;
                     const bool flickUsedHumanizer = !repeatPhase.repeat &&
-                        flickIntentGain > 0.001f &&
+                        flickHumanizerGain > 0.001f &&
                         TryDispatchHumanizerMotion(
                             connectionEpoch,
                             TwoStageEntityKey(target),
@@ -4793,7 +4905,7 @@ namespace AimbotDetail {
                             applyInHitboxStop,
                             aim.smoothed_angle,
                             applyInHitboxStop && !willFireFromContact && motionAssist.HasFollowDisplacement(),
-                            flickIntentGain,
+                            flickHumanizerGain,
                             1.0f,
                             &flickTakeoverCmd);
                     if (flickUsedHumanizer) {

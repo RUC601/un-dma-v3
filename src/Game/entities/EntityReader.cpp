@@ -42,6 +42,14 @@ bool ModelHitboxRuntimeEnabled() {
     const auto settings = V2::HeroSettings::Snapshot();
     return OW::Config::draw_hitbox || settings->display.hitboxContour || settings->display.hitboxFill;
 }
+bool BattleTagRuntimeEnabled() {
+    if (OW::Config::drawbattletag)
+        return true;
+    if (!OW::Config::name)
+        return false;
+    const auto settings = V2::HeroSettings::Snapshot();
+    return settings && (settings->display.nameType == 1 || settings->display.nameType == 2);
+}
 
 uint64_t SnapshotCurrentRegistryGeneration() {
     std::lock_guard<std::mutex> lock(OW::entityRegistryMonitor.mutex);
@@ -2301,6 +2309,7 @@ void entity_thread() {
             if (rosterPtr && rosterPtr->entity.address)
                 rosterByAddress[rosterPtr->entity.address] = rosterPtr.get();
         }
+        const bool wantBattleTag = BattleTagRuntimeEnabled();
         size_t hotUpdated=0;
         for(auto& item:hotFieldBatchItems) {
             const auto rejectHot=[&](uint64_t reason) {
@@ -2336,6 +2345,19 @@ void entity_thread() {
                 entry.entity.body_valid=false;rejectHot(14);continue;
             }
             OW::c_entity next=entry.entity;
+            const bool isLocalHotEntry = (entry.angle != 0 || entry.entity.AngleBase != 0 ||
+                (localCycleSnapshot.address != 0 && entry.entity.address == localCycleSnapshot.address));
+            if (entry.participantIdentityValid && !isLocalHotEntry) {
+                if (wantBattleTag) {
+                    if (next.battletag != entry.participantLabel) {
+                        next.battletag = entry.participantLabel;
+                        entry.entity.battletag = entry.participantLabel;
+                    }
+                } else if (!next.battletag.empty()) {
+                    next.battletag.clear();
+                    entry.entity.battletag.clear();
+                }
+            }
             cached.ApplyBases(next);
             if(item.reads.DeathRead() && item.reads.health.death==1) {
                 item.applied=commitObservedDeath(entry,next,*discovery,item.bodyObservation,item.readStartedTick);
@@ -2788,6 +2810,7 @@ void entity_thread() {
                     } else if (snap->metadata && !snap->metadata->empty()) {
                         const double nowSec = OW::OverlayStatus::MonotonicSeconds();
                         const DWORD mergeNow = GetTickCount();
+                        const bool wantBattleTag = BattleTagRuntimeEnabled();
                         for (const auto& [actorAddr, delta] : *snap->metadata) {
                             if (!delta)
                                 continue;
@@ -2939,6 +2962,11 @@ void entity_thread() {
                                 entry.participantLabel = delta->participantLabel;
                                 entry.participantIdentityValid = true;
                                 entry.participantIdentityUpdateTick = delta->identityTickMs;
+                                entry.entity.participant_key = delta->participantKey;
+                                const bool isLocalEntry = (entry.angle != 0 || entry.entity.AngleBase != 0 ||
+                                    (localCycleSnapshot.address != 0 && entry.entity.address == localCycleSnapshot.address));
+                                if (!isLocalEntry && wantBattleTag)
+                                    entry.entity.battletag = entry.participantLabel;
                             }
 
                             if (delta->localSignalsSeq > entry.lastMergedLocalSignalsSeq) {
@@ -3376,6 +3404,7 @@ void entity_thread() {
                 }
                 identityCache.participantKey = 0;
                 identityCache.participantLabel.clear();
+                identityCache.entity.battletag.clear();
                 identityCache.participantIdentityValid = false;
                 identityCache.participantIdentityUpdateTick = 0;
                 identityCache.participantController = LinkParent;
@@ -4152,7 +4181,7 @@ void entity_thread() {
             }
 
             // ---- BattleTag (optional) ----
-            if (OW::Config::drawbattletag) {
+            if (BattleTagRuntimeEnabled()) {
                 const auto battleTagStartedAt = std::chrono::steady_clock::now();
                 if (slowCache.participantIdentityValid && entity != localCycleSnapshot)
                     entity.battletag = slowCache.participantLabel;

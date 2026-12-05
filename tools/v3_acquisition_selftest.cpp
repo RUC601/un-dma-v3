@@ -8,6 +8,7 @@
 #include "Memory/Memory.h"
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Game/Entity.hpp"
+#include "Game/profiles/LayoutProbe.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -691,6 +692,184 @@ void TestPhase3SerializedAdmissionTelemetryAndStress() {
         "DmaAdmissionController::ResetStats resets Phase 3 latency rings and counters");
 }
 
+void TestLayoutProbeAndKeyStateCrossBuild() {
+    // 1. LayoutProbe::ProbeCamera: axis-aligned camera orientations must NOT be rejected.
+    {
+        constexpr uint64_t kBase = 0x7FF600000000ULL;
+        constexpr uint64_t kP1 = 0x18AA04D6940ULL;
+        constexpr uint64_t kP2 = 0x18AA3500000ULL;
+        constexpr uint64_t kP3 = 0x18AA06A0040ULL;
+        const auto& worldProfile = V2::Profiles::profiles[1]; // World 155284
+        const auto& off = worldProfile.Offsets();
+        // World155284 DecodeCameraRoot: (encoded + key1) ^ key2 == kP1
+        const uint64_t kEncoded = (kP1 ^ off.offset_viewmatrix_xor_key2) - off.offset_viewmatrix_xor_key;
+
+        // Standard OW projection matrix (m11=-0.795, m22=1.414, m14=1.0, m34=1.0, m43=0.1)
+        const std::array<float, 16> proj{
+            -0.79536f, 0.0f, 0.0f, 1.0f,
+             0.0f, 1.41411f, 0.0f, 0.0f,
+             0.0f, 0.0f, -0.00001f, 1.0f,
+             0.0f, 0.0f, 0.1f, 0.0f
+        };
+
+        // Case A: Facing +X axis (yaw=+90 deg): Right=(0,0,-1), Up=(0,1,0), Forward=(1,0,0)
+        // => combined[0] = Right.x * proj.m11 == 0.0f! Must still Match.
+        const std::array<float, 16> viewFacingX{
+             0.0f, 0.0f,  1.0f, 0.0f,
+             0.0f, 1.0f,  0.0f, 0.0f,
+            -1.0f, 0.0f,  0.0f, 0.0f,
+             10.0f, -2.0f, 5.0f, 1.0f
+        };
+        auto runWithView = [&](const std::array<float, 16>& view, uint64_t encodedVal) {
+            auto reader = [&](uint64_t at, void* dst, size_t n) -> bool {
+                if (at == kBase + off.Address_viewmatrix_base && n == 8) {
+                    std::memcpy(dst, &encodedVal, 8); return true;
+                }
+                if (at == kP1 + off.VM_P1 && n == 8) {
+                    std::memcpy(dst, &kP2, 8); return true;
+                }
+                if (at == kP2 + off.VM_P2 && n == 8) {
+                    std::memcpy(dst, &kP3, 8); return true;
+                }
+                if (at == kP3 + off.VM_ViewMatrix && n == 64) {
+                    std::memcpy(dst, view.data(), 64); return true;
+                }
+                if (at == kP3 + off.VM_ProjMatrix && n == 64) {
+                    std::memcpy(dst, proj.data(), 64); return true;
+                }
+                return false;
+            };
+            return V2::Profiles::ProbeCamera(worldProfile, kBase, reader, [] { return true; });
+        };
+
+        const auto probeX = runWithView(viewFacingX, kEncoded);
+        Check(probeX.status == V2::Profiles::ProbeStatus::Match &&
+              std::abs(probeX.combined[0]) <= 1e-6f &&
+              probeX.p1 == kP1 && probeX.p2 == kP2 && probeX.p3 == kP3,
+            "LayoutProbe::ProbeCamera accepts valid +X axis camera where combined[0]==0");
+
+        // Case B: Looking straight up (pitch=+90 deg): Right=(1,0,0), Up=(0,0,1), Forward=(0,1,0)
+        // => combined[5] = Up.y * proj.m22 == 0.0f! Must still Match.
+        const std::array<float, 16> viewLookUp{
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            1.0f, 2.0f, 3.0f, 1.0f
+        };
+        const auto probeUp = runWithView(viewLookUp, kEncoded);
+        Check(probeUp.status == V2::Profiles::ProbeStatus::Match &&
+              std::abs(probeUp.combined[5]) <= 1e-6f,
+            "LayoutProbe::ProbeCamera accepts valid vertical-pitch camera where combined[5]==0");
+
+        // Case C: Zero matrix still rejected as InvalidMatrix (failedStep=7).
+        const std::array<float, 16> viewZero{};
+        const auto probeZero = runWithView(viewZero, kEncoded);
+        Check(probeZero.status == V2::Profiles::ProbeStatus::InvalidMatrix && probeZero.failedStep == 7,
+            "LayoutProbe::ProbeCamera rejects zero matrix with failedStep=7");
+
+        // Case D: Bad encoded pointer records diagnostics (encoded, p1, failedStep=2).
+        const auto probeBadPtr = runWithView(viewFacingX, 0xFFFFFFFFFFFFFFFFULL);
+        Check(probeBadPtr.status == V2::Profiles::ProbeStatus::InvalidPointer &&
+              probeBadPtr.failedStep == 2 &&
+              probeBadPtr.encoded == 0xFFFFFFFFFFFFFFFFULL &&
+              probeBadPtr.p1 != 0,
+            "LayoutProbe::ProbeCamera captures encoded/p1/failedStep on InvalidPointer");
+    }
+
+    // 2. KeyState export-stub & cross-build resolver helpers.
+    {
+        // Real Win11 win32k.sys W32GetSessionState (@ 0x16080) -> callee (@ 0x16104) -> gSessionGlobalSlots (@ 0x866A8).
+        const uint8_t w32GetSessionStateStub[] = {
+            0x48, 0x83, 0xEC, 0x28,             // sub rsp, 28h
+            0xE8, 0x13, 0x00, 0x00, 0x00,       // call 0x1609C
+            0x8B, 0xC8,                         // mov ecx, eax
+            0xE8, 0x74, 0x00, 0x00, 0x00,       // call 0x16104
+            0x48, 0x83, 0xC4, 0x28,             // add rsp, 28h
+            0xC3, 0xCC, 0xCC, 0xCC, 0xCC
+        };
+        std::vector<uint64_t> slotsRvas, calleeRvas;
+        KeyState::ExtractSessionSlotsRvasFromCodeStub(
+            0x100000, 0x16080, w32GetSessionStateStub, sizeof(w32GetSessionStateStub), slotsRvas, calleeRvas);
+        Check(slotsRvas.empty() && calleeRvas.size() == 2 && calleeRvas[1] == 0x16104,
+            "KeyState::ExtractSessionSlotsRvasFromCodeStub follows W32GetSessionState call target 0x16104");
+
+        const uint8_t getSessionSlotsStub[] = {
+            0x83, 0xF9, 0x01,                   // cmp ecx, 1
+            0x73, 0x0F,                         // jae +0xF
+            0x8B, 0xC1,                         // mov eax, ecx
+            0x48, 0x8D, 0x0D, 0xCE, 0x05, 0x07, 0x00, // lea rcx, [rip+0x705CE] (session 0 static)
+            0x48, 0x8B, 0x04, 0xC1,             // mov rax, [rcx+rax*8]
+            0xC3, 0xCC,                         // ret; single int3 pad
+            0x48, 0x8B, 0x05, 0x89, 0x05, 0x07, 0x00, // mov rax, [rip+0x70589] -> 0x866A8
+            0xFF, 0xC9,                         // dec ecx
+            0x48, 0x8B, 0x04, 0xC8,             // mov rax, [rax+rcx*8]
+            0xC3, 0xCC, 0xCC, 0xCC, 0xCC
+        };
+        slotsRvas.clear();
+        calleeRvas.clear();
+        KeyState::ExtractSessionSlotsRvasFromCodeStub(
+            0x100000, 0x16104, getSessionSlotsStub, sizeof(getSessionSlotsStub), slotsRvas, calleeRvas);
+        Check(slotsRvas.size() == 1 && slotsRvas[0] == 0x866A8,
+            "KeyState::ExtractSessionSlotsRvasFromCodeStub extracts gSessionGlobalSlots 0x866A8 and skips lea");
+
+        // W32GetUserSessionState dereference offset extraction: [rax] -> 0, [rax+0x18] -> 0x18.
+        const uint8_t userSessionZero[] = { 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x97, 0xC8, 0xFF, 0xFF, 0x48, 0x8B, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+        const uint8_t userSession18[]   = { 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x37, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x40, 0x18, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+        uint64_t derefOff = 0xDEAD;
+        Check(KeyState::ExtractUserSessionDereferenceOffset(userSessionZero, sizeof(userSessionZero), derefOff) && derefOff == 0,
+            "KeyState::ExtractUserSessionDereferenceOffset extracts offset 0 from mov rax,[rax]");
+        Check(KeyState::ExtractUserSessionDereferenceOffset(userSession18, sizeof(userSession18), derefOff) && derefOff == 0x18,
+            "KeyState::ExtractUserSessionDereferenceOffset extracts offset 0x18 from mov rax,[rax+0x18]");
+
+        // Generalized image scanner survives Win11 26300+ register & decrement shifts:
+        // `mov r8, [rip + rel32]; lea eax, [rcx - 1]; mov rax, [r8 + rax*8]`
+        std::vector<uint8_t> synthImage(0x90000, 0x90);
+        const size_t codePos = 0x12000;
+        const uint64_t targetRva = 0x88400;
+        const int32_t rel32 = static_cast<int32_t>(targetRva - (codePos + 7));
+        synthImage[codePos + 0] = 0x4C; // REX.WR
+        synthImage[codePos + 1] = 0x8B; // mov r8, [rip+rel32]
+        synthImage[codePos + 2] = 0x05;
+        std::memcpy(synthImage.data() + codePos + 3, &rel32, 4);
+        synthImage[codePos + 7] = 0x8D; // lea eax, [rcx - 1]
+        synthImage[codePos + 8] = 0x41;
+        synthImage[codePos + 9] = 0xFF;
+        synthImage[codePos + 10] = 0x49; // mov rax, [r8 + rax*8]
+        synthImage[codePos + 11] = 0x8B;
+        synthImage[codePos + 12] = 0x04;
+        synthImage[codePos + 13] = 0xC0;
+        std::vector<KeyState::ResolverValueCandidate> genericCands;
+        KeyState::AddGenericSessionSlotsCandidatesInImage(genericCands, synthImage);
+        Check(!genericCands.empty() && genericCands[0].value == targetRva &&
+              std::strcmp(genericCands[0].method, "signature_generic_slot_index") == 0,
+            "KeyState::AddGenericSessionSlotsCandidatesInImage detects register/lea-1 variant");
+
+        // Real win32kbase.sys!UpdateAsyncKeyState snippet: shr r8,3 -> 0x3878; shr rbx,2 -> 0x37F8.
+        const uint8_t updateAsyncSnippet[] = {
+            0x49, 0xC1, 0xE8, 0x03,                         // shr r8, 3 (recentDown)
+            0x83, 0xE1, 0x07,                               // and ecx, 7
+            0x42, 0x0F, 0xB6, 0x94, 0x00, 0x78, 0x38, 0x00, 0x00, // movzx edx, byte ptr [rax+r8+0x3878]
+            0x41, 0x83, 0xE6, 0x03,                         // and r14d, 3
+            0x48, 0xC1, 0xEB, 0x02,                         // shr rbx, 2 (gafAsyncKeyState!)
+            0x8A, 0x94, 0x03, 0xF8, 0x37, 0x00, 0x00,       // mov dl, byte ptr [rbx+rax+0x37F8]
+            0x0F, 0xB6, 0x8C, 0x18, 0xF8, 0x37, 0x00, 0x00, // movzx ecx, byte ptr [rax+rbx+0x37F8]
+            0x88, 0x8C, 0x18, 0xF8, 0x37, 0x00, 0x00        // mov byte ptr [rax+rbx+0x37F8], cl
+        };
+        const auto keyOffCands = KeyState::ExtractKeyStateOffsetsFromUpdateAsyncKeyState(
+            updateAsyncSnippet, sizeof(updateAsyncSnippet));
+        Check(!keyOffCands.empty() && keyOffCands[0].value == 0x37F8 &&
+              std::strcmp(keyOffCands[0].method, "export_update_shr2") == 0,
+            "KeyState::ExtractKeyStateOffsetsFromUpdateAsyncKeyState prefers shr-2 offset 0x37F8 over 0x3878");
+
+        // Dynamic scanned offset for future build (e.g. 0x3818) is no longer dropped by static profile filter.
+        std::vector<KeyState::ResolverValueCandidate> dynOffsets;
+        const KeyState::SessionSlotsProfile prof25h2{ 26200, "Win11 25H2+", "win32k.sys", 0x86678, 0x3800 };
+        KeyState::AddTrustedScannedKeyOffsetCandidate(dynOffsets, 26300, prof25h2, 0x3818, "signature_lea");
+        Check(dynOffsets.size() == 1 && dynOffsets[0].value == 0x3818,
+            "KeyState::AddTrustedScannedKeyOffsetCandidate retains plausible dynamic offset for future builds");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -702,6 +881,7 @@ int main() {
     TestDmaAdmissionHardening();
     TestDeathmatchSameTeamAs();
     TestPhase3SerializedAdmissionTelemetryAndStress();
+    TestLayoutProbeAndKeyStateCrossBuild();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

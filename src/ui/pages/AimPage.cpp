@@ -373,6 +373,7 @@ void UI::AimbotPage() {
     if (state.aimAdvanced) {
         UIGroupPair("FOV & Prediction Entry", [&]() {
             const char* const kFovModeLabels[] = { L("Fixed"), L("Dynamic Preset") };
+            const bool hasDynamicPresets = !OW::Config::Read_dynamicFovPresets().empty();
             activePreset.fovMode = OW::Config::ClampFovMode(activePreset.fovMode);
             if (activePreset.fovMode == OW::Config::kFovModeDynamicPreset &&
                 !OW::Config::FindDynamicFovPreset(activePreset.dynamicFovPresetId)) {
@@ -380,28 +381,86 @@ void UI::AimbotPage() {
                 activePreset.dynamicFovPresetId = -1;
             }
 
+            // Keep UI on "Dynamic Preset" with an inline hint when no Dynamic FOV
+            // presets exist yet, instead of snapping back to "Fixed" on the next frame
+            // while keeping persisted/runtime Config on a valid Fixed FOV state.
+            static uint64_t s_pendingDynamicHeroId = 0;
+            static int s_pendingDynamicSlotIndex = -1;
+            static uint64_t s_pendingDynamicGeneration = 0;
+            static bool s_pendingDynamicNoPreset = false;
+            const uint64_t currentHeroKey = selectedHero->heroId;
+            const int currentSlotKey = selectedHero->heroId == 0 ? -1 : state.aimHeroSegActive;
+            const uint64_t currentGeneration =
+                OW::Config::configLoadGeneration.load(std::memory_order_acquire);
+            if (hasDynamicPresets ||
+                s_pendingDynamicHeroId != currentHeroKey ||
+                s_pendingDynamicSlotIndex != currentSlotKey ||
+                s_pendingDynamicGeneration != currentGeneration) {
+                s_pendingDynamicNoPreset = false;
+                s_pendingDynamicHeroId = currentHeroKey;
+                s_pendingDynamicSlotIndex = currentSlotKey;
+                s_pendingDynamicGeneration = currentGeneration;
+            }
+
+            int displayFovMode = s_pendingDynamicNoPreset
+                ? OW::Config::kFovModeDynamicPreset
+                : activePreset.fovMode;
+
             SettingRow(L("FOV Mode"));
             PushControlWidth();
-            if (UISelect("##aimFovMode", &activePreset.fovMode, kFovModeLabels, IM_ARRAYSIZE(kFovModeLabels))) {
-                activePreset.fovMode = OW::Config::ClampFovMode(activePreset.fovMode);
-                if (activePreset.fovMode == OW::Config::kFovModeFixed) {
-                    activePreset.dynamicFovPresetId = -1;
-                } else if (!OW::Config::Read_dynamicFovPresets().empty()) {
+            if (UISelect("##aimFovMode", &displayFovMode, kFovModeLabels, IM_ARRAYSIZE(kFovModeLabels))) {
+                displayFovMode = OW::Config::ClampFovMode(displayFovMode);
+                if (displayFovMode == OW::Config::kFovModeFixed) {
+                    s_pendingDynamicNoPreset = false;
+                    if (activePreset.fovMode != OW::Config::kFovModeFixed ||
+                        activePreset.dynamicFovPresetId != -1) {
+                        activePreset.fovMode = OW::Config::kFovModeFixed;
+                        activePreset.dynamicFovPresetId = -1;
+                        presetChanged = true;
+                    }
+                } else if (hasDynamicPresets) {
+                    s_pendingDynamicNoPreset = false;
+                    activePreset.fovMode = OW::Config::kFovModeDynamicPreset;
                     activePreset.dynamicFovPresetId = OW::Config::Read_dynamicFovPresets().front().id;
+                    presetChanged = true;
+                } else {
+                    s_pendingDynamicNoPreset = true;
+                    s_pendingDynamicHeroId = currentHeroKey;
+                    s_pendingDynamicSlotIndex = currentSlotKey;
+                    s_pendingDynamicGeneration = currentGeneration;
                 }
-                presetChanged = true;
             }
             ImGui::PopItemWidth();
 
-            if (activePreset.fovMode == OW::Config::kFovModeDynamicPreset) {
+            if (displayFovMode == OW::Config::kFovModeDynamicPreset) {
                 SettingRow(L("FOV Preset"));
                 PushControlWidth();
-                presetChanged |= UISelectDynamicFovPreset("##aimDynamicFovPreset",
-                                                          &activePreset.dynamicFovPresetId,
-                                                          false);
+                ImGui::BeginDisabled(!hasDynamicPresets);
+                if (UISelectDynamicFovPreset("##aimDynamicFovPreset",
+                                             &activePreset.dynamicFovPresetId,
+                                             false)) {
+                    activePreset.fovMode = OW::Config::kFovModeDynamicPreset;
+                    presetChanged = true;
+                }
+                ImGui::EndDisabled();
                 ImGui::PopItemWidth();
-                if (!OW::Config::FindDynamicFovPreset(activePreset.dynamicFovPresetId))
-                    SettingTooltip(L("Create a Dynamic FOV preset in Misc first."));
+                if (!hasDynamicPresets || !OW::Config::FindDynamicFovPreset(activePreset.dynamicFovPresetId)) {
+                    const char* hint = L("Create a Dynamic FOV preset in Shared settings -> Dynamic FOV first.");
+                    SettingTooltip(hint);
+                    const bool zh = OW::Config::uiLanguage == 1;
+                    SettingRow(zh ? "提示" : "Notice");
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.64f, 0.25f, 1.0f));
+                    ImGui::TextWrapped("%s", hint);
+                    ImGui::PopStyleColor();
+                    if (!hasDynamicPresets) {
+                        SettingRow("");
+                        if (UIActionButton(L("Open Dynamic FOV"), 136.0f)) {
+                            state.activeTab = TAB_MISC;
+                            state.miscSubTab = 4;
+                        }
+                    }
+                }
             } else {
                 SettingRow(L("FOV (deg)"));
                 PushControlWidth();

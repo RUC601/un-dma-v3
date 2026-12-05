@@ -346,7 +346,8 @@ inline bool InCandidateHitWindow(const TargetCandidate& candidate,
     if (!CandidateAutoFireGateAllowed(candidate, effectiveBackend))
         return false;
     if (candidate.hitAcceptance == HitAcceptance::SelectedOnly) {
-        if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount())) {
+        if (NativeHitboxSampleUsable(candidate.entitySnapshot, GetTickCount()) &&
+            candidate.nativeHitWindow.projectileRadius >= 0.0f) {
             const bool contourExposed = candidate.contour.evidence.exposed && candidate.contour.evidence.fresh;
             RayDecision effectiveRay = candidate.ray;
             if (candidate.barrierPolicy != BarrierPolicy::WaitBarrierDrop)

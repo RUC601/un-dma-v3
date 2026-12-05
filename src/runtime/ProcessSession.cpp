@@ -479,8 +479,40 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         MarkProcessDisconnected(ambiguous ? "Multiple region layouts matched; select a region"
                                          : "Waiting for a matching region layout");
         V2::Profiles::Publish(profileState);
-        Diagnostics::Info("Region probe: request=%d state=%d matches=%d.", requested,
-            int(profileState.detection.status), profileState.detection.matches);
+        const auto& prof = V2::Profiles::profiles[static_cast<size_t>(imageProfile)];
+        const auto& ev = profileState.detection.evidence[static_cast<size_t>(imageProfile)];
+        if (ev.failedStep >= 6) {
+            const float col0Norm = std::abs(ev.combined[0]) + std::abs(ev.combined[4]) + std::abs(ev.combined[8]);
+            const float col1Norm = std::abs(ev.combined[1]) + std::abs(ev.combined[5]) + std::abs(ev.combined[9]);
+            const float col3Norm = std::abs(ev.combined[3]) + std::abs(ev.combined[7]) + std::abs(ev.combined[11]);
+            Diagnostics::Info(
+                "Region probe: request=%d imageProfile=%d(%s) ts=0x%X size=0x%X base=0x%llX state=%d matches=%d "
+                "probe=%s(%d) step=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX "
+                "colNorm[0/1/3]=%.4f/%.4f/%.4f diag[0/5]=%.4f/%.4f.",
+                requested, imageProfile, prof.region, timestamp, imageSize,
+                static_cast<unsigned long long>(profileState.module),
+                int(profileState.detection.status), profileState.detection.matches,
+                V2::Profiles::ProbeStatusName(ev.status), int(ev.status),
+                V2::Profiles::ProbeStepName(ev.failedStep),
+                static_cast<unsigned long long>(ev.encoded),
+                static_cast<unsigned long long>(ev.p1),
+                static_cast<unsigned long long>(ev.p2),
+                static_cast<unsigned long long>(ev.p3),
+                col0Norm, col1Norm, col3Norm, ev.combined[0], ev.combined[5]);
+        } else {
+            Diagnostics::Info(
+                "Region probe: request=%d imageProfile=%d(%s) ts=0x%X size=0x%X base=0x%llX state=%d matches=%d "
+                "probe=%s(%d) step=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX.",
+                requested, imageProfile, prof.region, timestamp, imageSize,
+                static_cast<unsigned long long>(profileState.module),
+                int(profileState.detection.status), profileState.detection.matches,
+                V2::Profiles::ProbeStatusName(ev.status), int(ev.status),
+                V2::Profiles::ProbeStepName(ev.failedStep),
+                static_cast<unsigned long long>(ev.encoded),
+                static_cast<unsigned long long>(ev.p1),
+                static_cast<unsigned long long>(ev.p2),
+                static_cast<unsigned long long>(ev.p3));
+        }
         return false;
     }
     const int attachedPid = mem.GetCurrentProcessId();

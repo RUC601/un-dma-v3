@@ -787,6 +787,53 @@ if(MSVC)
 endif()
 add_test(NAME V3ExtrapolationSelfTest COMMAND V3ExtrapolationSelfTest)
 
+# V3 P0/P1 regression suite: InCandidateHitWindow SelectedOnly projectileRadius<0 fallback,
+# skill-tracking AimPriority & slotTargetRules isolation, Triggerbot override ordering & Aim-slot
+# isolation, AimPlan per-hero FOV & boneMask/AimPriority coordination, AimPriority bone ladder
+# alignment, profile switch reset of [Humanizer]/[Tactical]/[Extrapolation], and BattleTag
+# cold-handoff + Name/nameType trigger.
+add_executable(V3P0P1RegressionSelfTest
+    tools/v3_p0_p1_regression_selftest.cpp
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/config/UiPreferences.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/RayRuntime.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Game/V3Raycast.cpp
+    src/Game/Offsets.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(V3P0P1RegressionSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3P0P1RegressionSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3P0P1RegressionSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3P0P1RegressionSelfTest PRIVATE
+    UnContourVision
+    "${EMBREE_DIR}/lib/embree4.lib"
+    ws2_32 winmm)
+add_custom_command(TARGET V3P0P1RegressionSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMENT "V3P0P1RegressionSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3P0P1RegressionSelfTest COMMAND V3P0P1RegressionSelfTest)
+
 endif()
 
 # ============================================================================

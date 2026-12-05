@@ -1035,6 +1035,137 @@ int main() {
         SetupDefaultAimConfig();
     }
 
-    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 7 end-to-end Target.hpp Mode 3 orchestration tests passed!\n";
+    // ========================================================================
+    // Test 8: AimRankingFovScale Dynamic FOV regression (worldDiameterM > 0,
+    //         stale curve points, minDistance, null-safety, and override limits).
+    // ========================================================================
+    {
+        auto nearlyEqual = [](float a, float b, float eps = 0.05f) {
+            return std::fabs(a - b) <= eps;
+        };
+        OW::Config::View_autoscalefov() = false;
+        OW::Config::View_Fov() = 12.0f;
+        OW::Config::View_aimbotMinDist() = 0.0f;
+        OW::Config::View_dynamicFovPresets().clear();
+        OW::Config::View_aimbotFovMode() = OW::Config::kFovModeFixed;
+        OW::Config::View_aimbotDynamicFovPresetId() = -1;
+        OW::Config::targetAimPlanEnabled = false;
+        OW::Config::View_aimPlan().groups.clear();
+        if (!nearlyEqual(OW::AimRankingFovScale(), 12.0f))
+            return Fail("Test 8a: Fixed FOV AimRankingFovScale mismatch, got " + std::to_string(OW::AimRankingFovScale()));
+
+        // World-diameter preset with stale small points (5 deg) must use worldDiameterM -> 90 deg at minDist=0.
+        OW::Config::DynamicFovPreset worldPreset{};
+        worldPreset.id = 5;
+        worldPreset.name = "ssz five body widths";
+        worldPreset.worldDiameterM = 3.75f;
+        worldPreset.pointCount = 5;
+        for (int i = 0; i < 5; ++i)
+            worldPreset.points[static_cast<size_t>(i)] = { static_cast<float>(i * 10), 5.0f };
+        OW::Config::View_dynamicFovPresets() = { worldPreset };
+        OW::Config::View_Fov() = 5.0f;
+        OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+        OW::Config::View_aimbotDynamicFovPresetId() = 5;
+        OW::Config::View_aimbotMinDist() = 0.0f;
+        {
+            const float scale = OW::AimRankingFovScale();
+            if (!nearlyEqual(scale, 90.0f))
+                return Fail("Test 8b: worldDiameterM>0 with stale 5deg points should evaluate 90deg at minDist=0, got " + std::to_string(scale));
+        }
+
+        // World-diameter preset with stale huge points (180 deg) and minDist=5m must evaluate atan2(1.875, 5) = 20.556 deg.
+        OW::Config::View_dynamicFovPresets()[0].points[0].fovDeg = 180.0f;
+        OW::Config::View_Fov() = 60.0f;
+        OW::Config::View_aimbotMinDist() = 5.0f;
+        {
+            const float expected = RAD2DEG(std::atan2(3.75f * 0.5f, 5.0f));
+            const float scale = OW::AimRankingFovScale();
+            if (!nearlyEqual(scale, expected))
+                return Fail("Test 8c: worldDiameterM>0 at minDist=5m expected " + std::to_string(expected) + ", got " + std::to_string(scale));
+        }
+
+        // Curve preset (worldDiameterM=0) must use max of validated curve points, not stale View_Fov().
+        OW::Config::DynamicFovPreset curvePreset{};
+        curvePreset.id = 1;
+        curvePreset.name = "ssz dynamic fov";
+        curvePreset.worldDiameterM = 0.0f;
+        curvePreset.pointCount = 5;
+        curvePreset.points[0] = { 0.0f, 35.0f };
+        curvePreset.points[1] = { 5.0f, 25.0f };
+        curvePreset.points[2] = { 10.0f, 15.0f };
+        curvePreset.points[3] = { 20.0f, 8.0f };
+        curvePreset.points[4] = { 30.0f, 5.0f };
+        OW::Config::View_dynamicFovPresets() = { curvePreset };
+        OW::Config::View_Fov() = 120.0f;
+        OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+        OW::Config::View_aimbotDynamicFovPresetId() = 1;
+        {
+            const float scale = OW::AimRankingFovScale();
+            if (!nearlyEqual(scale, 35.0f))
+                return Fail("Test 8d: curve preset should use curve max 35deg, got " + std::to_string(scale));
+        }
+
+        // AimPlan overrideLimits exceeding dynamic curve max must raise AimRankingFovScale().
+        {
+            OW::AimPlan::Group grp{};
+            grp.overrideLimits = true;
+            grp.limits.fov = 55.0f;
+            OW::Config::targetAimPlanEnabled = true;
+            OW::Config::View_aimPlan().groups = { grp };
+            const float scale = OW::AimRankingFovScale();
+            if (!nearlyEqual(scale, 55.0f))
+                return Fail("Test 8e: targetAimPlan overrideLimits 55deg should raise scale, got " + std::to_string(scale));
+            OW::Config::targetAimPlanEnabled = false;
+            OW::Config::View_aimPlan().groups.clear();
+        }
+
+        // Dangling/missing dynamic preset must not crash and must fall back to View_Fov().
+        OW::Config::View_dynamicFovPresets().clear();
+        OW::Config::View_Fov() = 14.0f;
+        OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+        OW::Config::View_aimbotDynamicFovPresetId() = 999;
+        {
+            const float scale = OW::AimRankingFovScale();
+            if (!nearlyEqual(scale, 14.0f))
+                return Fail("Test 8f: dangling dynamic preset should fall back to 14deg, got " + std::to_string(scale));
+        }
+
+        // Calling AimRankingFovScale() from a fresh thread without an outer ScopedConfigRead
+        // must acquire its own read scope and evaluate published worldDiameterM presets safely.
+        {
+            {
+                OW::Config::ScopedConfigEdit pubEdit;
+                OW::Config::View_autoscalefov() = false;
+                OW::Config::View_Fov() = 6.0f;
+                OW::Config::View_aimbotMinDist() = 5.0f;
+                OW::Config::View_dynamicFovPresets() = { worldPreset };
+                OW::Config::View_aimbotFovMode() = OW::Config::kFovModeDynamicPreset;
+                OW::Config::View_aimbotDynamicFovPresetId() = 5;
+            }
+            float workerScale = -1.0f;
+            std::thread worker([&]() {
+                workerScale = OW::AimRankingFovScale();
+            });
+            worker.join();
+            const float expected = RAD2DEG(std::atan2(3.75f * 0.5f, 5.0f));
+            if (!nearlyEqual(workerScale, expected))
+                return Fail("Test 8g: unscoped worker thread AimRankingFovScale expected " +
+                            std::to_string(expected) + ", got " + std::to_string(workerScale));
+            {
+                OW::Config::ScopedConfigEdit cleanupEdit;
+                OW::Config::View_dynamicFovPresets().clear();
+                OW::Config::View_aimbotFovMode() = OW::Config::kFovModeFixed;
+                OW::Config::View_aimbotDynamicFovPresetId() = -1;
+                OW::Config::View_aimbotMinDist() = 0.0f;
+            }
+        }
+
+        OW::Config::View_aimbotFovMode() = OW::Config::kFovModeFixed;
+        OW::Config::View_aimbotDynamicFovPresetId() = -1;
+        OW::Config::View_aimbotMinDist() = 0.0f;
+        SetupDefaultAimConfig();
+    }
+
+    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 8 end-to-end Target.hpp Mode 3 & Dynamic FOV tests passed!\n";
     return EXIT_SUCCESS;
 }
