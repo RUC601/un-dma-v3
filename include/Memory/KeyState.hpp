@@ -1160,6 +1160,433 @@ namespace KeyState {
             slotsRva);
     }
 
+    inline bool IsCanonicalKernelPointer(uint64_t address) noexcept
+    {
+        return address >= 0xFFFF800000000000ULL && (address & 0x7ULL) == 0;
+    }
+
+    inline bool IsPlausibleKeyStateOffset(uint64_t offset) noexcept
+    {
+        return offset >= 0x1000 && offset <= 0x20000 && (offset & 0x7ULL) == 0;
+    }
+
+    inline uint64_t ResolveExportAddress(DWORD pid, const char* moduleName, const char* exportName)
+    {
+        auto session = mem.AcquireSession();
+        if (!session || !mem.vHandle || !moduleName || !exportName)
+            return 0;
+
+        const std::array<DWORD, 2> pidCandidates{ KernelMemoryPid(pid), pid };
+        for (const DWORD candidatePid : pidCandidates) {
+            PVMMDLL_MAP_EAT eatMap = nullptr;
+            if (!VMMDLL_Map_GetEATU(mem.vHandle, candidatePid, const_cast<LPSTR>(moduleName), &eatMap))
+                continue;
+
+            uint64_t address = 0;
+            if (eatMap->dwVersion == VMMDLL_MAP_EAT_VERSION) {
+                for (DWORD i = 0; i < eatMap->cMap; ++i) {
+                    const auto& entry = eatMap->pMap[i];
+                    if (entry.uszFunction && std::strcmp(entry.uszFunction, exportName) == 0) {
+                        address = entry.vaFunction;
+                        break;
+                    }
+                }
+            }
+
+            VMMDLL_MemFree(eatMap);
+            if (address != 0)
+                return address;
+        }
+        return 0;
+    }
+
+    // Parse a small x64 code stub (e.g. W32GetSessionState / SGDGetUserSessionState or its callee)
+    // to extract RIP-relative `mov r64, [rip+disp32]` global pointer RVAs and direct call/jmp targets.
+    inline void ExtractSessionSlotsRvasFromCodeStub(
+        uint64_t moduleSize,
+        uint64_t stubRva,
+        const uint8_t* code,
+        size_t codeSize,
+        std::vector<uint64_t>& outSlotsRvas,
+        std::vector<uint64_t>& outCalleeRvas)
+    {
+        if (!code || codeSize < 5 || moduleSize == 0 || stubRva >= moduleSize)
+            return;
+
+        size_t limit = codeSize;
+        for (size_t i = 0; i + 4 <= codeSize; ++i) {
+            if (code[i] == 0xCC && code[i + 1] == 0xCC &&
+                code[i + 2] == 0xCC && code[i + 3] == 0xCC) {
+                limit = i;
+                break;
+            }
+        }
+
+        const auto pushUnique = [](std::vector<uint64_t>& dst, uint64_t value) {
+            if (value == 0)
+                return;
+            if (std::find(dst.begin(), dst.end(), value) == dst.end())
+                dst.push_back(value);
+        };
+
+        for (size_t i = 0; i < limit; ++i) {
+            // mov r64, qword ptr [rip + rel32]: 48/4C 8B (modrm & C7 == 05) disp32
+            if (i + 7 <= limit &&
+                (code[i] == 0x48 || code[i] == 0x4C) &&
+                code[i + 1] == 0x8B &&
+                (code[i + 2] & 0xC7) == 0x05) {
+                int32_t rel32 = 0;
+                std::memcpy(&rel32, code + i + 3, sizeof(rel32));
+                const int64_t target = static_cast<int64_t>(stubRva) + static_cast<int64_t>(i + 7) + rel32;
+                if (target > 0 && static_cast<uint64_t>(target) < moduleSize &&
+                    (static_cast<uint64_t>(target) & 0x7ULL) == 0) {
+                    pushUnique(outSlotsRvas, static_cast<uint64_t>(target));
+                }
+                i += 6;
+                continue;
+            }
+
+            // call rel32 (E8) / jmp rel32 (E9)
+            if (i + 5 <= limit && (code[i] == 0xE8 || code[i] == 0xE9)) {
+                int32_t rel32 = 0;
+                std::memcpy(&rel32, code + i + 1, sizeof(rel32));
+                const int64_t target = static_cast<int64_t>(stubRva) + static_cast<int64_t>(i + 5) + rel32;
+                if (target > 0 && static_cast<uint64_t>(target) < moduleSize) {
+                    pushUnique(outCalleeRvas, static_cast<uint64_t>(target));
+                }
+                i += 4;
+                continue;
+            }
+        }
+    }
+
+    // Parse W32GetUserSessionState stub to detect the dereference offset on the slot pointer
+    // (`mov rax, [rax]` -> 0, `mov rax, [rax+disp8]` -> disp8, `mov rax, [rax+disp32]` -> disp32).
+    inline bool ExtractUserSessionDereferenceOffset(
+        const uint8_t* code,
+        size_t codeSize,
+        uint64_t& outOffset)
+    {
+        outOffset = 0;
+        if (!code || codeSize < 8)
+            return false;
+
+        size_t limit = codeSize;
+        for (size_t i = 0; i + 4 <= codeSize; ++i) {
+            if (code[i] == 0xCC && code[i + 1] == 0xCC &&
+                code[i + 2] == 0xCC && code[i + 3] == 0xCC) {
+                limit = i;
+                break;
+            }
+        }
+
+        // Look for mov rax, [rax + disp] immediately after a call rel32.
+        for (size_t i = 0; i + 8 <= limit; ++i) {
+            if (code[i] != 0xE8)
+                continue;
+            const size_t after = i + 5;
+            if (after + 3 <= limit &&
+                code[after] == 0x48 && code[after + 1] == 0x8B && code[after + 2] == 0x00) {
+                outOffset = 0;
+                return true;
+            }
+            if (after + 4 <= limit &&
+                code[after] == 0x48 && code[after + 1] == 0x8B && code[after + 2] == 0x40) {
+                const uint64_t disp = code[after + 3];
+                if ((disp & 0x7ULL) == 0) {
+                    outOffset = disp;
+                    return true;
+                }
+            }
+            if (after + 7 <= limit &&
+                code[after] == 0x48 && code[after + 1] == 0x8B && code[after + 2] == 0x80) {
+                uint32_t disp = 0;
+                std::memcpy(&disp, code + after + 3, sizeof(disp));
+                if (disp <= 0x1000 && (disp & 0x7u) == 0) {
+                    outOffset = disp;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    inline bool ReadExportStubBytes(
+        DWORD pid,
+        uint64_t address,
+        uint8_t* buffer,
+        size_t size)
+    {
+        if (ReadRawWithMode(pid, false, address, buffer, size))
+            return true;
+        return ReadRawWithMode(pid, true, address, buffer, size);
+    }
+
+    inline void AddExportSessionSlotsCandidates(
+        std::vector<ResolverValueCandidate>& candidates,
+        DWORD pid,
+        const KernelModuleInfo& module,
+        const SessionSlotsProfile& profile,
+        uint64_t* outUserSessionSlotOffset = nullptr)
+    {
+        if (module.base == 0 || module.size == 0)
+            return;
+
+        std::vector<const char*> exportNames;
+        if (EqualsNoCase(profile.moduleName, "win32k.sys")) {
+            exportNames.push_back("W32GetSessionState");
+            exportNames.push_back("W32GetUserSessionState");
+        } else if (EqualsNoCase(profile.moduleName, "win32ksgd.sys")) {
+            exportNames.push_back("SGDGetUserSessionState");
+            exportNames.push_back("SGDGetSessionState");
+        } else {
+            exportNames.push_back("W32GetSessionState");
+            exportNames.push_back("W32GetUserSessionState");
+            exportNames.push_back("SGDGetUserSessionState");
+        }
+
+        std::vector<std::pair<uint64_t, int>> queue;
+        std::vector<uint64_t> visited;
+        const auto enqueueRva = [&](uint64_t rva, int depth) {
+            if (rva == 0 || rva >= module.size || visited.size() >= 10)
+                return;
+            if (std::find(visited.begin(), visited.end(), rva) != visited.end())
+                return;
+            visited.push_back(rva);
+            queue.emplace_back(rva, depth);
+        };
+
+        for (const char* name : exportNames) {
+            if (resolverStopRequested.load(std::memory_order_acquire))
+                return;
+            const uint64_t va = ResolveExportAddress(pid, profile.moduleName, name);
+            if (va <= module.base || va >= module.base + module.size)
+                continue;
+            const uint64_t rva = va - module.base;
+            if (outUserSessionSlotOffset && std::strcmp(name, "W32GetUserSessionState") == 0) {
+                std::array<uint8_t, 64> stub{};
+                if (ReadExportStubBytes(pid, va, stub.data(), stub.size())) {
+                    uint64_t derefOff = 0;
+                    if (ExtractUserSessionDereferenceOffset(stub.data(), stub.size(), derefOff))
+                        *outUserSessionSlotOffset = derefOff;
+                }
+            }
+            enqueueRva(rva, 0);
+        }
+
+        constexpr int kMaxStubDepth = 2;
+        size_t head = 0;
+        while (head < queue.size()) {
+            if (resolverStopRequested.load(std::memory_order_acquire))
+                return;
+            const auto [stubRva, depth] = queue[head++];
+            std::array<uint8_t, 128> stub{};
+            const size_t readSize = (std::min)(stub.size(), static_cast<size_t>(module.size - stubRva));
+            if (readSize < 16 || !ReadExportStubBytes(pid, module.base + stubRva, stub.data(), readSize))
+                continue;
+
+            std::vector<uint64_t> foundSlots;
+            std::vector<uint64_t> foundCallees;
+            ExtractSessionSlotsRvasFromCodeStub(
+                module.size,
+                stubRva,
+                stub.data(),
+                readSize,
+                foundSlots,
+                foundCallees);
+
+            for (const uint64_t slotsRva : foundSlots)
+                AddResolverCandidate(candidates, slotsRva, "export_session_slots");
+
+            if (depth < kMaxStubDepth) {
+                for (const uint64_t calleeRva : foundCallees)
+                    enqueueRva(calleeRva, depth + 1);
+            }
+        }
+    }
+
+    // Generalized register-independent scanner for gSessionGlobalSlots in win32k/win32ksgd:
+    // matches any `mov r64, [rip+disp32]` accompanied by a nearby session-id decrement
+    // (dec r32 / sub r32, 1 / add r32, -1 / lea r32, [r32-1]) and a scale-8 indexed load
+    // `mov r64, [base + idx*8]`. Survives compiler register & scheduling shifts across builds.
+    inline void AddGenericSessionSlotsCandidatesInImage(
+        std::vector<ResolverValueCandidate>& candidates,
+        const std::vector<uint8_t>& image)
+    {
+        if (image.size() < 24)
+            return;
+
+        for (size_t i = 0; i + 16 <= image.size(); ++i) {
+            if ((i & 0xfff) == 0 && resolverStopRequested.load(std::memory_order_acquire))
+                return;
+            if ((image[i] != 0x48 && image[i] != 0x4C) ||
+                image[i + 1] != 0x8B ||
+                (image[i + 2] & 0xC7) != 0x05) {
+                continue;
+            }
+
+            int32_t rel32 = 0;
+            if (!ReadLe32At(image, i + 3, rel32))
+                continue;
+            uint64_t rva = 0;
+            if (!ComputeRipRelativeTargetRva(image.size(), i + 3, rel32, rva) || (rva & 0x7ULL) != 0)
+                continue;
+
+            // Check for scale-8 indexed 64-bit load `mov r64, [base + idx*8]` within +7..+24 bytes.
+            const size_t after = i + 7;
+            const size_t afterEnd = (std::min)(image.size(), after + 20);
+            bool hasScale8Load = false;
+            for (size_t j = after; j + 4 <= afterEnd; ++j) {
+                const uint8_t rex = image[j];
+                if ((rex & 0xF8) == 0x48 &&
+                    image[j + 1] == 0x8B &&
+                    (image[j + 2] & 0xC7) == 0x04 &&
+                    (image[j + 3] & 0xC0) == 0xC0) {
+                    hasScale8Load = true;
+                    break;
+                }
+            }
+            if (!hasScale8Load)
+                continue;
+
+            // Check for a nearby decrement of sessionId (within -8..+16 around the mov).
+            const size_t decStart = i >= 8 ? i - 8 : 0;
+            const size_t decEnd = (std::min)(image.size(), after + 16);
+            bool hasDecrement = false;
+            for (size_t j = decStart; j + 2 <= decEnd; ++j) {
+                // dec r32 (FF C8..CF)
+                if (image[j] == 0xFF && (image[j + 1] & 0xF8) == 0xC8) {
+                    hasDecrement = true;
+                    break;
+                }
+                // sub r32, 1 (83 E8..EF 01) or add r32, -1 (83 C0..C7 FF)
+                if (j + 3 <= decEnd && image[j] == 0x83 &&
+                    (((image[j + 1] & 0xF8) == 0xE8 && image[j + 2] == 0x01) ||
+                     ((image[j + 1] & 0xF8) == 0xC0 && image[j + 2] == 0xFF))) {
+                    hasDecrement = true;
+                    break;
+                }
+                // lea r32, [r32 - 1] (8D (modrm: mod=01) FF)
+                if (j + 3 <= decEnd && image[j] == 0x8D &&
+                    (image[j + 1] & 0xC0) == 0x40 &&
+                    (image[j + 1] & 0x07) != 0x04 &&
+                    image[j + 2] == 0xFF) {
+                    hasDecrement = true;
+                    break;
+                }
+            }
+            if (hasDecrement)
+                AddResolverCandidate(candidates, rva, "signature_generic_slot_index");
+        }
+    }
+
+    // Parse win32kbase.sys!UpdateAsyncKeyState to extract the UserSessionState->gafAsyncKeyState
+    // offset dynamically across all Windows 11 builds (22H2..26H1/26300+).
+    inline std::vector<ResolverValueCandidate> ExtractKeyStateOffsetsFromUpdateAsyncKeyState(
+        const uint8_t* code,
+        size_t codeSize)
+    {
+        std::vector<ResolverValueCandidate> candidates;
+        if (!code || codeSize < 32)
+            return candidates;
+
+        const auto readSibDisp32At = [&](size_t pos, uint64_t& outDisp, size_t& outLen) -> bool {
+            outDisp = 0;
+            outLen = 0;
+            if (pos + 6 > codeSize)
+                return false;
+            size_t op = pos;
+            if ((code[op] & 0xF0) == 0x40) {
+                ++op;
+                if (op + 6 > codeSize)
+                    return false;
+            }
+            size_t modrmPos = 0;
+            if (code[op] == 0x0F && op + 7 <= codeSize && code[op + 1] == 0xB6) {
+                modrmPos = op + 2;
+            } else if (code[op] == 0x8A || code[op] == 0x88 || code[op] == 0x84) {
+                modrmPos = op + 1;
+            } else {
+                return false;
+            }
+            if (modrmPos + 6 > codeSize)
+                return false;
+            // Mod=10 (disp32), RM=100 (SIB) => [base + idx*scale + disp32]
+            if ((code[modrmPos] & 0xC7) != 0x84)
+                return false;
+            uint32_t disp = 0;
+            std::memcpy(&disp, code + modrmPos + 2, sizeof(disp));
+            if (!IsPlausibleKeyStateOffset(disp))
+                return false;
+            outDisp = disp;
+            outLen = (modrmPos + 6) - pos;
+            return true;
+        };
+
+        // Pass 1: find SIB [base+idx+disp32] right after `shr r32/r64, 2` (C1 E8..EF 02),
+        // which indexes the 2-bit-per-VK gafAsyncKeyState bitmap (vk >> 2).
+        for (size_t i = 0; i + 3 <= codeSize; ++i) {
+            if (code[i] == 0xC1 && (code[i + 1] & 0xF8) == 0xE8 && code[i + 2] == 0x02) {
+                const size_t scanEnd = (std::min)(codeSize, i + 48);
+                for (size_t j = i + 3; j + 6 <= scanEnd; ++j) {
+                    uint64_t disp = 0;
+                    size_t len = 0;
+                    if (readSibDisp32At(j, disp, len)) {
+                        AddResolverCandidate(candidates, disp, "export_update_shr2");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: frequency-ranked SIB [base+idx+disp32] accesses across UpdateAsyncKeyState
+        // (gafAsyncKeyState is read/modified repeatedly throughout the function).
+        std::vector<std::pair<uint64_t, size_t>> counts;
+        for (size_t i = 0; i + 6 <= codeSize; ++i) {
+            uint64_t disp = 0;
+            size_t len = 0;
+            if (!readSibDisp32At(i, disp, len))
+                continue;
+            auto it = std::find_if(counts.begin(), counts.end(),
+                [disp](const auto& item) { return item.first == disp; });
+            if (it == counts.end())
+                counts.emplace_back(disp, 1);
+            else
+                ++it->second;
+            i += len - 1;
+        }
+        std::sort(counts.begin(), counts.end(),
+            [](const auto& a, const auto& b) {
+                if (a.second != b.second)
+                    return a.second > b.second;
+                return a.first < b.first;
+            });
+        for (const auto& [disp, count] : counts) {
+            if (count >= 3)
+                AddResolverCandidate(candidates, disp, "export_update_freq");
+        }
+
+        return candidates;
+    }
+
+    inline void AddExportUpdateAsyncKeyStateOffsetCandidates(
+        std::vector<ResolverValueCandidate>& candidates,
+        DWORD pid)
+    {
+        const uint64_t exportVa = ResolveExportAddress(pid, "win32kbase.sys", "UpdateAsyncKeyState");
+        if (exportVa == 0)
+            return;
+
+        std::array<uint8_t, 640> stub{};
+        if (!ReadExportStubBytes(pid, exportVa, stub.data(), stub.size()))
+            return;
+
+        const std::vector<ResolverValueCandidate> extracted =
+            ExtractKeyStateOffsetsFromUpdateAsyncKeyState(stub.data(), stub.size());
+        for (const ResolverValueCandidate& candidate : extracted)
+            AddResolverCandidate(candidates, candidate.value, candidate.method);
+    }
+
     inline std::vector<ResolverValueCandidate> BuildSessionSlotsSignatureCandidatesInImage(
         const std::vector<uint8_t>& image,
         const SessionSlotsProfile& profile)
@@ -1175,6 +1602,7 @@ namespace KeyState {
               0xFF, 0xC9, 0x48, 0x8B, 0x04, 0xC8 },
             3,
             "signature_dec_indexed");
+        AddGenericSessionSlotsCandidatesInImage(candidates, image);
         AddRipRelativeRvaCandidatesInImage(
             candidates,
             image,
@@ -1284,6 +1712,12 @@ namespace KeyState {
         DWORD build,
         const SessionSlotsProfile& profile)
     {
+        if (build >= 26200 && EqualsNoCase(profile.moduleName, "win32k.sys")) {
+            AddResolverCandidate(candidates, 0x866B8, "fallback_26200_866b8");
+            AddResolverCandidate(candidates, 0x866A8, "fallback_26200_866a8");
+            AddResolverCandidate(candidates, profile.slotsRva, "fallback_profile");
+            return;
+        }
         if (build >= 26100 && build < 26200 && EqualsNoCase(profile.moduleName, "win32k.sys")) {
             AddResolverCandidate(candidates, 0x824F0, "fallback_26100_ubr3323");
             AddResolverCandidate(candidates, 0x82530, "fallback_26100_ubr3037");
@@ -1299,8 +1733,15 @@ namespace KeyState {
         DWORD build,
         const SessionSlotsProfile& profile)
     {
+        if (build >= 26200 && EqualsNoCase(profile.moduleName, "win32k.sys")) {
+            AddResolverCandidate(candidates, 0x3800, "fallback_26200_3800");
+            AddResolverCandidate(candidates, 0x37F8, "fallback_26200_37f8");
+            AddResolverCandidate(candidates, 0x3808, "fallback_26100_ubr3323");
+            return;
+        }
         if (build >= 26100 && build < 26200 && EqualsNoCase(profile.moduleName, "win32k.sys")) {
             AddResolverCandidate(candidates, 0x3808, "fallback_26100_ubr3323");
+            AddResolverCandidate(candidates, 0x37F8, "fallback_26100_37f8");
             AddResolverCandidate(candidates, 0x3830, "fallback_26100_pre3323");
             AddResolverCandidate(candidates, 0x3800, "fallback_layout_86678");
             return;
@@ -1326,12 +1767,14 @@ namespace KeyState {
 
     inline void AddTrustedScannedKeyOffsetCandidate(
         std::vector<ResolverValueCandidate>& candidates,
-        DWORD build,
-        const SessionSlotsProfile& profile,
+        DWORD /*build*/,
+        const SessionSlotsProfile& /*profile*/,
         uint64_t keyStateOffset,
         const char* method)
     {
-        if (build >= 22621 && !IsProfileKeyOffsetCandidate(build, profile, keyStateOffset))
+        // Do not reject dynamically discovered offsets solely because a newer
+        // Windows build shifted the struct field away from an older static fallback.
+        if (!IsPlausibleKeyStateOffset(keyStateOffset))
             return;
 
         AddResolverCandidate(candidates, keyStateOffset, method);
@@ -1341,11 +1784,17 @@ namespace KeyState {
         DWORD pid,
         DWORD build,
         const KernelModuleInfo& module,
-        const SessionSlotsProfile& profile)
+        const SessionSlotsProfile& profile,
+        uint64_t* outUserSessionSlotOffset = nullptr)
     {
         std::vector<ResolverValueCandidate> candidates;
         uint64_t value = 0;
         if (module.base != 0) {
+            // Layer 1: Export-guided traversal (W32GetSessionState / SGDGetUserSessionState).
+            // Immune to compiler register reallocation and instruction scheduling across builds.
+            AddExportSessionSlotsCandidates(candidates, pid, module, profile, outUserSessionSlotOffset);
+
+            // Layer 2: Full-image signature scan (exact + generalized register-independent patterns).
             std::vector<uint8_t> image;
             if (ReadModuleImage(pid, module, image)) {
                 const std::vector<ResolverValueCandidate> signatureCandidates =
@@ -1353,10 +1802,13 @@ namespace KeyState {
                 for (const ResolverValueCandidate& candidate : signatureCandidates)
                     AddResolverCandidate(candidates, candidate.value, candidate.method);
             }
+
+            // Layer 3: PDB symbol lookup when symbols are available.
             if (TryPdbSessionSlotsRva(pid, module, value))
                 AddResolverCandidate(candidates, value, "pdb");
         }
 
+        // Layer 4: Known per-build static fallbacks.
         AddProfileSlotsRvaCandidates(candidates, build, profile);
         return candidates;
     }
@@ -1367,15 +1819,21 @@ namespace KeyState {
         const SessionSlotsProfile& profile)
     {
         std::vector<ResolverValueCandidate> candidates;
+        // Layer 1: Export-guided parse of win32kbase.sys!UpdateAsyncKeyState.
+        AddExportUpdateAsyncKeyStateOffsetCandidates(candidates, pid);
+
         uint64_t value = 0;
+        // Layer 2: PDB struct field offset.
         if (TryPdbKeyStateOffset(pid, value))
             AddTrustedScannedKeyOffsetCandidate(candidates, build, profile, value, "pdb");
+        // Layer 3: Image signature scans.
         if (TryScanKeyStateOffsetLea(pid, value))
             AddTrustedScannedKeyOffsetCandidate(candidates, build, profile, value, "signature_lea");
-
-        AddProfileKeyOffsetCandidates(candidates, build, profile);
         if (TryScanKeyStateOffset(pid, value))
             AddTrustedScannedKeyOffsetCandidate(candidates, build, profile, value, "signature_u32");
+
+        // Layer 4: Known per-build static fallbacks.
+        AddProfileKeyOffsetCandidates(candidates, build, profile);
         return candidates;
     }
 
@@ -1385,6 +1843,16 @@ namespace KeyState {
         const SessionSlotsProfile& profile)
     {
         std::vector<ResolverValueCandidate> ordered;
+        const auto isDynamicMethod = [](const char* method) {
+            return method && (std::strncmp(method, "export_", 7) == 0 ||
+                              std::strcmp(method, "pdb") == 0 ||
+                              std::strncmp(method, "signature_", 10) == 0);
+        };
+        // Keep dynamically discovered offsets ahead of static per-slot heuristics.
+        for (const ResolverValueCandidate& candidate : candidates) {
+            if (isDynamicMethod(candidate.method))
+                AddResolverCandidate(ordered, candidate.value, candidate.method);
+        }
         if (EqualsNoCase(profile.moduleName, "win32k.sys") &&
             slotsCandidate.value == 0x86678) {
             AddResolverCandidate(ordered, 0x3800, "layout_86678");
@@ -1393,31 +1861,6 @@ namespace KeyState {
         for (const ResolverValueCandidate& candidate : candidates)
             AddResolverCandidate(ordered, candidate.value, candidate.method);
         return ordered;
-    }
-
-    inline uint64_t ResolveExportAddress(DWORD pid, const char* moduleName, const char* exportName)
-    {
-        auto session = mem.AcquireSession();
-        if (!session || !mem.vHandle || !moduleName || !exportName)
-            return 0;
-
-        PVMMDLL_MAP_EAT eatMap = nullptr;
-        if (!VMMDLL_Map_GetEATU(mem.vHandle, KernelMemoryPid(pid), const_cast<LPSTR>(moduleName), &eatMap))
-            return 0;
-
-        uint64_t address = 0;
-        if (eatMap->dwVersion == VMMDLL_MAP_EAT_VERSION) {
-            for (DWORD i = 0; i < eatMap->cMap; ++i) {
-                const auto& entry = eatMap->pMap[i];
-                if (entry.uszFunction && std::strcmp(entry.uszFunction, exportName) == 0) {
-                    address = entry.vaFunction;
-                    break;
-                }
-            }
-        }
-
-        VMMDLL_MemFree(eatMap);
-        return address;
     }
 
     inline uint64_t ResolveWin10ExportAddress(
@@ -1524,8 +1967,9 @@ namespace KeyState {
             return 0;
         }
 
+        uint64_t userSessionSlotOffset = 0;
         const std::vector<ResolverValueCandidate> slotsCandidates =
-            BuildSessionSlotsRvaCandidates(proxy.pid, build, moduleInfo, profile);
+            BuildSessionSlotsRvaCandidates(proxy.pid, build, moduleInfo, profile, &userSessionSlotOffset);
         const std::vector<ResolverValueCandidate> baseKeyOffsetCandidates =
             BuildKeyStateOffsetCandidates(proxy.pid, build, profile);
         if (slotsCandidates.empty()) {
@@ -1565,15 +2009,21 @@ namespace KeyState {
                 offsetsText += item;
             }
             Diagnostics::Info(
-                "DMA KeyState resolver candidates: proxy=%s pid=%lu proxySession=%lu module=%s base=0x%llX slots=[%s] keyOffsets=[%s].",
+                "DMA KeyState resolver candidates: proxy=%s pid=%lu proxySession=%lu module=%s base=0x%llX slotDeref=0x%llX slots=[%s] keyOffsets=[%s].",
                 proxy.name.c_str(),
                 static_cast<unsigned long>(proxy.pid),
                 static_cast<unsigned long>(proxy.sessionId),
                 kernelModuleName.c_str(),
                 static_cast<unsigned long long>(moduleBase),
+                static_cast<unsigned long long>(userSessionSlotOffset),
                 slotsText.c_str(),
                 offsetsText.c_str());
         }
+
+        std::vector<uint64_t> stateDerefOffsets;
+        stateDerefOffsets.push_back(userSessionSlotOffset);
+        if (userSessionSlotOffset != 0)
+            stateDerefOffsets.push_back(0);
 
         for (const ResolverValueCandidate& slotsCandidate : slotsCandidates) {
             if (resolverStopRequested.load(std::memory_order_acquire))
@@ -1590,7 +2040,8 @@ namespace KeyState {
                 const char* readMode = useKernelMemory ? "kernel" : "process";
                 uint64_t slots = 0;
                 const uint64_t slotsAddress = moduleBase + slotsCandidate.value;
-                if (!ReadU64WithMode(proxy.pid, useKernelMemory, slotsAddress, slots) || !slots) {
+                if (!ReadU64WithMode(proxy.pid, useKernelMemory, slotsAddress, slots) ||
+                    !IsCanonicalKernelPointer(slots)) {
                     AppendResolverFailure(
                         failureDetails,
                         proxy,
@@ -1614,7 +2065,8 @@ namespace KeyState {
                     const DWORD slotIndex = sessionId - 1;
                     uint64_t slot = 0;
                     const uint64_t slotAddress = slots + (static_cast<uint64_t>(slotIndex) * sizeof(uint64_t));
-                    if (!ReadU64WithMode(proxy.pid, useKernelMemory, slotAddress, slot) || !slot) {
+                    if (!ReadU64WithMode(proxy.pid, useKernelMemory, slotAddress, slot) ||
+                        !IsCanonicalKernelPointer(slot)) {
                         AppendResolverFailure(
                             failureDetails,
                             proxy,
@@ -1632,97 +2084,102 @@ namespace KeyState {
                     }
                     ++nonzeroSlotReads;
 
-                    uint64_t sessionState = 0;
-                    if (!ReadU64WithMode(proxy.pid, useKernelMemory, slot, sessionState) || !sessionState) {
-                        AppendResolverFailure(
-                            failureDetails,
-                            proxy,
-                            sessionId,
-                            "state",
-                            slot,
-                            sessionState,
-                            slotsCandidate.value,
-                            slotsCandidate.method,
-                            0,
-                            nullptr,
-                            slotIndex,
-                            readMode);
-                        continue;
-                    }
-                    ++nonzeroStateReads;
-
-                    for (const ResolverValueCandidate& keyOffsetCandidate : keyOffsetCandidates) {
-                        if (resolverStopRequested.load(std::memory_order_acquire))
-                            return 0;
-                        const uint64_t keyStateAddress = sessionState + keyOffsetCandidate.value;
-                        if (!keyStateAddress)
-                            continue;
-                        KeyStateBitmap probe{};
-                        const bool probeReadable = ReadRawWithMode(
-                                proxy.pid,
-                                useKernelMemory,
-                                keyStateAddress,
-                                probe.data(),
-                                probe.size());
-                        if (!probeReadable) {
+                    for (const uint64_t stateDerefOffset : stateDerefOffsets) {
+                        uint64_t sessionState = 0;
+                        const uint64_t statePtrAddress = slot + stateDerefOffset;
+                        if (!ReadU64WithMode(proxy.pid, useKernelMemory, statePtrAddress, sessionState) ||
+                            !IsCanonicalKernelPointer(sessionState)) {
                             AppendResolverFailure(
                                 failureDetails,
                                 proxy,
                                 sessionId,
-                                "keystate_probe",
-                                keyStateAddress,
-                                0,
+                                "state",
+                                statePtrAddress,
+                                sessionState,
                                 slotsCandidate.value,
                                 slotsCandidate.method,
-                                keyOffsetCandidate.value,
-                                keyOffsetCandidate.method,
+                                0,
+                                nullptr,
                                 slotIndex,
                                 readMode);
+                            continue;
                         }
+                        ++nonzeroStateReads;
 
-                        keyStateByteCount.store(kKeyStateByteCount, std::memory_order_release);
-                        keyStateReadPid.store(static_cast<int>(proxy.pid), std::memory_order_release);
-                        keyStateReadUsesKernelMemory.store(useKernelMemory, std::memory_order_release);
-                        resolvedSessionId.store(sessionId, std::memory_order_release);
-                        resolvedSlotIndex.store(slotIndex, std::memory_order_release);
-                        resolvedModuleBase.store(moduleBase, std::memory_order_release);
-                        resolvedSlotsRva.store(slotsCandidate.value, std::memory_order_release);
-                        resolvedSlotsPointer.store(slots, std::memory_order_release);
-                        resolvedKeyStateOffset.store(keyOffsetCandidate.value, std::memory_order_release);
-                        resolvedProxyPid.store(proxy.pid, std::memory_order_release);
-                        resolvedProxySessionId.store(proxy.sessionId, std::memory_order_release);
-                        resolvedViaAutoTable.store(true, std::memory_order_release);
-                        SetResolverDiagnosticText(
-                            profile.label,
-                            kernelModuleName.c_str(),
-                            "session_slots",
-                            slotsCandidate.method,
-                            keyOffsetCandidate.method);
-                        SetResolverFailureDetails(probeReadable ? std::string() :
-                            (failureDetails ? *failureDetails : "candidate bitmap probe unavailable"));
+                        for (const ResolverValueCandidate& keyOffsetCandidate : keyOffsetCandidates) {
+                            if (resolverStopRequested.load(std::memory_order_acquire))
+                                return 0;
+                            const uint64_t keyStateAddress = sessionState + keyOffsetCandidate.value;
+                            if (!IsCanonicalKernelPointer(keyStateAddress))
+                                continue;
+                            KeyStateBitmap probe{};
+                            const bool probeReadable = ReadRawWithMode(
+                                    proxy.pid,
+                                    useKernelMemory,
+                                    keyStateAddress,
+                                    probe.data(),
+                                    probe.size());
+                            if (!probeReadable) {
+                                AppendResolverFailure(
+                                    failureDetails,
+                                    proxy,
+                                    sessionId,
+                                    "keystate_probe",
+                                    keyStateAddress,
+                                    0,
+                                    slotsCandidate.value,
+                                    slotsCandidate.method,
+                                    keyOffsetCandidate.value,
+                                    keyOffsetCandidate.method,
+                                    slotIndex,
+                                    readMode);
+                                continue;
+                            }
 
-                        Diagnostics::Info("DMA KeyState auto resolver: build=%lu profile=%s method=session_slots proxy=%s pid=%lu readPid=0x%lX readMode=%s proxySession=%lu session=%lu slotIndex=%lu module=%s base=0x%llX slotsRva=0x%llX slotsMethod=%s slots=0x%llX slot=0x%llX state=0x%llX keyOffset=0x%llX keyOffsetMethod=%s addr=0x%llX size=%zu.",
-                            static_cast<unsigned long>(build),
-                            profile.label,
-                            proxy.name.c_str(),
-                            static_cast<unsigned long>(proxy.pid),
-                            static_cast<unsigned long>(EffectiveReadPid(proxy.pid, useKernelMemory)),
-                            readMode,
-                            static_cast<unsigned long>(proxy.sessionId),
-                            static_cast<unsigned long>(sessionId),
-                            static_cast<unsigned long>(slotIndex),
-                            kernelModuleName.c_str(),
-                            static_cast<unsigned long long>(moduleBase),
-                            static_cast<unsigned long long>(slotsCandidate.value),
-                            slotsCandidate.method,
-                            static_cast<unsigned long long>(slots),
-                            static_cast<unsigned long long>(slot),
-                            static_cast<unsigned long long>(sessionState),
-                            static_cast<unsigned long long>(keyOffsetCandidate.value),
-                            keyOffsetCandidate.method,
-                            static_cast<unsigned long long>(keyStateAddress),
-                            keyStateByteCount.load(std::memory_order_acquire));
-                        return keyStateAddress;
+                            keyStateByteCount.store(kKeyStateByteCount, std::memory_order_release);
+                            keyStateReadPid.store(static_cast<int>(proxy.pid), std::memory_order_release);
+                            keyStateReadUsesKernelMemory.store(useKernelMemory, std::memory_order_release);
+                            resolvedSessionId.store(sessionId, std::memory_order_release);
+                            resolvedSlotIndex.store(slotIndex, std::memory_order_release);
+                            resolvedModuleBase.store(moduleBase, std::memory_order_release);
+                            resolvedSlotsRva.store(slotsCandidate.value, std::memory_order_release);
+                            resolvedSlotsPointer.store(slots, std::memory_order_release);
+                            resolvedKeyStateOffset.store(keyOffsetCandidate.value, std::memory_order_release);
+                            resolvedProxyPid.store(proxy.pid, std::memory_order_release);
+                            resolvedProxySessionId.store(proxy.sessionId, std::memory_order_release);
+                            resolvedViaAutoTable.store(true, std::memory_order_release);
+                            SetResolverDiagnosticText(
+                                profile.label,
+                                kernelModuleName.c_str(),
+                                "session_slots",
+                                slotsCandidate.method,
+                                keyOffsetCandidate.method);
+                            SetResolverFailureDetails(std::string());
+
+                            Diagnostics::Info("DMA KeyState auto resolver: build=%lu profile=%s method=session_slots proxy=%s pid=%lu readPid=0x%lX readMode=%s proxySession=%lu session=%lu slotIndex=%lu module=%s base=0x%llX slotsRva=0x%llX slotsMethod=%s slots=0x%llX slot=0x%llX slotDeref=0x%llX state=0x%llX keyOffset=0x%llX keyOffsetMethod=%s addr=0x%llX size=%zu.",
+                                static_cast<unsigned long>(build),
+                                profile.label,
+                                proxy.name.c_str(),
+                                static_cast<unsigned long>(proxy.pid),
+                                static_cast<unsigned long>(EffectiveReadPid(proxy.pid, useKernelMemory)),
+                                readMode,
+                                static_cast<unsigned long>(proxy.sessionId),
+                                static_cast<unsigned long>(sessionId),
+                                static_cast<unsigned long>(slotIndex),
+                                kernelModuleName.c_str(),
+                                static_cast<unsigned long long>(moduleBase),
+                                static_cast<unsigned long long>(slotsCandidate.value),
+                                slotsCandidate.method,
+                                static_cast<unsigned long long>(slots),
+                                static_cast<unsigned long long>(slot),
+                                static_cast<unsigned long long>(stateDerefOffset),
+                                static_cast<unsigned long long>(sessionState),
+                                static_cast<unsigned long long>(keyOffsetCandidate.value),
+                                keyOffsetCandidate.method,
+                                static_cast<unsigned long long>(keyStateAddress),
+                                keyStateByteCount.load(std::memory_order_acquire));
+                            return keyStateAddress;
+                        }
                     }
                 }
             }
@@ -1759,44 +2216,76 @@ namespace KeyState {
         }
 
         const DWORD build = QueryWindowsBuild();
-        const SessionSlotsProfile* profile = SelectSessionSlotsProfile(build);
         std::string failureDetails;
-        if (profile) {
+
+        static constexpr SessionSlotsProfile kWin32kProfile{ 26200, "Win11 25H2+", "win32k.sys", 0x86678, 0x3800 };
+        static constexpr SessionSlotsProfile kWin32k24H2Profile{ 26100, "Win11 24H2", "win32k.sys", 0x824F0, 0x3808 };
+        static constexpr SessionSlotsProfile kWin32kSgdProfile{ 22621, "Win11 22H2/23H2", "win32ksgd.sys", 0x3110, 0x36A8 };
+
+        const auto trySessionSlotsProfile = [&](const SessionSlotsProfile& profile) -> uint64_t {
             SetResolverDiagnosticText(
-                profile->label,
-                profile->moduleName,
+                profile.label,
+                profile.moduleName,
                 "session_slots",
                 "pending",
                 "pending");
             for (const KeyboardProxyProcess& proxy : proxies) {
                 if (resolverStopRequested.load(std::memory_order_acquire))
                     return 0;
-                if (const uint64_t address = ResolveSessionSlotsAddress(proxy, build, *profile, &failureDetails))
+                if (const uint64_t address = ResolveSessionSlotsAddress(proxy, build, profile, &failureDetails))
                     return address;
             }
+            return 0;
+        };
+
+        const auto tryLegacyWin32kbase = [&]() -> uint64_t {
+            SetResolverDiagnosticText(
+                "legacy_win32kbase",
+                "win32kbase.sys",
+                "legacy_export_signature",
+                "pending",
+                "none");
+            for (const KeyboardProxyProcess& proxy : proxies) {
+                if (resolverStopRequested.load(std::memory_order_acquire))
+                    return 0;
+                if (const uint64_t exportAddress = ResolveWin10ExportAddress(proxy, build, &failureDetails))
+                    return exportAddress;
+            }
+            return 0;
+        };
+
+        const SessionSlotsProfile* primaryProfile = SelectSessionSlotsProfile(build);
+        if (primaryProfile) {
+            if (const uint64_t address = trySessionSlotsProfile(*primaryProfile))
+                return address;
+            // Cross-module fallback for Insider / transitional / custom Windows builds.
+            if (EqualsNoCase(primaryProfile->moduleName, "win32k.sys")) {
+                if (const uint64_t address = trySessionSlotsProfile(kWin32kSgdProfile))
+                    return address;
+            } else {
+                if (const uint64_t address = trySessionSlotsProfile(build >= 26200 ? kWin32kProfile : kWin32k24H2Profile))
+                    return address;
+            }
+            if (const uint64_t address = tryLegacyWin32kbase())
+                return address;
 
             SetResolverFailureDetails(failureDetails);
             Diagnostics::Warn("DMA KeyState resolver failed. build=%lu candidates=%zu profile=%s module=%s method=session_slots details=%s",
                 static_cast<unsigned long>(build),
                 proxies.size(),
-                profile->label,
-                profile->moduleName,
+                primaryProfile->label,
+                primaryProfile->moduleName,
                 failureDetails.empty() ? "none" : failureDetails.c_str());
             return 0;
         }
 
-        SetResolverDiagnosticText(
-            "legacy_win32kbase",
-            "win32kbase.sys",
-            "legacy_export_signature",
-            "pending",
-            "none");
-        for (const KeyboardProxyProcess& proxy : proxies) {
-            if (resolverStopRequested.load(std::memory_order_acquire))
-                return 0;
-            const uint64_t exportAddress = ResolveWin10ExportAddress(proxy, build, &failureDetails);
-            if (exportAddress)
-                return exportAddress;
+        if (const uint64_t exportAddress = tryLegacyWin32kbase())
+            return exportAddress;
+        if (build >= 22000) {
+            if (const uint64_t address = trySessionSlotsProfile(kWin32kSgdProfile))
+                return address;
+            if (const uint64_t address = trySessionSlotsProfile(kWin32k24H2Profile))
+                return address;
         }
 
         SetResolverFailureDetails(failureDetails);
