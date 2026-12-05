@@ -12,7 +12,6 @@
       "generator": "Visual Studio 18 2026",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
-        "CMAKE_GENERATOR_INSTANCE": "C:/Program Files/Microsoft Visual Studio/18/Community",
         "UNLEASHED_ENABLE_TESTS": "OFF",
         "UNLEASHED_TRACE_BENCH": "OFF"
       }

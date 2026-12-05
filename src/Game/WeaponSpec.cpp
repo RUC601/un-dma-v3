@@ -20,7 +20,7 @@ using AB = AimBehaviorType;
 using FP = FirePolicyType;
 
 constexpr std::string_view kReviewSource =
-    "D:/Desktop/SenseZen/ECS_O/02_RESEARCH/un-dma-research/武器分类研究/weapon_backend_mapping_review_0530_zh.md";
+    "un-dma-research/weapon_backend_mapping_review_0530_zh.md";
 constexpr std::string_view kWikiBase = "https://overwatch.fandom.com/wiki/";
 constexpr std::string_view kTemporaryProjectileFallbackNote =
     "Radius source: research/weapon-data-sources-20261104/legacy-v2-data; live validation pending.";

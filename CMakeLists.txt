@@ -12,11 +12,11 @@ set(UNLEASHED_TEST_ROOT "" CACHE PATH "Path to the isolated V3 self-test root un
 # UniCore ray backend. The SDK is a local build artifact, not a package dependency; the
 # product now owns the backend, so a missing SDK is a configuration error instead of a
 # silently dropped feature.
-set(UNICORN_DIR "D:/Desktop/SenseZen/ECS_O/05_SHARED_TOOLS/Unicorn/windows-msvc64-shared"
+set(UNICORN_DIR "${CMAKE_SOURCE_DIR}/vendor/unicorn"
     CACHE PATH "Unicorn 2.x MSVC x64 SDK")
 foreach(required
         "${UNICORN_DIR}/include/unicorn/unicorn.h"
-        "${UNICORN_DIR}/lib/unicorn.lib"
+        "${UNICORN_DIR}/lib/unicorn-import.lib"
         "${UNICORN_DIR}/bin/unicorn.dll")
     if(NOT EXISTS "${required}")
         message(FATAL_ERROR "UniCore ray backend dependency missing: ${required}")
@@ -777,7 +777,8 @@ option(UNLEASHED_TRACE_BENCH "Build the UniCore trace bench (requires the Unicor
 if(UNLEASHED_TRACE_BENCH)
     foreach(required
             "${UNICORN_DIR}/include/unicorn/unicorn.h"
-            "${UNICORN_DIR}/lib/unicorn.lib"
+            "${UNICORN_DIR}/lib/unicorn-import.lib"
+            "${UNICORN_DIR}/bin/unicorn.dll"
             "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
             "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib")
         if(NOT EXISTS "${required}")
@@ -801,7 +802,7 @@ if(UNLEASHED_TRACE_BENCH)
     target_link_libraries(TraceBench PRIVATE
         "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
         "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
-        "${UNICORN_DIR}/lib/unicorn.lib"
+        "${UNICORN_DIR}/lib/unicorn-import.lib"
         psapi.lib)
     add_test(NAME TraceBenchSelfTest COMMAND TraceBench --selftest)
 
