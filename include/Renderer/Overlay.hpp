@@ -10,6 +10,8 @@
 #include <string>
 
 #include "Renderer.hpp"
+#include "MonitorSelection.hpp"
+#include <vector>
 
 struct IDCompositionDevice;
 struct IDCompositionTarget;
@@ -37,6 +39,13 @@ public:
     bool SetCanvasTransparentBackground(bool enabled);
     bool IsCanvasTransparentBackground() const { return m_canvasTransparentBackground; }
     bool IsRecreatingCanvasWindow() const { return m_recreatingCanvasWindow; }
+    std::vector<OW::OverlayMonitor::MonitorInfo> EnumerateMonitors() const;
+    std::string TargetMonitorDevice() const { return m_targetMonitorDevice; }
+    std::string ActiveMonitorDevice() const { return m_activeMonitorDevice; }
+    bool IsSavedMonitorMissing() const { return m_savedMonitorMissing; }
+    void SetTargetMonitorDevice(const std::string& deviceName);
+    void RequestMonitorRefresh();
+    void MoveMenuToCanvasMonitor();
     void RequestExit();
     void Shutdown();
 
@@ -83,9 +92,13 @@ private:
     bool                    m_canvasTransparentBackground = false;
     bool                    m_desiredCanvasTransparentBackground = false;
     bool                    m_canvasModeChangePending = false;
+    bool                    m_canvasBoundsRefreshRequested = false;
     bool                    m_inFrame = false;
     bool                    m_recreatingCanvasWindow = false;
     bool                    m_forceCanvasRender = false;
+    bool                    m_savedMonitorMissing = false;
+    std::string             m_targetMonitorDevice;
+    std::string             m_activeMonitorDevice;
     bool                    m_uiResourcesInitialized = false;
     DWORD                   m_windowServicesThread = 0;
     ITaskbarList2*          m_taskbarList = nullptr;

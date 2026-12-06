@@ -135,6 +135,7 @@ namespace OW {
         uint64_t projectionPtr = 0;
         uint64_t generation = 0;
         uint64_t connectionEpoch = 0;
+        uint64_t backendGeneration = 0;
         bool valid = false;
     };
 
@@ -143,7 +144,8 @@ namespace OW {
     inline bool SetCriticalMatrixReadPlan(
         uint64_t cameraViewPtr,
         uint64_t projectionPtr,
-        uint64_t expectedConnectionEpoch)
+        uint64_t expectedConnectionEpoch,
+        uint64_t expectedBackendGeneration = 0)
     {
         std::lock_guard<std::mutex> lock(g_viewMatrixMutex);
         if (!RuntimeWorkersRunning() || expectedConnectionEpoch == 0 ||
@@ -151,12 +153,20 @@ namespace OW {
             ProcessConnection::ConnectionEpoch() != expectedConnectionEpoch) {
             return false;
         }
+        if (expectedBackendGeneration != 0) {
+            const auto backendSnap = offset::ActiveRenderBackendSnapshot();
+            if (backendSnap.backend == offset::RenderBackend::Unknown ||
+                backendSnap.generation != expectedBackendGeneration) {
+                return false;
+            }
+        }
         const uint64_t nextGeneration = criticalMatrixReadPlan.generation + 1;
         criticalMatrixReadPlan = {
             cameraViewPtr,
             projectionPtr,
             nextGeneration,
             expectedConnectionEpoch,
+            expectedBackendGeneration,
             cameraViewPtr != 0 && projectionPtr != 0 &&
                 expectedConnectionEpoch != 0
         };
@@ -815,7 +825,8 @@ namespace OW {
         ViewMatrixPublishState& state,
         Matrix& publishedCameraView,
         const char*& rejectReason,
-        uint64_t readStartedMs = 0, uint64_t readCompletedMs = 0)
+        uint64_t readStartedMs = 0, uint64_t readCompletedMs = 0,
+        uint64_t expectedBackendGeneration = 0)
     {
         rejectReason = nullptr;
         if (readCompletedMs == 0) readCompletedMs = GetTickCount64();
@@ -831,6 +842,15 @@ namespace OW {
             rejectReason = "connection epoch changed";
             RuntimeTrace::Emit(RuntimeTrace::CameraReject,2,expectedConnectionEpoch);
             return false;
+        }
+        if (expectedBackendGeneration != 0) {
+            const auto backendSnap = offset::ActiveRenderBackendSnapshot();
+            if (backendSnap.backend == offset::RenderBackend::Unknown ||
+                backendSnap.generation != expectedBackendGeneration) {
+                rejectReason = "render backend generation changed";
+                RuntimeTrace::Emit(RuntimeTrace::CameraReject, 2, expectedConnectionEpoch);
+                return false;
+            }
         }
         if (!IsRenderViewProjectionPlausible(renderViewProjection)) {
             state.jumpConfirmation.Reset();
@@ -881,6 +901,15 @@ namespace OW {
                 rejectReason = "connection epoch changed before publish";
                 RuntimeTrace::Emit(RuntimeTrace::CameraReject,7,expectedConnectionEpoch);
                 return false;
+            }
+            if (expectedBackendGeneration != 0) {
+                const auto backendSnap = offset::ActiveRenderBackendSnapshot();
+                if (backendSnap.backend == offset::RenderBackend::Unknown ||
+                    backendSnap.generation != expectedBackendGeneration) {
+                    rejectReason = "render backend generation changed before publish";
+                    RuntimeTrace::Emit(RuntimeTrace::CameraReject,7,expectedConnectionEpoch);
+                    return false;
+                }
             }
             viewMatrix = renderViewProjection;
             if (cameraViewValid)

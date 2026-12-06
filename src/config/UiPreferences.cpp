@@ -282,6 +282,13 @@ bool Load(int legacyLanguage) {
     boolean("preventDisplaySleep", values.preventDisplaySleep);
     boolean("allowMemoryWrite", values.allowMemoryWrite);
     SetActiveAllowMemoryWrite(values.allowMemoryWrite);
+    if (doc.HasMember("overlayMonitorDevice") && doc["overlayMonitorDevice"].IsString()) {
+        values.overlayMonitorDevice = doc["overlayMonitorDevice"].GetString();
+        if (values.overlayMonitorDevice.size() > 128)
+            values.overlayMonitorDevice.resize(128);
+    } else {
+        values.overlayMonitorDevice.clear();
+    }
     boolean("customAccent", values.customAccent);
 
     // Custom theme presets (v3+).
@@ -361,6 +368,7 @@ bool Save() {
     w.Key("sidebarCollapsed"); w.Bool(values.sidebarCollapsed);
     w.Key("preventDisplaySleep"); w.Bool(values.preventDisplaySleep);
     w.Key("allowMemoryWrite"); w.Bool(values.allowMemoryWrite);
+    w.Key("overlayMonitorDevice"); w.String(values.overlayMonitorDevice.c_str(), static_cast<rapidjson::SizeType>(values.overlayMonitorDevice.size()));
     w.Key("windowWidth"); w.Int(values.windowWidth);
     w.Key("windowHeight"); w.Int(values.windowHeight);
     w.Key("customAccent"); w.Bool(values.customAccent);

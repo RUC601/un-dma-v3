@@ -231,11 +231,12 @@ static void StopBackgroundThreads()
     mem.SetAdmissionSerializedPriority(false);
 }
 
-static void ClearProcessRuntimeSnapshots()
+static void ClearProcessRuntimeSnapshots(bool clearManualRenderBackend = true)
 {
     V2::Maps::Clear();
     V2::HostInteraction::Publish({});
     V2::Profiles::Publish({});
+    V2::Profiles::ResetRenderBackendForDisconnect(clearManualRenderBackend);
     OW::entitySceneGeneration.fetch_add(1,std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(OW::entityBodyValidityMutex);
@@ -370,7 +371,7 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
     return result;
 }
 
-static void MarkProcessDisconnected(const char* statusText)
+static void MarkProcessDisconnected(const char* statusText, bool clearManualRenderBackend = true)
 {
     // Close the process-scoped output session before stopping producers. This
     // prevents a late scheduler call from self-synchronizing while disconnect
@@ -394,7 +395,7 @@ static void MarkProcessDisconnected(const char* statusText)
         OW::NotifyColdWorkerWake();
     }
 
-    ClearProcessRuntimeSnapshots();
+    ClearProcessRuntimeSnapshots(clearManualRenderBackend);
     mem.DetachProcess();
     ResumeConnectionOperations();
     Diagnostics::SetProcessAttached(false);
@@ -438,12 +439,16 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         kTargetProcessName,
         static_cast<unsigned long>(livePid));
 
-    ClearProcessRuntimeSnapshots();
+    // Preserve a user's manual render backend selection only when retrying an
+    // automatic connect on the same process (e.g. after auto-detect returned Unknown).
+    // Explicit manual reconnects / forceReconnect always re-detect from scratch.
+    ClearProcessRuntimeSnapshots(forceReconnect || manualRequest);
     if (forceReconnect)
         mem.DetachProcess();
 
     if (!OW::SDK->Initialize()) {
         mem.DetachProcess();
+        V2::Profiles::CompleteRenderBackendNotConnected();
         Diagnostics::SetProcessAttached(false);
         OW::ProcessConnection::SetStatus(false, false, 0, 0,
             "Connect failed; waiting for Overwatch.exe");
@@ -465,35 +470,46 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         (requested >= 0 && requested != imageProfile)) {
         MarkProcessDisconnected(imageProfile >= 0 ? "Selected region does not match Overwatch.exe"
             : identity == OW::ProductImageIdentity::Result::Unreadable ? "Waiting for Overwatch.exe image headers"
-            : "Unsupported Overwatch.exe build");
+            : "Unsupported Overwatch.exe build", true);
         Diagnostics::Info("Profile identity: request=%d status=%d timestamp=0x%X size=0x%X.",
             requested, int(identity), timestamp, imageSize);
         return false;
     }
+    const auto forcedBackend = (forceReconnect || manualRequest)
+        ? OW::offset::RenderBackend::Unknown
+        : V2::Profiles::ManualRenderBackendForProcess(profileState.pid, profileState.module);
     profileState.detection = V2::Profiles::Detect(profileState.module, read,
         [&] { return !OW::RuntimeShutdownRequested() && mem.GetCurrentProcessId() == profileState.pid &&
-            OW::SDK->dwGameBase == profileState.module; }, imageProfile);
+            OW::SDK->dwGameBase == profileState.module; }, imageProfile, forcedBackend);
     const auto* matched = V2::Profiles::MatchedProfile(profileState.detection);
     if (!matched) {
-        const bool ambiguous = profileState.detection.status == V2::Profiles::DetectionStatus::Ambiguous;
-        MarkProcessDisconnected(ambiguous ? "Multiple region layouts matched; select a region"
-                                         : "Waiting for a matching region layout");
-        V2::Profiles::Publish(profileState);
         const auto& prof = V2::Profiles::profiles[static_cast<size_t>(imageProfile)];
         const auto& ev = profileState.detection.evidence[static_cast<size_t>(imageProfile)];
+        const bool ambiguous = profileState.detection.status == V2::Profiles::DetectionStatus::Ambiguous;
+        const bool invalidBackend = ev.status == V2::Profiles::ProbeStatus::InvalidBackend;
+        MarkProcessDisconnected(ambiguous ? "Multiple region layouts matched; select a region"
+            : invalidBackend ? "Render device type unrecognized; select manually or re-read"
+            : "Waiting for a matching region layout", false);
+        V2::Profiles::Publish(profileState);
+        V2::Profiles::PublishRenderBackendProbe(
+            ev, profileState.pid, profileState.module, 0,
+            forcedBackend != OW::offset::RenderBackend::Unknown, false);
         if (ev.failedStep >= 6) {
             const float col0Norm = std::abs(ev.combined[0]) + std::abs(ev.combined[4]) + std::abs(ev.combined[8]);
             const float col1Norm = std::abs(ev.combined[1]) + std::abs(ev.combined[5]) + std::abs(ev.combined[9]);
             const float col3Norm = std::abs(ev.combined[3]) + std::abs(ev.combined[7]) + std::abs(ev.combined[11]);
             Diagnostics::Info(
                 "Region probe: request=%d imageProfile=%d(%s) ts=0x%X size=0x%X base=0x%llX state=%d matches=%d "
-                "probe=%s(%d) step=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX "
+                "probe=%s(%d) step=%s backend=%s raw=%u(read=%d) backendStatus=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX "
                 "colNorm[0/1/3]=%.4f/%.4f/%.4f diag[0/5]=%.4f/%.4f.",
                 requested, imageProfile, prof.region, timestamp, imageSize,
                 static_cast<unsigned long long>(profileState.module),
                 int(profileState.detection.status), profileState.detection.matches,
                 V2::Profiles::ProbeStatusName(ev.status), int(ev.status),
                 V2::Profiles::ProbeStepName(ev.failedStep),
+                OW::offset::RenderBackendName(ev.backend),
+                ev.rawBackendValue, ev.rawBackendRead ? 1 : 0,
+                V2::Profiles::RenderBackendProbeStatusName(ev.backendStatus),
                 static_cast<unsigned long long>(ev.encoded),
                 static_cast<unsigned long long>(ev.p1),
                 static_cast<unsigned long long>(ev.p2),
@@ -502,12 +518,15 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         } else {
             Diagnostics::Info(
                 "Region probe: request=%d imageProfile=%d(%s) ts=0x%X size=0x%X base=0x%llX state=%d matches=%d "
-                "probe=%s(%d) step=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX.",
+                "probe=%s(%d) step=%s backend=%s raw=%u(read=%d) backendStatus=%s encoded=0x%llX p1=0x%llX p2=0x%llX p3=0x%llX.",
                 requested, imageProfile, prof.region, timestamp, imageSize,
                 static_cast<unsigned long long>(profileState.module),
                 int(profileState.detection.status), profileState.detection.matches,
                 V2::Profiles::ProbeStatusName(ev.status), int(ev.status),
                 V2::Profiles::ProbeStepName(ev.failedStep),
+                OW::offset::RenderBackendName(ev.backend),
+                ev.rawBackendValue, ev.rawBackendRead ? 1 : 0,
+                V2::Profiles::RenderBackendProbeStatusName(ev.backendStatus),
                 static_cast<unsigned long long>(ev.encoded),
                 static_cast<unsigned long long>(ev.p1),
                 static_cast<unsigned long long>(ev.p2),
@@ -515,6 +534,7 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         }
         return false;
     }
+    const auto& matchedEvidence = profileState.detection.evidence[static_cast<size_t>(profileState.detection.selected)];
     const int attachedPid = mem.GetCurrentProcessId();
     // Shutdown and attach commit share a short lock; DMA resolution stays outside it.
     if (!OW::TryCommitRuntimeOperation([&] {
@@ -523,14 +543,21 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         Diagnostics::SetProcessAttached(true);
         OW::ProcessConnection::SetStatus(true, false, attachedPid, OW::SDK->dwGameBase,
             std::string("Connected to Overwatch.exe (") + matched->Offsets().name + ")");
+        V2::Profiles::PublishRenderBackendProbe(
+            matchedEvidence, static_cast<uint32_t>(attachedPid), profileState.module,
+            OW::ProcessConnection::ConnectionEpoch(),
+            forcedBackend != OW::offset::RenderBackend::Unknown, true);
         OW::SetRuntimeOutputSessionEnabled(!mem.IsStaticSource());
     }))
         return false;
     SyncMicroTickPacerSession();
-    Diagnostics::Info("Process attached: %s pid=%d base=0x%llX. Region %s %s (request=%d).",
+    Diagnostics::Info("Process attached: %s pid=%d base=0x%llX. Region %s %s (request=%d) renderBackend=%s(raw=%u,manual=%d).",
         kTargetProcessName,
         attachedPid,
-        static_cast<unsigned long long>(OW::SDK->dwGameBase), matched->region, matched->build, requested);
+        static_cast<unsigned long long>(OW::SDK->dwGameBase), matched->region, matched->build, requested,
+        OW::offset::RenderBackendName(matchedEvidence.backend),
+        matchedEvidence.rawBackendValue,
+        forcedBackend != OW::offset::RenderBackend::Unknown ? 1 : 0);
     std::printf("[MAIN] %s attached. PID=%d base=0x%llX\n",
         kTargetProcessName,
         attachedPid,
@@ -543,6 +570,87 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         return false;
     }
     return true;
+}
+
+static void HandlePendingRenderBackendAction()
+{
+    V2::Profiles::RenderBackendAction action{};
+    if (!V2::Profiles::ConsumeRenderBackendAction(action))
+        return;
+
+    std::lock_guard<std::mutex> lock(g_ProcessConnectionMutex);
+    if (OW::RuntimeShutdownRequested())
+        return;
+
+    const bool isManual = action.kind == V2::Profiles::RenderBackendActionKind::ApplyManual;
+    if (!OW::ProcessConnection::IsConnected()) {
+        if (!mem.IsDmaInitialized()) {
+            V2::Profiles::CompleteRenderBackendNotConnected();
+            return;
+        }
+        // Release g_ProcessConnectionMutex? No, TryConnectTargetProcess acquires it;
+        // instead handle disconnected reprobe outside the lock (below).
+        V2::Profiles::CompleteRenderBackendNotConnected();
+        return;
+    }
+
+    const auto layout = V2::Profiles::Snapshot();
+    const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
+    const uint64_t epoch = OW::ProcessConnection::ConnectionEpoch();
+    const uint32_t pid = static_cast<uint32_t>(OW::ProcessConnection::ConnectedPid());
+    const uint64_t base = OW::ProcessConnection::ConnectedBaseAddress();
+    if (!matched || pid == 0 || base == 0 || epoch == 0) {
+        V2::Profiles::CompleteRenderBackendNotConnected();
+        return;
+    }
+
+    // Invalidate cached camera read plan & published view matrices before switching/re-probing
+    // so old-layout frames can never be published during or after a failed switch.
+    OW::ClearCriticalMatrixReadPlan();
+    OW::SetViewMatrices(OW::Matrix{}, OW::Matrix{});
+    Diagnostics::SetViewMatrixStatus(false, false);
+
+    const auto read = [](uint64_t at, void* dst, size_t size) { return mem.ReadFreshExact(at, dst, size); };
+    const auto isCurrent = [&]() {
+        return !OW::RuntimeShutdownRequested() &&
+            OW::ProcessConnection::IsConnected() &&
+            OW::ProcessConnection::ConnectionEpoch() == epoch &&
+            static_cast<uint32_t>(mem.GetCurrentProcessId()) == pid &&
+            OW::SDK->dwGameBase == base;
+    };
+    const auto forced = isManual ? action.manualBackend : OW::offset::RenderBackend::Unknown;
+    const auto probe = V2::Profiles::ProbeCamera(*matched, base, read, isCurrent, forced);
+    if (!isCurrent()) {
+        V2::Profiles::Probe staleProbe = probe;
+        staleProbe.status = V2::Profiles::ProbeStatus::Stale;
+        staleProbe.backend = OW::offset::RenderBackend::Unknown;
+        staleProbe.backendStatus = OW::ProcessConnection::IsConnected()
+            ? V2::Profiles::RenderBackendProbeStatus::IdentityChanged
+            : V2::Profiles::RenderBackendProbeStatus::NotConnected;
+        V2::Profiles::PublishRenderBackendProbe(staleProbe, pid, base, epoch, isManual, !isManual);
+        Diagnostics::Warn("Render backend %s aborted: session identity changed mid-probe.",
+                          isManual ? "manual switch" : "re-read");
+        return;
+    }
+
+    V2::Profiles::PublishRenderBackendProbe(probe, pid, base, epoch, isManual, !isManual);
+    if (probe.status == V2::Profiles::ProbeStatus::Match) {
+        Diagnostics::Info("Render backend %s succeeded: backend=%s raw=%u(read=%d) device=0x%llX view=0x%llX.",
+                          isManual ? "manual switch" : "re-read",
+                          OW::offset::RenderBackendName(probe.backend),
+                          probe.rawBackendValue, probe.rawBackendRead ? 1 : 0,
+                          static_cast<unsigned long long>(probe.p2),
+                          static_cast<unsigned long long>(probe.p3));
+    } else {
+        Diagnostics::Warn("Render backend %s failed: probe=%s step=%s backendStatus=%s raw=%u(read=%d) device=0x%llX view=0x%llX.",
+                          isManual ? "manual switch" : "re-read",
+                          V2::Profiles::ProbeStatusName(probe.status),
+                          V2::Profiles::ProbeStepName(probe.failedStep),
+                          V2::Profiles::RenderBackendProbeStatusName(probe.backendStatus),
+                          probe.rawBackendValue, probe.rawBackendRead ? 1 : 0,
+                          static_cast<unsigned long long>(probe.p2),
+                          static_cast<unsigned long long>(probe.p3));
+    }
 }
 
 void StartProcessConnectionThread()
@@ -594,6 +702,11 @@ void StartProcessConnectionThread()
 
             if (!mem.IsDmaInitialized()) {
                 imageRecovery.Reset();
+                if (V2::Profiles::HasPendingRenderBackendAction()) {
+                    V2::Profiles::RenderBackendAction discarded{};
+                    (void)V2::Profiles::ConsumeRenderBackendAction(discarded);
+                    V2::Profiles::CompleteRenderBackendNotConnected();
+                }
                 if (manualRequest || scanDue) {
                     OW::ProcessConnection::SetStatus(false, true, 0, 0, "Connecting DMA device...");
                     const bool configReady = mem.LoadDmaDeviceConfig();
@@ -607,7 +720,14 @@ void StartProcessConnectionThread()
                         KeyState::Start();
                     lastAttemptTick = GetTickCount();
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                for (int step = 0; step < 5 && g_ProcessConnectionThreadRunning.load(std::memory_order_acquire); ++step) {
+                if (OW::ProcessConnection::IsReconnectRequested() ||
+                    OW::ProcessConnection::IsDmaRecoveryRequested() ||
+                    V2::Profiles::HasPendingRenderBackendAction()) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
                 continue;
             }
 
@@ -615,6 +735,17 @@ void StartProcessConnectionThread()
                 imageRecovery.Reset();
                 TryConnectTargetProcess(true, true);
                 lastAttemptTick = now;
+            } else if (V2::Profiles::HasPendingRenderBackendAction()) {
+                if (OW::ProcessConnection::IsConnected()) {
+                    HandlePendingRenderBackendAction();
+                } else {
+                    V2::Profiles::RenderBackendAction pendingAction{};
+                    if (V2::Profiles::ConsumeRenderBackendAction(pendingAction)) {
+                        const bool isAutoReprobe = pendingAction.kind == V2::Profiles::RenderBackendActionKind::AutoReprobe;
+                        TryConnectTargetProcess(false, isAutoReprobe);
+                        lastAttemptTick = GetTickCount();
+                    }
+                }
             } else if (!OW::ProcessConnection::IsConnected()) {
                 if (scanDue) {
                     const bool connected = TryConnectTargetProcess(false, false);
@@ -647,7 +778,14 @@ void StartProcessConnectionThread()
                 lastAttemptTick = now;
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            for (int step = 0; step < 5 && g_ProcessConnectionThreadRunning.load(std::memory_order_acquire); ++step) {
+                if (OW::ProcessConnection::IsReconnectRequested() ||
+                    OW::ProcessConnection::IsDmaRecoveryRequested() ||
+                    V2::Profiles::HasPendingRenderBackendAction()) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
         }
 
         Diagnostics::Info("Process connection thread stopping.");

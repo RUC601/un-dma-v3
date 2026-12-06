@@ -384,7 +384,7 @@ static int RunConfigCheckCli()
         default:
             break;
         }
-        std::printf("[OFFSETS] viewMatrix mode=%s root=0x%llX p1=0x%llX p2=0x%llX parent=0x%llX ptr=0x%llX matrix=0x%llX camera=0x%llX projection=0x%llX globalAdmin=0x%llX\n",
+        std::printf("[OFFSETS] viewMatrix mode=%s root=0x%llX p1=0x%llX p2=0x%llX parent=0x%llX ptr=0x%llX matrix=0x%llX dx11(cam=0x%llX,proj=0x%llX) dx12(cam=0x%llX,proj=0x%llX) backendOff=0x%llX globalAdmin=0x%llX\n",
             viewMode,
             static_cast<unsigned long long>(profile.Address_viewmatrix_base),
             static_cast<unsigned long long>(profile.VM_P1),
@@ -394,6 +394,9 @@ static int RunConfigCheckCli()
             static_cast<unsigned long long>(profile.VM_ViewProjectionMatrix),
             static_cast<unsigned long long>(profile.VM_ViewMatrix),
             static_cast<unsigned long long>(profile.VM_ProjMatrix),
+            static_cast<unsigned long long>(profile.VM_Dx12ViewMatrix),
+            static_cast<unsigned long long>(profile.VM_Dx12ProjMatrix),
+            static_cast<unsigned long long>(profile.VM_BackendTypeOffset),
             static_cast<unsigned long long>(profile.GlobalAdmin_RVA));
         const char* chain = profile.viewMatrixChain == OW::offset::ViewMatrixChainMode::CameraProjectionShort
             ? "camera-projection-short" : "legacy-long";

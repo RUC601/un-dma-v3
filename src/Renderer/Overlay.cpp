@@ -254,15 +254,35 @@ bool TryGetLargestMonitorBounds(CanvasBounds& bounds) {
     return TryMakeCanvasBounds(search.rect, bounds);
 }
 
-CanvasBounds ResolveCanvasBounds() {
+CanvasBounds ResolveCanvasBounds(const std::string& requestedDeviceName = {},
+                                 std::string* activeDeviceOut = nullptr,
+                                 bool* savedMissingOut = nullptr) {
+    const UINT fallbackW = static_cast<UINT>(MaxInt(1, GetSystemMetrics(SM_CXSCREEN)));
+    const UINT fallbackH = static_cast<UINT>(MaxInt(1, GetSystemMetrics(SM_CYSCREEN)));
+    const auto monitors = OW::OverlayMonitor::EnumerateOverlayMonitors();
+    if (!monitors.empty()) {
+        const auto resolved = OW::OverlayMonitor::ResolveTargetMonitorBounds(
+            monitors, requestedDeviceName, fallbackW, fallbackH);
+        if (activeDeviceOut)
+            *activeDeviceOut = resolved.activeDeviceName;
+        if (savedMissingOut)
+            *savedMissingOut = !requestedDeviceName.empty() && !resolved.matchedRequested;
+        return CanvasBounds{ resolved.x, resolved.y, resolved.width, resolved.height };
+    }
+
+    if (activeDeviceOut)
+        activeDeviceOut->clear();
+    if (savedMissingOut)
+        *savedMissingOut = !requestedDeviceName.empty();
+
     CanvasBounds bounds = {};
     if (TryGetPrimaryMonitorBounds(bounds))
         return bounds;
     if (TryGetLargestMonitorBounds(bounds))
         return bounds;
 
-    bounds.width = static_cast<UINT>(MaxInt(1, GetSystemMetrics(SM_CXSCREEN)));
-    bounds.height = static_cast<UINT>(MaxInt(1, GetSystemMetrics(SM_CYSCREEN)));
+    bounds.width = fallbackW;
+    bounds.height = fallbackH;
     return bounds;
 }
 
@@ -611,6 +631,9 @@ LRESULT WINAPI CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             break;
         case WM_ERASEBKGND:
             return 1;
+        case WM_DISPLAYCHANGE:
+            g_Overlay.RequestMonitorRefresh();
+            return 0;
         case WM_SYSCOMMAND:
             if ((wParam & 0xFFF0) == SC_KEYMENU)
                 return 0;
@@ -715,6 +738,9 @@ LRESULT WINAPI MenuWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_DISPLAYCHANGE:
+            g_Overlay.RequestMonitorRefresh();
+            return 0;
         case WM_SYSCOMMAND:
             if ((wParam & 0xFFF0) == SC_KEYMENU)
                 return 0;
@@ -929,7 +955,9 @@ void Overlay::Run(std::function<void()> renderCallback) {
         const UINT prevCanvasH = m_canvasHeight;
         const UINT prevMenuW = m_menuWidth;
         const UINT prevMenuH = m_menuHeight;
-        UpdateCanvasBounds();
+        const bool forceBoundsRefresh = m_canvasBoundsRefreshRequested;
+        m_canvasBoundsRefreshRequested = false;
+        UpdateCanvasBounds(forceBoundsRefresh);
         UpdateSwapChainSizes();
         if (m_canvasWidth != prevCanvasW || m_canvasHeight != prevCanvasH ||
             m_menuWidth != prevMenuW || m_menuHeight != prevMenuH) {
@@ -966,6 +994,13 @@ void Overlay::Run(std::function<void()> renderCallback) {
             expectedStall = true;
             ApplyPendingCanvasModeChange();
             postModeMs = msBetween(tPostModeStart, StallClock::now());
+            postModeChanged = true;
+        }
+        if (m_canvasBoundsRefreshRequested && !m_minimizedToTaskbar) {
+            m_canvasBoundsRefreshRequested = false;
+            expectedStall = true;
+            UpdateCanvasBounds(true);
+            UpdateSwapChainSizes();
             postModeChanged = true;
         }
         const auto tActiveEnd = StallClock::now();
@@ -1106,7 +1141,10 @@ HWND Overlay::CreateCanvasWindow(bool transparentBackground, HINSTANCE instance)
 
 bool Overlay::CreateWindows(const wchar_t* overlayTitle, HINSTANCE instance) {
     m_overlayTitle = overlayTitle ? overlayTitle : L"";
-    const CanvasBounds initialBounds = ResolveCanvasBounds();
+    UI::Preferences::Load(OW::Config::uiLanguage);
+    m_targetMonitorDevice = UI::Preferences::values.overlayMonitorDevice;
+    const CanvasBounds initialBounds = ResolveCanvasBounds(
+        m_targetMonitorDevice, &m_activeMonitorDevice, &m_savedMonitorMissing);
     m_canvasX = initialBounds.x;
     m_canvasY = initialBounds.y;
     m_canvasWidth = initialBounds.width;
@@ -1124,7 +1162,6 @@ bool Overlay::CreateWindows(const wchar_t* overlayTitle, HINSTANCE instance) {
 
     const DWORD menuStyle = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
     const DWORD menuExStyle = WS_EX_TOPMOST | WS_EX_APPWINDOW;
-    UI::Preferences::Load(OW::Config::uiLanguage);
     if (!UI::Preferences::ActiveAllowMemoryWrite()) {
         OW::Config::gameOutlines = false;
         OW::OutlineBrightness::Disable();
@@ -1621,6 +1658,91 @@ bool Overlay::ApplyPendingCanvasModeChange() {
     return true;
 }
 
+std::vector<OW::OverlayMonitor::MonitorInfo> Overlay::EnumerateMonitors() const {
+    return OW::OverlayMonitor::EnumerateOverlayMonitors();
+}
+
+void Overlay::SetTargetMonitorDevice(const std::string& deviceName) {
+    m_targetMonitorDevice = deviceName;
+    UI::Preferences::values.overlayMonitorDevice = deviceName;
+    UI::Preferences::Save();
+    m_lastCanvasBoundsRefreshMs = 0;
+    m_canvasBoundsRefreshRequested = true;
+    m_forceCanvasRender = true;
+    Diagnostics::Info("Overlay target monitor updated: device=%s",
+                      deviceName.empty() ? "<primary>" : deviceName.c_str());
+    if (!m_inFrame && m_canvasHWnd && !m_minimizedToTaskbar) {
+        m_canvasBoundsRefreshRequested = false;
+        UpdateCanvasBounds(true);
+        UpdateSwapChainSizes();
+    }
+}
+
+void Overlay::RequestMonitorRefresh() {
+    m_lastCanvasBoundsRefreshMs = 0;
+    m_canvasBoundsRefreshRequested = true;
+    m_forceCanvasRender = true;
+}
+
+void Overlay::MoveMenuToCanvasMonitor() {
+    if (!m_menuHWnd || !IsWindow(m_menuHWnd))
+        return;
+    if (IsZoomed(m_menuHWnd))
+        ShowWindow(m_menuHWnd, SW_RESTORE);
+    RECT menuRect{};
+    if (!GetWindowRect(m_menuHWnd, &menuRect))
+        return;
+    const int menuW = MaxInt(1, menuRect.right - menuRect.left);
+    const int menuH = MaxInt(1, menuRect.bottom - menuRect.top);
+
+    RECT workArea{};
+    HMONITOR canvasMonitor = m_canvasHWnd ? MonitorFromWindow(m_canvasHWnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO monInfo{};
+    monInfo.cbSize = sizeof(monInfo);
+    if (canvasMonitor && GetMonitorInfoW(canvasMonitor, &monInfo)) {
+        workArea = monInfo.rcWork;
+    } else {
+        workArea.left = m_canvasX;
+        workArea.top = m_canvasY;
+        workArea.right = m_canvasX + static_cast<int>(m_canvasWidth);
+        workArea.bottom = m_canvasY + static_cast<int>(m_canvasHeight);
+    }
+
+    const int workW = MaxInt(1, workArea.right - workArea.left);
+    const int workH = MaxInt(1, workArea.bottom - workArea.top);
+    const int targetW = MinInt(menuW, workW);
+    const int targetH = MinInt(menuH, workH);
+    const int targetX = workArea.left + (workW - targetW) / 2;
+    const int desiredY = workArea.top + kInitialMenuTopMargin;
+    const int maxY = MaxInt(workArea.top, workArea.bottom - targetH - kInitialMenuBottomMargin);
+    const int targetY = MaxInt(workArea.top, MinInt(desiredY, maxY));
+
+    SetWindowPos(m_menuHWnd, nullptr, targetX, targetY, targetW, targetH,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+
+    // Re-clamp if moving across monitors with differing DPI triggered WM_DPICHANGED resizing.
+    RECT postRect{};
+    if (GetWindowRect(m_menuHWnd, &postRect)) {
+        const int postW = MinInt(MaxInt(1, postRect.right - postRect.left), workW);
+        const int postH = MinInt(MaxInt(1, postRect.bottom - postRect.top), workH);
+        const int postX = workArea.left + (workW - postW) / 2;
+        const int postMaxY = MaxInt(workArea.top, workArea.bottom - postH - kInitialMenuBottomMargin);
+        const int postY = MaxInt(workArea.top, MinInt(workArea.top + kInitialMenuTopMargin, postMaxY));
+        if (postRect.left < workArea.left || postRect.top < workArea.top ||
+            postRect.right > workArea.right || postRect.bottom > workArea.bottom) {
+            SetWindowPos(m_menuHWnd, nullptr, postX, postY, postW, postH,
+                         SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+            m_menuAnchorX = postX;
+            m_menuAnchorY = postY;
+        } else {
+            m_menuAnchorX = postRect.left;
+            m_menuAnchorY = postRect.top;
+        }
+        m_menuAnchorValid = true;
+    }
+    m_lastMenuRenderMs = 0;
+}
+
 bool Overlay::SetCanvasTransparentBackground(bool enabled) {
     m_desiredCanvasTransparentBackground = enabled;
     if (!m_canvasHWnd || !m_pDevice) {
@@ -1792,7 +1914,8 @@ void Overlay::UpdateCanvasBounds(bool force) {
     }
     m_lastCanvasBoundsRefreshMs = now;
 
-    const CanvasBounds bounds = ResolveCanvasBounds();
+    const CanvasBounds bounds = ResolveCanvasBounds(
+        m_targetMonitorDevice, &m_activeMonitorDevice, &m_savedMonitorMissing);
     OW::RefreshScreenSizeFromConfig();
 
     RECT currentRect = {};
@@ -1814,6 +1937,9 @@ void Overlay::UpdateCanvasBounds(bool force) {
         SetWindowPos(m_canvasHWnd, nullptr, bounds.x, bounds.y,
                      static_cast<int>(bounds.width), static_cast<int>(bounds.height),
                      SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (m_canvasTransparentBackground && m_dcompDevice)
+            m_dcompDevice->Commit();
+        m_forceCanvasRender = true;
     }
 
     RECT finalRect = currentRect;
@@ -1869,7 +1995,15 @@ void Overlay::ApplyDesiredMenuClientSize() {
     m_menuAnchorValid = true;
 
     RECT workArea = {};
-    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0)) {
+    HMONITOR menuMonitor = MonitorFromWindow(m_menuHWnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monInfo{};
+    monInfo.cbSize = sizeof(monInfo);
+    if (menuMonitor && GetMonitorInfoW(menuMonitor, &monInfo)) {
+        workArea = monInfo.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
+    if (workArea.bottom > workArea.top) {
         const int maxWindowH = workArea.bottom - windowRect.top;
         if (maxWindowH > nonClientH + kMinimumMenuClientHeight)
             desiredClientH = MinInt(desiredClientH, maxWindowH - nonClientH);
