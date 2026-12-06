@@ -1,6 +1,6 @@
 # UNDMA V3 Agent Context
 
-`01_PRODUCTS/un-dma-v3` 是 UniCore（UNDMA V3）的独立产品 Git 工作区：主干分支为 `main`（早期历史文档中的 `v3/unicore` 身份已收口归并于 `main`），当前活跃特性迭代分支为 `experiment/v3-extrapolation`（以 `git branch --show-current` 实态为准）；正式 CMake 目标为 `UnleashedV3`，原生入口固定为 `build/Release/UNDMA_V3.exe`，离线自测按需通过 `./build-release.ps1 -Tests` 构建至 `build/selftests`。V2 位于 `01_PRODUCTS/un-dma-v2`，仅作为来源提交和只读对照。V3 自己维护入口、配置、构建、运行库、版本和验证记录，不从 V2 自动继承运行时状态或发布身份。吸收 V2 代码时必须记录来源提交和 V3 侧的适配结论。
+`01_PRODUCTS/un-dma-v3` 是 UniCore（UNDMA V3）的独立产品 Git 工作区，**始终固定在主干分支 `main`**（早期 `v3/unicore` 与 `experiment/v3-extrapolation` 均已收口归并于 `main`）；禁止在此主目录切换或滞留在实验分支。独立仿真回归支线 `experiment/v3-simdma-mainline` 固定位于 `01_PRODUCTS/_worktrees/un-dma-v3-simdma-mainline`，不将 SimDMA 适配层合入 `main`。正式 CMake 目标为 `UnleashedV3`，原生入口固定为 `build/Release/UNDMA_V3.exe`，离线自测按需通过 `./build-release.ps1 -Tests` 构建至 `build/selftests`。V2 位于 `01_PRODUCTS/un-dma-v2`，仅作为来源提交和只读对照。V3 自己维护入口、配置、构建、运行库、版本和验证记录，不从 V2 自动继承运行时状态或发布身份。吸收 V2 代码时必须记录来源提交和 V3 侧的适配结论。
 
 V3 必读文档（按推荐顺序）：
 - 权威架构手册、线程/模块地图、`42da2f3` 退役特性清单与自测索引：[V3 开发手册](../docs/un-dma-v3/V3_DEVELOPMENT_GUIDE.zh-CN.md)
