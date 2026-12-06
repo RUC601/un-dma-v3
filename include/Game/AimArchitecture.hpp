@@ -197,6 +197,20 @@ struct NativeHitWindowInput {
     bool gravity = false;
 };
 
+struct ExtrapolationCandidateState {
+    bool active = false;
+    uint8_t regime = 0;
+    Vector3 displacement{};
+    float sampleAgeMs = 0.0f;
+    float pipelineLeadMs = 0.0f;
+    float appliedHorizonMs = 0.0f;
+    float confidence = 0.0f;
+    float reversalScale = 1.0f;
+    bool usedSimClock = false;
+    bool clippedByWorld = false;
+    bool reversalDetected = false;
+};
+
 struct TargetCandidate {
     Contour::Observation contour{};
     AimPlan::Effective plan{};
@@ -262,6 +276,7 @@ struct TargetCandidate {
     bool usedMultipointEdge = false;
     bool exposureRatioMeasured = false;
     float multipointExposureRatio = 0.0f;
+    ExtrapolationCandidateState extrapolation{};
 };
 
 // Stage 2 -> Stage 3 authoritative target solution contract (§8.1).
@@ -325,6 +340,7 @@ struct TargetSolution {
     bool usedMultipointEdge = false;
     bool exposureRatioMeasured = false;
     float multipointExposureRatio = 0.0f;
+    ExtrapolationCandidateState extrapolation{};
 
     // Policy and motion context
     AimPlan::Effective plan{};
@@ -403,6 +419,7 @@ struct TargetSolution {
         c.usedMultipointEdge = usedMultipointEdge;
         c.exposureRatioMeasured = exposureRatioMeasured;
         c.multipointExposureRatio = multipointExposureRatio;
+        c.extrapolation = extrapolation;
         return c;
     }
 
@@ -458,6 +475,7 @@ struct TargetSolution {
         s.usedMultipointEdge = c.usedMultipointEdge;
         s.exposureRatioMeasured = c.exposureRatioMeasured;
         s.multipointExposureRatio = c.multipointExposureRatio;
+        s.extrapolation = c.extrapolation;
         s.contour = c.contour;
         s.plan = c.plan;
         s.planPreferred = c.planPreferred;

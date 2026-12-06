@@ -73,5 +73,15 @@ static_assert(EncodeGameAdmin(0x16C1CC37AC0ULL) == 0xDE9B5F4A1283AAC6ULL);
 // Nexon 155284KB uses the same transform with its own ClientGame global and context
 // vtable (live 2026-11-25, base + 0x409B580 -> + 0x30).
 static_assert(DecodeGameAdmin(0xDE9B6FDA30251AC6ULL) == 0x1F09DD08E40ULL);
+
+// CN 155284N (0x5526E0) & Nexon 155284KB (0x550D40): levelContext + 0x2E0 -> ServerSystemManager.
+constexpr uint64_t DecodeServerSystemManager(uint64_t value)
+{
+    value = std::rotr(value + 0x5840968A141D2918ULL, 0x2D);
+    value ^= 0x9263B41DE467363EULL;
+    return value + 0x489BDD5EAEA5619FULL;
+}
+// Known-answer pair (live CN 155284N, 2026-12-04): [levelContext + 0x2E0] -> ServerSystemManager.
+static_assert(DecodeServerSystemManager(0x51E34E16DDF0787FULL) == 0x1CF977FC8C0ULL);
 }
 }

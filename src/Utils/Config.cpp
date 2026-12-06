@@ -1808,6 +1808,24 @@ namespace OW { namespace Config {
             preset.key = std::clamp(spec.key, 0, MaxAimActivationKeyIndex());
             preset.aimBehavior = ClampAimBehaviorIndex(spec.aimBehavior);
             preset.aimMode = IsTrackingBehavior(preset.aimBehavior) ? 0 : 1;
+            const int defaultModeId = DefaultAimBehaviorPresetId(preset.aimBehavior);
+            const AimBehaviorPreset* defaultMode = FindAimBehaviorPreset(defaultModeId);
+            const size_t behaviorIdx = static_cast<size_t>(preset.aimBehavior);
+            if (preset.aimBehavior != ClampAimBehaviorIndex(basePreset.aimBehavior)) {
+                preset.aimBehaviorPresetId = defaultMode ? defaultMode->id : -1;
+                preset.resolvedModeId = preset.aimBehaviorPresetId;
+                preset.behaviorConfigs.clear();
+                preset.modeConfigVersion = 0;
+                preset.baseSpeed = defaultMode ? defaultMode->baseSpeed : aimBehaviorBaseSpeed[behaviorIdx];
+                preset.startLimiter = defaultMode ? defaultMode->startLimiter : aimBehaviorStartLimiterProfiles[behaviorIdx];
+                preset.moveSplitEnabled = defaultMode ? defaultMode->moveSplitEnabled : aimBehaviorMoveSplitEnabled[behaviorIdx];
+                preset.moveSplitMaxPixels = defaultMode ? defaultMode->moveSplitMaxPixels : aimBehaviorMoveSplitMaxPixels[behaviorIdx];
+                preset.moveSplitDelayUs = defaultMode ? defaultMode->moveSplitDelayUs : aimBehaviorMoveSplitDelayUs[behaviorIdx];
+                if (defaultMode) {
+                    preset.aimMethod = defaultMode->method;
+                    preset.aimPlan.motion = defaultMode->motion;
+                }
+            }
             preset.firePolicy = spec.firePolicy >= 0
                 ? spec.firePolicy
                 : DefaultDocumentedFirePolicy(heroId, preset.trigger.action, preset.aimBehavior);
@@ -2827,6 +2845,10 @@ namespace OW { namespace Config {
             aimbotDynamicFovPresetId = aimbotFovMode == kFovModeDynamicPreset
                 ? ClampDynamicFovPresetId(aimbotDynamicFovPresetId)
                 : -1;
+            if (aimbotFovMode == kFovModeDynamicPreset && aimbotDynamicFovPresetId < 0)
+                aimbotFovMode = kFovModeFixed;
+            if (gSystemHeroFallbackReady)
+                gSystemHeroFallback = ValidateHeroPresetValue(gSystemHeroFallback);
         }
 
         void ResetHeroDefaultsUnlocked()
@@ -3085,6 +3107,18 @@ namespace OW { namespace Config {
             entityHotRateHz.store(300, std::memory_order_release);
             overlayTransparentBackground = false;
             overlaySolidBackgroundColor = ImVec4(1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f);
+
+            // Reset [Humanizer], [Tactical], and [Extrapolation] settings so switching to a
+            // legacy or new profile never leaks values from the previous profile.
+            SetHumanizerMotionMode(kHumanizerMotionOff);
+            humanizerCommitmentMs = 16u;
+            humanizerUseGlobalRenderer = true;
+            humanizerTextureProfile = "default";
+            humanizerProfilesDir = "profiles";
+            humanizerDllPathOverride.clear();
+            humanizerRngSeed = 7u;
+            ApplyTacticalPolicyConfig(TacticalPolicyConfig{});
+            ApplyExtrapolationSettings(ExtrapolationSettings{});
         }
 
         void ApplyAimMode(int mode)
@@ -7302,7 +7336,9 @@ namespace OW { namespace Config {
     HeroPreset GetSystemHeroPreset()
     {
         std::lock_guard<std::mutex> lock(mutex);
-        return gSystemHeroFallbackReady ? gSystemHeroFallback : MakeHeroPresetFromCurrentUnlocked();
+        ScopedConfigAuthority authority(false);
+        return ValidateHeroPresetValue(
+            gSystemHeroFallbackReady ? gSystemHeroFallback : MakeHeroPresetFromCurrentUnlocked());
     }
 
     void SetSystemAimPreset(const HeroPreset& rawPreset)
@@ -7392,8 +7428,11 @@ namespace OW { namespace Config {
                 [&](const char* sec, const char* key, const char* val) { WriteStringValue(path, sec, key, val); });
             // The active hero view is transient. Persist the independent global default.
             rapidjson::Document defaults;
-            auto value = HeroPresetToJson(gSystemHeroFallbackReady
-                ? gSystemHeroFallback : MakeHeroPresetFromCurrentUnlocked(), defaults.GetAllocator());
+            auto value = HeroPresetToJson(
+                ValidateHeroPresetValue(gSystemHeroFallbackReady
+                    ? gSystemHeroFallback
+                    : MakeHeroPresetFromCurrentUnlocked()),
+                defaults.GetAllocator());
             WriteStringValue(path, kAimbotSection, "globalDefaultsJson", ModeJson::Encode(value).c_str());
 
             WriteBoolValue(path, "Global", "draw_hp_pack", draw_hp_pack);
@@ -8826,7 +8865,12 @@ namespace OW { namespace Config {
 
             View_hitbox() = preset.hitbox;
             View_Prediction() = true;
+            View_aimbotPredictionMode() = 0;
             View_aimbotTeam() = preset.targetTeam;
+            View_aimBehavior() = kAimBehaviorTracking;
+            View_aimbotFlick2ndTriggerGate() = false;
+            View_aimbotMinDist() = 0.0f;
+            View_aimbotMaxDist() = 0.0f;
         }
 
 }}

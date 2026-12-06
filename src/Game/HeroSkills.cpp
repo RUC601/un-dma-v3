@@ -1757,6 +1757,21 @@ namespace {
         return false;
     }
 
+    constexpr AimPriority TrackingAimPriorityForSelection(int aimBone) noexcept
+    {
+        switch (aimBone) {
+        case Config::kAimBoneChest:
+            return AimPriority::BodyCenter;
+        case Config::kAimBoneNeck:
+            return AimPriority::NeckSpread;
+        case Config::kAimBoneClosest:
+            return AimPriority::NearestHitbox;
+        case Config::kAimBoneHead:
+        default:
+            return AimPriority::HeadOnly;
+        }
+    }
+
     struct ScopedTrackingConfig {
         Config::ScopedLocalConfigOverride configOverride;
         float previousSelectedFov = Config::selectedAimFovDeg;
@@ -1771,25 +1786,55 @@ namespace {
             overlay.aimBehaviorPresetId=Config::ClampAimBehaviorPresetId(params.aimBehaviorPresetId);
             overlay.modeConfigVersion=overlay.aimBehaviorPresetId>=0?1:0;
             overlay.aimMethod=Config::ClampAimMethodIndex(params.method);
+            overlay.aimPlan={};
             overlay.aimPlan.overrideMotion=true;
             overlay.aimPlan.motion=Config::CaptureBehaviorMotion(overlay.aimBehavior);
             overlay.aimPlan.motion.method=overlay.aimMethod;
             Config::ResolveHeroBehaviorMode(overlay);
             overlay.fov=params.fov;overlay.smooth=params.speedScale;
             // Skill tracking has its own FOV and bone selection. The ordinary
-            // Aim Slot's capture/contour and distance-FOV modes cannot narrow
-            // this scope (or reject every predicted sequence target).
+            // Aim Slot's capture/contour, distance-FOV, range, team, and
+            // candidate target rules cannot narrow or drop skill targets.
             overlay.fovMode=Config::kFovModeFixed;
             overlay.dynamicFovPresetId=-1;
             overlay.contourEnabled=false;
             overlay.predictionMode=0;
+            overlay.targetTeam=0;
+            overlay.minDistance=0.0f;
+            overlay.maxDistance=0.0f;
+            overlay.maxHeadDistance=0.0f;
+            overlay.requireTargetable=false;
+            overlay.ignoreSombraStealth=false;
+            overlay.maxTargetSpeedMps=0.0f;
+            overlay.allyHealthMaxPercent=100.0f;
             overlay.bone=params.bone;overlay.autoBone=params.bone==Config::kAimBoneClosest;
             overlay.aimBoneMask=HeroSkillDetail::TrackingBoneMaskForSelection(params.bone);
+            overlay.allyBoneMask=overlay.aimBoneMask;
+            overlay.boneSelectionMode=params.bone==Config::kAimBoneClosest ? 2 : 0;
+            overlay.preferredBone=params.bone==Config::kAimBoneClosest
+                ? Config::kAimBoneChest
+                : Config::NormalizeAimBone(params.bone);
+            overlay.aimPriority=static_cast<int>(TrackingAimPriorityForSelection(params.bone));
+            overlay.hitAcceptance=static_cast<int>(params.bone==Config::kAimBoneClosest
+                ? HitAcceptance::AnyValidHitbox
+                : HitAcceptance::SelectedOnly);
+            overlay.barrierPolicy=static_cast<int>(BarrierPolicy::IgnoreBarrier);
+            overlay.roleUtilityMode=static_cast<int>(RoleUtilityMode::Auto);
             overlay.hitbox=params.hitbox;
             Config::StoreHeroBehaviorMode(overlay);
             Config::ApplyLocalHeroAimPreset(overlay);
             Config::targetAimPlanEnabled = false;
-            Config::slotTargetRules.active = false;
+            Config::SlotTargetRules trackingRules{};
+            trackingRules.active = true;
+            trackingRules.allyBoneMask = overlay.aimBoneMask;
+            trackingRules.predictionAlgorithm = overlay.predictionAlgorithm;
+            trackingRules.boneSelectionMode = overlay.boneSelectionMode;
+            trackingRules.preferredBone = overlay.preferredBone;
+            trackingRules.aimPriority = overlay.aimPriority;
+            trackingRules.hitAcceptance = overlay.hitAcceptance;
+            trackingRules.barrierPolicy = overlay.barrierPolicy;
+            trackingRules.roleUtilityMode = overlay.roleUtilityMode;
+            Config::slotTargetRules = trackingRules;
             // Custom skill targeting can bypass GetVector3/PublishSelectedAimPlan.
             Config::selectedAimFovDeg = Config::View_Fov();
         }
@@ -1799,6 +1844,104 @@ namespace {
             Config::slotTargetRules = previousTargetRules;
         }
     };
+
+    bool IsConfiguredAimSlotKeyDown(int keySetting, bool rmbHeld)
+    {
+        if (keySetting == 0)
+            return rmbHeld;
+        const int vk = Labels::AimActivationKeyVk(keySetting);
+        return vk > 0 && AimbotDetail::IsInputVkDown(vk, keySetting);
+    }
+
+    bool TryResolveActiveHeroAimSlot(uint64_t heroId,
+                                     Config::HeroSlotPreset& outSlot,
+                                     bool& outHasConfiguredSlots,
+                                     bool& outKeyMatched)
+    {
+        outSlot = {};
+        outHasConfiguredSlots = false;
+        outKeyMatched = false;
+        if (!heroId)
+            return false;
+
+        Config::ScopedConfigRead configRead;
+        const bool rmbHeld = AimbotDetail::IsInputVkDown(
+            V2::HeroSettings::Key(heroId, V2::HeroSettings::Action::Secondary));
+
+        Config::HeroSlotPreset fallbackSlot{};
+        int fallbackPriority = -1;
+        Config::HeroSlotPreset pressedSlot{};
+        int pressedPriority = -1;
+
+        for (int slotIndex = 0; slotIndex < Config::kMaxHeroPresetSlots; ++slotIndex) {
+            Config::HeroSlotPreset slot{};
+            if (!Config::TryGetHeroAimSlot(heroId, slotIndex, slot))
+                continue;
+            outHasConfiguredSlots = true;
+            if (!slot.enabled)
+                continue;
+
+            if (slot.preset.targetTeam != 0 &&
+                slot.preset.allyKey != Labels::kAimActivationKeyNoneIndex &&
+                IsConfiguredAimSlotKeyDown(slot.preset.allyKey, rmbHeld) &&
+                Config::AimScopeFallbackSelectionPriority(slot.scopeRequirement, rmbHeld) >= 0) {
+                outSlot = slot;
+                outKeyMatched = true;
+                return true;
+            }
+
+            const int pressedPrio = Config::AimScopePressedSelectionPriority(
+                slot.scopeRequirement, rmbHeld, slot.preset.key);
+            if (pressedPrio > pressedPriority &&
+                IsConfiguredAimSlotKeyDown(slot.preset.key, rmbHeld)) {
+                pressedSlot = slot;
+                pressedPriority = pressedPrio;
+            }
+
+            const int fallbackPrio = Config::AimScopeFallbackSelectionPriority(
+                slot.scopeRequirement, rmbHeld);
+            if (fallbackPrio > fallbackPriority) {
+                fallbackSlot = slot;
+                fallbackPriority = fallbackPrio;
+            }
+        }
+
+        if (pressedPriority >= 0) {
+            outSlot = pressedSlot;
+            outKeyMatched = true;
+            return true;
+        }
+        if (fallbackPriority >= 0) {
+            outSlot = fallbackSlot;
+            return true;
+        }
+        return false;
+    }
+
+    bool IsActiveHeroAimKeyDown(uint64_t heroId)
+    {
+        Config::HeroSlotPreset activeSlot{};
+        bool hasConfiguredSlots = false;
+        bool keyMatched = false;
+        if (TryResolveActiveHeroAimSlot(heroId, activeSlot, hasConfiguredSlots, keyMatched))
+            return keyMatched;
+        if (hasConfiguredSlots)
+            return false;
+        Config::ScopedConfigRead configRead;
+        return AimbotDetail::IsInputVkDown(
+            Labels::AimActivationKeyVk(Config::View_aim_key()));
+    }
+
+    bool ResolveHeroIgnoreInvisible(uint64_t heroId)
+    {
+        Config::HeroSlotPreset activeSlot{};
+        bool hasConfiguredSlots = false;
+        bool keyMatched = false;
+        if (TryResolveActiveHeroAimSlot(heroId, activeSlot, hasConfiguredSlots, keyMatched))
+            return activeSlot.preset.ignoreInvisible;
+        Config::ScopedConfigRead configRead;
+        return Config::View_aimbotIgnoreInvisible();
+    }
 
     Vector3 ScaleSkillAimStep(const Vector3& current, const Vector3& command,
                              const Config::HeroSkillTrackingParams& tracking);
@@ -2080,8 +2223,9 @@ namespace {
 
         const std::vector<c_entity> snapshot = TargetingDetail::SnapshotEntities();
         const float expansion = std::clamp(settings.meleeRadius, 0.0f, 2.0f);
+        const bool ignoreInvisible = ResolveHeroIgnoreInvisible(local.HeroID);
         const EmbreeWorld::CompiledScenePtr embreeSnap =
-            (Config::View_aimbotIgnoreInvisible() && UI::Preferences::ActiveUsesEmbree())
+            (ignoreInvisible && UI::Preferences::ActiveUsesEmbree())
                 ? RayRuntime::SnapshotEmbreeScene()
                 : EmbreeWorld::CompiledScenePtr{};
         const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
@@ -2092,7 +2236,11 @@ namespace {
             const c_entity& entity = snapshot[index];
             if (!TargetingDetail::IsSelectableCandidate(entity, 0, local))
                 continue;
-            if (Config::View_aimbotIgnoreInvisible() && !entity.Vis)
+            if (ignoreInvisible && !checkEmbreeStaticWall &&
+                !TargetingDetail::SelectionVisible(entity))
+                continue;
+            if (ignoreInvisible && entity.HeroID == eHero::HERO_SOMBRA &&
+                entity.sombraStealthKnown && entity.sombraStealth)
                 continue;
             if (entity.skill1act && entity.HeroID == eHero::HERO_VENTURE)
                 continue;
@@ -2873,13 +3021,24 @@ namespace {
 
         const float fallbackRange = (std::min)(maxRange, kGenjiComboFallbackFollowupRange);
         const std::vector<c_entity> snapshot = TargetingDetail::SnapshotEntities();
+        const bool ignoreInvisible = ResolveHeroIgnoreInvisible(local.HeroID);
+        const EmbreeWorld::CompiledScenePtr embreeSnap =
+            (ignoreInvisible && UI::Preferences::ActiveUsesEmbree())
+                ? RayRuntime::SnapshotEmbreeScene()
+                : EmbreeWorld::CompiledScenePtr{};
+        const bool checkEmbreeStaticWall = embreeSnap && embreeSnap->Valid();
+        const Vector3 source = SourcePositionForAction(local);
         float bestFallbackDistance = (std::numeric_limits<float>::max)();
 
         for (size_t index = 0; index < snapshot.size(); ++index) {
             c_entity entity = snapshot[index];
             if (!TargetingDetail::IsSelectableCandidate(entity, 0, local))
                 continue;
-            if (Config::View_aimbotIgnoreInvisible() && !entity.Vis)
+            if (ignoreInvisible && !checkEmbreeStaticWall &&
+                !TargetingDetail::SelectionVisible(entity))
+                continue;
+            if (ignoreInvisible && entity.HeroID == eHero::HERO_SOMBRA &&
+                entity.sombraStealthKnown && entity.sombraStealth)
                 continue;
             const float vitality = VitalityPercent(entity);
             if (vitality > settings.enemyHealthThreshold)
@@ -2894,6 +3053,10 @@ namespace {
                     static_cast<int>(index),
                     maxRange,
                     candidate)) {
+                continue;
+            }
+            if (checkEmbreeStaticWall && IsUsablePosition(source) &&
+                embreeSnap->IsSegmentOccluded(source, candidate.rawAimPoint)) {
                 continue;
             }
 

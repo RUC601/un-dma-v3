@@ -227,6 +227,8 @@ const char* Label(const char* text, bool chinese) {
     { "Fixed", "固定" },
     { "Dynamic Preset", "动态预设" },
     { "FOV Preset", "视野预设" },
+    { "Create a Dynamic FOV preset in Shared settings -> Dynamic FOV first.", "请先在“共享参数 -> 动态范围”中创建动态视野预设。" },
+    { "Open Dynamic FOV", "前往动态范围" },
     { "Fallback FOV", "回退视野" },
     { "internal safety fallback", "内部安全回退" },
     { "FOV (deg)", "视野（度）" },

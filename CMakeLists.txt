@@ -79,6 +79,9 @@ set(GAME_HEADERS
     include/Game/IntentEngine.hpp
     include/output/InputOrchestrator.hpp
     include/Game/LeadPrediction.hpp
+    include/Game/SimulationClock.hpp
+    include/Game/Extrapolation.hpp
+    include/Game/ExtrapolationRuntime.hpp
     include/Game/Offsets.hpp
     include/Game/EngineTrace.hpp
     include/Game/EmbreeWorldScene.hpp
@@ -766,6 +769,71 @@ if(MSVC)
 endif()
 target_link_libraries(V3ConfigPersistenceStallSelfTest PRIVATE UnContourVision winmm)
 add_test(NAME V3ConfigPersistenceStallSelfTest COMMAND V3ConfigPersistenceStallSelfTest)
+
+# V3 Read-Only Kinematic Extrapolation & SimulationClock regression:
+# interp_context parsing/fail-closed fallback, 300Hz-vs-62.5Hz tick deduplication,
+# damped accel, reversal & AD-strafe-spam guard, wall-push suppression, teleport reset,
+# empirical 17.5 m/s^2 ballistic gravity, Embree world wall/floor clipping, projectile vs
+# hitscan non-overlapping budgets, HitboxMotionAssist deconfliction, INI persistence, and
+# 100k hot-path micro-benchmark.
+add_executable(V3ExtrapolationSelfTest
+    tools/v3_extrapolation_selftest.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3ExtrapolationSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3ExtrapolationSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3ExtrapolationSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+add_test(NAME V3ExtrapolationSelfTest COMMAND V3ExtrapolationSelfTest)
+
+# V3 P0/P1 regression suite: InCandidateHitWindow SelectedOnly projectileRadius<0 fallback,
+# skill-tracking AimPriority & slotTargetRules isolation, Triggerbot override ordering & Aim-slot
+# isolation, AimPlan per-hero FOV & boneMask/AimPriority coordination, AimPriority bone ladder
+# alignment, profile switch reset of [Humanizer]/[Tactical]/[Extrapolation], and BattleTag
+# cold-handoff + Name/nameType trigger.
+add_executable(V3P0P1RegressionSelfTest
+    tools/v3_p0_p1_regression_selftest.cpp
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/config/UiPreferences.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HybridRayConfluence.cpp
+    src/Game/RayRuntime.cpp
+    src/Game/RayQueryBroker.cpp
+    src/Game/EngineTrace.cpp
+    src/Game/V3Raycast.cpp
+    src/Game/Offsets.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(V3P0P1RegressionSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3P0P1RegressionSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3P0P1RegressionSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3P0P1RegressionSelfTest PRIVATE
+    UnContourVision
+    "${EMBREE_DIR}/lib/embree4.lib"
+    ws2_32 winmm)
+add_custom_command(TARGET V3P0P1RegressionSelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:V3P0P1RegressionSelfTest>"
+    COMMENT "V3P0P1RegressionSelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME V3P0P1RegressionSelfTest COMMAND V3P0P1RegressionSelfTest)
 
 endif()
 

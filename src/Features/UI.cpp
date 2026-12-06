@@ -2355,17 +2355,25 @@ bool UISelectDynamicFovPreset(const char* label, int* presetId, bool allowNone, 
             const OW::Config::DynamicFovPreset normalized =
                 OW::Config::ValidateDynamicFovPresetValue(preset);
             char labelText[160] = {};
-            const float nearFov = OW::Config::EvaluateDynamicFovPreset(normalized, 0.0f, OW::Config::kDefaultFovDeg);
-            const float farFov = OW::Config::EvaluateDynamicFovPreset(
-                normalized,
-                normalized.points[static_cast<size_t>(normalized.pointCount - 1)].distanceM,
-                OW::Config::kDefaultFovDeg);
-            std::snprintf(labelText,
-                          sizeof(labelText),
-                          "%s / %.0f->%.0f deg",
-                          normalized.name.c_str(),
-                          nearFov,
-                          farFov);
+            if (normalized.worldDiameterM > 0.0f) {
+                std::snprintf(labelText,
+                              sizeof(labelText),
+                              "%s / %.2f m",
+                              normalized.name.c_str(),
+                              normalized.worldDiameterM);
+            } else {
+                const float nearFov = OW::Config::EvaluateDynamicFovPreset(normalized, 0.0f, OW::Config::kDefaultFovDeg);
+                const float farFov = OW::Config::EvaluateDynamicFovPreset(
+                    normalized,
+                    normalized.points[static_cast<size_t>(normalized.pointCount - 1)].distanceM,
+                    OW::Config::kDefaultFovDeg);
+                std::snprintf(labelText,
+                              sizeof(labelText),
+                              "%s / %.0f->%.0f deg",
+                              normalized.name.c_str(),
+                              nearFov,
+                              farFov);
+            }
             const bool selected = *presetId == preset.id;
             if (ImGui::Selectable(labelText, selected)) {
                 *presetId = preset.id;
