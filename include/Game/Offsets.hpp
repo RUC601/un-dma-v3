@@ -75,6 +75,31 @@ namespace OW {
             CameraProjectionShort,
         };
 
+        // Render backend layout dimension (orthogonal to region/build profile).
+        // Mapped strictly per build profile; never assumed DX11 when unknown.
+        enum class RenderBackend : uint8_t {
+            Unknown = 0,
+            DirectX11 = 1,
+            DirectX12 = 2,
+        };
+
+        constexpr const char* RenderBackendName(RenderBackend backend) noexcept
+        {
+            switch (backend) {
+            case RenderBackend::DirectX11: return "DirectX 11";
+            case RenderBackend::DirectX12: return "DirectX 12";
+            case RenderBackend::Unknown:
+            default:
+                return "Unknown";
+            }
+        }
+
+        struct CameraMatrixOffsets {
+            uint64_t viewMatrix = 0;
+            uint64_t projMatrix = 0;
+            bool valid = false;
+        };
+
         struct RuntimeOffsetProfile {
             const char* name = "world";
             ComponentTransformMode componentTransform = ComponentTransformMode::World0527;
@@ -155,6 +180,14 @@ namespace OW {
             RaySceneDecode raySceneDecode = RaySceneDecode::CnNexon;
             // Expected first qword of sub60 (base + RVA); 0 disables the check.
             uint64_t raySceneSub60VtableRva = 0;
+            // Render backend device type field on `device` (root + VM_P1) and DX12
+            // matrix offsets on `view` (device + VM_P2). Bound to each build profile;
+            // 0 means backend detection is unsupported on that profile.
+            uint64_t VM_BackendTypeOffset = 0;
+            uint32_t VM_BackendDx11Value = 0;
+            uint32_t VM_BackendDx12Value = 0;
+            uint64_t VM_Dx12ViewMatrix = 0;
+            uint64_t VM_Dx12ProjMatrix = 0;
         };
 
         // =========================================================================
@@ -464,6 +497,12 @@ namespace OW {
             .rayAuxCallbackRva = 0xFDCBF0,
             .raySceneDecode = RaySceneDecode::CnNexon,
             .raySceneSub60VtableRva = 0x359E1D0,
+            // CN 155284N DX12 backend/layout: statically confirmed (2026-12-06); live unverified.
+            .VM_BackendTypeOffset = 0x2C,
+            .VM_BackendDx11Value = 1,
+            .VM_BackendDx12Value = 5,
+            .VM_Dx12ViewMatrix = 0x190,
+            .VM_Dx12ProjMatrix = 0x100,
         };
 
         inline constexpr RuntimeOffsetProfile kWorld155284RuntimeProfile{
@@ -517,6 +556,12 @@ namespace OW {
             .rayAuxCallbackRva = 0,
             .raySceneDecode = RaySceneDecode::World155284,
             .raySceneSub60VtableRva = 0x2FBE260,
+            // World 155284 DX12 backend/layout: live-verified 148/148 samples (2026-12-06).
+            .VM_BackendTypeOffset = 0x2C,
+            .VM_BackendDx11Value = 1,
+            .VM_BackendDx12Value = 5,
+            .VM_Dx12ViewMatrix = 0x190,
+            .VM_Dx12ProjMatrix = 0x100,
         };
 
         // 155284KB shares the protected transforms and table layout with 155284N.
@@ -529,6 +574,13 @@ namespace OW {
             profile.GameResolutionWidth_RVA = 0x465B4B0;
             profile.GameResolutionHeight_RVA = 0x465B520;
             profile.Address_viewmatrix_base = 0x3ECF728;
+            // Nexon 155284KB DX12 backend/layout: statically confirmed (2026-12-06); live unverified.
+            // Explicitly set rather than relying on CN copy inheritance.
+            profile.VM_BackendTypeOffset = 0x2C;
+            profile.VM_BackendDx11Value = 1;
+            profile.VM_BackendDx12Value = 5;
+            profile.VM_Dx12ViewMatrix = 0x190;
+            profile.VM_Dx12ProjMatrix = 0x100;
             profile.GlobalAdmin_RVA = 0x409D740;
             profile.componentKeyByteRva = 0x3D67455;
             profile.componentKeySecondByteRva = 0x3D67961;
@@ -589,10 +641,59 @@ namespace OW {
             }
         }
 
+        constexpr RenderBackend RenderBackendFromDeviceValue(
+            const RuntimeOffsetProfile& offsets, uint32_t rawValue) noexcept
+        {
+            if (offsets.VM_BackendTypeOffset == 0)
+                return RenderBackend::Unknown;
+            if (offsets.VM_BackendDx11Value != 0 && rawValue == offsets.VM_BackendDx11Value)
+                return RenderBackend::DirectX11;
+            if (offsets.VM_BackendDx12Value != 0 && rawValue == offsets.VM_BackendDx12Value)
+                return RenderBackend::DirectX12;
+            return RenderBackend::Unknown;
+        }
+
+        constexpr CameraMatrixOffsets CameraOffsetsForBackend(
+            const RuntimeOffsetProfile& offsets, RenderBackend backend) noexcept
+        {
+            if (backend == RenderBackend::DirectX11) {
+                if (offsets.VM_ViewMatrix != 0 && offsets.VM_ProjMatrix != 0)
+                    return { offsets.VM_ViewMatrix, offsets.VM_ProjMatrix, true };
+                return {};
+            }
+            if (backend == RenderBackend::DirectX12) {
+                if (offsets.VM_Dx12ViewMatrix != 0 && offsets.VM_Dx12ProjMatrix != 0)
+                    return { offsets.VM_Dx12ViewMatrix, offsets.VM_Dx12ProjMatrix, true };
+                return {};
+            }
+            return {};
+        }
+
         inline std::atomic<RuntimeProfile>& ActiveProfileStorage()
         {
             static std::atomic<RuntimeProfile> profile{ kProductRuntimeProfile };
             return profile;
+        }
+
+        struct RenderBackendSnapshot {
+            RenderBackend backend = RenderBackend::Unknown;
+            uint64_t generation = 1;
+        };
+
+        inline std::atomic<uint64_t>& ActiveRenderBackendPackedStorage()
+        {
+            // Packed [63:2] = generation (starts at 1), [1:0] = RenderBackend (0..2).
+            static std::atomic<uint64_t> packed{ (1ULL << 2) | static_cast<uint64_t>(RenderBackend::Unknown) };
+            return packed;
+        }
+
+        inline RenderBackendSnapshot ActiveRenderBackendSnapshot()
+        {
+            const uint64_t packed = ActiveRenderBackendPackedStorage().load(std::memory_order_acquire);
+            return {
+                static_cast<RenderBackend>(packed & 0x3ULL),
+                packed >> 2
+            };
         }
 
         inline void SetActiveProfile(RuntimeProfile profile)
@@ -605,9 +706,37 @@ namespace OW {
             return ActiveProfileStorage().load(std::memory_order_acquire);
         }
 
+        inline void SetActiveRenderBackend(RenderBackend backend)
+        {
+            const uint64_t code = static_cast<uint64_t>(backend) & 0x3ULL;
+            auto& storage = ActiveRenderBackendPackedStorage();
+            uint64_t current = storage.load(std::memory_order_relaxed);
+            uint64_t next = 0;
+            do {
+                const uint64_t nextGen = (current >> 2) + 1ULL;
+                next = (nextGen << 2) | code;
+            } while (!storage.compare_exchange_weak(
+                current, next, std::memory_order_acq_rel, std::memory_order_relaxed));
+        }
+
+        inline RenderBackend ActiveRenderBackend()
+        {
+            return ActiveRenderBackendSnapshot().backend;
+        }
+
+        inline uint64_t ActiveRenderBackendGeneration()
+        {
+            return ActiveRenderBackendSnapshot().generation;
+        }
+
         inline const RuntimeOffsetProfile& Active()
         {
             return ForProfile(ActiveProfile());
+        }
+
+        inline CameraMatrixOffsets ActiveCameraOffsets()
+        {
+            return CameraOffsetsForBackend(Active(), ActiveRenderBackend());
         }
 
         inline const char* ActiveProfileName()

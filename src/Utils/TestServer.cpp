@@ -37,6 +37,7 @@
 #include "Game/Overwatch.hpp"
 #include "Game/entities/EntityWorkers.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
+#include "Game/profiles/ProfileState.hpp"
 #include "Game/Target.hpp"
 #include "Game/ExtrapolationRuntime.hpp"
 #include "Game/SimulationClock.hpp"
@@ -3440,6 +3441,9 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
 
     const uint64_t moduleBase = OW::SDK && OW::SDK->IsInitialized() ? OW::SDK->dwGameBase.load() : 0;
     const auto& activeOffsets = OW::offset::Active();
+    const auto activeBackend = OW::offset::ActiveRenderBackend();
+    const auto activeMatrixOffsets = OW::offset::CameraOffsetsForBackend(activeOffsets, activeBackend);
+    const auto backendState = V2::Profiles::SnapshotRenderBackend();
     const bool selectedShortChain = activeOffsets.viewMatrixChain ==
         OW::offset::ViewMatrixChainMode::CameraProjectionShort;
     const auto viewMatrixMode = activeOffsets.viewMatrixMode;
@@ -3478,10 +3482,12 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
                         TryReadValue(p3 + activeOffsets.VM_ViewProjectionPtr, p4);
                     if (p4 != 0)
                         directRenderPtr = p4 + activeOffsets.VM_ViewProjectionMatrix;
-                    cameraPtr = p2 + activeOffsets.VM_ViewMatrix;
-                    projectionPtr = activeOffsets.projectionFromRender
-                        ? (p4 ? p4 + activeOffsets.VM_ProjMatrix : 0)
-                        : p2 + activeOffsets.VM_ProjMatrix;
+                    cameraPtr = activeMatrixOffsets.valid ? p2 + activeMatrixOffsets.viewMatrix : 0;
+                    projectionPtr = activeMatrixOffsets.valid
+                        ? (activeOffsets.projectionFromRender
+                            ? (p4 ? p4 + activeMatrixOffsets.projMatrix : 0)
+                            : p2 + activeMatrixOffsets.projMatrix)
+                        : 0;
                 }
             }
         }
@@ -3547,6 +3553,13 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
     AppendNumberOrNull(out, window.Y);
     out << "},\"matrix_chain\":{\"profile\":";
     AppendJsonString(out, activeOffsets.name);
+    out << ",\"render_backend\":";
+    AppendJsonString(out, OW::offset::RenderBackendName(activeBackend));
+    out << ",\"render_backend_status\":";
+    AppendJsonString(out, V2::Profiles::RenderBackendProbeStatusName(backendState.status));
+    out << ",\"render_backend_raw\":" << backendState.rawValue
+        << ",\"render_backend_raw_valid\":" << (backendState.rawValueValid ? "true" : "false")
+        << ",\"render_backend_manual\":" << (backendState.manualOverride != OW::offset::RenderBackend::Unknown ? "true" : "false");
     out << ",\"mode\":" << static_cast<int>(viewMatrixMode)
         << ",\"selected_chain\":";
     AppendJsonString(out, selectedShortChain ? "camera-projection-short" : "legacy-long");

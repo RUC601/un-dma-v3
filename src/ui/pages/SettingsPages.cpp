@@ -113,6 +113,171 @@ void UI::MiscPage() {
 // =====================================================================
 // Misc page sections
 // =====================================================================
+void DrawOverlayMonitorSelector(const char* idSuffix, bool zh, bool showMoveMenuButton) {
+    ImGui::PushID(idSuffix);
+    static std::vector<OW::OverlayMonitor::MonitorInfo> cachedMonitors;
+    static ULONGLONG lastEnumMs = 0;
+    const ULONGLONG nowMs = GetTickCount64();
+    if (cachedMonitors.empty() || nowMs - lastEnumMs >= 1500) {
+        cachedMonitors = g_Overlay.EnumerateMonitors();
+        lastEnumMs = nowMs;
+    }
+
+    const std::string targetDevice = g_Overlay.TargetMonitorDevice();
+    const bool savedMissing = g_Overlay.IsSavedMonitorMissing();
+    const char* refreshLabel = zh ? "刷新" : "Refresh";
+    const float refreshW = (std::max)(60.0f, ImGui::CalcTextSize(refreshLabel).x + 20.0f);
+
+    SettingRow(zh ? "覆盖层显示器" : "Overlay display");
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float comboW = MaxFloat(110.0f, ImGui::GetContentRegionAvail().x - refreshW - spacing - kControlRightPadding);
+
+    std::string previewLabel = zh ? "主显示器 (自动)" : "Primary (Auto)";
+    if (!targetDevice.empty()) {
+        bool found = false;
+        for (size_t i = 0; i < cachedMonitors.size(); ++i) {
+            if (cachedMonitors[i].deviceName == targetDevice) {
+                previewLabel = OW::OverlayMonitor::FormatMonitorLabel(cachedMonitors[i], i + 1, zh);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            previewLabel = zh ? "已断开 -> 主显示器" : "Disconnected -> Primary";
+        }
+    }
+
+    ImGui::SetNextItemWidth(comboW);
+    if (ImGui::BeginCombo("##overlayMonitorSelect", previewLabel.c_str())) {
+        const bool primarySelected = targetDevice.empty();
+        if (ImGui::Selectable(zh ? "主显示器 (自动)" : "Primary (Auto)", primarySelected)) {
+            g_Overlay.SetTargetMonitorDevice("");
+        }
+        if (primarySelected)
+            ImGui::SetItemDefaultFocus();
+        for (size_t i = 0; i < cachedMonitors.size(); ++i) {
+            const auto& mon = cachedMonitors[i];
+            const std::string itemLabel = OW::OverlayMonitor::FormatMonitorLabel(mon, i + 1, zh);
+            const bool selected = (!targetDevice.empty() && targetDevice == mon.deviceName);
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::Selectable(itemLabel.c_str(), selected)) {
+                g_Overlay.SetTargetMonitorDevice(mon.deviceName);
+            }
+            if (selected)
+                ImGui::SetItemDefaultFocus();
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", zh
+            ? "选择全屏 ESP 覆盖层画布显示的显示器；选「主显示器 (自动)」时跟随系统主屏。"
+            : "Select which monitor displays the full-screen ESP overlay canvas. 'Primary (Auto)' follows the Windows primary display.");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(refreshLabel, ImVec2(refreshW, ControlHeight()))) {
+        cachedMonitors = g_Overlay.EnumerateMonitors();
+        lastEnumMs = GetTickCount64();
+        g_Overlay.RequestMonitorRefresh();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", zh ? "重新枚举当前已连接的显示器并刷新画布位置。" : "Re-enumerate connected monitors and refresh canvas bounds.");
+    }
+
+    if (savedMissing) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.30f, 1.0f));
+        ImGui::TextWrapped(zh ? "已保存的显示器 (%s) 当前未连接，已回退到主显示器。"
+                              : "Saved display (%s) is disconnected; falling back to primary display.",
+                           targetDevice.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (showMoveMenuButton && cachedMonitors.size() > 1) {
+        SettingRow(zh ? "菜单窗口位置" : "Menu window");
+        if (ImGui::Button(zh ? "将菜单移至覆盖层显示器" : "Move menu to overlay display", ImVec2(0, ControlHeight()))) {
+            g_Overlay.MoveMenuToCanvasMonitor();
+        }
+    }
+    ImGui::PopID();
+}
+
+void DrawRenderBackendSelector(const char* idSuffix, bool zh) {
+    ImGui::PushID(idSuffix);
+    const bool connected = OW::ProcessConnection::IsConnected();
+    const auto backendState = V2::Profiles::SnapshotRenderBackend();
+    const bool busy = backendState.reprobeInProgress ||
+        backendState.status == V2::Profiles::RenderBackendProbeStatus::Reading;
+
+    const char* rereadLabel = busy
+        ? (zh ? "读取中..." : "Reading...")
+        : (zh ? "再次读取" : "Re-read");
+    const float rereadW = (std::max)(78.0f, ImGui::CalcTextSize(zh ? "再次读取" : "Reading...").x + 22.0f);
+
+    SettingRow(zh ? "渲染设备类型" : "Render device type");
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float comboW = MaxFloat(110.0f, ImGui::GetContentRegionAvail().x - rereadW - spacing - kControlRightPadding);
+
+    const char* previewText = V2::Profiles::RenderBackendComboPreview(backendState, connected, zh);
+    ImGui::SetNextItemWidth(comboW);
+    if (ImGui::BeginCombo("##renderBackendCombo", previewText)) {
+        const bool isDx11 = backendState.effective == OW::offset::RenderBackend::DirectX11;
+        const bool isDx12 = backendState.effective == OW::offset::RenderBackend::DirectX12;
+        if (ImGui::Selectable("DirectX 11", isDx11)) {
+            V2::Profiles::RequestManualRenderBackend(OW::offset::RenderBackend::DirectX11);
+        }
+        if (isDx11)
+            ImGui::SetItemDefaultFocus();
+        if (ImGui::Selectable("DirectX 12", isDx12)) {
+            V2::Profiles::RequestManualRenderBackend(OW::offset::RenderBackend::DirectX12);
+        }
+        if (isDx12)
+            ImGui::SetItemDefaultFocus();
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", zh
+            ? "连接游戏后自动探测当前渲染设备类型（DirectX 11 / DirectX 12）。\n手动选择仅强制 UN 的相机/投影读取布局，不修改游戏设置、不切换游戏后端。\n点击右侧「再次读取」可重新探测并覆盖手动选择。"
+            : "Automatically detected after connecting to Overwatch (DirectX 11 / DirectX 12).\nManual selection only forces UN's camera/projection read layout without changing game settings.\nClick Re-read to detect again and overwrite any manual override.");
+    }
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button(rereadLabel, ImVec2(rereadW, ControlHeight()))) {
+        V2::Profiles::RequestRenderBackendReprobe();
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", zh
+            ? "重新读取当前游戏的渲染设备类型并覆盖此前的手动选择（异步执行，不阻塞界面）。"
+            : "Re-read the active render device type from the game and overwrite any manual override (non-blocking).");
+    }
+
+    // Concise status feedback line for non-trivial states (or detail).
+    const char* statusText = V2::Profiles::RenderBackendStatusText(backendState.status, zh);
+    ImVec4 statusCol(0.62f, 0.65f, 0.70f, 1.0f);
+    if (backendState.status == V2::Profiles::RenderBackendProbeStatus::Detected)
+        statusCol = ImVec4(0.25f, 1.0f, 0.45f, 1.0f);
+    else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ManualApplied ||
+             backendState.status == V2::Profiles::RenderBackendProbeStatus::Reading ||
+             backendState.status == V2::Profiles::RenderBackendProbeStatus::DeviceNotReady)
+        statusCol = ImVec4(1.0f, 0.78f, 0.30f, 1.0f);
+    else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ReadFailed ||
+             backendState.status == V2::Profiles::RenderBackendProbeStatus::UnknownValue ||
+             backendState.status == V2::Profiles::RenderBackendProbeStatus::MatrixMismatch ||
+             backendState.status == V2::Profiles::RenderBackendProbeStatus::IdentityChanged)
+        statusCol = ImVec4(1.0f, 0.45f, 0.35f, 1.0f);
+
+    SettingRow(zh ? "探测状态" : "Backend status");
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, statusCol);
+    if (backendState.rawValueValid) {
+        ImGui::TextWrapped("%s (device+0x2C = %u)", statusText, backendState.rawValue);
+    } else {
+        ImGui::TextWrapped("%s", statusText);
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+}
+
 void DrawMiscGeneralPage() {
     const bool zh = OW::Config::uiLanguage == 1;
     const float scale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
@@ -337,6 +502,8 @@ void DrawMiscGeneralPage() {
             }
         }
 
+        DrawOverlayMonitorSelector("general", zh, true);
+
         SettingRow(L("Overlay frame limit"));
         PushControlWidth();
         UISlider("##overlayFrameLimit", &OW::Config::overlayFrameLimit, 0, 2000,
@@ -447,6 +614,8 @@ void DrawMiscGeneralPage() {
             ImGui::TextUnformatted(connecting ? (zh ? "连接中..." : "Connecting...") : (zh ? "未连接" : "Disconnected"));
         }
         ImGui::PopStyleColor();
+
+        DrawRenderBackendSelector("general", zh);
     }
     CloseGroupBox();
 
@@ -598,6 +767,7 @@ void DrawMiscDiagnosticsPage() {
         ImGui::TextWrapped(zh ? "已识别 %s · %s" : "Matched %s · %s", matched->region, matched->build);
     else
         ImGui::TextWrapped("%s", V2::Profiles::StatusText(profile.detection.status));
+    DrawRenderBackendSelector("diag", zh);
     if (matched && OW::ProcessConnection::IsConnected()) {
         const auto runtime = Diagnostics::Snapshot();
         ImGui::Text("已发布实体 %zu", runtime.entityCount);
@@ -1556,6 +1726,9 @@ void DrawMiscScreenPage() {
 
     UIGroupBox(T(UiText::GroupTargetScreen));
     {
+        const bool zh = OW::Config::uiLanguage == 1;
+        DrawOverlayMonitorSelector("screen", zh, false);
+
         bool screenChanged = false;
         int localWidth = GetSystemMetrics(SM_CXSCREEN);
         int localHeight = GetSystemMetrics(SM_CYSCREEN);

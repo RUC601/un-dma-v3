@@ -317,6 +317,9 @@ const char* Label(const char* text, bool chinese) {
 
     { "Overlay frame limit", "绘制帧率上限" },
     { "Actual overlay FPS", "实际绘制帧率" },
+    { "Overlay display", "覆盖层显示器" },
+    { "Render device type", "渲染设备类型" },
+    { "Re-read", "再次读取" },
     { "Prevent display sleep", "防止熄屏" },
     { "Allow memory write", "允许内存写入" },
     { "Unlimited", "不限帧" },

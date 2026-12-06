@@ -115,6 +115,7 @@ set(GAME_HEADERS
     include/Memory/MemoryRanges.h
     include/Renderer/HitboxFillRenderer.hpp
     include/Renderer/IconManager.hpp
+    include/Renderer/MonitorSelection.hpp
     include/Renderer/Overlay.hpp
     include/Renderer/Renderer.hpp
     include/Utils/Config.hpp

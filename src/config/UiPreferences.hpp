@@ -56,6 +56,7 @@ struct Values {
     ImVec4 accent{228.f / 255.f, 17.f / 255.f, 67.f / 255.f, 1.f};
     bool customAccent = false;
     std::string activeThemeId = "crimson";
+    std::string overlayMonitorDevice;
     std::vector<ThemePreset> customThemes;
 };
 

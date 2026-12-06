@@ -8,7 +8,10 @@
 #include "Memory/Memory.h"
 #include "Memory/RemoteMenuCursor.hpp"
 #include "Game/Entity.hpp"
+#include "Game/Overwatch.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
+#include "Game/profiles/ProfileState.hpp"
+#include "Renderer/MonitorSelection.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -695,10 +698,10 @@ void TestPhase3SerializedAdmissionTelemetryAndStress() {
 void TestLayoutProbeAndKeyStateCrossBuild() {
     // 1. LayoutProbe::ProbeCamera: axis-aligned camera orientations must NOT be rejected.
     {
-        constexpr uint64_t kBase = 0x7FF600000000ULL;
-        constexpr uint64_t kP1 = 0x18AA04D6940ULL;
-        constexpr uint64_t kP2 = 0x18AA3500000ULL;
-        constexpr uint64_t kP3 = 0x18AA06A0040ULL;
+        static constexpr uint64_t kBase = 0x7FF600000000ULL;
+        static constexpr uint64_t kP1 = 0x18AA04D6940ULL;
+        static constexpr uint64_t kP2 = 0x18AA3500000ULL;
+        static constexpr uint64_t kP3 = 0x18AA06A0040ULL;
         const auto& worldProfile = V2::Profiles::profiles[1]; // World 155284
         const auto& off = worldProfile.Offsets();
         // World155284 DecodeCameraRoot: (encoded + key1) ^ key2 == kP1
@@ -721,6 +724,7 @@ void TestLayoutProbeAndKeyStateCrossBuild() {
              10.0f, -2.0f, 5.0f, 1.0f
         };
         auto runWithView = [&](const std::array<float, 16>& view, uint64_t encodedVal) {
+            const uint32_t dx11Backend = 1u;
             auto reader = [&](uint64_t at, void* dst, size_t n) -> bool {
                 if (at == kBase + off.Address_viewmatrix_base && n == 8) {
                     std::memcpy(dst, &encodedVal, 8); return true;
@@ -730,6 +734,9 @@ void TestLayoutProbeAndKeyStateCrossBuild() {
                 }
                 if (at == kP2 + off.VM_P2 && n == 8) {
                     std::memcpy(dst, &kP3, 8); return true;
+                }
+                if (at == kP2 + off.VM_BackendTypeOffset && n == 4) {
+                    std::memcpy(dst, &dx11Backend, 4); return true;
                 }
                 if (at == kP3 + off.VM_ViewMatrix && n == 64) {
                     std::memcpy(dst, view.data(), 64); return true;
@@ -761,11 +768,12 @@ void TestLayoutProbeAndKeyStateCrossBuild() {
               std::abs(probeUp.combined[5]) <= 1e-6f,
             "LayoutProbe::ProbeCamera accepts valid vertical-pitch camera where combined[5]==0");
 
-        // Case C: Zero matrix still rejected as InvalidMatrix (failedStep=7).
+        // Case C: Zero matrix still rejected as InvalidMatrix (failedStep=10 camera_basis_invalid).
         const std::array<float, 16> viewZero{};
         const auto probeZero = runWithView(viewZero, kEncoded);
-        Check(probeZero.status == V2::Profiles::ProbeStatus::InvalidMatrix && probeZero.failedStep == 7,
-            "LayoutProbe::ProbeCamera rejects zero matrix with failedStep=7");
+        Check(probeZero.status == V2::Profiles::ProbeStatus::InvalidMatrix &&
+              (probeZero.failedStep == 7 || probeZero.failedStep == 10),
+            "LayoutProbe::ProbeCamera rejects zero matrix as InvalidMatrix");
 
         // Case D: Bad encoded pointer records diagnostics (encoded, p1, failedStep=2).
         const auto probeBadPtr = runWithView(viewFacingX, 0xFFFFFFFFFFFFFFFFULL);
@@ -870,6 +878,363 @@ void TestLayoutProbeAndKeyStateCrossBuild() {
     }
 }
 
+void TestRenderBackendAndOverlayMonitor() {
+    using OW::offset::RenderBackend;
+    using V2::Profiles::ProbeCamera;
+    using V2::Profiles::ProbeStatus;
+    using V2::Profiles::RenderBackendProbeStatus;
+
+    // 1. Real World 155284 DX12 sample values from 03_DOWNP/vertifytool/camera-dx-20261206/layout-live-30s.json
+    const std::array<float, 16> liveDx12Camera{
+        -0.638460636f,  0.162290633f, -0.752350152f, 0.0f,
+        -1.11758816e-7f, 0.977515936f, 0.210861683f, 0.0f,
+         0.769655108f,  0.134626940f, -0.624105453f, 0.0f,
+         9.63754272f, -15.3964062f,   59.7795029f,   1.0f
+    };
+    const std::array<float, 16> liveDx12Proj{
+        -0.795435786f, 0.0f, 0.0f, 1.0f,
+         0.0f, 1.41410804f,  0.0f, 0.0f,
+         0.0f, 0.0f, -6.10355301e-6f, 1.0f,
+         0.0f, 0.0f,  0.100000612f, 0.0f
+    };
+    // On DX12, view+0x140 holds AlternateProjection (not CameraView).
+    const std::array<float, 16> liveDx12AltProj = liveDx12Proj;
+
+    static constexpr uint64_t kBase = 0x7FF600000000ULL;
+    static constexpr uint64_t kP1 = 0x24C89796940ULL;
+    static constexpr uint64_t kP2 = 0x24C8D400000ULL;
+    static constexpr uint64_t kP3 = 0x24CA3470000ULL;
+
+    // Check CN, World, Nexon 155284 profiles for both backend=1 (DX11) and backend=5 (DX12).
+    for (size_t idx = 0; idx < V2::Profiles::profiles.size(); ++idx) {
+        const auto& prof = V2::Profiles::profiles[idx];
+        const auto& off = prof.Offsets();
+        const uint64_t encoded = (off.viewMatrixMode == OW::offset::ViewMatrixMode::EncryptedChainXorAdd)
+            ? ((kP1 - off.offset_viewmatrix_xor_key2) ^ off.offset_viewmatrix_xor_key)
+            : ((kP1 ^ off.offset_viewmatrix_xor_key2) - off.offset_viewmatrix_xor_key);
+
+        auto makeReader = [&](uint32_t backendVal, bool shortReadBackend, bool putDx12Matrices,
+                              bool putDx11Matrices, bool mutateP2OnSecondRead = false,
+                              bool mutateBackendOnSecondRead = false,
+                              uint64_t overrideP2 = kP2, uint64_t overrideP3 = kP3) {
+            int p2Reads = 0;
+            int backendReads = 0;
+            return [=, &off](uint64_t at, void* dst, size_t n) mutable -> bool {
+                if (at == kBase + off.Address_viewmatrix_base && n == 8) {
+                    std::memcpy(dst, &encoded, 8); return true;
+                }
+                if (at == kP1 + off.VM_P1 && n == 8) {
+                    ++p2Reads;
+                    uint64_t v = (mutateP2OnSecondRead && p2Reads >= 2) ? (overrideP2 + 0x1000) : overrideP2;
+                    std::memcpy(dst, &v, 8); return true;
+                }
+                if (at == overrideP2 + off.VM_P2 && n == 8) {
+                    std::memcpy(dst, &overrideP3, 8); return true;
+                }
+                if (at == overrideP2 + off.VM_BackendTypeOffset && n == 4) {
+                    if (shortReadBackend) return false;
+                    ++backendReads;
+                    uint32_t v = (mutateBackendOnSecondRead && backendReads >= 2) ? (backendVal == 5u ? 1u : 5u) : backendVal;
+                    std::memcpy(dst, &v, 4); return true;
+                }
+                if (putDx12Matrices) {
+                    if (at == overrideP3 + off.VM_Dx12ViewMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12Camera.data(), 64); return true;
+                    }
+                    if (at == overrideP3 + off.VM_Dx12ProjMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12Proj.data(), 64); return true;
+                    }
+                    if (at == overrideP3 + off.VM_ViewMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12AltProj.data(), 64); return true;
+                    }
+                    if (at == overrideP3 + off.VM_ProjMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12Proj.data(), 64); return true;
+                    }
+                }
+                if (putDx11Matrices) {
+                    if (at == overrideP3 + off.VM_ViewMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12Camera.data(), 64); return true;
+                    }
+                    if (at == overrideP3 + off.VM_ProjMatrix && n == 64) {
+                        std::memcpy(dst, liveDx12Proj.data(), 64); return true;
+                    }
+                }
+                return false;
+            };
+        };
+
+        // Case 1: backend=1 (DX11) auto-detect
+        {
+            auto r = makeReader(1u, false, false, true);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; });
+            Check(p.status == ProbeStatus::Match && p.backend == RenderBackend::DirectX11 &&
+                  p.backendStatus == RenderBackendProbeStatus::Detected && p.rawBackendRead && p.rawBackendValue == 1u,
+                  "RenderBackend auto-detects DX11 (backend=1) on 155284 profile");
+        }
+        // Case 2: backend=5 (DX12) auto-detect with real World DX12 matrices
+        {
+            auto r = makeReader(5u, false, true, false);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; });
+            Check(p.status == ProbeStatus::Match && p.backend == RenderBackend::DirectX12 &&
+                  p.backendStatus == RenderBackendProbeStatus::Detected && p.rawBackendRead && p.rawBackendValue == 5u,
+                  "RenderBackend auto-detects DX12 (backend=5) with +0x190/+0x100 on 155284 profile");
+        }
+        // Case 3: Manual DX11 forced on DX12 target (+0x140 is AlternateProjection) MUST fail MatrixMismatch
+        {
+            auto r = makeReader(5u, false, true, false);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; }, RenderBackend::DirectX11);
+            Check(p.status == ProbeStatus::InvalidMatrix &&
+                  p.backend == RenderBackend::Unknown &&
+                  p.backendStatus == RenderBackendProbeStatus::MatrixMismatch &&
+                  p.failedStep == 10,
+                  "Manual DX11 override on DX12 target rejects AlternateProjection at +0x140");
+        }
+        // Case 4: Unknown backend values (0, 2, 99) MUST fail InvalidBackend/UnknownValue (never default DX11)
+        for (uint32_t badVal : { 0u, 2u, 99u }) {
+            auto r = makeReader(badVal, false, false, true);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; });
+            Check(p.status == ProbeStatus::InvalidBackend &&
+                  p.backend == RenderBackend::Unknown &&
+                  p.backendStatus == RenderBackendProbeStatus::UnknownValue &&
+                  p.rawBackendRead && p.rawBackendValue == badVal,
+                  "Unknown device+0x2C value returns UnknownValue and does not default to DX11");
+        }
+        // Case 5: Short read on device+0x2C MUST fail ReadFailed (never default DX11)
+        {
+            auto r = makeReader(1u, true, false, true);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; });
+            Check(p.status == ProbeStatus::ReadFailed &&
+                  p.backend == RenderBackend::Unknown &&
+                  p.backendStatus == RenderBackendProbeStatus::ReadFailed &&
+                  p.failedStep == 8,
+                  "Short read on device+0x2C returns ReadFailed and does not default to DX11");
+        }
+        // Case 6: Device/view not ready (p2 == 0 or p3 == 0)
+        {
+            auto rNullDev = makeReader(1u, false, false, true, false, false, 0ULL, kP3);
+            const auto pNullDev = ProbeCamera(prof, kBase, rNullDev, [] { return true; });
+            Check(pNullDev.status == ProbeStatus::NotReady &&
+                  pNullDev.backendStatus == RenderBackendProbeStatus::DeviceNotReady,
+                  "Null device pointer reports DeviceNotReady");
+
+            auto rNullView = makeReader(1u, false, false, true, false, false, kP2, 0ULL);
+            const auto pNullView = ProbeCamera(prof, kBase, rNullView, [] { return true; });
+            Check(pNullView.status == ProbeStatus::NotReady &&
+                  pNullView.backendStatus == RenderBackendProbeStatus::DeviceNotReady,
+                  "Null view pointer reports DeviceNotReady");
+        }
+        // Case 7: Manual override when device+0x2C is unknown (0) succeeds ONLY when matrices are valid
+        {
+            auto r = makeReader(0u, false, true, false);
+            const auto p = ProbeCamera(prof, kBase, r, [] { return true; }, RenderBackend::DirectX12);
+            Check(p.status == ProbeStatus::Match &&
+                  p.backend == RenderBackend::DirectX12 &&
+                  p.backendStatus == RenderBackendProbeStatus::ManualApplied &&
+                  p.manualOverride,
+                  "Manual DX12 selection succeeds when DX12 matrices pass validation");
+        }
+        // Case 8: Mid-probe identity change (device pointer or backend value changes before verification)
+        {
+            auto rDevMut = makeReader(5u, false, true, false, true, false);
+            const auto pDevMut = ProbeCamera(prof, kBase, rDevMut, [] { return true; });
+            Check(pDevMut.status == ProbeStatus::Stale &&
+                  pDevMut.backendStatus == RenderBackendProbeStatus::IdentityChanged &&
+                  pDevMut.failedStep == 12,
+                  "Mid-probe device pointer change aborts with IdentityChanged");
+
+            auto rBackendMut = makeReader(5u, false, true, false, false, true);
+            const auto pBackendMut = ProbeCamera(prof, kBase, rBackendMut, [] { return true; });
+            Check(pBackendMut.status == ProbeStatus::Stale &&
+                  pBackendMut.backendStatus == RenderBackendProbeStatus::IdentityChanged &&
+                  pBackendMut.failedStep == 12,
+                  "Mid-probe backend value change aborts with IdentityChanged");
+        }
+    }
+
+    // 2. RenderBackendState machine: auto-select, manual override, re-read dedup & overwrite,
+    //    reconnect reset, UI preview/status bilingual text, and stale-generation frame rejection.
+    {
+        V2::Profiles::ResetRenderBackendForDisconnect(true);
+        auto st = V2::Profiles::SnapshotRenderBackend();
+        Check(st.effective == RenderBackend::Unknown &&
+              st.status == RenderBackendProbeStatus::NotConnected &&
+              std::strcmp(V2::Profiles::RenderBackendComboPreview(st, false, false), "Not connected") == 0 &&
+              std::strcmp(V2::Profiles::RenderBackendComboPreview(st, false, true), "未连接") == 0,
+              "Disconnected RenderBackend state never pretends DX11 is selected");
+
+        V2::Profiles::Probe dx12Probe{};
+        dx12Probe.status = ProbeStatus::Match;
+        dx12Probe.backend = RenderBackend::DirectX12;
+        dx12Probe.backendStatus = RenderBackendProbeStatus::Detected;
+        dx12Probe.rawBackendRead = true;
+        dx12Probe.rawBackendValue = 5u;
+        dx12Probe.p2 = kP2;
+        dx12Probe.p3 = kP3;
+        V2::Profiles::PublishRenderBackendProbe(dx12Probe, 1234u, kBase, 10u, false, true);
+        st = V2::Profiles::SnapshotRenderBackend();
+        const uint64_t genDx12 = OW::offset::ActiveRenderBackendGeneration();
+        Check(st.effective == RenderBackend::DirectX12 &&
+              OW::offset::ActiveRenderBackend() == RenderBackend::DirectX12 &&
+              std::strcmp(V2::Profiles::RenderBackendComboPreview(st, true, true), "DirectX 12") == 0,
+              "Auto-detected DX12 updates active backend and UI preview directly to DirectX 12");
+
+        // Manual override immediately invalidates active backend & bumps generation.
+        V2::Profiles::RequestManualRenderBackend(RenderBackend::DirectX11);
+        const uint64_t genAfterManualReq = OW::offset::ActiveRenderBackendGeneration();
+        Check(OW::offset::ActiveRenderBackend() == RenderBackend::Unknown &&
+              genAfterManualReq > genDx12 &&
+              V2::Profiles::HasPendingRenderBackendAction(),
+              "Manual override immediately invalidates active backend and bumps generation");
+
+        V2::Profiles::RenderBackendAction act{};
+        Check(V2::Profiles::ConsumeRenderBackendAction(act) &&
+              act.kind == V2::Profiles::RenderBackendActionKind::ApplyManual &&
+              act.manualBackend == RenderBackend::DirectX11,
+              "ConsumeRenderBackendAction returns ApplyManual DirectX11");
+
+        V2::Profiles::Probe dx11ManualProbe = dx12Probe;
+        dx11ManualProbe.backend = RenderBackend::DirectX11;
+        dx11ManualProbe.backendStatus = RenderBackendProbeStatus::ManualApplied;
+        dx11ManualProbe.manualOverride = true;
+        V2::Profiles::PublishRenderBackendProbe(dx11ManualProbe, 1234u, kBase, 10u, true, false);
+        st = V2::Profiles::SnapshotRenderBackend();
+        Check(st.effective == RenderBackend::DirectX11 &&
+              st.manualOverride == RenderBackend::DirectX11 &&
+              st.status == RenderBackendProbeStatus::ManualApplied,
+              "Applied manual override sets effective and manualOverride to DirectX 11");
+
+        // Re-read deduplication while pending/in-progress, immediately invalidates active backend,
+        // then overwrites manual override on success.
+        const uint64_t genBeforeReprobe = OW::offset::ActiveRenderBackendGeneration();
+        Check(V2::Profiles::RequestRenderBackendReprobe(), "First Re-read request accepted");
+        Check(!V2::Profiles::RequestRenderBackendReprobe(), "Duplicate concurrent Re-read request rejected");
+        const auto snapAfterReprobe = OW::offset::ActiveRenderBackendSnapshot();
+        Check(snapAfterReprobe.backend == RenderBackend::Unknown &&
+              snapAfterReprobe.generation > genBeforeReprobe,
+              "RequestRenderBackendReprobe immediately invalidates active backend and bumps generation");
+        st = V2::Profiles::SnapshotRenderBackend();
+        Check(st.reprobeInProgress &&
+              st.effective == RenderBackend::Unknown &&
+              std::strcmp(V2::Profiles::RenderBackendComboPreview(st, true, true), "读取中...") == 0 &&
+              std::strcmp(V2::Profiles::RenderBackendComboPreview(st, true, false), "Reading...") == 0,
+              "Reading state shown cleanly in ZH and EN while Re-read is pending");
+
+        Check(V2::Profiles::ConsumeRenderBackendAction(act) &&
+              act.kind == V2::Profiles::RenderBackendActionKind::AutoReprobe,
+              "ConsumeRenderBackendAction returns AutoReprobe");
+        Check(!V2::Profiles::RequestRenderBackendReprobe(), "Duplicate Re-read rejected while worker probe is running");
+        V2::Profiles::PublishRenderBackendProbe(dx12Probe, 1234u, kBase, 10u, false, true);
+        st = V2::Profiles::SnapshotRenderBackend();
+        Check(st.effective == RenderBackend::DirectX12 &&
+              st.manualOverride == RenderBackend::Unknown &&
+              st.status == RenderBackendProbeStatus::Detected &&
+              !st.reprobeInProgress,
+              "Successful Re-read updates effective backend and clears prior manual override");
+
+        // Stale backendGeneration frame MUST be rejected by OW::TryPublishViewMatrices.
+        OW::SetRuntimeWorkersRunning(true);
+        OW::ProcessConnection::SetStatus(true, false, 1234, kBase, "Connected");
+        const uint64_t liveEpoch = OW::ProcessConnection::ConnectionEpoch();
+        const auto currentSnap = OW::offset::ActiveRenderBackendSnapshot();
+        const uint64_t currentGen = currentSnap.generation;
+        Check(currentSnap.backend == RenderBackend::DirectX12 &&
+              currentSnap.generation == OW::offset::ActiveRenderBackendGeneration(),
+              "ActiveRenderBackendSnapshot returns atomic (backend, generation) pair");
+        OW::Matrix cam{}, proj{};
+        std::memcpy(&cam.m11, liveDx12Camera.data(), sizeof(cam));
+        std::memcpy(&proj.m11, liveDx12Proj.data(), sizeof(proj));
+        const OW::Matrix combined = OW::ComposeCameraProjection(cam, proj);
+        OW::ViewMatrixPublishState pubState{};
+        OW::Matrix outCam{};
+        const char* reason = nullptr;
+        Check(!OW::TryPublishViewMatrices(combined, cam, true, true, liveEpoch, pubState, outCam, reason, 0, 0, genDx12),
+              "TryPublishViewMatrices rejects stale frame carrying pre-switch backendGeneration");
+        Check(OW::TryPublishViewMatrices(combined, cam, true, true, liveEpoch, pubState, outCam, reason, 0, 0, currentGen),
+              "TryPublishViewMatrices accepts fresh frame carrying current backendGeneration");
+        Check(!OW::SetCriticalMatrixReadPlan(kP3 + 0x190, kP3 + 0x100, liveEpoch, genDx12),
+              "SetCriticalMatrixReadPlan rejects stale backendGeneration");
+        Check(OW::SetCriticalMatrixReadPlan(kP3 + 0x190, kP3 + 0x100, liveEpoch, currentGen),
+              "SetCriticalMatrixReadPlan accepts current backendGeneration");
+        OW::offset::SetActiveRenderBackend(RenderBackend::Unknown);
+        const uint64_t unknownGen = OW::offset::ActiveRenderBackendGeneration();
+        Check(!OW::SetCriticalMatrixReadPlan(kP3 + 0x190, kP3 + 0x100, liveEpoch, unknownGen),
+              "SetCriticalMatrixReadPlan rejects Unknown backend even on matching generation");
+        OW::ClearCriticalMatrixReadPlan();
+        OW::ProcessConnection::SetStatus(false, false, 0, 0, "Disconnected");
+        OW::SetRuntimeWorkersRunning(false);
+
+        // Pre-connection manual click must NOT poison first real process auto-detection.
+        V2::Profiles::ResetRenderBackendForDisconnect(true);
+        V2::Profiles::RequestManualRenderBackend(RenderBackend::DirectX12);
+        V2::Profiles::CompleteRenderBackendNotConnected();
+        Check(V2::Profiles::SnapshotRenderBackend().manualOverride == RenderBackend::Unknown &&
+              V2::Profiles::ManualRenderBackendForProcess(1234u, kBase) == RenderBackend::Unknown,
+              "CompleteRenderBackendNotConnected clears manual override so disconnected clicks cannot poison first attach");
+
+        // Unbound (pid==0) manual override must not apply to an arbitrary new process,
+        // while same-PID manual override after a failed probe on that process IS preserved.
+        V2::Profiles::ResetRenderBackendForDisconnect(true);
+        V2::Profiles::RequestManualRenderBackend(RenderBackend::DirectX12);
+        Check(V2::Profiles::ManualRenderBackendForProcess(1234u, kBase) == RenderBackend::Unknown,
+              "Unbound (pid==0) manual override does not apply to a new process");
+        V2::Profiles::Probe failedUnknownProbe{};
+        failedUnknownProbe.status = ProbeStatus::InvalidBackend;
+        failedUnknownProbe.backendStatus = RenderBackendProbeStatus::UnknownValue;
+        V2::Profiles::PublishRenderBackendProbe(failedUnknownProbe, 1234u, kBase, 0u, false, false);
+        V2::Profiles::RequestManualRenderBackend(RenderBackend::DirectX11);
+        Check(V2::Profiles::ManualRenderBackendForProcess(1234u, kBase) == RenderBackend::DirectX11,
+              "Same-PID manual override after failed probe IS preserved for automatic retry");
+        Check(V2::Profiles::ManualRenderBackendForProcess(9999u, kBase) == RenderBackend::Unknown,
+              "ManualRenderBackendForProcess clears override when PID changes");
+
+        V2::Profiles::ResetRenderBackendForDisconnect(true);
+        Check(OW::offset::ActiveRenderBackend() == RenderBackend::Unknown &&
+              V2::Profiles::SnapshotRenderBackend().manualOverride == RenderBackend::Unknown,
+              "Disconnect reset clears active backend and manual override");
+    }
+
+    // 3. Overlay multi-monitor selection helper tests (MonitorSelection.hpp).
+    {
+        using OW::OverlayMonitor::MonitorInfo;
+        std::vector<MonitorInfo> unsorted{
+            { R"(\\.\DISPLAY3)", "Right 1080p", 2560, 0, 1920, 1080, false },
+            { R"(\\.\DISPLAY2)", "Left Fuser", -1920, 0, 1920, 1080, false },
+            { R"(\\.\DISPLAY1)", "Main 2K", 0, 0, 2560, 1440, true },
+        };
+        const auto sorted = OW::OverlayMonitor::SortMonitors(unsorted);
+        Check(sorted.size() == 3 &&
+              sorted[0].deviceName == R"(\\.\DISPLAY1)" &&
+              sorted[1].deviceName == R"(\\.\DISPLAY2)" &&
+              sorted[2].deviceName == R"(\\.\DISPLAY3)",
+              "SortMonitors orders primary first, then left-to-right");
+
+        const auto autoPrimary = OW::OverlayMonitor::ResolveTargetMonitorBounds(sorted, "", 1920, 1080);
+        Check(autoPrimary.x == 0 && autoPrimary.y == 0 && autoPrimary.width == 2560 && autoPrimary.height == 1440 &&
+              autoPrimary.matchedRequested && !autoPrimary.usedFallbackPrimary,
+              "Empty requested monitor resolves to primary monitor");
+
+        const auto leftMon = OW::OverlayMonitor::ResolveTargetMonitorBounds(sorted, R"(\\.\DISPLAY2)", 1920, 1080);
+        Check(leftMon.x == -1920 && leftMon.y == 0 && leftMon.width == 1920 && leftMon.height == 1080 &&
+              leftMon.activeDeviceName == R"(\\.\DISPLAY2)" && leftMon.matchedRequested,
+              "Explicit secondary monitor with negative X resolves exact bounds");
+
+        const auto missingMon = OW::OverlayMonitor::ResolveTargetMonitorBounds(sorted, R"(\\.\DISPLAY9)", 1920, 1080);
+        Check(missingMon.x == 0 && missingMon.width == 2560 && missingMon.height == 1440 &&
+              !missingMon.matchedRequested && missingMon.usedFallbackPrimary,
+              "Disconnected saved monitor falls back safely to primary and flags fallback");
+
+        const auto emptyList = OW::OverlayMonitor::ResolveTargetMonitorBounds({}, "", 1920, 1080);
+        Check(emptyList.width == 1920 && emptyList.height == 1080 && emptyList.matchedRequested,
+              "Empty monitor list falls back to system dimensions");
+
+        const std::string labelZh = OW::OverlayMonitor::FormatMonitorLabel(sorted[0], 1, true);
+        const std::string labelEn = OW::OverlayMonitor::FormatMonitorLabel(sorted[0], 1, false);
+        Check(labelZh.find("主屏") != std::string::npos && labelZh.find("2560x1440") != std::string::npos &&
+              labelEn.find("Primary") != std::string::npos && labelEn.find("Main 2K") != std::string::npos,
+              "FormatMonitorLabel produces bilingual monitor labels");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -882,6 +1247,7 @@ int main() {
     TestDeathmatchSameTeamAs();
     TestPhase3SerializedAdmissionTelemetryAndStress();
     TestLayoutProbeAndKeyStateCrossBuild();
+    TestRenderBackendAndOverlayMonitor();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

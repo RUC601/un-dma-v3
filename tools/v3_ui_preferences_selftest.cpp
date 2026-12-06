@@ -340,6 +340,27 @@ bool TestAllowMemoryWritePreferenceAndSearchGating() {
     return true;
 }
 
+bool TestOverlayMonitorPreferenceRoundTrip() {
+    if (!RemovePrefsFile()) return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!UI::Preferences::values.overlayMonitorDevice.empty()) return false;
+
+    UI::Preferences::values.overlayMonitorDevice = R"(\\.\DISPLAY2)";
+    if (!UI::Preferences::Save()) return false;
+
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (UI::Preferences::values.overlayMonitorDevice != R"(\\.\DISPLAY2)") return false;
+
+    // Missing field in an older v4 file defaults cleanly to empty (Primary).
+    if (!WriteTextFile(PrefsPath(), R"({"version":4,"language":1,"visibilityMode":0})")) return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!UI::Preferences::values.overlayMonitorDevice.empty()) return false;
+    return true;
+}
+
 bool TestSanitizeBaseDarkColor() {
     const ImVec4 bright = UI::Theme::SanitizeBaseDarkColor(ImVec4(1.0f, 1.0f, 1.0f, 0.3f));
     const float brightLum = 0.2126f * bright.x + 0.7152f * bright.y + 0.0722f * bright.z;
@@ -384,6 +405,7 @@ int main() {
     if (!TestCustomThemeRoundTripAndSanitization()) return Fail("v3 customThemes round-trip, duplicates, and color sanitization");
     if (!TestConcurrentVisibilityModeReads()) return Fail("concurrent visibility mode reads/writes");
     if (!TestAllowMemoryWritePreferenceAndSearchGating()) return Fail("allowMemoryWrite persistence, atomic access, and search gating");
+    if (!TestOverlayMonitorPreferenceRoundTrip()) return Fail("overlayMonitorDevice persistence round-trip");
     if (!TestSanitizeBaseDarkColor()) return Fail("UI::Theme::SanitizeBaseDarkColor luminance cap");
 
     std::cout << "PASS V3UiPreferencesSelfTest: defaults + v1/v2/v3 migration + malformed preservation + customThemes + concurrent mode + allowMemoryWrite + SanitizeBaseDarkColor\n";
