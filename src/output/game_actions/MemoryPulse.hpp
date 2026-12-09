@@ -1,10 +1,13 @@
 #pragma once
 #include <cstdint>
+#include "Game/Offsets.hpp"
 
 namespace V2::Output::GameActions {
-// All three 155284 dumps use this input word; Pure 1106 confirms the melee bit.
-// Evidence: 03_DOWNP/auto-melee-input-155284-20261111/static-evidence.json.
-inline constexpr uint64_t kActionOffset = 0x121C;
+// Action word offset comes from the active RuntimeOffsetProfile; Pure 1106 confirms the melee bit.
+inline uint64_t ActiveActionOffset() noexcept
+{
+    return OW::offset::Active().playerControllerActionOffset;
+}
 inline constexpr uint32_t kActionMask = 0x800;
 inline constexpr uint64_t kHoldMs = 50;
 

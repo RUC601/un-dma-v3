@@ -2180,7 +2180,7 @@ void entity_thread() {
                         sizeof(item.rotation),
                         item.rotationBytes);
                 }
-                if(cached.angle)extraRequest(item,cached.angle+OW::kPlayerControllerViewDirectionOffset,
+                if(cached.angle)extraRequest(item,cached.angle+OW::PlayerControllerViewDirectionOffset(),
                     &item.viewDirection,sizeof(item.viewDirection),item.viewDirectionBytes);
                 const bool isLocalActor = (cached.angle != 0) ||
                     (localCycleSnapshot.address != 0 && componentParent == localCycleSnapshot.address);

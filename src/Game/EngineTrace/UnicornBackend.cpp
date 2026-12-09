@@ -57,6 +57,11 @@ void HookCode(uc_engine* uc, uint64_t address, uint32_t size, void* user) {
     static_cast<UnicornBackend*>(user)->OnInstruction(address);
 }
 
+bool HookInsnInvalid(uc_engine* uc, void* user) {
+    (void)uc;
+    return static_cast<UnicornBackend*>(user)->OnInvalidInstruction();
+}
+
 void HookResultWrite(uc_engine*, uc_mem_type, uint64_t address, int size, int64_t, void* user) {
     static_cast<UnicornBackend*>(user)->OnWrite(address, size);
 }
@@ -373,6 +378,168 @@ bool UnicornBackend::OnFault(int type, uint64_t address) {
     return true;
 }
 
+bool UnicornBackend::OnInvalidInstruction() {
+    if (!uc_) return false;
+    uc_engine* engine = reinterpret_cast<uc_engine*>(uc_);
+    uint64_t rip = 0;
+    if (uc_reg_read(engine, UC_X86_REG_RIP, &rip) != UC_ERR_OK) return false;
+
+    uint8_t bytes[15] = {};
+    if (uc_mem_read(engine, rip, bytes, sizeof(bytes)) != UC_ERR_OK) {
+        if (!EnsurePage(AlignDown(rip))) return false;
+        if (AlignDown(rip + sizeof(bytes) - 1) != AlignDown(rip))
+            (void)EnsurePage(AlignDown(rip + sizeof(bytes) - 1));
+        if (uc_mem_read(engine, rip, bytes, sizeof(bytes)) != UC_ERR_OK) return false;
+    }
+
+    // Unicorn 2.1 (QEMU 5.0 TCG x86) lacks AVX2 variable-shift opcodes
+    // (vpsrlvd/q 0x45, vpsravd 0x46, vpsllvd/q 0x47 under 3-byte VEX 0xC4, 0F38, 66).
+    // Overwatch 2.26+ MSVC auto-vectorization takes this branch when host ISA >= AVX2.
+    if (bytes[0] == 0xC4) {
+        const uint8_t b1 = bytes[1];
+        const uint8_t b2 = bytes[2];
+        const uint8_t opcode = bytes[3];
+        const uint8_t mmmmm = b1 & 0x1Fu;
+        const uint8_t pp = b2 & 0x03u;
+        const bool isVarShift = (mmmmm == 2u && pp == 1u) &&
+            (opcode == 0x45u || opcode == 0x46u || opcode == 0x47u);
+        const bool vexW = (b2 & 0x80u) != 0;
+        if (isVarShift && !(opcode == 0x46u && vexW)) {
+            const uint8_t vexR = (b1 >> 7) & 1u;
+            const uint8_t vexX = (b1 >> 6) & 1u;
+            const uint8_t vexB = (b1 >> 5) & 1u;
+            const uint8_t src1Idx = static_cast<uint8_t>((~b2 >> 3) & 0x0Fu);
+            const bool vexL = (b2 & 0x04u) != 0;
+            const size_t vecBytes = vexL ? 32u : 16u;
+
+            const uint8_t modrm = bytes[4];
+            const uint8_t mod = (modrm >> 6) & 3u;
+            const uint8_t dstIdx = static_cast<uint8_t>(((vexR ^ 1u) << 3) | ((modrm >> 3) & 7u));
+            const uint8_t rm = modrm & 7u;
+
+            static constexpr int kGprRegs[16] = {
+                UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+                UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+            };
+            auto readGpr = [&](uint8_t idx, uint64_t& out) -> bool {
+                return uc_reg_read(engine, kGprRegs[idx & 0x0Fu], &out) == UC_ERR_OK;
+            };
+
+            uint8_t src2Buf[32] = {};
+            size_t insnLen = 5;
+            if (mod == 3u) {
+                const uint8_t src2Idx = static_cast<uint8_t>(((vexB ^ 1u) << 3) | rm);
+                const int src2Reg = (vexL ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0) + src2Idx;
+                if (uc_reg_read(engine, src2Reg, src2Buf) != UC_ERR_OK) return false;
+            } else {
+                uint64_t ea = 0;
+                bool ripRelative = false;
+                if (mod == 0u && rm == 5u) {
+                    ripRelative = true;
+                    int32_t disp32 = 0;
+                    std::memcpy(&disp32, bytes + 5, sizeof(disp32));
+                    insnLen = 9;
+                    ea = rip + insnLen + static_cast<int64_t>(disp32);
+                } else {
+                    size_t pos = 5;
+                    if (rm == 4u) {
+                        const uint8_t sib = bytes[pos++];
+                        const uint8_t scale = static_cast<uint8_t>(1u << ((sib >> 6) & 3u));
+                        const uint8_t indexIdx = static_cast<uint8_t>(((vexX ^ 1u) << 3) | ((sib >> 3) & 7u));
+                        const uint8_t baseLow = sib & 7u;
+                        const uint8_t baseIdx = static_cast<uint8_t>(((vexB ^ 1u) << 3) | baseLow);
+                        if (!(mod == 0u && baseLow == 5u)) {
+                            uint64_t baseVal = 0;
+                            if (!readGpr(baseIdx, baseVal)) return false;
+                            ea += baseVal;
+                        }
+                        if (indexIdx != 4u) {
+                            uint64_t idxVal = 0;
+                            if (!readGpr(indexIdx, idxVal)) return false;
+                            ea += idxVal * scale;
+                        }
+                        if (mod == 0u && baseLow == 5u) {
+                            int32_t disp32 = 0;
+                            std::memcpy(&disp32, bytes + pos, sizeof(disp32));
+                            pos += 4;
+                            ea += static_cast<int64_t>(disp32);
+                        }
+                    } else {
+                        const uint8_t baseIdx = static_cast<uint8_t>(((vexB ^ 1u) << 3) | rm);
+                        uint64_t baseVal = 0;
+                        if (!readGpr(baseIdx, baseVal)) return false;
+                        ea += baseVal;
+                    }
+                    if (mod == 1u) {
+                        const int8_t disp8 = static_cast<int8_t>(bytes[pos++]);
+                        ea += static_cast<int64_t>(disp8);
+                    } else if (mod == 2u) {
+                        int32_t disp32 = 0;
+                        std::memcpy(&disp32, bytes + pos, sizeof(disp32));
+                        pos += 4;
+                        ea += static_cast<int64_t>(disp32);
+                    }
+                    insnLen = pos;
+                }
+                (void)ripRelative;
+                if (!EnsurePage(AlignDown(ea))) return false;
+                if (AlignDown(ea + vecBytes - 1) != AlignDown(ea) &&
+                    !EnsurePage(AlignDown(ea + vecBytes - 1))) {
+                    return false;
+                }
+                if (uc_mem_read(engine, ea, src2Buf, vecBytes) != UC_ERR_OK) return false;
+            }
+
+            uint8_t src1Buf[32] = {};
+            const int src1Reg = (vexL ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0) + src1Idx;
+            if (uc_reg_read(engine, src1Reg, src1Buf) != UC_ERR_OK) return false;
+
+            uint8_t dstBuf[32] = {};
+            if (!vexW) {
+                const size_t lanes = vecBytes / 4u;
+                for (size_t i = 0; i < lanes; ++i) {
+                    uint32_t v = 0, c = 0, r = 0;
+                    std::memcpy(&v, src1Buf + i * 4u, 4u);
+                    std::memcpy(&c, src2Buf + i * 4u, 4u);
+                    if (opcode == 0x47u) {
+                        r = c < 32u ? (v << c) : 0u;
+                    } else if (opcode == 0x45u) {
+                        r = c < 32u ? (v >> c) : 0u;
+                    } else {
+                        const uint32_t clamped = c < 31u ? c : 31u;
+                        r = static_cast<uint32_t>(static_cast<int32_t>(v) >> clamped);
+                    }
+                    std::memcpy(dstBuf + i * 4u, &r, 4u);
+                }
+            } else {
+                const size_t lanes = vecBytes / 8u;
+                for (size_t i = 0; i < lanes; ++i) {
+                    uint64_t v = 0, c = 0, r = 0;
+                    std::memcpy(&v, src1Buf + i * 8u, 8u);
+                    std::memcpy(&c, src2Buf + i * 8u, 8u);
+                    if (opcode == 0x47u) {
+                        r = c < 64u ? (v << c) : 0ull;
+                    } else {
+                        r = c < 64u ? (v >> c) : 0ull;
+                    }
+                    std::memcpy(dstBuf + i * 8u, &r, 8u);
+                }
+            }
+
+            // VEX 128-bit writes zero-extend to the full 256-bit YMM register.
+            if (uc_reg_write(engine, UC_X86_REG_YMM0 + dstIdx, dstBuf) != UC_ERR_OK) {
+                if (uc_reg_write(engine, UC_X86_REG_XMM0 + dstIdx, dstBuf) != UC_ERR_OK) return false;
+            }
+            const uint64_t nextRip = rip + insnLen;
+            if (uc_reg_write(engine, UC_X86_REG_RIP, &nextRip) != UC_ERR_OK) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool UnicornBackend::OnInstruction(uint64_t address) {
     ++instructionCount_;
     if (!InImage(address) || instructionCount_ > config_.instructionLimit) {
@@ -524,13 +691,20 @@ bool UnicornBackend::BindScene(uint64_t sceneEpoch) {
     if (!uc_) {
         uc_engine* engine = nullptr;
         if (uc_open(UC_ARCH_X86, UC_MODE_64, &engine) != UC_ERR_OK) { std::fprintf(stderr, "TRACE: uc_open failed\n"); return false; }
+        (void)uc_ctl_set_cpu_model(engine, UC_CPU_X86_HASWELL);
         uc_ = reinterpret_cast<uc_struct*>(engine);
-        uc_hook invalidHook = 0, codeHook = 0, resultHook = 0;
+        uc_hook invalidHook = 0, invalidInsnHook = 0, codeHook = 0, resultHook = 0;
         if (uc_hook_add(engine, &invalidHook,
                 UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
                     UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(HookInvalid), this, 1, 0) != UC_ERR_OK) {
             std::fprintf(stderr, "TRACE: invalid-memory hook failed\n");
+            ReleaseScene();
+            return false;
+        }
+        if (uc_hook_add(engine, &invalidInsnHook, UC_HOOK_INSN_INVALID,
+                reinterpret_cast<void*>(HookInsnInvalid), this, 1, 0) != UC_ERR_OK) {
+            std::fprintf(stderr, "TRACE: invalid-insn hook failed\n");
             ReleaseScene();
             return false;
         }
@@ -563,6 +737,10 @@ bool UnicornBackend::BindScene(uint64_t sceneEpoch) {
             ReleaseScene();
             return false;
         }
+        uint64_t cr4 = 0;
+        uc_reg_read(engine, UC_X86_REG_CR4, &cr4);
+        cr4 |= 0x40600ull;  // OSFXSR | OSXMMEXCPT | OSXSAVE
+        uc_reg_write(engine, UC_X86_REG_CR4, &cr4);
         uint64_t gs = teb_ ? teb_ : kGsSlot;
         uc_reg_write(engine, UC_X86_REG_GS_BASE, &gs);
     }

@@ -13,9 +13,9 @@ struct Profile {
     constexpr const auto& Offsets() const { return OW::offset::ForProfile(runtime); }
 };
 inline constexpr std::array<Profile,3> profiles{{
-    {"CN", "2.25.1.0.155284N", OW::offset::RuntimeProfile::Cn},
-    {"World", "2.25.1.0.155284", OW::offset::RuntimeProfile::World155284},
-    {"Nexon", "2.25.1.0.155284KB", OW::offset::RuntimeProfile::Nexon155284},
+    {"CN", "2.26.0.0.155905N", OW::offset::RuntimeProfile::Cn},
+    {"World", "2.26.0.0.155905", OW::offset::RuntimeProfile::World155284},
+    {"Nexon", "2.26.0.0.155905KB", OW::offset::RuntimeProfile::Nexon155284},
 }};
 inline constexpr int FindImageProfile(uint32_t timestamp, uint32_t imageSize)
 {

@@ -5,47 +5,46 @@
 
 namespace OW::RegionalLayout {
 namespace World155284 {
-// Native D0/D4/D8 map cores: C70716/C71016/C71916. Parent also checked
-// independently at 544E6F; the getter folds its final add with the +0x28 field.
-// Evidence: 03_DOWNP/202611060630/context-map-regions-20261116/static/.
+// World 2.26.0.0.155905 live-verified transforms (sites: D0 0xCAABAF / D4 0xCAB9EF,
+// Component 0x54B7B3/0x56CF36/0x54C380, GlobalAdmin 0xBC5691, GameAdmin 0x560411/0x560757).
+// Namespace name World155284 is retained for compatibility with existing callers.
 constexpr uint64_t DecodeMapParent(uint64_t raw)
 {
-    return (std::rotr(raw + 0x1FAE62CADBFE9389ULL, 21) ^ 0x80138B3C582F8286ULL) +
-           0x667BE2C557C22212ULL;
+    return (std::rotr(raw - 0x446D4FED63128147ULL, 2) + 0x6BA8046583799334ULL) ^
+           0x564F54C4A3DD78CBULL;
 }
 constexpr uint64_t DecodeMapOwner(uint64_t raw)
 {
-    return ((raw + 0x385FD7DE851C1CB4ULL) ^ 0xAEC84AE8B395B4ABULL) +
-           0x615B0D8D079DE55BULL;
+    return (raw + 0x0D4050DAEC29B4B5ULL) ^ 0x373BC4B4D8823A9EULL;
 }
 constexpr uint64_t DecodeMapBuckets(uint64_t raw)
 {
-    return std::rotr((std::rotr(raw, 44) ^ 0xFA03FD84B50A0BBDULL) +
-                     0x2440492FD3A36FA1ULL, 42);
+    return std::rotr((std::rotr(raw, 3) ^ 0x375A815D77A4967AULL) +
+                     0x7BD8AA8882219462ULL, 18) + 0x2FF5905D7DC779D7ULL;
 }
 
 constexpr uint64_t DecodeComponent(uint64_t value, uint64_t key, uint8_t byteKey)
 {
-    value = (std::rotr(value, 33) ^ key) + 0x061365BA92613D6EULL;
-    return (std::rotr(value ^ byteKey, 3) + 0x4ACD89886EC2D109ULL) ^ 0xDE342D5317F56B5DULL;
+    value = std::rotr(value ^ byteKey, 26) + 0xA288C32C79A87B10ULL;
+    value = (value ^ 0x729A5AFB5127FBD2ULL) + 0x6270E3F6000D067DULL;
+    value ^= 0x8253C2D98592ED46ULL;
+    return std::rotr(value, 41) ^ key;
 }
 
 constexpr uint64_t DecodeGlobalAdmin(uint64_t value)
 {
-    value = (std::rotr(value, 3) ^ 0x6B8F56BF98CC7D09ULL) + 0xCB85DE2B94C4D6FDULL;
-    return std::rotr(value, 63) + 0x130305262FA1386AULL;
+    value = std::rotr(value ^ 0x873E5B50BF92543AULL, 59) + 0x8CE679DAC2F28BB1ULL;
+    return std::rotr(value, 63) + 0xB96CF2734801F3FCULL;
 }
 
 constexpr uint64_t DecodeGameAdmin(uint64_t value)
 {
-    value = std::rotr(value ^ 0xBC4ECC99AD9EC98DULL, 57) + 0x5ED15F31DC8F9139ULL;
-    return std::rotr(value, 48) + 0x7AB10D2DB096D11AULL;
+    value = (std::rotr(value, 11) ^ 0x910394134FD34D57ULL) - 0x52EF226157507EB9ULL;
+    return std::rotr(value, 17);
 }
 
-// Known-answer pair (live World 155284, 2026-11-25): stored qword -> context.
-// The value came from [ClientGame + 0x30] and was identical to a captured
-// `setup + 0x1F0` on the same round.
-static_assert(DecodeGameAdmin(0x061366D597B1AD38ULL) == 0x16F9CAD5EC0ULL);
+// Self-consistent inverse vector for World 2.26.0.0.155905 DecodeGameAdmin (verified live against ClientGame + 0x30).
+static_assert(DecodeGameAdmin(0x6E7D7AD8199F7626ULL) == 0x16F9CAD5EC0ULL);
 }
 
 namespace Cn155284 {

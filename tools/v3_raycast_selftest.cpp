@@ -991,20 +991,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Phase 3: Three-region profile contract (CN 155284N / World 155284 / Nexon 155284KB),
+    // Phase 3: Three-region profile contract (CN 155905N / World 155905 / Nexon 155905KB),
     // Nexon copy-inheritance guard, hitNormal broker propagation, and Slot 3 barrier layer.
     {
         const auto& cn = OW::offset::kCnRuntimeProfile;
         const auto& world = OW::offset::kWorld155284RuntimeProfile;
         const auto& nexon = OW::offset::kNexon155284RuntimeProfile;
-        if (cn.rayEntryRva != 0x10222E0 || world.rayEntryRva != 0xD0E030 || nexon.rayEntryRva != 0x100C5E0)
+        if (cn.rayEntryRva != 0x1035580 || world.rayEntryRva != 0xD50EB0 || nexon.rayEntryRva != 0x101FA00)
             return Fail("three-region rayEntryRva mismatch");
+        if (cn.playerControllerViewDirectionOffset != 0x1230 ||
+            world.playerControllerViewDirectionOffset != 0x1230 ||
+            nexon.playerControllerViewDirectionOffset != 0x1230)
+            return Fail("three-region playerControllerViewDirectionOffset mismatch");
+        if (cn.playerControllerActionOffset != 0x11EC ||
+            world.playerControllerActionOffset != 0x11EC ||
+            nexon.playerControllerActionOffset != 0x11EC)
+            return Fail("three-region playerControllerActionOffset mismatch");
         if (cn.rayContextVtableRva == nexon.rayContextVtableRva ||
             cn.raySceneSub60VtableRva == nexon.raySceneSub60VtableRva ||
             cn.clientGameRva == nexon.clientGameRva)
             return Fail("Nexon profile must not inherit CN ray/ClientGame RVAs");
-        if (nexon.rayAuxCallbackRva != 0 || world.rayAuxCallbackRva != 0)
-            return Fail("World/Nexon must keep unverified rayAuxCallbackRva=0");
+        if (cn.rayAuxCallbackRva != 0xFEFBE0 || world.rayAuxCallbackRva != 0xD2E680 || nexon.rayAuxCallbackRva != 0xFDA050)
+            return Fail("three-region rayAuxCallbackRva mismatch");
         if (cn.rayWorldMask != 0x0690000000000017ull ||
             world.rayWorldMask != 0x0690000000000017ull ||
             nexon.rayWorldMask != 0x0690000000000017ull)

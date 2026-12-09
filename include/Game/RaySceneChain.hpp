@@ -30,13 +30,11 @@ inline uint64_t DecodeSub60(Decode decode, uint64_t raw220) {
         // std::rotr((raw - K1) ^ K2, 38)
         return Rotr(((raw220 - 0x1E3575AB0556DA32ull) ^ 0x6EAE2B9069511EFCull), 38);
     }
-    // World 155284, verified against encoder 0x552CC0/0x545CC0 and decoder
-    // 0x54EFC5..0x54F098/0x5458F0.
-    uint64_t v = (raw220 ^ 0x6F711D30A7FE2D51ull) - 0x123200E890EC6BADull;
-    v = (v ^ 0xE61D2BCBEA47262Bull) + 0x72DA6B151FEEA273ull;
-    v = Rotr(v, 42) ^ 0xC6ull;
-    v = (v + 0x56B75F960EFC208Full) ^ 0x5C23DB9136D11647ull;
-    return Rotr(v, 39);
+    // World 2.26.0.0.155905, verified against encoder 0x55AF70/0x54C8F0 (live sub60 vtable 0x30661B0).
+    uint64_t v = Rotr(raw220 - 0xEA1F0065D0AC01A6ull, 6);
+    v = Rotr(v, 1);
+    v = (v ^ 0xDDFB75F7548B4807ull) - 0x0D0923331E1D77CDull;
+    return Rotr(v ^ 0xD66C99E25959956Bull, 44);
 }
 
 struct Chain {

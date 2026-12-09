@@ -4228,14 +4228,15 @@ namespace {
         }
 
         MarkActionExecuted(runtimeKey);
-        Diagnostics::Info("Auto melee memory press written. skill=%s targetIndex=%d distance=%.2f hp=%.1f fovScore=%.2f bone=%d hitWindow=%.3f offset=0x121C mask=0x800 holdMs=50",
+        Diagnostics::Info("Auto melee memory press written. skill=%s targetIndex=%d distance=%.2f hp=%.1f fovScore=%.2f bone=%d hitWindow=%.3f offset=0x%llX mask=0x800 holdMs=50",
             definition.skillId ? definition.skillId : "",
             candidate.entityIndex,
             candidate.distance,
             candidate.vitalityPercent,
             candidate.fovScore,
             candidate.boneId,
-            candidate.hitWindow);
+            candidate.hitWindow,
+            static_cast<unsigned long long>(OW::offset::Active().playerControllerActionOffset));
         return true;
     }
 

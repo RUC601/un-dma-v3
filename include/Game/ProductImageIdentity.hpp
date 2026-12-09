@@ -3,13 +3,13 @@
 #include <Windows.h>
 #include <cstdint>
 #include <limits>
-#include "Game/Cn155284.hpp"
+#include "Game/Cn155905.hpp"
 
 namespace OW::ProductImageIdentity {
 
-// Accepted CN 155284N image headers; this identifies the profile, not a file hash.
-inline constexpr uint32_t kTimestamp = Cn155284::timestamp;
-inline constexpr uint32_t kImageSize = Cn155284::imageSize;
+// Accepted CN 2.26.0.0.155905N image headers; this identifies the profile, not a file hash.
+inline constexpr uint32_t kTimestamp = Cn155905::timestamp;
+inline constexpr uint32_t kImageSize = Cn155905::imageSize;
 
 enum class Result { Accepted, Unreadable, InvalidHeaders, UnsupportedVersion };
 

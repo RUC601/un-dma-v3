@@ -136,6 +136,7 @@ public:
     // Hook entry points. The Unicorn callbacks in the translation unit forward here so the
     // header stays independent of the Unicorn ABI.
     bool OnFault(int type, uint64_t address);
+    bool OnInvalidInstruction();
     bool OnInstruction(uint64_t address);
     void OnWrite(uint64_t address, int size);
 

@@ -2512,8 +2512,9 @@ namespace AimbotDetail {
         const XMFLOAT3 cameraPos = aimViewMatrixXor.get_location();
         const XMFLOAT3 cameraForward = aimViewMatrixXor.get_rotation();
 
-        // PlayerController + 0x1260 stores a normalized camera forward direction vector (fx, fy, fz).
-        const uint64_t viewDirAddress = playerControllerBase + OW::kPlayerControllerViewDirectionOffset;
+        // PlayerController + playerControllerViewDirectionOffset stores a normalized camera forward direction vector (fx, fy, fz).
+        const uint64_t viewDirOffset = OW::PlayerControllerViewDirectionOffset();
+        const uint64_t viewDirAddress = playerControllerBase + viewDirOffset;
         Vector3 viewDir = OW::ReadPlayerControllerViewDirection(playerControllerBase);
         float dirLen = sqrtf(viewDir.X * viewDir.X + viewDir.Y * viewDir.Y + viewDir.Z * viewDir.Z);
         const float matrixForwardLen = sqrtf(cameraForward.x * cameraForward.x +
@@ -2531,7 +2532,10 @@ namespace AimbotDetail {
             std::isfinite(cameraForward.z) &&
             matrixForwardLen > 0.5f &&
             matrixForwardLen < 1.5f;
-        const char* viewDirSource = "player_controller+0x1260";
+        char viewDirSourceBuf[48]{};
+        std::snprintf(viewDirSourceBuf, sizeof(viewDirSourceBuf), "player_controller+0x%llX",
+            static_cast<unsigned long long>(viewDirOffset));
+        const char* viewDirSource = viewDirSourceBuf;
         if (!memoryViewDirValid && matrixForwardValid) {
             viewDir = Vector3(cameraForward.x, cameraForward.y, cameraForward.z);
             dirLen = matrixForwardLen;

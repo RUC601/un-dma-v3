@@ -67,7 +67,9 @@ extern std::mutex g_mutex;
 
 namespace OW {
 
-    inline constexpr uint64_t kPlayerControllerViewDirectionOffset = 0x1260;
+    inline uint64_t PlayerControllerViewDirectionOffset() {
+        return offset::Active().playerControllerViewDirectionOffset;
+    }
 
     inline Vector3 DirectionToAimEuler(const Vector3& direction) {
         const float len = direction.Size();
@@ -284,7 +286,7 @@ namespace OW {
             if (!sessionCurrent())
                 return false;
             Vector3 direction{};
-            if (!SDK->read_range(controller + kPlayerControllerViewDirectionOffset,
+            if (!SDK->read_range(controller + PlayerControllerViewDirectionOffset(),
                                  &direction, sizeof(direction)))
                 return false;
             const double lengthSquared = double(direction.X) * direction.X +

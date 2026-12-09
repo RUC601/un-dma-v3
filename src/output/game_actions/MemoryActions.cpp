@@ -56,13 +56,14 @@ struct PulseSession {
         return false;
 #else
         const auto activeProfile = OW::offset::ActiveProfile();
-        if (!mask || dryRun || !local.AngleBase || pulse.owned || !SupportedProfile(activeProfile))
+        const uint64_t actionOffset = OW::offset::Active().playerControllerActionOffset;
+        if (!mask || dryRun || !local.AngleBase || !actionOffset || pulse.owned || !SupportedProfile(activeProfile))
             return false;
 
         body = local;
         pid = mem.GetCurrentProcessId();
         profile = activeProfile;
-        return pulse.Start(local.AngleBase + kActionOffset, GetTickCount64(),
+        return pulse.Start(local.AngleBase + actionOffset, GetTickCount64(),
             [](uint64_t address, void* value, size_t bytes) {
                 return mem.ReadFreshExact(address, value, bytes);
             },

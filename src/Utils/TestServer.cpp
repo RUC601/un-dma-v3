@@ -303,7 +303,7 @@ void AppendEnemyAngleProbeJson(std::ostringstream& out, const OW::c_entity& enti
     out << ",\"view_direction_address\":";
     AppendHexOrNull(
         out,
-        enemyAngleBase ? enemyAngleBase + OW::kPlayerControllerViewDirectionOffset : 0);
+        enemyAngleBase ? enemyAngleBase + OW::PlayerControllerViewDirectionOffset() : 0);
 
     OW::Vector3 viewDirection = entity.view_direction;
     if (allowLiveProbe && enemyAngleBase &&
@@ -312,7 +312,7 @@ void AppendEnemyAngleProbeJson(std::ostringstream& out, const OW::c_entity& enti
         OW::SDK && OW::SDK->IsInitialized()) {
         V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
         viewDirection = OW::SDK->RPM<OW::Vector3>(
-            enemyAngleBase + OW::kPlayerControllerViewDirectionOffset);
+            enemyAngleBase + OW::PlayerControllerViewDirectionOffset());
     }
 
     const float length = std::sqrt(
