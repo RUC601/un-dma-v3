@@ -44,24 +44,24 @@
 
   <!-- Header -->
   <text x="28" y="34" fill="#e41143" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="2.2">UNDMA V3 · UNICORE RUNTIME ARCHITECTURE</text>
-  <text x="1092" y="34" text-anchor="end" fill="#64748b" font-family="Consolas, monospace" font-size="11">CN · World · Nexon  |  300 Hz Acquisition  |  Multi-Backend Raycast</text>
+  <text x="1092" y="34" text-anchor="end" fill="#64748b" font-family="Consolas, monospace" font-size="11">CN · World · Nexon  |  Hot/Cold 300 Hz  |  4-Mode Visibility  |  1 kHz Pacer</text>
   <line x1="28" y1="46" x2="1092" y2="46" stroke="#1e2433" stroke-width="1"/>
 
   <!-- Stage 1: DMA Acquisition -->
   <g transform="translate(28, 66)">
     <rect width="230" height="248" rx="10" fill="#141824" stroke="#283044" stroke-width="1.2"/>
     <rect width="230" height="4" rx="2" fill="url(#cyanBar)"/>
-    <text x="16" y="28" fill="#22d3ee" font-family="Consolas, monospace" font-size="11" font-weight="700">01 · ACQUISITION (300 Hz)</text>
+    <text x="16" y="28" fill="#22d3ee" font-family="Consolas, monospace" font-size="11" font-weight="700">01 · HOT/COLD ACQUISITION</text>
     <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">DMA Producer &amp; Profiles</text>
 
     <rect x="14" y="62" width="202" height="44" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="80" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Camera &amp; Viewport Chain</text>
-    <text x="24" y="96" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">View × NormProj · GameRes</text>
+    <text x="24" y="80" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Camera &amp; DX11/DX12 Probe</text>
+    <text x="24" y="96" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">Auto/Manual/Re-read · SimClock</text>
 
     <rect x="14" y="114" width="202" height="54" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="132" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Entity Discovery &amp; Context Map</text>
-    <text x="24" y="148" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">3-layer decode · epoch / gen</text>
-    <text x="24" y="161" fill="#64748b" font-family="Consolas, monospace" font-size="10">100ms body · 13s seat guard</text>
+    <text x="24" y="132" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Hot (~300 Hz) + Cold Worker</text>
+    <text x="24" y="148" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">ColdWorkerBridge · RCU Handoff</text>
+    <text x="24" y="161" fill="#64748b" font-family="Consolas, monospace" font-size="10">Admission Hot&gt;Ctrl&gt;Cold&gt;Ray</text>
 
     <rect x="14" y="176" width="202" height="58" rx="6" fill="#0d1018" stroke="#3b1d2b"/>
     <text x="24" y="194" fill="#ff4d79" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Native Hitbox &amp; QST Geometry</text>
@@ -69,30 +69,35 @@
     <text x="24" y="224" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">critical / ordinary / unknown</text>
   </g>
 
-  <!-- Stage 2: Shared Snapshot + Raycast Service -->
+  <!-- Stage 2: Shared Snapshot + Four-Mode Visibility -->
   <g transform="translate(296, 66)">
     <!-- Top box: Snapshot -->
     <rect width="234" height="104" rx="10" fill="#141824" stroke="#283044" stroke-width="1.2"/>
     <rect width="234" height="4" rx="2" fill="url(#violetBar)"/>
-    <text x="16" y="28" fill="#a78bfa" font-family="Consolas, monospace" font-size="11" font-weight="700">02 · IMMUTABLE BUS</text>
-    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Shared SnapshotFrame</text>
-    <text x="16" y="68" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">Atomic camera + entity publish</text>
-    <text x="16" y="85" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">Optional 120 Hz presentation</text>
+    <text x="16" y="28" fill="#a78bfa" font-family="Consolas, monospace" font-size="11" font-weight="700">02 · ZERO-DMA BUS</text>
+    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Immutable ConsumptionFrame</text>
+    <text x="16" y="68" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">Zero-copy camera/entity publish</text>
+    <text x="16" y="85" fill="#94a3b8" font-family="Consolas, monospace" font-size="10.5">All consumers strictly 0 DMA</text>
 
-    <!-- Bottom box: V3 Raycast & UniCore -->
+    <!-- Bottom box: Four-Mode Visibility -->
     <rect y="118" width="234" height="130" rx="10" fill="#18131d" stroke="#5b1b32" stroke-width="1.3"/>
     <rect y="118" width="234" height="4" rx="2" fill="url(#crimsonBar)"/>
-    <text x="16" y="146" fill="#ff4d79" font-family="Consolas, monospace" font-size="11" font-weight="700">V3 · RAYCAST &amp; UNICORE</text>
-    <text x="16" y="165" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Selectable Collision Backends</text>
+    <text x="16" y="146" fill="#ff4d79" font-family="Consolas, monospace" font-size="11" font-weight="700">V3 · 4-MODE VISIBILITY</text>
+    <text x="16" y="165" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Orthogonal Visibility Pipeline</text>
 
-    <rect x="14" y="176" width="98" height="26" rx="5" fill="#1f2436" stroke="#3b435c"/>
-    <text x="63" y="193" text-anchor="middle" fill="#e2e8f0" font-family="Consolas, monospace" font-size="10.5" font-weight="700">Native</text>
+    <rect x="14" y="174" width="98" height="22" rx="5" fill="#1f2436" stroke="#3b435c"/>
+    <text x="63" y="189" text-anchor="middle" fill="#e2e8f0" font-family="Consolas, monospace" font-size="10" font-weight="700">Lite (0)</text>
 
-    <rect x="122" y="176" width="98" height="26" rx="5" fill="#351322" stroke="#e41143"/>
-    <text x="171" y="193" text-anchor="middle" fill="#ff5c84" font-family="Consolas, monospace" font-size="10.5" font-weight="700">UniCore</text>
+    <rect x="122" y="174" width="98" height="22" rx="5" fill="#1b2a38" stroke="#06b6d4"/>
+    <text x="171" y="189" text-anchor="middle" fill="#38bdf8" font-family="Consolas, monospace" font-size="10" font-weight="700">Vision (1)</text>
 
-    <text x="16" y="220" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10">Scene-bound EngineTrace +</text>
-    <text x="16" y="234" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Analytic Hitbox &amp; --ray-scene</text>
+    <rect x="14" y="201" width="98" height="22" rx="5" fill="#351322" stroke="#e41143"/>
+    <text x="63" y="216" text-anchor="middle" fill="#ff5c84" font-family="Consolas, monospace" font-size="10" font-weight="700">Ray (2)</text>
+
+    <rect x="122" y="201" width="98" height="22" rx="5" fill="#2a193d" stroke="#a78bfa"/>
+    <text x="171" y="216" text-anchor="middle" fill="#c4b5fd" font-family="Consolas, monospace" font-size="10" font-weight="700">HybridEmbree</text>
+
+    <text x="16" y="239" fill="#94a3b8" font-family="Consolas, monospace" font-size="9.5">6x UniCore + Embree4 SIMD8 + Barriers</text>
   </g>
 
   <!-- Stage 3: 4-Layer Aim & Behavior -->
@@ -100,23 +105,23 @@
     <rect width="248" height="248" rx="10" fill="#141824" stroke="#283044" stroke-width="1.2"/>
     <rect width="248" height="4" rx="2" fill="url(#crimsonBar)"/>
     <text x="16" y="28" fill="#ff4d79" font-family="Consolas, monospace" font-size="11" font-weight="700">03 · 4-LAYER DECISION CORE</text>
-    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Target · Behavior · Motion</text>
+    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Target · Extrap · Tactical</text>
 
     <rect x="14" y="60" width="220" height="38" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="76" fill="#fbbf24" font-family="Consolas, monospace" font-size="11" font-weight="700">L1 Target &amp; Ballistics</text>
-    <text x="24" y="91" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Eligibility · Lead · Continuous Hitbox</text>
+    <text x="24" y="76" fill="#fbbf24" font-family="Consolas, monospace" font-size="11" font-weight="700">L1 Target &amp; Extrapolation</text>
+    <text x="24" y="91" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Stage 0-3 · DynFOV · Lead · Extrap</text>
 
     <rect x="14" y="105" width="220" height="38" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="121" fill="#ff4d79" font-family="Consolas, monospace" font-size="11" font-weight="700">L2 Behavior State Machine</text>
-    <text x="24" y="136" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Track · Flick · 2nd · Reacquire · Mag</text>
+    <text x="24" y="121" fill="#ff4d79" font-family="Consolas, monospace" font-size="11" font-weight="700">L2 Behavior &amp; 6 Tactical</text>
+    <text x="24" y="136" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Track · Flick · Mag · Peek · Inertia</text>
 
     <rect x="14" y="150" width="220" height="38" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="166" fill="#38bdf8" font-family="Consolas, monospace" font-size="11" font-weight="700">L3 Motion Controllers</text>
-    <text x="24" y="181" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">PID · Hybrid · Shuwu · Koi · Curve</text>
+    <text x="24" y="166" fill="#38bdf8" font-family="Consolas, monospace" font-size="11" font-weight="700">L3 Motion &amp; 1 kHz ABCurves</text>
+    <text x="24" y="181" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">10 Smoothers · GRU · SPSC Intent</text>
 
     <rect x="14" y="195" width="220" height="40" rx="6" fill="#0d1018" stroke="#222838"/>
-    <text x="24" y="211" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">L4 Count Conversion</text>
-    <text x="24" y="226" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">UN (rad) · ED (sin-Y) · PURE (px)</text>
+    <text x="24" y="211" fill="#34d399" font-family="Consolas, monospace" font-size="11" font-weight="700">L4 Count &amp; Ownership</text>
+    <text x="24" y="226" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">UN · ED · PURE · 1 kHz QPC Pacer</text>
   </g>
 
   <!-- Stage 4: Output Devices & Overlay -->
@@ -124,20 +129,20 @@
     <!-- Output -->
     <rect width="238" height="122" rx="10" fill="#141824" stroke="#283044" stroke-width="1.2"/>
     <rect width="238" height="4" rx="2" fill="url(#amberBar)"/>
-    <text x="16" y="28" fill="#fbbf24" font-family="Consolas, monospace" font-size="11" font-weight="700">04 · OUTPUT LAYER</text>
-    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">Multi-Device Scheduler</text>
+    <text x="16" y="28" fill="#fbbf24" font-family="Consolas, monospace" font-size="11" font-weight="700">04 · OUTPUT LAYER (8 BACKENDS)</text>
+    <text x="16" y="47" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">1 kHz Pacer &amp; Scheduler</text>
     <text x="16" y="68" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">KMBox Net/Serial · MAKCU</text>
-    <text x="16" y="84" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">Ferrum · CatBox · DHZ · Mock</text>
-    <text x="16" y="103" fill="#64748b" font-family="Consolas, monospace" font-size="10">Identity gate · residual · safe release</text>
+    <text x="16" y="84" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">Ferrum · CatBox · DHZ · Mock · Mem</text>
+    <text x="16" y="103" fill="#64748b" font-family="Consolas, monospace" font-size="10">Ownership lease · PhysicalMask · SafeStop</text>
 
     <!-- Overlay -->
     <rect y="136" width="238" height="112" rx="10" fill="#141824" stroke="#283044" stroke-width="1.2"/>
     <rect y="136" width="238" height="4" rx="2" fill="url(#cyanBar)"/>
-    <text x="16" y="164" fill="#22d3ee" font-family="Consolas, monospace" font-size="11" font-weight="700">05 · PRESENTATION</text>
-    <text x="16" y="183" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">DX11 / ImGui Overlay</text>
-    <text x="16" y="203" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">Opaque or Transparent backdrop</text>
-    <text x="16" y="220" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">Tri-class hitboxes · Contour · HUD</text>
-    <text x="16" y="236" fill="#64748b" font-family="Consolas, monospace" font-size="10">Tauri Acrylic Launcher + TestServer</text>
+    <text x="16" y="164" fill="#22d3ee" font-family="Consolas, monospace" font-size="11" font-weight="700">05 · PRESENTATION &amp; CONFIG</text>
+    <text x="16" y="183" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">DX11 + DirectComposition</text>
+    <text x="16" y="203" fill="#cbd5e1" font-family="Consolas, monospace" font-size="10.5">Multi-Monitor · Transparent · 3D Fill</text>
+    <text x="16" y="220" fill="#94a3b8" font-family="Consolas, monospace" font-size="10">RemoteMenuCursor · sherpa-onnx Alerts</text>
+    <text x="16" y="236" fill="#64748b" font-family="Consolas, monospace" font-size="10">Async Lock-Free Config · Tauri Launcher</text>
   </g>
 
   <!-- Arrows -->
@@ -153,6 +158,6 @@
     <rect width="1064" height="50" rx="8" fill="#0e111a" stroke="#202636" stroke-width="1"/>
     <text x="18" y="21" fill="#e41143" font-family="Consolas, monospace" font-size="11" font-weight="700">DIAGNOSTICS &amp; ECOSYSTEM</text>
     <text x="18" y="38" fill="#94a3b8" font-family="Consolas, monospace" font-size="11">Read-Only TestServer (:19560)  →  /api/local · /api/target · /api/output/motion (QPC)  →  SenseZen Lab Aiming Cookie Analyzer</text>
-    <text x="1046" y="30" text-anchor="end" fill="#64748b" font-family="Consolas, monospace" font-size="10.5">v3/unicore · standalone repo</text>
+    <text x="1046" y="30" text-anchor="end" fill="#64748b" font-family="Consolas, monospace" font-size="10.5">main · standalone repo</text>
   </g>
 </svg>

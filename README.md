@@ -26,9 +26,9 @@
   <img src="./assets/readme/undma-hero.gif" alt="UNDMA V3 animated banner" width="100%" />
 </p>
 
-> 公益研究项目。V3 为独立演进仓库，主干分支 `main`（历史早期名为 `v3/unicore`，当前特性演进线 `experiment/v3-extrapolation`），正式原生入口固定为 `build/Release/UNDMA_V3.exe`（CMake target `UnleashedV3`）；V2 仅作为只读对照基线。
+> 公益研究项目。`01_PRODUCTS/un-dma-v3` 是独立演进的 V3 仓库，**始终固定在主干分支 `main`**（早期 `v3/unicore` 与 `experiment/v3-extrapolation` 均已收口归并于 `main`）；正式原生入口固定为 `build/Release/UNDMA_V3.exe`（CMake target `UnleashedV3`）；独立 SimDMA 仿真回归工作树固定位于 `01_PRODUCTS/_worktrees/un-dma-v3-simdma-mainline`（`experiment/v3-simdma-mainline`），V2 仅作为只读对照基线。
 
-支持三服 `2.25.1.0.155284`（`CN 155284N`、`Nexon 155284KB`、`World 155284`）原生球体/胶囊碰撞体三态分类着色、CASC `154905` 全量 322 张地图识别与纯静态射线场景链。
+支持三服 `2.25.1.0.155284`（`CN 155284N`、`Nexon 155284KB`、`World 155284`）原生球体/胶囊碰撞体三态分类着色、CASC `154905` 全量 322 张地图识别、DX11/DX12 相机矩阵后端布局与纯静态射线场景链。
 
 ## Preview
 
@@ -53,11 +53,11 @@
 - **四档正交可见性管线与解析屏障几何**：
   - `Lite (0)`：实体 `Vis` + 本地原生球/胶囊 Hitbox（零射线/零采集卡）；
   - `Vision (1)`：采集卡 SSE2 轮廓露出补漏（`ContourService`）与艾什/查莉娅 HUD 弹药识别；
-  - `Ray (2)`：6 引擎并发 `VisionProbe`（Unicorn 共享页缓存）+ 非阻塞 `RayQueryBroker` 异步 `TraceCache`；
+  - `Ray (2)`：6 引擎并发 `VisionProbe`（内嵌 Unicorn SDK + 共享页缓存）+ 非阻塞 `RayQueryBroker` 异步 `TraceCache`；
   - `HybridEmbree (3)`：Intel Embree 4 CPU SIMD8（`rtcIntersect8`）静态世界 OWTR `.tri` BVH 与 UniCore 动态碰撞体合流，支持抛物线多弦过墙检测与 `PreparedEnemyBarriers` 每帧零堆分配解析屏障求交。
 - **只读运动学外推与融合 `SimulationClock`**：热散读融合读取 62.5 Hz `interpContext`（`current_tick` / `subtick_us`）用于 tick 边界去重，结合 10 状态机运动学外推、变向/急停立方衰减、OW2 人物重力与 Embree 墙/地裁剪、在线 MAE 校验及与 `LeadPrediction`/`HitboxMotionAssist`/`PreAim`/`Triggerbot` 的去冲突契约。
 - **动态视野（Dynamic FOV）、L2 六大战术控制器与 1 kHz 拟人化**：支持 2–5 点平滑/线性曲线与 `worldDiameterM > 0` 恒定世界宽度预设；集成 Embree 墙角预架、空中落点混合策略、击杀惯性滑行、随机反应门、目标微偏移、会话遥测护栏，以及由 `MicroTickOutputPacer`（1 kHz QPC）驱动的 `ABCurves-Lib` 拟人化与无锁 SPSC `IntentEngine` 闭环。
-- **多硬件输出、透明叠加与无锁异步持久化**：支持 8 种输出后端（`KMBox Net`、`KMBox Serial`、`MAKCU`、`Ferrum`、`CatBox`、`DHZ Box`、`Mock`、`MemoryActions`）与自动设备发现；支持不透明黑底或 DirectComposition 逐像素透明叠加、主机 DMA `RemoteMenuCursor` 隔空操作副机菜单、`DisplayWakeLock` 防息屏、`allowMemoryWrite` 全局写保护门禁、离线 `sherpa-onnx` 语音预警与锁外 `AsyncConfigPersistenceWorker` 异步落盘。
+- **多硬件输出、多屏透明叠加、DX11/DX12 后端探测与无锁异步持久化**：支持 8 种输出后端（`KMBox Net`、`KMBox Serial`、`MAKCU`、`Ferrum`、`CatBox`、`DHZ Box`、`Mock`、`MemoryActions`）与自动设备发现；支持不透明黑底或 DirectComposition 逐像素透明叠加、多显示器覆盖层画布选屏（EDID 友好名、断连回退主屏、菜单跟随移屏）、DX11/DX12 渲染后端自动探测 / 非侵入手动覆写 / 异步重读、跨 Windows Build `KeyState` 解析与主机 DMA `RemoteMenuCursor` 隔空操作副机菜单、`DisplayWakeLock` 防息屏、`allowMemoryWrite` 全局写保护门禁、离线 `sherpa-onnx` 语音预警与锁外 `AsyncConfigPersistenceWorker` 异步落盘。
 
 ## Four-Layer Algorithm & Count Models
 
@@ -72,7 +72,8 @@
 
 ```text
 src/main.cpp                              入口、CLI 探针/诊断与主消息循环
-src/runtime/ProcessSession.cpp            DMA 会话管理、WorkerGroup 启停与 DeviceRecovery
+src/runtime/ProcessSession.cpp            DMA 会话管理、区服与 DX11/DX12 渲染后端探测、WorkerGroup 启停与 DeviceRecovery
+src/Game/profiles/ProfileState.hpp        区服布局与 DX11/DX12 渲染后端状态机、手动覆写与异步重读队列
 src/Game/entities/EntityReader.cpp        热/冷双线程采集、SimulationClock 融合读与 RCU 快照发布
 include/Game/Target.hpp                   Stage 0-3 目标选择、Dynamic FOV、外推与 AimPlan 例外
 include/Game/visibility/                  四档可见性 Provider（Lite / Vision / UniCore / HybridEmbree）
@@ -81,7 +82,7 @@ src/Features/aim/BehaviorController.cpp   L2 行为状态机、开火门控与�
 src/output/core/MicroTickOutputPacer.cpp  1 kHz QPC 节拍器、门控校验与 IntentEngine SPSC 反馈
 src/Game/HeroSkills.cpp                   英雄技能自动化、威能与投射物威胁响应
 src/vision/ & src/Features/alerts/        采集卡轮廓/HUD 弹药视觉与 sherpa-onnx 离线语音预警
-src/Renderer/                             DX11 + DirectComposition 透明叠加与 3D 碰撞体填色
+src/Renderer/ & include/Renderer/         DX11 + DirectComposition 透明叠加、多屏选屏（MonitorSelection.hpp）与 3D 碰撞体填色
 src/output/                               8 后端设备实现、自动发现、调度与所有权管理
 src/Utils/Config.cpp                      配置权威、AsyncConfigPersistenceWorker 无锁异步持久化
 launcher/                                 Tauri v2 Acrylic 登录器与更新外壳
@@ -99,13 +100,14 @@ launcher/                                 Tauri v2 Acrylic 登录器与更新外
 # 3. 正常入口启动 V3（支持 -Native / -TestServer）
 ./start-v3.ps1
 
-# 4. 配置检查、离线自测构建与全量 CTest
+# 4. 配置检查与 19 项 V3 专属 / TraceBench / Phase A+ 离线自测（完整 -Tests 当前受 3 份待适配的 04_SCENARIO 夹具影响，详见开发手册第 5.2 节）
 ./build/Release/UNDMA_V3.exe --config-check
-./build-release.ps1 -Tests
-ctest --test-dir build/selftests -C Release --output-on-failure
+cmake --preset selftests
+cmake --build build/selftests --config Release --target V3RaycastSelfTest V3TargetPipelineSelfTest V3UiPreferencesSelfTest V3AcquisitionPhaseAPlusSelfTest V3HitboxFillSelfTest V3EmbreeHybridSelfTest V3TargetMode3EndToEndSelfTest V3Transport1kHzSelfTest V3Humanizer1kHzSelfTest V3Stage2RefactorSelfTest V3TacticalEmbreeSelfTest V3Batch12RefineSelfTest V3Batch3PerfRefineSelfTest V3Batch4PerfRefineSelfTest V3ConfigPersistenceStallSelfTest V3ExtrapolationSelfTest V3P0P1RegressionSelfTest TraceBench AcquisitionPhaseAPlusSelfTest --parallel
+ctest --test-dir build/selftests -C Release -R "^(V3|TraceBench|AcquisitionPhaseAPlusSelfTest)" --output-on-failure
 ```
 
 ---
 
 **SenseZen Research · UNDMA V3 (UniCore)**<br>
-独立算法扩展实验线见 `un-dma-v3-algorithm-lab`（`v3/algorithm-lab`），完整开发手册与自测索引见 [V3_DEVELOPMENT_GUIDE.zh-CN.md](../docs/un-dma-v3/V3_DEVELOPMENT_GUIDE.zh-CN.md)。
+独立 SimDMA 仿真回归工作树见 `01_PRODUCTS/_worktrees/un-dma-v3-simdma-mainline`（`experiment/v3-simdma-mainline`），完整开发手册与自测索引见 [V3_DEVELOPMENT_GUIDE.zh-CN.md](../docs/un-dma-v3/V3_DEVELOPMENT_GUIDE.zh-CN.md)。
