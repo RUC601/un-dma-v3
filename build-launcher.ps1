@@ -13,5 +13,7 @@ try {
     & npm.cmd run tauri -- build --no-bundle
     if ($LASTEXITCODE) { throw 'Launcher build failed' }
     $cargoTargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'launcher\src-tauri\target' }
-    Copy-Item -LiteralPath (Join-Path $cargoTargetDir 'release\unleashed-launcher.exe') -Destination (Join-Path $PSScriptRoot 'build\Release\unleashed-launcher.exe')
+    $releaseDir = Join-Path $PSScriptRoot 'build\Release'
+    New-Item -ItemType Directory -Force $releaseDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $cargoTargetDir 'release\unleashed-launcher.exe') -Destination (Join-Path $releaseDir 'unleashed-launcher.exe')
 } finally { Pop-Location }

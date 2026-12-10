@@ -620,6 +620,53 @@ bool TestLightThemeAndAccessibilityAndSpringPhysics() {
     return true;
 }
 
+bool TestLegacyConfigFallbackAndMigration() {
+    const std::string savedDir = g_testConfigDir;
+    std::error_code ec;
+    const auto root = std::filesystem::path(savedDir) / "legacy_unify_root";
+    const auto legacyDir = root / "config";
+    const auto remakeDir = root / "config_remake";
+    std::filesystem::create_directories(legacyDir, ec);
+    std::filesystem::create_directories(remakeDir, ec);
+    if (ec) return false;
+
+    const auto restore = [&]() { g_testConfigDir = savedDir; };
+    g_testConfigDir = remakeDir.string();
+
+    // Only legacy config/ui-preferences.json exists -> Load() reads it cleanly.
+    const std::string legacyPrefs = (legacyDir / "ui-preferences.json").string();
+    const std::string primaryPrefs = (remakeDir / "ui-preferences.json").string();
+    if (!WriteTextFile(legacyPrefs,
+            R"({"version":4,"language":1,"visibilityMode":3,"highContrast":true,"activeThemeId":"apple_frost"})")) {
+        restore();
+        return false;
+    }
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0) ||
+        UI::Preferences::values.language != 1 ||
+        UI::Preferences::ActiveVisibilityMode() != 3 ||
+        !UI::Preferences::values.highContrast ||
+        !UI::Preferences::IsActiveThemeLight()) {
+        restore();
+        return false;
+    }
+    // Save() writes to config_remake/ui-preferences.json and subsequent Load() prefers it.
+    UI::Preferences::values.language = 0;
+    if (!UI::Preferences::Save() || !std::filesystem::is_regular_file(primaryPrefs, ec)) {
+        restore();
+        return false;
+    }
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(1) || UI::Preferences::values.language != 0 ||
+        UI::Preferences::ActiveVisibilityMode() != 3) {
+        restore();
+        return false;
+    }
+
+    restore();
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -648,6 +695,7 @@ int main() {
     if (!TestOverlayMonitorPreferenceRoundTrip()) return Fail("overlayMonitorDevice persistence round-trip");
     if (!TestSanitizeBaseDarkColor()) return Fail("UI::Theme::SanitizeBaseDarkColor luminance cap");
     if (!TestLightThemeAndAccessibilityAndSpringPhysics()) return Fail("light theme, accessibility persistence, and AppleMotion spring physics");
+    if (!TestLegacyConfigFallbackAndMigration()) return Fail("legacy config/ui-preferences.json fallback and config_remake migration");
 
     std::cout << "PASS V3UiPreferencesSelfTest: defaults + v1/v2/v3 migration + malformed preservation + customThemes + concurrent mode + allowMemoryWrite + SanitizeBaseDarkColor\n";
     return EXIT_SUCCESS;

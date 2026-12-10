@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <istream>
 #include <map>
 #include <string>
@@ -13,6 +14,17 @@ enum class DmaDeviceType {
 
 // Device strings follow LeechCore's device_fpga.c and LeechCore-plugins.
 struct DmaDeviceConfig {
+    static constexpr const char* kConfigDirectoryName = "config_remake";
+    static constexpr const char* kLegacyConfigDirectoryName = "config";
+    static constexpr const char* kDefaultConfigFileName = "dma_device.cfg";
+
+    struct ResolvedDefaultConfigPath {
+        std::filesystem::path path;
+        bool migratedFromLegacy = false;
+        bool usedLegacyFallback = false;
+        std::filesystem::path legacySource;
+    };
+
     DmaDeviceType type = DmaDeviceType::FTD3XX;
     std::string device = "fpga://algo=0";
     int memoryMap = -1;
@@ -154,5 +166,76 @@ struct DmaDeviceConfig {
         output = std::move(candidate);
         error.clear();
         return true;
+    }
+
+    static ResolvedDefaultConfigPath ResolveDefaultPath(const std::filesystem::path& executableDir) {
+        const auto primaryDir = executableDir / kConfigDirectoryName;
+        const auto primary = primaryDir / kDefaultConfigFileName;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(primary, ec))
+            return {primary, false, false, {}};
+
+        const auto legacy = executableDir / kLegacyConfigDirectoryName / kDefaultConfigFileName;
+        ec.clear();
+        if (!std::filesystem::is_regular_file(legacy, ec))
+            return {primary, false, false, {}};
+
+        // Validate legacy config before attempting one-time migration so malformed files are
+        // reported in-place instead of being copied into config_remake/.
+        std::ifstream legacyStream(legacy, std::ios::binary);
+        DmaDeviceConfig legacyParsed;
+        std::string parseError;
+        if (!legacyStream || !Parse(legacyStream, legacy.parent_path(), legacyParsed, parseError))
+            return {legacy, false, true, legacy};
+
+        // If a static dump config points to a relative file located specifically under legacy
+        // config/, keep reading from legacy so its relative path stays intact.
+        if (legacyParsed.IsStatic()) {
+            legacyStream.clear();
+            legacyStream.seekg(0);
+            DmaDeviceConfig primaryParsed;
+            std::string primaryErr;
+            if (Parse(legacyStream, primaryDir, primaryParsed, primaryErr) &&
+                primaryParsed.device != legacyParsed.device) {
+                auto stripPrefix = [](std::string deviceText) {
+                    const std::string lower = Lower(deviceText);
+                    if (lower.starts_with("hvsavedstate://"))
+                        deviceText.erase(0, 15);
+                    return Utf8Path(deviceText);
+                };
+                std::error_code legacyTargetEc;
+                std::error_code primaryTargetEc;
+                const bool legacyTargetExists = std::filesystem::is_regular_file(stripPrefix(legacyParsed.device), legacyTargetEc);
+                const bool primaryTargetExists = std::filesystem::is_regular_file(stripPrefix(primaryParsed.device), primaryTargetEc);
+                if (legacyTargetExists && !primaryTargetExists)
+                    return {legacy, false, true, legacy};
+            }
+        }
+        legacyStream.close();
+
+        // One-time atomic copy from legacy config/dma_device.cfg -> config_remake/dma_device.cfg.
+        ec.clear();
+        std::filesystem::create_directories(primaryDir, ec);
+        if (!ec) {
+            const auto tempPath = primaryDir / "dma_device.cfg.migrate.tmp";
+            std::error_code copyEc;
+            std::filesystem::copy_file(legacy, tempPath, std::filesystem::copy_options::overwrite_existing, copyEc);
+            if (!copyEc) {
+                std::error_code existsEc;
+                if (!std::filesystem::is_regular_file(primary, existsEc)) {
+                    std::error_code renameEc;
+                    std::filesystem::rename(tempPath, primary, renameEc);
+                    if (!renameEc && std::filesystem::is_regular_file(primary, existsEc))
+                        return {primary, true, false, legacy};
+                }
+                std::error_code removeEc;
+                std::filesystem::remove(tempPath, removeEc);
+            }
+        }
+
+        ec.clear();
+        if (std::filesystem::is_regular_file(primary, ec))
+            return {primary, false, false, {}};
+        return {legacy, false, true, legacy};
     }
 };

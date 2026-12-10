@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 
@@ -41,6 +42,13 @@ std::atomic<int> activeVisibilityMode{0};
 std::atomic<bool> activeAllowMemoryWrite{false};
 
 std::string Path() { return OW::Config::ConfigDirectoryPath() + "/ui-preferences.json"; }
+
+std::string LegacyPath() {
+    const std::filesystem::path dir(OW::Config::ConfigDirectoryPath());
+    if (dir.filename() != "config_remake")
+        return {};
+    return (dir.parent_path() / "config" / "ui-preferences.json").string();
+}
 
 ImVec4 ClampOpaqueColor(ImVec4 c) noexcept {
     const auto safe = [](float v) noexcept {
@@ -276,6 +284,14 @@ bool Load(int legacyLanguage) {
     SetActiveVisibilityMode(values.visibilityMode);
     SetActiveAllowMemoryWrite(values.allowMemoryWrite);
     std::ifstream file(Path(), std::ios::binary | std::ios::ate);
+    if (!file) {
+        const std::string legacyPath = LegacyPath();
+        if (!legacyPath.empty()) {
+            std::ifstream legacyFile(legacyPath, std::ios::binary | std::ios::ate);
+            if (legacyFile)
+                file = std::move(legacyFile);
+        }
+    }
     if (!file) {
         SeedSystemAccessibilityDefaults();
         return true;

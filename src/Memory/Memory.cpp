@@ -90,8 +90,17 @@ namespace {
 
 	std::filesystem::path ResolveConfigPath(const std::string& configPath)
 	{
-		if (configPath.empty())
-			return GetExecutableDirectory() / "config" / "dma_device.cfg";
+		if (configPath.empty()) {
+			const auto resolved = DmaDeviceConfig::ResolveDefaultPath(GetExecutableDirectory());
+			if (resolved.migratedFromLegacy) {
+				LOG("[INFO] Migrated legacy DMA config from %s to %s.\n",
+					resolved.legacySource.string().c_str(), resolved.path.string().c_str());
+			} else if (resolved.usedLegacyFallback) {
+				LOG("[INFO] Using legacy DMA config fallback: %s.\n",
+					resolved.path.string().c_str());
+			}
+			return resolved.path;
+		}
 
 		std::filesystem::path path = DmaDeviceConfig::Utf8Path(configPath);
 		if (path.is_relative())

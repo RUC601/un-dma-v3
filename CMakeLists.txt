@@ -383,14 +383,15 @@ function(copy_leechcore_runtime target_name)
             "${CMAKE_SOURCE_DIR}/vendor/leechcore/Helper64.dll"
             "$<TARGET_FILE_DIR:${target_name}>"
         COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_FILE_DIR:${target_name}>/config"
+            "$<TARGET_FILE_DIR:${target_name}>/config_remake"
         COMMAND ${CMAKE_COMMAND}
             "-DSOURCE_CONFIG=${CMAKE_SOURCE_DIR}/config/dma_device.cfg"
-            "-DOUTPUT_CONFIG=$<TARGET_FILE_DIR:${target_name}>/config/dma_device.cfg"
+            "-DLEGACY_CONFIG=$<TARGET_FILE_DIR:${target_name}>/config/dma_device.cfg"
+            "-DOUTPUT_CONFIG=$<TARGET_FILE_DIR:${target_name}>/config_remake/dma_device.cfg"
             -P "${CMAKE_SOURCE_DIR}/cmake/CopyDefaultConfig.cmake"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_SOURCE_DIR}/config/dma-examples"
-            "$<TARGET_FILE_DIR:${target_name}>/config/dma-examples"
+            "$<TARGET_FILE_DIR:${target_name}>/config_remake/dma-examples"
     )
 endfunction()
 

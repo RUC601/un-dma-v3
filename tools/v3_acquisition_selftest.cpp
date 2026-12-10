@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <thread>
@@ -1236,6 +1238,101 @@ void TestRenderBackendAndOverlayMonitor() {
     }
 }
 
+void TestDmaConfigPathUnificationAndMigration() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) /
+        ("un_dma_v3_dmacfg_unify_" + std::to_string(GetCurrentProcessId()));
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code cleanupEc;
+            fs::remove_all(dir, cleanupEc);
+        }
+    } cleanup{base};
+
+    auto writeFile = [](const fs::path& path, const std::string& content) {
+        std::error_code mkEc;
+        fs::create_directories(path.parent_path(), mkEc);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << content;
+    };
+
+    // 1. Fresh directory resolves to config_remake/dma_device.cfg.
+    {
+        const fs::path fresh = base / "fresh";
+        fs::create_directories(fresh, ec);
+        const auto resolved = DmaDeviceConfig::ResolveDefaultPath(fresh);
+        Check(resolved.path == fresh / "config_remake" / "dma_device.cfg" &&
+              !resolved.migratedFromLegacy && !resolved.usedLegacyFallback,
+              "Fresh directory resolves default DMA config to config_remake/dma_device.cfg");
+    }
+
+    // 2. Valid legacy config/dma_device.cfg migrates once into config_remake/dma_device.cfg
+    //    and subsequent resolves read config_remake/ directly.
+    {
+        const fs::path mig = base / "migrate";
+        const std::string legacyText = "device=rawtcp\nhost=192.168.10.25:28473\n";
+        writeFile(mig / "config" / "dma_device.cfg", legacyText);
+
+        const auto first = DmaDeviceConfig::ResolveDefaultPath(mig);
+        Check(first.path == mig / "config_remake" / "dma_device.cfg" &&
+              first.migratedFromLegacy && !first.usedLegacyFallback &&
+              fs::is_regular_file(first.path, ec),
+              "Legacy valid config/dma_device.cfg performs one-time migration to config_remake/");
+
+        std::ifstream migratedIn(first.path, std::ios::binary);
+        DmaDeviceConfig parsed{};
+        std::string parseErr;
+        Check(migratedIn && DmaDeviceConfig::Parse(migratedIn, first.path.parent_path(), parsed, parseErr) &&
+              parsed.type == DmaDeviceType::RAWTCP && parsed.device == "rawtcp://192.168.10.25:28473",
+              "Migrated config_remake/dma_device.cfg preserves exact legacy device settings");
+
+        const auto second = DmaDeviceConfig::ResolveDefaultPath(mig);
+        Check(second.path == mig / "config_remake" / "dma_device.cfg" &&
+              !second.migratedFromLegacy && !second.usedLegacyFallback,
+              "Subsequent resolves use config_remake/dma_device.cfg without re-migrating");
+    }
+
+    // 3. When both exist, config_remake/dma_device.cfg takes strict precedence over legacy config/.
+    {
+        const fs::path both = base / "both";
+        writeFile(both / "config" / "dma_device.cfg", "device=rawtcp\nhost=10.0.0.1\n");
+        writeFile(both / "config_remake" / "dma_device.cfg", "device=fpga\nalgo=2\n");
+        const auto resolved = DmaDeviceConfig::ResolveDefaultPath(both);
+        Check(resolved.path == both / "config_remake" / "dma_device.cfg" &&
+              !resolved.migratedFromLegacy && !resolved.usedLegacyFallback,
+              "Primary config_remake/dma_device.cfg takes precedence over legacy config/");
+    }
+
+    // 4. Malformed legacy config/dma_device.cfg is NOT copied into config_remake/.
+    {
+        const fs::path broken = base / "broken";
+        writeFile(broken / "config" / "dma_device.cfg", "device=invalid_device_xyz\n");
+        const auto resolved = DmaDeviceConfig::ResolveDefaultPath(broken);
+        Check(resolved.path == broken / "config" / "dma_device.cfg" &&
+              !resolved.migratedFromLegacy && resolved.usedLegacyFallback &&
+              !fs::exists(broken / "config_remake" / "dma_device.cfg", ec),
+              "Malformed legacy dma_device.cfg falls back in-place without creating broken config_remake copy");
+    }
+
+    // 5. Legacy static dump config referencing a file inside config/ stays on legacy fallback
+    //    so its relative file= path remains valid.
+    {
+        const fs::path staticDir = base / "static_rel";
+        writeFile(staticDir / "config" / "local_dump.raw", "dummy");
+        writeFile(staticDir / "config" / "dma_device.cfg", "device=file\nfile=local_dump.raw\n");
+        const auto resolved = DmaDeviceConfig::ResolveDefaultPath(staticDir);
+        Check(resolved.path == staticDir / "config" / "dma_device.cfg" &&
+              !resolved.migratedFromLegacy && resolved.usedLegacyFallback &&
+              !fs::exists(staticDir / "config_remake" / "dma_device.cfg", ec),
+              "Legacy static config with config/-relative dump file falls back safely without breaking path");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1249,6 +1346,7 @@ int main() {
     TestPhase3SerializedAdmissionTelemetryAndStress();
     TestLayoutProbeAndKeyStateCrossBuild();
     TestRenderBackendAndOverlayMonitor();
+    TestDmaConfigPathUnificationAndMigration();
     std::printf("V3AcquisitionPhaseAPlusSelfTest checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

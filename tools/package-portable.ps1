@@ -18,7 +18,7 @@ $output=[IO.Path]::GetFullPath($OutputDirectory)
 if ((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count) { throw 'Package output must be empty; choose a new directory' }
 New-Item -ItemType Directory -Force $output | Out-Null
 $requiredRuntimeFiles=@('UNDMA_V3.exe','unleashed-launcher.exe','info.db','unicorn.dll','embree4.dll','tbb12.dll','tbbmalloc.dll','FTD3XX.dll','FTD3XXWU.dll','Helper64.dll','leechcore.dll','vmm.dll','leechcore_device_rawtcp.dll','leechcore_device_hvsavedstate.dll','leechcore_driver.dll')
-$optionalRuntimeFiles=@('FTD2XX.dll','vmsavedstatedumpprovider.dll')
+$optionalRuntimeFiles=@('FTD2XX.dll','vmsavedstatedumpprovider.dll','abcurves.dll')
 foreach ($required in $requiredRuntimeFiles) {
     $sourcePath = Join-Path $runtime $required
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {

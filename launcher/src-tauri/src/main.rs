@@ -26,6 +26,8 @@ use windows::Win32::{
 };
 
 const RUNTIME_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const CONFIG_DIR: &str = "config_remake";
+const LEGACY_CONFIG_DIR: &str = "config";
 
 struct RuntimeLogWriter {
     path: PathBuf,
@@ -120,30 +122,50 @@ fn root() -> Result<PathBuf, String> {
         .ok_or("Missing executable directory")?
         .to_owned())
 }
+fn ui_preferences_path(root: &Path) -> PathBuf {
+    root.join(CONFIG_DIR).join("ui-preferences.json")
+}
+fn legacy_ui_preferences_path(root: &Path) -> PathBuf {
+    root.join(LEGACY_CONFIG_DIR).join("ui-preferences.json")
+}
+fn ini_language_from_dir(directory: &Path) -> Option<u8> {
+    if !directory.is_dir() {
+        return None;
+    }
+    let read = |name: &str| -> String {
+        let path = directory.join(name);
+        if fs::metadata(&path).is_ok_and(|m| m.len() <= 4_000_000) {
+            fs::read_to_string(path).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let profile = ini_value(&read("app-state.ini"), "Application", "activeProfile");
+    let profile = profile
+        .filter(|p| {
+            !p.is_empty()
+                && !p.contains(['/', '\\', ':'])
+                && p != ".."
+                && directory.join(p).is_file()
+        })
+        .unwrap_or_else(|| "config.ini".into());
+    ini_value(&read(&profile), "Global", "uiLanguage")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|v| *v <= 1)
+}
 fn prefs_from_root(root: &Path) -> Result<Value, String> {
-    let p = root.join("config/ui-preferences.json");
-    if !p.exists() {
-        let directory = root.join("config");
-        let read = |name: &str| -> String {
-            let path = directory.join(name);
-            if fs::metadata(&path).is_ok_and(|m| m.len() <= 4_000_000) {
-                fs::read_to_string(path).unwrap_or_default()
-            } else {
-                String::new()
-            }
-        };
-        let profile = ini_value(&read("app-state.ini"), "Application", "activeProfile");
-        let profile = profile
-            .filter(|p| {
-                !p.is_empty()
-                    && !p.contains(['/', '\\', ':'])
-                    && p != ".."
-                    && directory.join(p).is_file()
-            })
-            .unwrap_or_else(|| "config.ini".into());
-        let language = ini_value(&read(&profile), "Global", "uiLanguage")
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|v| *v <= 1)
+    let primary = ui_preferences_path(root);
+    let legacy = legacy_ui_preferences_path(root);
+    let p = if primary.exists() {
+        Some(primary)
+    } else if legacy.exists() {
+        Some(legacy)
+    } else {
+        None
+    };
+    let Some(p) = p else {
+        let language = ini_language_from_dir(&root.join(CONFIG_DIR))
+            .or_else(|| ini_language_from_dir(&root.join(LEGACY_CONFIG_DIR)))
             .unwrap_or(1);
         return Ok(json!({
             "version": 4,
@@ -153,7 +175,7 @@ fn prefs_from_root(root: &Path) -> Result<Value, String> {
             "reducedTransparency": false,
             "highContrast": false
         }));
-    }
+    };
     if fs::metadata(&p).map_err(|e| e.to_string())?.len() > 131072 {
         return Err("Invalid UI preferences file size".into());
     }
@@ -191,7 +213,7 @@ fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 fn save_preferences_to_root(root: &Path, value: &Value) -> Result<(), String> {
-    let dir = root.join("config");
+    let dir = root.join(CONFIG_DIR);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let temp = dir.join("ui-preferences.launcher.tmp");
     let mut f = fs::File::create(&temp).map_err(|e| e.to_string())?;
@@ -315,8 +337,9 @@ async fn authorize(app: tauri::AppHandle, username: String) -> Result<(), String
         return Ok(());
     }
     let dir = root()?;
-    // The launcher owns this file until the child is spawned.
-    if !dir.join("config/ui-preferences.json").exists() {
+    // The launcher owns this file until the child is spawned; if only legacy
+    // config/ui-preferences.json exists, this migrates it into config_remake/.
+    if !ui_preferences_path(&dir).exists() {
         save_preferences(&prefs()?)?;
     }
     let binary = dir.join("UNDMA_V3.exe");
@@ -773,7 +796,7 @@ mod tests {
         use super::{prefs_from_root, save_preferences_to_root};
         use serde_json::json;
         let dir = test_log_dir();
-        let cfg = dir.join("config");
+        let cfg = dir.join("config_remake");
         fs::create_dir_all(&cfg).unwrap();
         let path = cfg.join("ui-preferences.json");
 
@@ -826,6 +849,50 @@ mod tests {
         // Future schema version > 5 must still be rejected.
         fs::write(&path, serde_json::to_vec(&json!({"version": 6, "language": 1})).unwrap()).unwrap();
         assert!(prefs_from_root(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_fall_back_from_legacy_config_and_save_to_config_remake() {
+        use super::{prefs_from_root, save_preferences_to_root};
+        use serde_json::json;
+        let dir = test_log_dir();
+        let legacy_cfg = dir.join("config");
+        fs::create_dir_all(&legacy_cfg).unwrap();
+        let legacy_path = legacy_cfg.join("ui-preferences.json");
+        let primary_path = dir.join("config_remake").join("ui-preferences.json");
+
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec_pretty(&json!({
+                "version": 4,
+                "language": 0,
+                "loginGlass": false,
+                "highContrast": true,
+                "visibilityMode": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Fallback reads legacy config/ui-preferences.json when config_remake/ is absent.
+        let mut loaded = prefs_from_root(&dir).expect("legacy preferences must load");
+        assert_eq!(loaded["language"].as_u64(), Some(0));
+        assert_eq!(loaded["highContrast"].as_bool(), Some(true));
+        assert_eq!(loaded["visibilityMode"].as_u64(), Some(3));
+        assert!(!primary_path.exists());
+
+        // Saving writes atomically into config_remake/ui-preferences.json.
+        loaded["language"] = json!(1);
+        save_preferences_to_root(&dir, &loaded).expect("save to config_remake must succeed");
+        assert!(primary_path.is_file());
+
+        // Subsequent loads must prefer config_remake/ over legacy config/.
+        let reloaded = prefs_from_root(&dir).expect("primary preferences must load");
+        assert_eq!(reloaded["language"].as_u64(), Some(1));
+        assert_eq!(reloaded["highContrast"].as_bool(), Some(true));
+        assert_eq!(reloaded["visibilityMode"].as_u64(), Some(3));
 
         let _ = fs::remove_dir_all(&dir);
     }

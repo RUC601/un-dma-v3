@@ -97,7 +97,7 @@ fn safe_path(s: &str) -> Result<PathBuf, String> {
 fn legacy_managed_path(s: &str) -> Result<Option<PathBuf>, String> {
     let low = s.to_ascii_lowercase();
     let _ = validate_relative_path(s)?;
-    if low.starts_with("config/") || low.starts_with("licenses/") ||
+    if low.starts_with("config/") || low.starts_with("config_remake/") || low.starts_with("licenses/") ||
         matches!(low.as_str(),
             "readme-release.txt" |
             "third_party_notices.txt" |
