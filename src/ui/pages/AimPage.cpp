@@ -50,7 +50,8 @@ using namespace UI::ValueFormat;
 
 #include "ui/EditorSupport.hpp"
 #include "ui/AimPlanEditor.hpp"
-#include "ui/BehaviorTuningEditor.hpp"
+#include "ui/BehaviorPresetModal.hpp"
+#include "Features/humanizer/HumanizerRuntime.hpp"
 using namespace UI::Theme;
 
 void UI::AimbotPage() {
@@ -90,7 +91,7 @@ void UI::AimbotPage() {
         }
     };
     refreshActivePreset();
-    OW::Config::ResolveHeroBehaviorMode(activePreset);
+    OW::Config::ProjectBehaviorPresetToHeroPreset(activePreset);
     // Prediction is now an automatic runtime capability.  Keep the legacy
     // fields readable for migration, but normalize the active Slot to the
     // single new semantic before it is saved again.
@@ -240,36 +241,31 @@ void UI::AimbotPage() {
             OW::HeroSupportsWeaponCharge(selectedHero->heroId, activePreset.trigger.action)) {
             const bool zh = OW::Config::uiLanguage == 1;
             const float chargeCap = OW::WeaponChargeSliderMax(selectedHero->heroId);
-            activePreset.minCharge = std::clamp(activePreset.minCharge, 0.0f, chargeCap);
-            activePreset.maxCharge = std::clamp(activePreset.maxCharge, activePreset.minCharge, chargeCap);
 
-            SettingRow(zh ? "最低蓄力" : "Min Charge");
+            activePreset.trackingMinCharge = std::clamp(activePreset.trackingMinCharge, 0.0f, chargeCap);
+            SettingRow(zh ? "跟枪蓄力门槛" : "Tracking Min Charge");
             PushControlWidth();
-            if (UISlider("##aimSlotMinCharge", &activePreset.minCharge, 0.0f, chargeCap,
-                         AtOrBelow(zh ? "不限" : "Off", 0, Number(0, " %")))) {
-                if (activePreset.maxCharge < activePreset.minCharge)
-                    activePreset.maxCharge = activePreset.minCharge;
-                presetChanged = true;
-            }
+            presetChanged |= UISlider("##aimTrackingMinCharge", &activePreset.trackingMinCharge, 0.0f, chargeCap,
+                                      AtOrBelow(zh ? "关闭" : "Off", 0, Number(0, " %")));
             ImGui::PopItemWidth();
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", zh
-                    ? "达到最低蓄力百分比后才允许开火（半藏开 E 岚自动视为 100%，索杰恩大招期间支持至 150%）。"
-                    : "Minimum weapon charge required before firing (Hanzo Storm Arrows counts as 100%; Sojourn Overclock supports up to 150%).");
+                    ? "Tracking 模式下，武器蓄力未达此百分比前保持 0 输出自由手控；达到门槛瞬间通过 Ramp-in 平滑介入。"
+                    : "In Tracking mode, keeps 0 output for free manual aiming until charge reaches this threshold, then smoothly ramps in.");
 
-            SettingRow(zh ? "最高蓄力" : "Max Charge");
-            PushControlWidth();
-            if (UISlider("##aimSlotMaxCharge", &activePreset.maxCharge, 0.0f, chargeCap,
-                         AtOrAbove(zh ? "不限" : "Max", chargeCap, Number(0, " %")))) {
-                if (activePreset.maxCharge < activePreset.minCharge)
-                    activePreset.minCharge = activePreset.maxCharge;
-                presetChanged = true;
+            if (activePreset.trackingMinCharge > 0.0f) {
+                activePreset.trackingChargeFallbackMs = std::clamp(activePreset.trackingChargeFallbackMs, 0.0f, 5000.0f);
+                SettingRow(zh ? "蓄力门槛兜底时长" : "Tracking Charge Fallback");
+                PushControlWidth();
+                presetChanged |= UISlider("##aimTrackingChargeFallbackMs", &activePreset.trackingChargeFallbackMs,
+                                          0.0f, 5000.0f,
+                                          AtOrBelow(zh ? "不超时" : "Off", 0, Number(0, " ms")));
+                ImGui::PopItemWidth();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", zh
+                        ? "蓄力进度读取不可用或超时时的兜底等待毫秒数（0 表示仅以实时蓄力为准）。"
+                        : "Fallback wait in ms if live charge telemetry is unavailable (0 disables timeout fallback).");
             }
-            ImGui::PopItemWidth();
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", zh
-                    ? "限制开火的最高蓄力上限；拉到最右表示不设上限。"
-                    : "Upper charge bound for firing; maximum value means unlimited.");
 
             if (selectedHero->heroId != 0) {
                 const OW::c_entity localSnap = OW::TargetingDetail::SnapshotLocalEntity();
@@ -286,15 +282,12 @@ void UI::AimbotPage() {
             }
         }
     }, "Behavior", [&]() {
-        SettingRow(L("Behavior mode"));PushControlWidth();
-        int chosenMode=activePreset.aimBehaviorPresetId;
-        if(UISelectAimBehaviorPreset("##aimBehaviorMode",&chosenMode,-1,nullptr)) {
-            OW::Config::StoreHeroBehaviorMode(activePreset);
-            activePreset.aimBehaviorPresetId=chosenMode;
-            OW::Config::ResolveHeroBehaviorMode(activePreset);presetChanged=true;
+        if (UI::UIBehaviorPresetSelectorAndModal("##aimBehaviorPreset",
+                                                 activePreset.behaviorRef,
+                                                 UI::kBehaviorMaskAll)) {
+            OW::Config::ProjectBehaviorPresetToHeroPreset(activePreset);
+            presetChanged = true;
         }
-        ImGui::PopItemWidth();
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s: %s + %s",L("Mode structure"),L(kAimBehavior[activePreset.aimBehavior]),L(kAimMethod[activePreset.aimMethod]));
 
         SettingRow(L("Skeleton"));
         PushControlWidth();
@@ -457,7 +450,7 @@ void UI::AimbotPage() {
                         SettingRow("");
                         if (UIActionButton(L("Open Dynamic FOV"), 136.0f)) {
                             state.activeTab = TAB_MISC;
-                            state.miscSubTab = 4;
+                            state.miscSubTab = 2;
                         }
                     }
                 }
@@ -509,12 +502,12 @@ void UI::AimbotPage() {
                 if (!extEnabled || ext.mode == OW::Config::kExtrapolationModeSampleAgeOnly) {
                     ImGui::TextDisabled("%s · %s",
                         modeShort,
-                        zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+                        zh ? "详细调参见 设置->配置与界面" : "Tune in Settings->Configuration");
                 } else {
                     ImGui::TextDisabled("%s (%.0f ms) · %s",
                         modeShort,
                         ext.pipelineLatencyMs,
-                        zh ? "详细调参见 杂项->行为" : "Tune in Misc->Behavior");
+                        zh ? "详细调参见 设置->配置与界面" : "Tune in Settings->Configuration");
                 }
             }
 
@@ -554,53 +547,18 @@ void UI::AimbotPage() {
             ImGui::PopItemWidth();
             presetChanged |= UI::AimPlanEditor::Policy(activePreset, true, false);
         }, "Behavior Tuning", [&]() {
-            SettingRow(L("Global response scale"));
-            PushControlWidth();
-            presetChanged |= UISlider("##slotBaseSpeed", &activePreset.baseSpeed, 0, 100, Number(1, " %"));
-            ImGui::PopItemWidth();
+            const bool zh = OW::Config::uiLanguage == 1;
             SettingRow(L("Hitbox Scale"));
             PushControlWidth();
             presetChanged |= UISlider("##aimHitbox", &activePreset.hitbox,
                                       OW::Config::kMinHitboxScalePercent,
                                       OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
             ImGui::PopItemWidth();
-            SettingRow(OW::Config::uiLanguage == 1 ? "运动引擎" : "Motion Engine");
-            ImGui::AlignTextToFramePadding();
-            if (OW::Config::IsHumanizerSelected()) {
-                ImGui::TextColored(
-                    OW::Config::IsHumanizerMotionActive() ? ImVec4(0.30f, 0.90f, 0.45f, 1.0f)
-                                                          : ImVec4(0.96f, 0.68f, 0.22f, 1.0f),
-                    "%s",
-                    OW::Humanizer::HumanizerMotionModeName(OW::Config::humanizerMotionMode));
-            } else {
-                ImGui::TextDisabled("%s", OW::Config::uiLanguage == 1 ? "传统平滑器 (0-9)" : "Traditional Smoothers (0-9)");
-            }
-            SettingRow(OW::Config::uiLanguage == 1 ? "精细调校" : "Detailed tuning");
-            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            SettingRow(zh ? "目标英雄例外" : "Hero exceptions");
             const float avail = MaxFloat(120.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
-            const float btnWidth = (avail - gap) * 0.5f;
-            if (ImGui::Button(L("Edit motion..."), ImVec2(btnWidth, ControlHeight())))
-                ImGui::OpenPopup("##MotionEditor");
-            ImGui::SameLine();
-            if (ImGui::Button(L("Edit hero overrides..."), ImVec2(btnWidth, ControlHeight())))
+            if (ImGui::Button(L("Edit hero overrides..."), ImVec2(avail, ControlHeight())))
                 ImGui::OpenPopup("##ExceptionEditor");
         });
-        ImGui::SetNextWindowSizeConstraints(ImVec2(300,180),ImVec2(ImGui::GetMainViewport()->WorkSize.x-24,ImGui::GetMainViewport()->WorkSize.y-24));
-        ImGui::SetNextWindowSize(ImVec2(650,650),ImGuiCond_FirstUseEver);
-        if(ImGui::BeginPopup("##MotionEditor",ImGuiWindowFlags_NoSavedSettings)) {
-            if(ImGui::Button(L("Restore mode defaults"))) {OW::Config::ResolveHeroBehaviorMode(activePreset,true);presetChanged=true;}
-            ImGui::Spacing();
-            presetChanged|=UI::AimPlanEditor::HumanizerMotionSection();
-            ImGui::Separator();
-            presetChanged|=UI::BehaviorTuningEditor(activePreset,activePreset.aimBehavior,true);
-            presetChanged|=UI::AimPlanEditor::Motion(activePreset.aimPlan.motion,false,false);
-            if(activePreset.aimBehavior==OW::Config::kAimBehaviorFlick2nd && activePreset.flick2ndInnerMethod>=0 &&
-                activePreset.flick2ndInnerMethod!=activePreset.aimMethod) {
-                auto& motion=OW::Config::EnsureSlotMotion(activePreset,activePreset.flick2ndInnerMethod);
-                if(ImGui::CollapsingHeader(L("Second stage motion parameters")))presetChanged|=UI::AimPlanEditor::Motion(motion,false,false);
-            }
-            ImGui::EndPopup();
-        }
         ImGui::SetNextWindowSizeConstraints(ImVec2(300,180),ImVec2(ImGui::GetMainViewport()->WorkSize.x-24,ImGui::GetMainViewport()->WorkSize.y-24));
         ImGui::SetNextWindowSize(ImVec2(680,650),ImGuiCond_FirstUseEver);
         if(ImGui::BeginPopup("##ExceptionEditor",ImGuiWindowFlags_NoSavedSettings)) {
@@ -609,17 +567,20 @@ void UI::AimbotPage() {
         }
     }
 
-    if(presetChanged) OW::Config::StoreHeroBehaviorMode(activePreset);
     if (selectedHero->heroId == 0) {
-        if (presetChanged)
+        if (presetChanged) {
             OW::Config::SetSystemAimPreset(activePreset);
+            OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(false);
+        }
     } else {
         if (presetChanged) {
             SetHeroActionPreset(slotKind, selectedHero->heroId, state.aimHeroSegActive, activePreset);
             ApplyHeroActionPresetToGlobals(slotKind, activePreset);
+            OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(false);
         } else if (slotEnabledChanged &&
                    IsHeroActionSlotEnabled(slotKind, selectedHero->heroId, state.aimHeroSegActive)) {
             ApplyHeroActionPresetToGlobals(slotKind, activePreset);
+            OW::Humanizer::ActiveHumanizerRuntime().SyncFromConfig(false);
         }
     }
 

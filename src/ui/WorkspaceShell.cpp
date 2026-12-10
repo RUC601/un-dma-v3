@@ -65,49 +65,54 @@ void Icon(ImDrawList* draw, ImVec2 p, int index, ImU32 color) {
     } else if(index==1) {
         draw->AddRect(ImVec2(x-5,y-8),ImVec2(x+5,y+8),color,5,0,1.3f);draw->AddLine(ImVec2(x,y-7),ImVec2(x,y-1),color,1.3f);
     } else if(index==2) {
-        const ImVec2 points[]={{x+2,y-9},{x-6,y+1},{x,y+1},{x-2,y+9},{x+6,y-2},{x,y-2}};draw->AddPolyline(points,6,color,ImDrawFlags_Closed,1.5f);
+        // Ghost sensitivity-compression wave / damping rings icon
+        draw->AddCircle(ImVec2(x,y),7.5f,color,24,1.2f);
+        draw->AddCircle(ImVec2(x,y),4.2f,color,20,1.2f);
+        draw->AddCircleFilled(ImVec2(x,y),1.6f,color);
     } else if(index==3) {
-        for(int i=0;i<3;++i){const float xx=x-7+i*7;draw->AddRect(ImVec2(xx-2,y-5),ImVec2(xx+2,y+5),color,1,0,1.3f);if(i<2)draw->AddLine(ImVec2(xx+2,y),ImVec2(xx+5,y),color,1.3f);}
+        const ImVec2 points[]={{x+2,y-9},{x-6,y+1},{x,y+1},{x-2,y+9},{x+6,y-2},{x,y-2}};draw->AddPolyline(points,6,color,ImDrawFlags_Closed,1.5f);
     } else if(index==4) {
+        for(int i=0;i<3;++i){const float xx=x-7+i*7;draw->AddRect(ImVec2(xx-2,y-5),ImVec2(xx+2,y+5),color,1,0,1.3f);if(i<2)draw->AddLine(ImVec2(xx+2,y),ImVec2(xx+5,y),color,1.3f);}
+    } else if(index==5) {
         draw->AddBezierCubic(ImVec2(x-7,y+5),ImVec2(x-6,y-10),ImVec2(x+6,y-10),ImVec2(x+7,y+5),color,1.3f);
         draw->AddLine(ImVec2(x-8,y+5),ImVec2(x+8,y+5),color,1.3f);draw->AddCircleFilled(ImVec2(x,y+8),1.5f,color);
-    } else if(index==5) {
-        draw->AddRect(ImVec2(x-8,y-5),ImVec2(x+8,y+5),color,5,0,1.3f);draw->AddCircle(ImVec2(x,y),3,color,16,1.3f);
     } else if(index==6) {
-        draw->AddCircle(ImVec2(x,y),8,color,24,1.3f);draw->AddCircleFilled(ImVec2(x-3,y-3),1.5f,color);draw->AddCircleFilled(ImVec2(x+3,y-3),1.5f,color);draw->AddCircleFilled(ImVec2(x-4,y+2),1.5f,color);
+        draw->AddRect(ImVec2(x-8,y-5),ImVec2(x+8,y+5),color,5,0,1.3f);draw->AddCircle(ImVec2(x,y),3,color,16,1.3f);
     } else if(index==7) {
-        draw->AddCircle(ImVec2(x,y),8,color,24,1.3f);draw->AddCircle(ImVec2(x,y),4,color,20,1.3f);
+        draw->AddCircle(ImVec2(x,y),8,color,24,1.3f);draw->AddCircleFilled(ImVec2(x-3,y-3),1.5f,color);draw->AddCircleFilled(ImVec2(x+3,y-3),1.5f,color);draw->AddCircleFilled(ImVec2(x-4,y+2),1.5f,color);
     } else if(index==8) {
+        draw->AddCircle(ImVec2(x,y),8,color,24,1.3f);draw->AddCircle(ImVec2(x,y),4,color,20,1.3f);
+    } else if(index==9) {
         draw->AddCircle(ImVec2(x-5,y-6),2.2f,color,12,1.3f);draw->AddCircle(ImVec2(x-5,y+6),2.2f,color,12,1.3f);draw->AddCircle(ImVec2(x+5,y-3),2.2f,color,12,1.3f);
         draw->AddLine(ImVec2(x-5,y-3.8f),ImVec2(x-5,y+3.8f),color,1.3f);
         draw->AddBezierCubic(ImVec2(x+5,y-.8f),ImVec2(x+5,y+3),ImVec2(x-5,y+1),ImVec2(x-5,y+3.8f),color,1.3f);
-    } else if(index==10) {
+    } else if(index==11) {
         draw->PathArcTo(ImVec2(x,y+3),8,IM_PI,2*IM_PI,20);draw->PathStroke(color,0,1.3f);
         draw->AddLine(ImVec2(x-8,y+3),ImVec2(x-5.5f,y+3),color,1.3f);draw->AddLine(ImVec2(x+5.5f,y+3),ImVec2(x+8,y+3),color,1.3f);
         draw->AddLine(ImVec2(x,y+3),ImVec2(x+4,y-2.5f),color,1.5f);draw->AddCircleFilled(ImVec2(x,y+3),1.8f,color);
-    } else if(index==11) {
+    } else if(index==12) {
         draw->AddRect(ImVec2(x-5,y-4),ImVec2(x+5,y+3),color,1.5f,0,1.3f);
         draw->AddLine(ImVec2(x-2.5f,y-8),ImVec2(x-2.5f,y-4),color,1.3f);draw->AddLine(ImVec2(x+2.5f,y-8),ImVec2(x+2.5f,y-4),color,1.3f);
         draw->AddLine(ImVec2(x,y+3),ImVec2(x,y+6),color,1.3f);draw->AddBezierCubic(ImVec2(x,y+6),ImVec2(x,y+9),ImVec2(x+5,y+9),ImVec2(x+6,y+9),color,1.3f);
-    } else if(index==12) {
+    } else if(index==13) {
         draw->AddRect(ImVec2(x-9,y-7),ImVec2(x+9,y+4),color,2,0,1.3f);
         draw->AddLine(ImVec2(x,y+4),ImVec2(x,y+8),color,1.3f);draw->AddLine(ImVec2(x-4,y+8),ImVec2(x+4,y+8),color,1.3f);
         draw->AddLine(ImVec2(x-3,y-4),ImVec2(x+3,y-4),color,1.3f);draw->AddLine(ImVec2(x,y-4),ImVec2(x,y+1.5f),color,1.3f);
-    } else if(index==13) {
+    } else if(index==14) {
         for(int sx=-1;sx<=1;sx+=2)for(int sy=-1;sy<=1;sy+=2){
             draw->AddLine(ImVec2(x+sx*8,y+sy*8),ImVec2(x+sx*4,y+sy*8),color,1.3f);draw->AddLine(ImVec2(x+sx*8,y+sy*8),ImVec2(x+sx*8,y+sy*4),color,1.3f);
         }
         draw->AddCircle(ImVec2(x,y-2.5f),2,color,12,1.3f);
         draw->AddBezierCubic(ImVec2(x-4,y+4.5f),ImVec2(x-3.5f,y+.5f),ImVec2(x+3.5f,y+.5f),ImVec2(x+4,y+4.5f),color,1.3f);
-    } else if(index==14) {
+    } else if(index==15) {
         for(int i=0;i<8;++i){const float angle=i*IM_PI/4,dx=std::cos(angle),dy=std::sin(angle);draw->AddLine(ImVec2(x+dx*5.5f,y+dy*5.5f),ImVec2(x+dx*8.5f,y+dy*8.5f),color,2.6f);}
         draw->AddCircle(ImVec2(x,y),6,color,24,1.3f);draw->AddCircle(ImVec2(x,y),2.5f,color,16,1.3f);
-    } else if(index==15) {
-        const ImVec2 points[]={{x-9,y},{x-5,y},{x-3,y-6},{x+1,y+7},{x+3.5f,y-2},{x+5,y},{x+9,y}};draw->AddPolyline(points,7,color,ImDrawFlags_None,1.5f);
     } else if(index==16) {
+        const ImVec2 points[]={{x-9,y},{x-5,y},{x-3,y-6},{x+1,y+7},{x+3.5f,y-2},{x+5,y},{x+9,y}};draw->AddPolyline(points,7,color,ImDrawFlags_None,1.5f);
+    } else if(index==17) {
         draw->AddRect(ImVec2(x-9,y-6),ImVec2(x+9,y+6),color,2,0,1.3f);
         for(int row=0;row<2;++row)for(int col=0;col<4;++col)draw->AddCircleFilled(ImVec2(x-6+col*4,y-3+row*5),.8f,color);
-    } else if(index==17) {
+    } else if(index==18) {
         for(int i=0;i<5;++i){const float t=i*.2f,u=1-t;draw->AddCircleFilled(ImVec2(u*u*(x-8)+2*u*t*(x-1)+t*t*(x+5),u*u*(y+7)+2*u*t*(y-11)+t*t*(y+1)),1.1f,color);}
         draw->AddCircle(ImVec2(x+5,y+1),3,color,16,1.3f);draw->AddCircleFilled(ImVec2(x+5,y+1),1,color);
     } else {
@@ -388,12 +393,6 @@ void Render(Model& model, const std::function<void()>& save,
                 matched=true;
                 const auto label=std::string(page.group)+" / "+page.label;
                 if(ImGui::Selectable(label.c_str())) {model.selected=i;query[0]=0;ImGui::CloseCurrentPopup();}
-            }
-            if(ImStristr("Methods 运动方法",nullptr,query,nullptr)) {
-                matched=true;
-                if(ImGui::Selectable(zh?"共享参数 / 行为模式 / 兼容方法库":"Shared settings / Behavior modes / Legacy methods")) {
-                    model.selected=8;query[0]=0;ImGui::CloseCurrentPopup();
-                }
             }
             if(!matched) ImGui::TextDisabled("%s",zh?"没有匹配项":"No matching settings");
             ImGui::EndPopup();

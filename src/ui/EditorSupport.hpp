@@ -61,6 +61,7 @@ inline const HeroOption kHeroOptions[] = {
     { "Vendetta", OW::eHero::HERO_VENDETTA, "Damage" },
     { "Anran", OW::eHero::HERO_ANRAN, "Damage" },
     { "Shion", OW::eHero::HERO_SHION, "Damage" },
+    { "Hudson", OW::eHero::HERO_HUDSON, "Damage" },
     { "Mercy", OW::eHero::HERO_MERCY, "Support" },
     { "Lucio", OW::eHero::HERO_LUCIO, "Support" },
     { "Zenyatta", OW::eHero::HERO_ZENYATTA, "Support" },
@@ -89,7 +90,7 @@ inline const char* kHeroSkillTargetBones[] = {
     "Chest", "Head", "Neck", "Closest"
 };
 inline const char* kAimBehavior[]  = { "Tracking", "Flick", "Flick2nd", "Reacquire", "MagneticTrigger" };
-inline const char* kAimMethod[]    = { "Linear", "PID", "Bezier", "Piecewise", "Accel Limited", "Constant", "Hybrid PID", "Shuwu", "Error response curve", "Koi proportional" };
+inline const char* kAimMethod[]    = { "Hybrid PID", "Error Response Curve", "Bezier" };
 static_assert(std::size(kAimMethod) == OW::Config::kAimMethodCount);
 inline const char* kAimSmoothType[] = { "Constant Speed", "Linear", "Bezier" };
 inline const char* kPredictionMode[] = { "Auto", "Force On", "Force Off" };
@@ -147,9 +148,9 @@ inline constexpr float kGroupBorderClipInset = 2.0f;
 inline constexpr float kGroupDefaultBottomGap = 7.0f;
 inline constexpr float kActionSlotBottomGap = 10.0f;
 inline constexpr float kControlRightPadding = 10.0f;
-inline constexpr int kAimingSubTabCount = 4;
+inline constexpr int kAimingSubTabCount = 5;
 inline constexpr int kThemeSubTabCount = 2;
-inline constexpr int kMiscSubTabCount = 8;
+inline constexpr int kMiscSubTabCount = 6;
 inline constexpr int kVisualsPageKey = kAimingSubTabCount;
 inline constexpr int kThemePageKeyBase = kVisualsPageKey + 1;
 inline constexpr int kMiscPageKeyBase = kThemePageKeyBase + kThemeSubTabCount;
@@ -258,24 +259,10 @@ bool UISelectMapped(const char* label,
     return false;
 }
 bool UISkeletonBoneMultiSelect(const char* label, OW::SkeletonBoneMask* rawMask);
-int NextAimMethodPresetId();
 int NextDynamicFovPresetId();
 std::string NormalizeUiPresetName(const char* text, const char* fallback, int index);
 void CopyPresetNameToBuffer(const std::string& name, char (&buffer)[64]);
-OW::Config::AimMethodPreset CaptureMethodPresetFromCurrent(int method, const char* name);
-OW::Config::AimBehaviorPreset CaptureBehaviorPresetFromCurrent(int behavior,
-                                                                      int method,
-                                                                      int methodPresetId,
-                                                                      float baseSpeed,
-                                                                      const OW::AimStartLimiterProfile& startLimiter,
-                                                                      bool moveSplitEnabled,
-                                                                      int moveSplitMaxPixels,
-                                                                      int moveSplitDelayUs,
-                                                                      const char* name);
-bool UISelectAimMethodPreset(const char* label, int* presetId, int filterMethod);
-bool UISelectAimBehaviorPreset(const char* label, int* presetId, int filterBehavior, const char* noneText="Class Default");
 bool UISelectDynamicFovPreset(const char* label, int* presetId, bool allowNone, const char* noneText = "Fixed FOV");
-void ApplyAimBehaviorToHeroPreset(OW::Config::HeroPreset& preset, int behavior);
 void UIDisabledSelect(const char* label, const char* previewText = nullptr);
 bool UIAttackActionSelect(const char* label, int* action, uint64_t heroId, int scopeFilter = -1);
 bool UIPredictionAlgorithmSelect(const char* label, int* algorithm);
@@ -289,14 +276,11 @@ bool UIActionSlotEnabledCheckbox(ActionSlotKind kind,
                                         const char* checkboxId);
 bool UIColorEdit(const char* label, ImVec4* value,
                         float labelWidthPx = kDefaultLabelWidth);
-void DrawCheckboxGrid3(const char* labels[], bool* values[], int rowCount,
-                              float gapX, const float ratios[3]);
 void DrawRuntimeReadinessDetails();
+void DrawRuntimeReadinessDetailsBody();
 void DrawThemeFovRingsPage();
 void DrawMiscGeneralPage();
 void DrawMiscDiagnosticsPage();
-void DrawMiscBehaviorPage();
-void DrawMiscMethodPage();
 void DrawMiscDynamicFovPage();
 void DrawMiscOutputPage();
 void DrawMiscScreenPage();

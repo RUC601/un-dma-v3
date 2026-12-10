@@ -51,6 +51,7 @@ using namespace UI::ValueFormat;
 
 #include "ui/EditorSupport.hpp"
 #include "ui/AimPlanEditor.hpp"
+#include "ui/Search.hpp"
 using namespace UI::Theme;
 
 void UI::TriggerPage() {
@@ -281,41 +282,99 @@ void UI::TriggerPage() {
         ImGui::PopItemWidth();
     }, "Target preference", [&]() {
         presetChanged |= UI::AimPlanEditor::Policy(activePreset, false);
-        SettingRow(OW::Config::uiLanguage == 1 ? "高阶参数" : "Advanced");
-        const float avail = MaxFloat(80.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
-        if (ImGui::Button(L("Edit advanced parameters..."), ImVec2(avail, ControlHeight())))
-            ImGui::OpenPopup("##TriggerAdvanced");
     });
 
-    const auto viewport=ImGui::GetMainViewport();
-    ImGui::SetNextWindowSizeConstraints(ImVec2(300,180),ImVec2(viewport->WorkSize.x-24,viewport->WorkSize.y-24));
-    ImGui::SetNextWindowSize(ImVec2((std::min)(650.f,viewport->WorkSize.x-24),380),ImGuiCond_Appearing);
-    if (ImGui::BeginPopup("##TriggerAdvanced",ImGuiWindowFlags_NoSavedSettings)) {
-        const bool supportsBallistic = selectedHero->heroId == 0 ||
-            OW::ActionUsesBallisticPrediction(selectedHero->heroId, activePreset.trigger.action);
-        if (supportsBallistic) {
-            UIGroupPair("Timing & Prediction", [&]() {
-                presetChanged |= UIPredictionAlgorithmSelect("##triggerPredictionAlgorithm",
-                    &activePreset.predictionAlgorithm);
-            }, "Range & Target", [&]() {
-                SettingRow("Detection Scale");
+    {
+        const bool zh = OW::Config::uiLanguage == 1;
+        auto& trg = activePreset.trigger;
+
+        UIGroupPair(zh ? "触发节奏与意图" : "Trigger Timing & Intent", [&]() {
+            UI::Search::Anchor("Trigger Timing & Intent");
+
+            SettingRow(zh ? "最小触发延迟" : "Trigger Delay Min");
+            UI::Search::Anchor("Trigger Delay Min");
+            PushControlWidth();
+            if (UISlider("##triggerDelayMin", &trg.delayMinMs, 0.0f, 200.0f,
+                         AtOrBelow(zh ? "即时" : "Instant", 0, Number(0, " ms")))) {
+                if (trg.delayMaxMs < trg.delayMinMs)
+                    trg.delayMaxMs = trg.delayMinMs;
+                presetChanged = true;
+            }
+            ImGui::PopItemWidth();
+            SettingTooltip(zh
+                ? "独立触发前延迟下限（0 ms 即时击发，无隐藏反应门控）。到期时用最新帧二次射线重验同一目标。"
+                : "Independent pre-fire delay lower bound (0 ms fires immediately). Re-verifies the same target on the freshest frame at expiry.");
+
+            SettingRow(zh ? "最大触发延迟" : "Trigger Delay Max");
+            UI::Search::Anchor("Trigger Delay Max");
+            PushControlWidth();
+            if (UISlider("##triggerDelayMax", &trg.delayMaxMs, 0.0f, 200.0f,
+                         AtOrBelow(zh ? "即时" : "Instant", 0, Number(0, " ms")))) {
+                if (trg.delayMinMs > trg.delayMaxMs)
+                    trg.delayMinMs = trg.delayMaxMs;
+                presetChanged = true;
+            }
+            ImGui::PopItemWidth();
+
+            SettingRow(zh ? "点击兜底脉宽" : "Click Hold Fallback");
+            UI::Search::Anchor("Click Hold Fallback");
+            PushControlWidth();
+            presetChanged |= UISlider("##triggerClickHoldMax", &trg.clickHoldMaxMs,
+                                      16.0f, 80.0f, Number(0, " ms"));
+            ImGui::PopItemWidth();
+            SettingTooltip(zh
+                ? "非阻塞按键兜底时长（默认 36 ms，覆盖 OW2 两个 62.5Hz tick 防丢枪）。"
+                : "Non-blocking fallback fire-button hold width (default 36 ms covers two OW2 62.5Hz ticks).");
+
+            SettingRow(zh ? "确认击发提前松键" : "Early Release on Shot");
+            UI::Search::Anchor("Early Release on Shot");
+            presetChanged |= UICheckbox("##triggerEarlyRelease", &trg.releaseOnShotConfirmed);
+            SettingTooltip(zh
+                ? "缓存弹药下降确认开火后立即释放击发键（0 DMA）；弹药遥测不可用时自动按兜底脉宽释放。"
+                : "Releases the fire button immediately once cached ammo drops confirming the shot (0 DMA).");
+
+            SettingRow(zh ? "意图等头" : "Head-Intent Defer");
+            UI::Search::Anchor("Head-Intent Defer");
+            presetChanged |= UICheckbox("##triggerHeadIntentDefer", &trg.headIntentDeferEnabled);
+            SettingTooltip(zh
+                ? "同时勾选头与身体且先扫到身体时，若检测到人手正明显朝可见头部移动，则短暂暂缓等待爆头；稳在身体或超时立即打身。"
+                : "When Head + body bones are both enabled and a body bone hits first while your hand moves directly toward the visible head, briefly defers for a headshot.");
+
+            if (trg.headIntentDeferEnabled) {
+                SettingRow(zh ? "等头最大窗口" : "Head Wait Limit");
                 PushControlWidth();
-                presetChanged |= UISlider("##triggerSlotHitbox", &activePreset.hitbox,
-                                          OW::Config::kMinHitboxScalePercent,
-                                          OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
+                presetChanged |= UISlider("##triggerHeadWaitMs", &trg.headIntentMaxWaitMs,
+                                          15.0f, 70.0f, Number(0, " ms"));
                 ImGui::PopItemWidth();
-            });
-        } else {
-            UIGroupBox("Range & Target");
+            }
+
+            SettingRow(zh ? "高速转身防误触" : "Max Sweep Speed Gate");
+            UI::Search::Anchor("Max Sweep Speed Gate");
+            presetChanged |= UICheckbox("##triggerMaxSweepGate", &trg.maxSweepSpeedGateEnabled);
+            SettingTooltip(zh
+                ? "大幅度快速转身（角速度超过阈值）路过敌人时跳过击发，避免暴露位置或浪费子弹。"
+                : "Suppresses accidental shots while whipping the camera past a target above the angular speed threshold.");
+
+            if (trg.maxSweepSpeedGateEnabled) {
+                SettingRow(zh ? "最大横扫角速度" : "Max Sweep Speed");
+                PushControlWidth();
+                presetChanged |= UISlider("##triggerMaxSweepSpeed", &trg.maxSweepSpeedDegPerSec,
+                                          100.0f, 1000.0f, Number(0, " deg/s"));
+                ImGui::PopItemWidth();
+            }
+        }, zh ? "范围与检测" : "Range & Target", [&]() {
             SettingRow("Detection Scale");
             PushControlWidth();
-            presetChanged |= UISlider("##triggerSlotHitbox", &activePreset.hitbox,
+            presetChanged |= UISlider("##triggerSlotHitboxMain", &activePreset.hitbox,
                                       OW::Config::kMinHitboxScalePercent,
                                       OW::Config::kMaxHitboxScalePercent, Number(0, " %"));
             ImGui::PopItemWidth();
-            CloseGroupBox();
-        }
-        ImGui::EndPopup();
+            if (selectedHero->heroId == 0 ||
+                OW::ActionUsesBallisticPrediction(selectedHero->heroId, activePreset.trigger.action)) {
+                presetChanged |= UIPredictionAlgorithmSelect("##triggerPredictionAlgorithmMain",
+                    &activePreset.predictionAlgorithm);
+            }
+        });
     }
 
     if (selectedHero->heroId == 0) {

@@ -48,6 +48,7 @@ using namespace UI::ValueFormat;
 #include <vector>
 
 #include "ui/EditorSupport.hpp"
+#include "ui/BehaviorPresetModal.hpp"
 using namespace UI::Theme;
 
 static bool DrawHeroSkillSequenceSteps(const OW::HeroSkillDefinition& definition,
@@ -59,7 +60,7 @@ static bool DrawHeroSkillSequenceSteps(const OW::HeroSkillDefinition& definition
 
     if (!settings.sequenceSteps.empty()) {
         float speedScale = settings.sequenceSteps.front().speedScale;
-        SettingRow("Speed Scale");
+        SettingRow("Step Cadence Scale");
         PushControlWidth();
         if (UISlider("##sequenceSpeedScale", &speedScale, 0.5f, 2.0f, Number(2, "x"))) {
             for (OW::Config::HeroSkillSequenceStep& step : settings.sequenceSteps)
@@ -69,6 +70,8 @@ static bool DrawHeroSkillSequenceSteps(const OW::HeroSkillDefinition& definition
         ImGui::PopItemWidth();
     }
 
+    const float availRowW = ImGui::GetContentRegionAvail().x;
+    const bool compactStepLayout = availRowW < 540.0f;
     for (int index = 0; index < static_cast<int>(settings.sequenceSteps.size()); ++index) {
         OW::Config::HeroSkillSequenceStep& step = settings.sequenceSteps[static_cast<size_t>(index)];
         ImGui::PushID(index);
@@ -82,25 +85,51 @@ static bool DrawHeroSkillSequenceSteps(const OW::HeroSkillDefinition& definition
         if (UICheckbox(L("Primary"), &left)) { step.buttonMask ^= 1; changed = true; }
         ImGui::SameLine(0.0f, 4.0f);
         if (UICheckbox(L("Secondary"), &right)) { step.buttonMask ^= 2; changed = true; }
-        ImGui::SameLine(0.0f, 8.0f);
 
-        ImGui::PushItemWidth(150.0f);
-        changed |= UISlider("##stepDur", &step.durationMs, 0.0f, 1000.0f, Number(0, " ms"));
-        ImGui::PopItemWidth();
-        ImGui::SameLine(0.0f, 8.0f);
+        if (compactStepLayout) {
+            ImGui::SameLine(0.0f, 8.0f);
+            if (ImGui::Button(L("Remove"))) {
+                settings.sequenceSteps.erase(settings.sequenceSteps.begin() + index);
+                changed = true;
+                ImGui::PopID();
+                break;
+            }
+            ImGui::Indent(16.0f);
+            const float lineW = MaxFloat(160.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
+            const float plusMinusW = ImGui::CalcTextSize(L("+/-")).x + 12.0f;
+            const float durW = MaxFloat(84.0f, (lineW - plusMinusW) * 0.58f);
+            const float jitW = MaxFloat(64.0f, lineW - durW - plusMinusW);
+            ImGui::PushItemWidth(durW);
+            changed |= UISlider("##stepDur", &step.durationMs, 0.0f, 1000.0f, Number(0, " ms"));
+            ImGui::PopItemWidth();
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::TextUnformatted(L("+/-"));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushItemWidth(jitW);
+            changed |= UISlider("##stepJitter", &step.jitterMs, 0.0f, 50.0f, Number(0, " ms"));
+            ImGui::PopItemWidth();
+            ImGui::Unindent(16.0f);
+        } else {
+            ImGui::SameLine(0.0f, 8.0f);
 
-        ImGui::TextUnformatted(L("+/-"));
-        ImGui::SameLine(0.0f, 4.0f);
-        ImGui::PushItemWidth(96.0f);
-        changed |= UISlider("##stepJitter", &step.jitterMs, 0.0f, 50.0f, Number(0, " ms"));
-        ImGui::PopItemWidth();
-        ImGui::SameLine(0.0f, 8.0f);
+            ImGui::PushItemWidth(150.0f);
+            changed |= UISlider("##stepDur", &step.durationMs, 0.0f, 1000.0f, Number(0, " ms"));
+            ImGui::PopItemWidth();
+            ImGui::SameLine(0.0f, 8.0f);
 
-        if (ImGui::Button(L("Remove"))) {
-            settings.sequenceSteps.erase(settings.sequenceSteps.begin() + index);
-            changed = true;
-            ImGui::PopID();
-            break;
+            ImGui::TextUnformatted(L("+/-"));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushItemWidth(96.0f);
+            changed |= UISlider("##stepJitter", &step.jitterMs, 0.0f, 50.0f, Number(0, " ms"));
+            ImGui::PopItemWidth();
+            ImGui::SameLine(0.0f, 8.0f);
+
+            if (ImGui::Button(L("Remove"))) {
+                settings.sequenceSteps.erase(settings.sequenceSteps.begin() + index);
+                changed = true;
+                ImGui::PopID();
+                break;
+            }
         }
 
         ImGui::PopID();
@@ -164,11 +193,17 @@ static void SkillTooltip(const OW::HeroSkillDefinition& definition) {
     case Automation::EmreJump:
         ImGui::TextUnformatted(L("Press once: throw E at the ground, use Shift and move forward, then jump. Timing is adjustable and needs in-game calibration."));
         break;
+    case Automation::TracerBlinkTurn:
+        ImGui::TextUnformatted(L("Passively detects Blink on the activation key (default Mouse Right) without blocking RMB in-game. After the settle delay (or immediately on a >= 4 m Blink jump), turns back to the pre-blink target or flips 180 deg horizontally without cancelling your physical LMB hold."));
+        break;
     default:
         break;
     }
 
     const char* id = definition.skillId ? definition.skillId : "";
+    if (definition.heroId == OW::eHero::HERO_REAPER && std::strcmp(id, "reload-cancel") == 0) {
+        ImGui::TextUnformatted(L("Triggers a non-blocking melee cancel 550 ms after reload starts once ammo is refilled (currentAmmo > 0 guard)."));
+    }
     if (definition.heroId == OW::eHero::HERO_ASHE && std::strcmp(id, "fire-pattern") == 0) {
         ImGui::TextUnformatted(L("Hip shot, scope in, scoped shot after 210 ms, scope out after 50 ms, then three follow-up hip shots, each after a 240 ms wait."));
         ImGui::TextUnformatted(L("A brief release can continue the current stage. A release seen at a checkpoint restarts from shot one on the next press. A shot already waiting may still fire after release."));
@@ -280,6 +315,7 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
     const bool hasPunchAssist = hasControl(OW::HeroSkillControls::PunchAssist);
     const bool isDvaMatrix = definition.heroId == OW::eHero::HERO_DVA &&
         std::string(definition.skillId ? definition.skillId : "") == "defense-matrix";
+    const bool isTracerBlinkTurn = definition.automation == OW::SkillAutomation::TracerBlinkTurn;
     const bool hasSkillAimDetails = hasTrackingOverlay && !hasPunchAssist && !isDvaMatrix;
     if (hasControl(OW::HeroSkillControls::PausePolicy)) {
         SettingRow("Pause Aim");
@@ -347,11 +383,6 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
         if(definition.heroId==OW::eHero::HERO_DVA) {
             SettingRow("Assist Turning");
             changed |= UICheckbox("##matrixTurn",&settings.automaticAim);
-            if(settings.automaticAim) {
-                SettingRow("Turning Speed");PushControlWidth();
-                changed |= UISlider("##matrixTurnSpeed",&settings.tracking.speedScale,1.f,200.f,Number(0," %"));
-                ImGui::PopItemWidth();
-            }
         }
     }
     if(definition.automation==OW::SkillAutomation::EmreJump) {
@@ -359,6 +390,29 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
         changed|=UISlider("##emreMoveMs",&settings.moveForwardMs,50.f,1000.f,Number(0," ms"));ImGui::PopItemWidth();
         SettingRow("Grenade To Movement Delay");PushControlWidth();
         changed|=UISlider("##emreLeadMs",&settings.jumpLeadMs,0.f,500.f,Number(0," ms"));ImGui::PopItemWidth();
+    }
+    if (isTracerBlinkTurn) {
+        const char* modes[] = { "Target Reacquire", "Fixed 180 deg Yaw Flip" };
+        SettingRow("Blink Turn Mode");
+        PushControlWidth();
+        changed |= UISelect("##blinkTurnMode", &settings.blinkTurnMode, modes, IM_ARRAYSIZE(modes));
+        ImGui::PopItemWidth();
+        SettingTooltip(L("Target Reacquire turns back to your pre-blink target (or closest visible enemy within 180 deg). Fixed 180 deg Yaw Flip performs a horizontal-only 180 deg turn."));
+
+        SettingRow("Blink Turn Delay");
+        PushControlWidth();
+        changed |= UISlider("##blinkTurnDelayMs", &settings.blinkTurnDelayMs, 0.0f, 250.0f, Number(0, " ms"));
+        ImGui::PopItemWidth();
+        SettingTooltip(L("Wait before starting the turn; early-triggers immediately when a >= 4.0 m Blink displacement is observed."));
+
+        SettingRow("Blink Turn Window");
+        PushControlWidth();
+        changed |= UISlider("##blinkTurnWindowMs", &settings.blinkTurnWindowMs, 60.0f, 500.0f, Number(0, " ms"));
+        ImGui::PopItemWidth();
+
+        SettingRow("Instant Snap Turn");
+        changed |= UICheckbox("##blinkTurnInstantSnap", &settings.blinkTurnInstantSnap);
+        SettingTooltip(L("ON: Fast wide direct snap turn. OFF: Uses the selected Behavior Preset rule planner without reaction/ramp-in delay."));
     }
     const bool hasSkillOutputKey = !hasSequenceControls && !hasComboAction && !hasPunchAssist &&
         (hasControl(OW::HeroSkillControls::Key) || hasPitchControls ||
@@ -370,6 +424,8 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
         changed |= UIKeyBinding("##skillKey", &settings.key,
                                 KeyBindingStorage::AimActivationIndex);
         ImGui::PopItemWidth();
+        if (isTracerBlinkTurn)
+            SettingTooltip(L("Default Mouse Right passively detects Blink without masking or blocking RMB in-game."));
     }
 
 
@@ -522,61 +578,25 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
     if ((hasTrackingOverlay || hasPunchAssist) && settings.enabled) {
         const bool canMoveAim=definition.automation==OW::SkillAutomation::None ||
             definition.automation==OW::SkillAutomation::GenjiBlade ||
+            isTracerBlinkTurn ||
             (isDvaMatrix && settings.automaticAim) ||
             (settings.automaticAim && (definition.automation==OW::SkillAutomation::LowEnemyHealth ||
                 definition.automation==OW::SkillAutomation::NormalInterrupt));
         ImGui::Spacing();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted), "%s", L("Skill Aim"));
 
-        if(canMoveAim) {
-        SettingRow("Aim Behavior");
-        PushControlWidth();
-        if (UISelect("##skillTrackingBehavior", &settings.tracking.aimBehavior,
-                     kAimBehavior, IM_ARRAYSIZE(kAimBehavior))) {
-            settings.tracking.aimBehavior =
-                OW::Config::ClampAimBehaviorIndex(settings.tracking.aimBehavior);
-            settings.tracking.aimBehaviorPresetId = -1;
-            changed = true;
-        }
-        ImGui::PopItemWidth();
-
-        SettingRow("Behavior Preset");
-        PushControlWidth();
-        if (UISelectAimBehaviorPreset("##skillTrackingBehaviorPreset", &settings.tracking.aimBehaviorPresetId, -1)) {
-            if (const OW::Config::AimBehaviorPreset* behaviorPreset =
-                    OW::Config::FindAimBehaviorPreset(settings.tracking.aimBehaviorPresetId)) {
-                settings.tracking.aimBehavior =
-                    OW::Config::ClampAimBehaviorIndex(behaviorPreset->behavior);
-            }
-            changed = true;
-        }
-        ImGui::PopItemWidth();
-        SettingRow("Motion method");
-        PushControlWidth();
-        const auto* selectedTrackingPreset = OW::Config::FindAimBehaviorPreset(settings.tracking.aimBehaviorPresetId);
-        int trackingMethod = selectedTrackingPreset ? selectedTrackingPreset->method : settings.tracking.method;
-        ImGui::BeginDisabled(settings.tracking.aimBehaviorPresetId >= 0);
-        if (UISelect("##skillTrackingMethod", &trackingMethod, kAimMethod, IM_ARRAYSIZE(kAimMethod))) {
-            settings.tracking.method = trackingMethod;
-            changed = true;
-        }
-        ImGui::EndDisabled();
-        ImGui::PopItemWidth();
-        static bool koiPresetListFull = false;
-        if (isAsheCombo && ImGui::SmallButton(L("Use Koi proportional tracking"))) {
-            const int presetId = OW::Config::EnsureKoiTrackingBehaviorPreset();
-            koiPresetListFull = presetId < 0;
-            if (presetId >= 0) {
-                settings.tracking.aimBehaviorPresetId = presetId;
-                settings.tracking.aimBehavior = OW::Config::kAimBehaviorTracking;
-                settings.tracking.method = 9;
-                settings.tracking.smooth = 0.0f;
-                settings.tracking.speedScale = 100.0f;
+        if (canMoveAim) {
+            const bool disableBlinkPreset = isTracerBlinkTurn && settings.blinkTurnInstantSnap;
+            ImGui::BeginDisabled(disableBlinkPreset);
+            if (UI::UIBehaviorPresetSelectorAndModal("##skillBehaviorPreset",
+                                                     settings.tracking.behaviorRef,
+                                                     UI::kBehaviorMaskAll)) {
                 changed = true;
             }
-        }
-        if (isAsheCombo && koiPresetListFull)
-            SettingTooltip(L("The mode list is full (64). Delete an unused mode to add another."));
+            ImGui::EndDisabled();
+            if (disableBlinkPreset)
+                SettingTooltip(L("Disable Instant Snap Turn to drive Blink Turn using this Behavior Preset's rule planner."));
+            (void)isAsheCombo;
         }
         if (hasSkillAimDetails) {
             SettingRow("Priority");
@@ -606,19 +626,6 @@ static bool DrawHeroSkillDefinition(const OW::HeroSkillDefinition& definition, u
             changed |= UICheckbox("##skillDrawFov", &settings.drawSkillFov);
             ImGui::SameLine();
             changed |= UI::ColorPicker("skillFovColor", settings.skillFovColor);
-        }
-
-        if(canMoveAim && !isDvaMatrix) {
-        SettingRow("Speed Scale");
-        PushControlWidth();
-        changed |= UISlider("##skillTrackingSpeedScale", &settings.tracking.speedScale, 0.0f, 100.0f, Number(0, " %"));
-        ImGui::PopItemWidth();
-        if(hasControl(OW::HeroSkillControls::TrajectoryAction) || definition.automation!=OW::SkillAutomation::None) {
-            SettingRow("Horizontal Motion Scale");PushControlWidth();
-            changed|=UISlider("##skillYawScale",&settings.tracking.yawScale,0.f,200.f,Number(0," %"));ImGui::PopItemWidth();
-            SettingRow("Vertical Motion Scale");PushControlWidth();
-            changed|=UISlider("##skillPitchScale",&settings.tracking.pitchScale,0.f,200.f,Number(0," %"));ImGui::PopItemWidth();
-        }
         }
 
         if (!isDvaMatrix) {
@@ -813,7 +820,50 @@ static bool DrawHeroSkillSequenceDefinition(const OW::HeroSkillDefinition& defin
                        L(OW::HeroSkillCategoryName(definition.category)),
                        L(OW::HeroSkillInputActionName(definition.inputAction)));
 
-    const bool changed = DrawHeroSkillSequenceSteps(definition, settings);
+    bool changed = false;
+    auto hasControl = [&](OW::HeroSkillControlFlags control) {
+        return OW::HasHeroSkillControl(definition, control);
+    };
+    if (hasControl(OW::HeroSkillControls::Enabled)) {
+        SettingRow("Enabled");
+        changed |= UICheckbox("##seqEnabled", &settings.enabled);
+        SkillTooltip(definition);
+    }
+    if (hasControl(OW::HeroSkillControls::Key)) {
+        SettingRow("Activation Key");
+        PushControlWidth();
+        changed |= UIKeyBinding("##seqActivationKey", &settings.key,
+                                KeyBindingStorage::AimActivationIndex);
+        ImGui::PopItemWidth();
+    }
+    if (hasControl(OW::HeroSkillControls::CooldownGuard)) {
+        SettingRow("Cooldown Guard");
+        changed |= UICheckbox("##seqCooldownGuard", &settings.cooldownGuard);
+    }
+    if (hasControl(OW::HeroSkillControls::Cooldown)) {
+        SettingRow("Cooldown");
+        PushControlWidth();
+        changed |= UISlider("##seqCooldown", &settings.cooldown, 0.0f, 60.0f, Number(1, " s"));
+        ImGui::PopItemWidth();
+    }
+    if (hasControl(OW::HeroSkillControls::AmmoGuard)) {
+        SettingRow("Ammo Guard");
+        changed |= UICheckbox("##seqAmmoGuard", &settings.ammoGuard);
+        if (settings.ammoGuard) {
+            SettingRow("Reserve Ammo");
+            PushControlWidth();
+            changed |= UISlider("##seqAmmoReserve", &settings.ammoGuardReserve, 0.0f, 12.0f, Number(0, ""));
+            ImGui::PopItemWidth();
+        }
+    }
+    if (hasControl(OW::HeroSkillControls::TrackingOverlay)) {
+        if (UI::UIBehaviorPresetSelectorAndModal("##seqBehaviorPreset",
+                                                 settings.tracking.behaviorRef,
+                                                 UI::kBehaviorMaskAll)) {
+            changed = true;
+        }
+    }
+    changed |= DrawHeroSkillSequenceSteps(definition, settings);
     if (changed)
         OW::Config::SetHeroSkillSettings(heroId, definition.skillId ? definition.skillId : "", settings);
 
@@ -853,9 +903,9 @@ static void DrawHeroSkillCards(bool sequences) {
                     UIGroupPair(title(*left).c_str(), [&]() { draw(*left); });
                     left = nullptr;
                 }
-                UIGroupBox(title(definition).c_str());
-                DrawHeroSkillSequenceDefinition(definition, hero.heroId);
-                CloseGroupBox();
+                UIGroupPair(title(definition).c_str(), [&]() {
+                    DrawHeroSkillSequenceDefinition(definition, hero.heroId);
+                });
                 continue;
             }
             if (!left) {
@@ -870,9 +920,9 @@ static void DrawHeroSkillCards(bool sequences) {
     if (left)
         UIGroupPair(title(*left).c_str(), [&]() { draw(*left); });
     if (!rendered) {
-        UIGroupBox(sequences ? "Combo" : "Hero Skills");
-        ImGui::TextDisabled("%s", L(sequences ? "No configurable combos" : "No configurable skills"));
-        CloseGroupBox();
+        UIGroupPair(sequences ? "Combo" : "Hero Skills", [&]() {
+            ImGui::TextDisabled("%s", L(sequences ? "No configurable combos" : "No configurable skills"));
+        });
     }
 }
 

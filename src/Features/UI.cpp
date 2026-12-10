@@ -1267,11 +1267,14 @@ static void DrawPresetSummary(const HeroOption& hero,
         ? "Global defaults"
         : (hasStoredPreset ? "Stored preset" : "Using global defaults");
     if (kind == ActionSlotKind::Aim) {
+        const auto resolved = OW::Config::ResolveBehaviorPreset(preset.behaviorRef);
         const std::string skeleton = SkeletonBoneMaskPreview(preset.aimBoneMask);
         std::snprintf(summary, sizeof(summary),
-                      "%s - %s | %s | Speed %.1f%% | FOV %.0f deg | %s | Hitbox %.0f%%",
-                      hero.label, scope, PresetAimBehaviorName(preset.aimBehavior),
-                      preset.smooth, preset.fov,
+                      "%s - %s | %s (%s + %s) | Speed %.1f%% | FOV %.0f deg | %s | Hitbox %.0f%%",
+                      hero.label, scope, resolved.name.c_str(),
+                      OW::Remake::TrajectoryPlannerName(resolved.planner),
+                      OW::Remake::OutputRendererName(resolved.renderer),
+                      resolved.speedScale, preset.fov,
                       skeleton.c_str(), preset.hitbox);
     } else {
         std::snprintf(summary, sizeof(summary),
@@ -2134,19 +2137,6 @@ bool UISkeletonBoneMultiSelect(const char* label, OW::SkeletonBoneMask* rawMask)
     return changed;
 }
 
-int NextAimMethodPresetId() {
-    int nextId = 1;
-    for (const OW::Config::AimMethodPreset& preset : OW::Config::Read_aimMethodPresets())
-        nextId = (std::max)(nextId, preset.id + 1);
-    return nextId;
-}
-
-static int NextAimBehaviorPresetId() {
-    auto& next=OW::Config::View_nextAimBehaviorPresetId();
-    for(const auto& p:OW::Config::Read_aimBehaviorPresets()) next=(std::max)(next,p.id+1);
-    return next++;
-}
-
 int NextDynamicFovPresetId() {
     int nextId = 1;
     for (const OW::Config::DynamicFovPreset& preset : OW::Config::Read_dynamicFovPresets())
@@ -2176,161 +2166,9 @@ void CopyPresetNameToBuffer(const std::string& name, char (&buffer)[64]) {
     std::snprintf(buffer, sizeof(buffer), "%s", name.c_str());
 }
 
-OW::Config::AimMethodPreset CaptureMethodPresetFromCurrent(int method, const char* name) {
-    const int normalizedMethod = OW::Config::ClampAimMethodIndex(method);
-    OW::Config::AimMethodPreset preset{};
-    preset.id = NextAimMethodPresetId();
-    preset.name = NormalizeUiPresetName(name, "Method Preset", static_cast<int>(OW::Config::View_aimMethodPresets().size()));
-    preset.method = normalizedMethod;
-    preset.angularSpeedScale = OW::Config::ClampAimMethodAngularSpeedScalePercent(
-        OW::Config::aimMethodAngularSpeedScale[static_cast<size_t>(normalizedMethod)]);
-    preset.pidP = std::clamp(OW::Config::View_aimPidP(), 0.0f, 2.0f);
-    preset.pidI = std::clamp(OW::Config::View_aimPidI(), 0.0f, 0.5f);
-    preset.pidD = std::clamp(OW::Config::View_aimPidD(), 0.0f, 1.0f);
-    preset.pidMaxIntegral = std::clamp(OW::Config::View_aimPidMaxIntegral(), 1.0f, 50.0f);
-    preset.pidDeadzone = std::clamp(OW::Config::View_aimPidDeadzone(), 0.0f, 10.0f);
-    preset.bezierControlPoints = std::clamp(OW::Config::View_aimBezierControlPoints(), 2, 6);
-    preset.bezierCurvature = std::clamp(OW::Config::View_aimBezierCurvature(), 0.0f, 1.0f);
-    preset.bezierSpeed = std::clamp(OW::Config::View_aimBezierSpeed(), 1.0f, 200.0f);
-    preset.piecewiseNearDegrees = OW::Config::AimPiecewiseNearDegrees();
-    preset.piecewiseMidDegrees = OW::Config::AimPiecewiseMidDegrees();
-    preset.piecewiseFarDegrees = OW::Config::AimPiecewiseFarDegrees();
-    preset.piecewiseNearScale = OW::Config::AimPiecewiseNearScale();
-    preset.piecewiseMidScale = OW::Config::AimPiecewiseMidScale();
-    preset.piecewiseFarScale = OW::Config::AimPiecewiseFarScale();
-    preset.accelLimitedAcceleration = OW::Config::AimMethodAcceleration(4);
-    preset.constantAngularSpeedDeg = OW::Config::AimConstantAngularSpeedDeg();
-    preset.hybridConstantSpeedDeg = OW::Config::aimHybridConstantSpeedDeg;
-    preset.hybridMaxSpeedDeg = OW::Config::aimHybridMaxSpeedDeg;
-    preset.hybridAccelerationDeg = OW::Config::aimHybridAccelerationDeg;
-    preset.hybridDecelerationDeg = OW::Config::aimHybridDecelerationDeg;
-    preset.hybridNearRadiusDeg = OW::Config::aimHybridNearRadiusDeg;
-    preset.hybridTargetMotionGain = OW::Config::aimHybridTargetMotionGain;
-    preset.hybridSuddenMotionBoost = OW::Config::aimHybridSuddenMotionBoost;
-    preset.hybridDeadzoneDeg = OW::Config::aimHybridDeadzoneDeg;
-    return preset;
-}
-
-OW::Config::AimBehaviorPreset CaptureBehaviorPresetFromCurrent(int behavior,
-                                                                      int method,
-                                                                      int methodPresetId,
-                                                                      float baseSpeed,
-                                                                      const OW::AimStartLimiterProfile& startLimiter,
-                                                                      bool moveSplitEnabled,
-                                                                      int moveSplitMaxPixels,
-                                                                      int moveSplitDelayUs,
-                                                                      const char* name) {
-    OW::Config::AimBehaviorPreset preset{};
-    preset.id = NextAimBehaviorPresetId();
-    preset.name = NormalizeUiPresetName(name, "Behavior Preset", static_cast<int>(OW::Config::View_aimBehaviorPresets().size()));
-    preset.behavior = OW::Config::ClampAimBehaviorIndex(behavior);
-    preset.method = OW::Config::ClampAimMethodIndex(method);
-    preset.methodPresetId = OW::Config::ClampAimMethodPresetId(methodPresetId);
-    if (const OW::Config::AimMethodPreset* methodPreset = OW::Config::FindAimMethodPreset(preset.methodPresetId))
-        preset.method = OW::Config::ClampAimMethodIndex(methodPreset->method);
-    preset.baseSpeed = std::isfinite(baseSpeed) ? std::clamp(baseSpeed, 0.0f, 100.0f) : 100.0f;
-    preset.startLimiter = OW::ValidateAimStartLimiterProfile(startLimiter);
-    preset.moveSplitEnabled = moveSplitEnabled;
-    preset.moveSplitMaxPixels = OW::Config::ClampMoveSplitMaxPixels(moveSplitMaxPixels);
-    preset.moveSplitDelayUs = OW::Config::ClampMoveSplitDelayUs(moveSplitDelayUs);
-    preset.motion=OW::Config::CaptureBehaviorMotion(behavior);preset.motion.method=preset.method;
-    return preset;
-}
-
-static const char* AimBehaviorPresetPreview(int presetId, const char* noneText) {
-    const OW::Config::AimBehaviorPreset* preset = OW::Config::FindAimBehaviorPreset(presetId);
-    return preset ? preset->name.c_str() : noneText;
-}
-
-static const char* AimMethodPresetPreview(int presetId, const char* noneText) {
-    const OW::Config::AimMethodPreset* preset = OW::Config::FindAimMethodPreset(presetId);
-    return preset ? preset->name.c_str() : noneText;
-}
-
 static const char* DynamicFovPresetPreview(int presetId, const char* noneText) {
     const OW::Config::DynamicFovPreset* preset = OW::Config::FindDynamicFovPreset(presetId);
     return preset ? preset->name.c_str() : noneText;
-}
-
-bool UISelectAimMethodPreset(const char* label, int* presetId, int filterMethod) {
-    if (!OW::Config::FindAimMethodPreset(*presetId))
-        *presetId = -1;
-
-    bool changed = false;
-    const char* preview = AimMethodPresetPreview(*presetId, L("Current Method Config"));
-    if (BeginControlCombo(label, preview)) {
-        const bool noneSelected = *presetId < 0;
-        if (ImGui::Selectable(L("Current Method Config"), noneSelected)) {
-            *presetId = -1;
-            changed = true;
-        }
-        if (noneSelected)
-            ImGui::SetItemDefaultFocus();
-
-        const int normalizedFilter = filterMethod >= 0 ? OW::Config::ClampAimMethodIndex(filterMethod) : -1;
-        for (const OW::Config::AimMethodPreset& preset : OW::Config::Read_aimMethodPresets()) {
-            const int method = OW::Config::ClampAimMethodIndex(preset.method);
-            if (normalizedFilter >= 0 && method != normalizedFilter)
-                continue;
-
-            std::string labelText = preset.name;
-            labelText += " / ";
-            labelText += L(kAimMethod[method]);
-            const bool selected = *presetId == preset.id;
-            if (ImGui::Selectable(labelText.c_str(), selected)) {
-                *presetId = preset.id;
-                changed = true;
-            }
-            if (selected)
-                ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    return changed;
-}
-
-bool UISelectAimBehaviorPreset(const char* label, int* presetId, int filterBehavior, const char* noneText) {
-    bool changed = false;
-    if (!OW::Config::FindAimBehaviorPreset(*presetId)) {
-        const int fallback = noneText ? -1 : OW::Config::DefaultAimBehaviorPresetId();
-        changed = *presetId != fallback;
-        *presetId = fallback;
-    }
-    const char* preview = AimBehaviorPresetPreview(*presetId, noneText ? L(noneText) : "");
-    if (BeginControlCombo(label, preview)) {
-        const bool noneSelected = *presetId < 0;
-        if (noneText && ImGui::Selectable(L(noneText), noneSelected)) {
-            *presetId = -1;
-            changed = true;
-        }
-        if (noneSelected)
-            ImGui::SetItemDefaultFocus();
-
-        const int normalizedFilter = filterBehavior >= 0 ? OW::Config::ClampAimBehaviorIndex(filterBehavior) : -1;
-        for (const OW::Config::AimBehaviorPreset& preset : OW::Config::Read_aimBehaviorPresets()) {
-            const int behavior = OW::Config::ClampAimBehaviorIndex(preset.behavior);
-            if (normalizedFilter >= 0 && behavior != normalizedFilter)
-                continue;
-
-            std::string labelText = preset.name;
-            labelText += " / ";
-            labelText += L(kAimBehavior[behavior]);
-            if (const OW::Config::AimMethodPreset* methodPreset = OW::Config::FindAimMethodPreset(preset.methodPresetId)) {
-                labelText += " / ";
-                labelText += methodPreset->name;
-            }
-            else {labelText += " / ";labelText += L(kAimMethod[OW::Config::ClampAimMethodIndex(preset.method)]);}
-            const bool selected = *presetId == preset.id;
-            if (ImGui::Selectable(labelText.c_str(), selected)) {
-                *presetId = preset.id;
-                changed = true;
-            }
-            if (selected)
-                ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    return changed;
 }
 
 bool UISelectDynamicFovPreset(const char* label, int* presetId, bool allowNone, const char* noneText) {
@@ -2385,18 +2223,6 @@ bool UISelectDynamicFovPreset(const char* label, int* presetId, bool allowNone, 
         ImGui::EndCombo();
     }
     return changed;
-}
-
-void ApplyAimBehaviorToHeroPreset(OW::Config::HeroPreset& preset, int behavior) {
-    preset.aimBehavior = OW::Config::ClampAimBehaviorIndex(behavior);
-    preset.aimMode = OW::Config::IsTrackingBehavior(preset.aimBehavior) ? 0 : 1;
-    if (preset.firePolicy == 0 || preset.firePolicy == 1 || preset.firePolicy == 2) {
-        preset.firePolicy = static_cast<int>(OW::DefaultFirePolicyForBehavior(
-            OW::ClampAimBehavior(preset.aimBehavior)));
-        preset.keepFiring = preset.firePolicy == static_cast<int>(OW::FirePolicyType::KeepFiring) ||
-            preset.firePolicy == static_cast<int>(OW::FirePolicyType::TrackingWithHold);
-        preset.autoshot = preset.firePolicy == static_cast<int>(OW::FirePolicyType::SingleShot);
-    }
 }
 
 void UIDisabledSelect(const char* label, const char* previewText) {
@@ -2723,42 +2549,6 @@ static void DrawDivider() {
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
 }
 
-void DrawCheckboxGrid3(const char* labels[], bool* values[], int rowCount,
-                              float gapX, const float ratios[3]) {
-    float avail = ImGui::GetContentRegionAvail().x;
-    float ratioTotal = ratios[0] + ratios[1] + ratios[2];
-    float usable = MaxFloat(0.0f, avail - gapX * 2.0f);
-    float colW[3] = {
-        usable * ratios[0] / ratioTotal,
-        usable * ratios[1] / ratioTotal,
-        usable * ratios[2] / ratioTotal
-    };
-
-    ImVec2 start = ImGui::GetCursorScreenPos();
-    float colX[3] = {
-        start.x,
-        start.x + colW[0] + gapX,
-        start.x + colW[0] + gapX + colW[1] + gapX
-    };
-    const float rowH = ControlHeight();
-    const float rowGap = 10.0f;
-
-    for (int row = 0; row < rowCount; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            int idx = row * 3 + col;
-            if (!labels[idx] || !values[idx])
-                continue;
-
-            ImGui::SetCursorScreenPos(ImVec2(colX[col], start.y + row * (rowH + rowGap)));
-            UICheckbox(labels[idx], values[idx]);
-        }
-    }
-
-    float gridH = (rowCount > 0) ? (rowCount * rowH + (rowCount - 1) * rowGap) : 0.0f;
-    ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + gridH));
-    ImGui::Dummy(ImVec2(0.0f, 0.0f));
-}
-
 static void DrawTopTabIcon(ImDrawList* drawList, int tabIndex, const ImVec2& min, ImU32 color) {
     ImVec2 c(min.x + 9.0f, min.y + 9.0f);
 
@@ -2887,8 +2677,7 @@ void UI::InitStyle() { state.initialized = UI::Theme::Initialize(); }
 // =====================================================================
 // UI::AimbotPage
 // =====================================================================
-void DrawRuntimeReadinessDetails() {
-    UIGroupBox("Connection status");
+void DrawRuntimeReadinessDetailsBody() {
         const Diagnostics::StatusSnapshot runtimeStatus = Diagnostics::Snapshot();
         const bool connected = OW::ProcessConnection::IsConnected();
         const KeyState::KeyStateVkSample keySample = KeyState::SampleVk(VK_LBUTTON);
@@ -2930,7 +2719,12 @@ void DrawRuntimeReadinessDetails() {
             nextStep = chinese ? "采样及外设就绪；完整状态可在设置→诊断查看。" : "Samples and device ready. See Settings > Diagnostics for details.";
     ImGui::TextWrapped("%s", readiness);
     SettingTooltip(nextStep);
-    CloseGroupBox();
+}
+
+void DrawRuntimeReadinessDetails() {
+    UIGroupPair("Connection status", []() {
+        DrawRuntimeReadinessDetailsBody();
+    });
 }
 
 static void DrawHeroStrip(int selectedIndex, bool includeCurrent,
@@ -3439,7 +3233,7 @@ static void DrawNeverloseAccountPopup(
                             SetPersistenceStatus(true, zh ? "采集卡已启动" : "Capture started");
                     }
                     if (ImGui::Selectable(zh ? "采集设置..." : "Capture settings...", false, 0, ImVec2(0, 25.0f * scale))) {
-                        if (navigateToPage) navigateToPage(13);
+                        if (navigateToPage) navigateToPage(14);
                         ImGui::CloseCurrentPopup();
                     }
                 } else if (ImGui::Selectable(zh ? "停止采集卡" : "Stop capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 25.0f * scale))) {
@@ -3612,6 +3406,7 @@ static void DrawEditingContext() {
     const HeroOption& hero = CurrentHeroOption();
     const bool ringPage = UI::state.activeTab == UI::TAB_THEME;
     const bool slotPage = UI::state.activeTab == UI::TAB_AIMING && UI::state.aimingSubTab < 2;
+    const bool ghostPage = UI::state.activeTab == UI::TAB_AIMING && UI::state.aimingSubTab == 2;
     const char* source = L("Hero-specific settings");
     const char* description = L("Current settings edits the live configuration. Select a hero to edit its own schemes.");
     if (ringPage) {
@@ -3619,6 +3414,12 @@ static void DrawEditingContext() {
         description = L("Shared ring styles; hero selects the preview schemes.");
     }
     else if (hero.heroId == 0) source = L("Current runtime settings");
+    else if (ghostPage) {
+        const bool present = OW::Config::HasHeroGhostPreset(hero.heroId);
+        source = present ? L("Hero-specific scheme") : L("Current runtime settings");
+        if (!present)
+            description = L("Uses current settings until an independent scheme is saved.");
+    }
     else if (slotPage) {
         OW::Config::HeroSlotPreset slot{};
         const bool present = UI::state.aimingSubTab == 0
@@ -3648,27 +3449,28 @@ void UI::Render() {
     if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))SyncSelectedTypeWithDetectedHero();
     if (!OW::Config::Menu) return;
     int page = 0;
-    if(state.activeTab==TAB_AIMING) page=ImClamp(state.aimingSubTab,0,3);
-    else if(state.activeTab==TAB_ALERT) page=4;
-    else if(state.activeTab==TAB_KEYS) page=16;
-    else if(state.activeTab==TAB_VISUALS) page=5;
-    else if(state.activeTab==TAB_PREDICTION) page=17;
-    else if(state.activeTab==TAB_THEME) page=6+ImClamp(state.themeSubTab,0,1);
-    else { const int mapping[]={14,15,8,9,10,11,12,13}; page=mapping[ImClamp(state.miscSubTab,0,7)]; }
+    if(state.activeTab==TAB_AIMING) page=ImClamp(state.aimingSubTab,0,4);
+    else if(state.activeTab==TAB_ALERT) page=5;
+    else if(state.activeTab==TAB_KEYS) page=17;
+    else if(state.activeTab==TAB_VISUALS) page=6;
+    else if(state.activeTab==TAB_PREDICTION) page=18;
+    else if(state.activeTab==TAB_THEME) page=7+ImClamp(state.themeSubTab,0,1);
+    else { const int mapping[]={15,16,11,12,13,14}; page=mapping[ImClamp(state.miscSubTab,0,kMiscSubTabCount-1)]; }
     // Keep historical page keys while routing retired duplicate pages to their owner.
-    if(page==6)page=5;
-    else if(page==9)page=8;
+    if(page==7)page=6;
+    else if(page==9||page==10)page=15;
     const bool chinese=OW::Config::uiLanguage==OW::Config::kUiLanguageChineseSimplified;
     const Workspace::Page pages[] = {
         {chinese?"瞄准":"Aim", chinese?"英雄方案":"Hero schemes"},
         {chinese?"扳机":"Trigger", chinese?"英雄方案":"Hero schemes"},
+        {chinese?"幽灵":"Ghost", chinese?"英雄方案":"Hero schemes"},
         {chinese?"技能":"Skills", chinese?"英雄方案":"Hero schemes"},
         {chinese?"序列":"Sequences", chinese?"英雄方案":"Hero schemes"},
         {chinese?"预警":"Alert", chinese?"英雄方案":"Hero schemes"},
         {chinese?"画面":"Visuals", chinese?"显示":"Display"},
         {chinese?"主题":"Theme", chinese?"显示":"Display", false},
         {chinese?"范围圈":"FOV rings", chinese?"显示":"Display"},
-        {chinese?"行为模式":"Behavior modes", chinese?"共享参数":"Shared settings"},
+        {chinese?"行为模式":"Behavior modes", chinese?"共享参数":"Shared settings", false},
         {chinese?"运动方法":"Methods", chinese?"共享参数":"Shared settings", false},
         {chinese?"动态范围":"Dynamic FOV", chinese?"共享参数":"Shared settings"},
         {chinese?"输入与设备":"Input and devices", chinese?"系统":"System"},
@@ -3700,15 +3502,15 @@ void UI::Render() {
     model.headerWidth = toolbar.pillWidth;
     model.headerColumnWidth = toolbar.pillWidth;
     auto routePage = [&](int targetPage) {
-        page = targetPage == 6 ? 5 : targetPage == 9 ? 8 : targetPage;
+        page = targetPage == 7 ? 6 : (targetPage == 9 || targetPage == 10) ? 15 : targetPage;
         model.selected = page;
-        if (page<4) { state.activeTab=TAB_AIMING; state.aimingSubTab=page; }
-        else if (page==4) state.activeTab=TAB_ALERT;
-        else if (page==5) state.activeTab=TAB_VISUALS;
-        else if (page==16) state.activeTab=TAB_KEYS;
-        else if (page==17) state.activeTab=TAB_PREDICTION;
-        else if (page<8) { state.activeTab=TAB_THEME; state.themeSubTab=page-6; }
-        else { state.activeTab=TAB_MISC; const int mapping[]={2,3,4,5,6,7,0,1}; state.miscSubTab=mapping[page-8]; }
+        if (page<5) { state.activeTab=TAB_AIMING; state.aimingSubTab=page; }
+        else if (page==5) state.activeTab=TAB_ALERT;
+        else if (page==6) state.activeTab=TAB_VISUALS;
+        else if (page==17) state.activeTab=TAB_KEYS;
+        else if (page==18) state.activeTab=TAB_PREDICTION;
+        else if (page<9) { state.activeTab=TAB_THEME; state.themeSubTab=page-7; }
+        else { state.activeTab=TAB_MISC; const int mapping[]={2,3,4,5,0,1}; state.miscSubTab=mapping[ImClamp(page-11,0,kMiscSubTabCount-1)]; }
     };
     Workspace::Render(model, [&] {
         requestAsyncSaveAll = true;
@@ -3717,15 +3519,16 @@ void UI::Render() {
         routePage(selected);
         DrawEditingContext();
         switch(page) {
-        case 0: AimbotPage(); break; case 1: TriggerPage(); break;
-        case 2: SkillsPage(); break; case 3: SequencesPage(); break;
-        case 4: AlertPage(); break;
-        case 5: case 6: VisualsPage(); break;
-        case 7: DrawThemeFovRingsPage(); break; case 8: DrawMiscBehaviorPage(); break;
-        case 9: DrawMiscBehaviorPage(); break; case 10: DrawMiscDynamicFovPage(); break;
-        case 11: DrawMiscOutputPage(); break; case 12: DrawMiscScreenPage(); break;
-        case 13: DrawMiscCapturePage(); break; case 14: DrawMiscGeneralPage(); break; case 15: DrawMiscDiagnosticsPage(); break;
-        case 16: DrawHeroKeyPage(); break; case 17: DrawPredictionDataPage(); break;
+        case 0: AimbotPage(); break; case 1: TriggerPage(); break; case 2: GhostPage(); break;
+        case 3: SkillsPage(); break; case 4: SequencesPage(); break;
+        case 5: AlertPage(); break;
+        case 6: case 7: VisualsPage(); break;
+        case 8: DrawThemeFovRingsPage(); break;
+        case 9: case 10: DrawMiscGeneralPage(); break;
+        case 11: DrawMiscDynamicFovPage(); break;
+        case 12: DrawMiscOutputPage(); break; case 13: DrawMiscScreenPage(); break;
+        case 14: DrawMiscCapturePage(); break; case 15: DrawMiscGeneralPage(); break; case 16: DrawMiscDiagnosticsPage(); break;
+        case 17: DrawHeroKeyPage(); break; case 18: DrawPredictionDataPage(); break;
         }
         CloseGroupBox();
     }, DrawHeroContextToolbar, [&](ImVec2 popupPos, ImVec2 popupSize, float scale, bool zh) {

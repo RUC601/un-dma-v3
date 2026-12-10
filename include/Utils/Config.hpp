@@ -21,6 +21,7 @@
 #include "Game/PredictionProfile.hpp"
 #include "Game/AimPlan.hpp"
 #include "Game/AimBehaviorMode.hpp"
+#include "Game/BehaviorPreset.hpp"
 #include "Game/GameData.hpp"
 #include "Utils/InputLabels.hpp"
 #include "Game/TargetSolutionTypes.hpp"
@@ -180,6 +181,8 @@ namespace OW { namespace Config {
 #endif
     std::string HeroConfigPath();
     std::string HeroConfigPath(const std::string& configPath);
+    std::string BehaviorPresetsPath();
+    std::string BehaviorPresetsPath(const std::string& configPath);
 
     // ---- Synchronisation ----
     inline std::mutex mutex;
@@ -224,11 +227,29 @@ namespace OW { namespace Config {
     inline decltype(triggerbotIgnoreInvisible)& View_triggerbotIgnoreInvisible();
     inline TriggerBoneMask triggerbotBoneMask = kDefaultTriggerBoneMask;
     inline decltype(triggerbotBoneMask)& View_triggerbotBoneMask();
+    // ---- Pure Trigger timing, confirmed-shot release, Head-Intent Defer & sweep gate ----
+    inline float triggerbotDelayMinMs = 0.0f;
+    inline decltype(triggerbotDelayMinMs)& View_triggerbotDelayMinMs();
+    inline float triggerbotDelayMaxMs = 0.0f;
+    inline decltype(triggerbotDelayMaxMs)& View_triggerbotDelayMaxMs();
+    inline float triggerbotClickHoldMaxMs = 36.0f;
+    inline decltype(triggerbotClickHoldMaxMs)& View_triggerbotClickHoldMaxMs();
+    inline bool  triggerbotReleaseOnShotConfirmed = true;
+    inline decltype(triggerbotReleaseOnShotConfirmed)& View_triggerbotReleaseOnShotConfirmed();
+    inline bool  triggerbotHeadIntentDeferEnabled = true;
+    inline decltype(triggerbotHeadIntentDeferEnabled)& View_triggerbotHeadIntentDeferEnabled();
+    inline float triggerbotHeadIntentMaxWaitMs = 40.0f;
+    inline decltype(triggerbotHeadIntentMaxWaitMs)& View_triggerbotHeadIntentMaxWaitMs();
+    inline bool  triggerbotMaxSweepSpeedGateEnabled = true;
+    inline decltype(triggerbotMaxSweepSpeedGateEnabled)& View_triggerbotMaxSweepSpeedGateEnabled();
+    inline float triggerbotMaxSweepSpeedDegPerSec = 450.0f;
+    inline decltype(triggerbotMaxSweepSpeedDegPerSec)& View_triggerbotMaxSweepSpeedDegPerSec();
 
-    // ---- Triggerbot runtime state (not persisted) ----
+    // ---- Triggerbot & Ghost runtime state (not persisted) ----
     inline bool  triggerbotToggleActive  = false;  // current toggle state (mode=Toggle)
     inline bool  triggerbotToggleActive2 = false;  // legacy compat state (unused at runtime)
     inline DWORD triggerbotLastFireTick  = 0;      // GetTickCount of last primary fire
+    inline bool  ghostToggleActive       = false;  // current toggle state for Ghost (mode=Toggle)
 
     // ---- Prediction ----
     inline bool Prediction      = true;
@@ -314,78 +335,27 @@ namespace OW { namespace Config {
     inline float aimbotMaxHead = 100.0f;
     inline decltype(aimbotMaxHead)& View_aimbotMaxHead();
     inline int   aimMethod = 0;
-    inline decltype(aimMethod)& View_aimMethod(); // 0=Linear, 1=PID, 2=Bezier, 3=Piecewise, 4=AccelLimited, 5=Constant, 6=HybridPID, 7=Shuwu, 8=ErrorResponseCurve, 9=KoiProportional
-    inline constexpr int kAimMethodCount = AimPlan::kMotionMethodCount;
+    inline decltype(aimMethod)& View_aimMethod(); // 0=HybridPid, 1=ResponseCurve, 2=Bezier
+    inline constexpr int kAimMethodCount = AimPlan::kMotionMethodCount; // 3 orthogonal rule planners
     inline constexpr float kAimConstantAngularSpeedMaxDeg = 3600.0f;
-    inline std::array<int, kAimBehaviorCount> aimBehaviorMethod = { 0, 0, 0, 0, 0 };
-    inline decltype(aimBehaviorMethod)& View_aimBehaviorMethod();
-    inline std::array<int, kAimBehaviorCount> aimBehaviorMethodPreset = { -1, -1, -1, -1, -1 };
-    inline decltype(aimBehaviorMethodPreset)& View_aimBehaviorMethodPreset();
-    inline std::array<float, kAimBehaviorCount> aimBehaviorBaseSpeed = { 100.0f, 100.0f, 100.0f, 100.0f, 100.0f };
-    inline std::array<AimStartLimiterProfile, kAimBehaviorCount> aimBehaviorStartLimiterProfiles{};
-    inline std::array<bool, kAimBehaviorCount> aimBehaviorMoveSplitEnabled = { true, false, false, true, true };
-    // Legacy Pixels names/INI keys below represent relative device counts.
-    inline std::array<int, kAimBehaviorCount> aimBehaviorMoveSplitMaxPixels = { 4, 50, 50, 4, 4 };
-    inline std::array<int, kAimBehaviorCount> aimBehaviorMoveSplitDelayUs = { 800, 0, 0, 800, 800 };
-    inline std::array<float, kAimMethodCount> aimMethodAngularSpeedScale = {
-        100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f, 100.0f
-    };
-    inline float aimPidP = 0.5f;
-    inline decltype(aimPidP)& View_aimPidP();
-    inline float aimPidI = 0.01f;
-    inline decltype(aimPidI)& View_aimPidI();
-    inline float aimPidD = 0.1f;
-    inline decltype(aimPidD)& View_aimPidD();
-    inline float aimPidMaxIntegral = 10.0f;
-    inline decltype(aimPidMaxIntegral)& View_aimPidMaxIntegral();
-    inline float aimPidDeadzone = 1.0f;
-    inline decltype(aimPidDeadzone)& View_aimPidDeadzone();
-    inline int   aimBezierControlPoints = 2;
-    inline decltype(aimBezierControlPoints)& View_aimBezierControlPoints();
-    inline float aimBezierCurvature = 0.5f;
-    inline decltype(aimBezierCurvature)& View_aimBezierCurvature();
-    inline float aimBezierSpeed = 50.0f;
-    inline decltype(aimBezierSpeed)& View_aimBezierSpeed();
-    inline float aimPiecewiseNearDegrees = 2.0f;
-    inline float aimPiecewiseMidDegrees = 6.0f;
-    inline float aimPiecewiseFarDegrees = 12.0f;
-    inline float aimPiecewiseNearScale = 0.20f;
-    inline float aimPiecewiseMidScale = 0.45f;
-    inline float aimPiecewiseFarScale = 0.75f;
-    inline float aimAccelLimitedAcceleration = 0.1f;
-    inline float aimConstantAngularSpeedDeg = 30.0f;
-    // AimMethod-wide ordinary Flick repeat controls; hero slots do not override these.
+    // Aim-wide ordinary Flick repeat controls; hero slots do not override these.
     inline float flickRepeatWindowMs = 120.0f;
     inline float flickRepeatMaxSpeedDegPerSec = 180.0f;
-    inline float aimHybridConstantSpeedDeg = 45.0f;
-    inline float aimHybridMaxSpeedDeg = 720.0f;
-    inline float aimHybridAccelerationDeg = 1800.0f;
-    inline float aimHybridDecelerationDeg = 2600.0f;
-    inline float aimHybridNearRadiusDeg = 3.0f;
-    inline float aimHybridTargetMotionGain = 0.35f;
-    inline float aimHybridSuddenMotionBoost = 2.5f;
-    inline float aimHybridDeadzoneDeg = 0.10f;
-    inline int aimBehaviorPresetId = -1;
-    inline decltype(aimBehaviorPresetId)& View_aimBehaviorPresetId();
 
-    struct AimMethodPreset : AimPlan::Motion {
-        int id = -1;
-        std::string name = "Method Preset";
-    };
-
-    struct AimBehaviorPreset : AimBehaviorTuning {
-        int id = -1;
-        int defaultBehavior = -1; // Stable identity of the five protected defaults.
-        std::string name = "Behavior Preset";
-        int behavior = kAimBehaviorTracking;
-        int method = 0;
-        int methodPresetId = -1; // Legacy defaults source; Slot values are independent.
-        AimPlan::Motion motion{};
-    };
-    inline int nextAimBehaviorPresetId = 1;
-    inline int& View_nextAimBehaviorPresetId();
-    inline AimModeRuntime aimModeState{};
-    inline AimModeRuntime& View_aimModeState();
+    // Strong-reference Remake behavior preset library (schema v2).
+    inline std::vector<OW::Remake::BehaviorPreset> behaviorPresets =
+        OW::Remake::MakeBuiltInBehaviorPresets();
+    inline decltype(behaviorPresets)& View_behaviorPresets();
+    inline const decltype(behaviorPresets)& Read_behaviorPresets();
+    inline int nextBehaviorPresetId = OW::Remake::kBuiltInPresetCount;
+    inline int& View_nextBehaviorPresetId();
+    inline OW::Remake::BehaviorPresetRef activeBehaviorRef{};
+    inline decltype(activeBehaviorRef)& View_activeBehaviorRef();
+    inline OW::Remake::BehaviorPreset activeResolvedBehaviorPreset =
+        OW::Remake::MakeBuiltInBehaviorPresets().front();
+    inline decltype(activeResolvedBehaviorPreset)& View_activeResolvedBehaviorPreset();
+    inline AimBehaviorTuning activeBehaviorTuning{};
+    inline decltype(activeBehaviorTuning)& View_activeBehaviorTuning();
     const AimBehaviorTuning* ActiveSlotBehaviorTuning();
 
     struct DynamicFovPoint {
@@ -408,12 +378,6 @@ namespace OW { namespace Config {
         }};
     };
 
-    inline std::vector<AimMethodPreset> aimMethodPresets{};
-    inline decltype(aimMethodPresets)& View_aimMethodPresets();
-    inline const decltype(aimMethodPresets)& Read_aimMethodPresets();
-    inline std::vector<AimBehaviorPreset> aimBehaviorPresets{};
-    inline decltype(aimBehaviorPresets)& View_aimBehaviorPresets();
-    inline const decltype(aimBehaviorPresets)& Read_aimBehaviorPresets();
     inline std::vector<DynamicFovPreset> dynamicFovPresets{};
     inline decltype(dynamicFovPresets)& View_dynamicFovPresets();
     inline const decltype(dynamicFovPresets)& Read_dynamicFovPresets();
@@ -473,7 +437,6 @@ namespace OW { namespace Config {
     };
     inline thread_local SlotTargetRules slotTargetRules{};
     inline thread_local bool targetAimPlanEnabled = false;
-    inline thread_local AimMethodPreset selectedAimMethod{};
     inline int   aimbotPriority = 0;
     inline decltype(aimbotPriority)& View_aimbotPriority(); // 0=FOV, 1=HP, 2=Distance, 3=weighted
     inline float aimbotEffectiveHitWindow = kLegacyDefaultHitboxRadius; // runtime-only scaled TargetCandidate window
@@ -497,12 +460,6 @@ namespace OW { namespace Config {
     inline decltype(aimbotMagneticPreFireBoostWindowMs)& View_aimbotMagneticPreFireBoostWindowMs();
     inline float aimbotMagneticPreFireBoostScale = 1.35f;
     inline decltype(aimbotMagneticPreFireBoostScale)& View_aimbotMagneticPreFireBoostScale();
-    inline bool  aimbotFlickTrajectoryWait = false;
-    inline decltype(aimbotFlickTrajectoryWait)& View_aimbotFlickTrajectoryWait();
-    inline float aimbotFlickTrajectoryWaitMs = 120.0f;
-    inline decltype(aimbotFlickTrajectoryWaitMs)& View_aimbotFlickTrajectoryWaitMs();
-    inline float aimbotFlickTrajectoryApexWindowMs = 60.0f;
-    inline decltype(aimbotFlickTrajectoryApexWindowMs)& View_aimbotFlickTrajectoryApexWindowMs();
     inline bool  aimbotFlick2ndTriggerGate = true;
     inline decltype(aimbotFlick2ndTriggerGate)& View_aimbotFlick2ndTriggerGate();
     inline float aimbotFlick2ndBoxPadding = 8.0f;
@@ -511,12 +468,12 @@ namespace OW { namespace Config {
     inline decltype(aimbotFlick2ndInnerRadius)& View_aimbotFlick2ndInnerRadius();
     inline float aimbotFlick2ndInnerSmoothScale = 0.55f;
     inline decltype(aimbotFlick2ndInnerSmoothScale)& View_aimbotFlick2ndInnerSmoothScale();
-    inline int   aimbotFlick2ndInnerMethod = 2;
+    inline int   aimbotFlick2ndInnerMethod = 1;
     inline decltype(aimbotFlick2ndInnerMethod)& View_aimbotFlick2ndInnerMethod();
-    inline bool  aimOvershootCurve = false;
-    inline float aimOvershootGain = 0.25f;
-    // Legacy name/INI key: device counts, not screen pixels.
-    inline float aimOvershootResetPixels = 56.0f;
+    inline float aimbotTrackingMinCharge = 0.0f;
+    inline decltype(aimbotTrackingMinCharge)& View_aimbotTrackingMinCharge();
+    inline float aimbotTrackingChargeFallbackMs = 0.0f;
+    inline decltype(aimbotTrackingChargeFallbackMs)& View_aimbotTrackingChargeFallbackMs();
 
     inline int ClampAimBehaviorIndex(int value)
     {
@@ -626,16 +583,6 @@ namespace OW { namespace Config {
         return std::clamp(std::isfinite(value) ? value : 1.35f, 1.0f, 3.0f);
     }
 
-    inline float ClampTrajectoryWaitMs(float value)
-    {
-        return std::clamp(std::isfinite(value) ? value : 120.0f, 0.0f, 1000.0f);
-    }
-
-    inline float ClampTrajectoryApexWindowMs(float value)
-    {
-        return std::clamp(std::isfinite(value) ? value : 60.0f, 0.0f, 300.0f);
-    }
-
     inline int ClampAimMethodIndex(int value)
     {
         return std::clamp(value, 0, kAimMethodCount - 1);
@@ -648,111 +595,91 @@ namespace OW { namespace Config {
 
     inline float ClampAimMethodAngularSpeedScalePercent(float value)
     {
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 200.0f) : 100.0f;
+        return std::isfinite(value) ? std::clamp(value, 0.0f, 300.0f) : 100.0f;
     }
 
-    inline float ClampAimConstantAngularSpeedDeg(float value)
+    inline OW::Remake::BehaviorPreset* FindMutableBehaviorPreset(int presetId)
     {
-        return std::isfinite(value)
-            ? std::clamp(value, 0.0f, kAimConstantAngularSpeedMaxDeg)
-            : 30.0f;
-    }
-
-    inline AimMethodPreset* FindMutableAimMethodPreset(int presetId)
-    {
-        // Caller owns a read/edit scope or the authority lock.
         assert(configAuthority || configView);
         if (presetId < 0)
             return nullptr;
-        auto item = std::find_if(View_aimMethodPresets().begin(), View_aimMethodPresets().end(),
-            [presetId](const AimMethodPreset& preset) { return preset.id == presetId; });
-        return item != View_aimMethodPresets().end() ? &(*item) : nullptr;
-    }
-
-    inline const AimMethodPreset* FindAimMethodPreset(int presetId)
-    {
-        assert(configAuthority || configView);
-        if (presetId < 0) return nullptr;
-        const auto& presets = Read_aimMethodPresets();
-        const auto item = std::find_if(presets.begin(), presets.end(),
-            [presetId](const AimMethodPreset& preset) { return preset.id == presetId; });
+        auto& presets = View_behaviorPresets();
+        auto item = std::find_if(presets.begin(), presets.end(),
+            [presetId](const OW::Remake::BehaviorPreset& preset) { return preset.id == presetId; });
         return item != presets.end() ? &(*item) : nullptr;
     }
 
-    inline AimBehaviorPreset* FindMutableAimBehaviorPreset(int presetId)
+    inline const OW::Remake::BehaviorPreset* FindBehaviorPreset(int presetId)
     {
-        // Caller owns a read/edit scope or the authority lock.
         assert(configAuthority || configView);
         if (presetId < 0)
             return nullptr;
-        auto item = std::find_if(View_aimBehaviorPresets().begin(), View_aimBehaviorPresets().end(),
-            [presetId](const AimBehaviorPreset& preset) { return preset.id == presetId; });
-        return item != View_aimBehaviorPresets().end() ? &(*item) : nullptr;
-    }
-
-    inline const AimBehaviorPreset* FindAimBehaviorPreset(int presetId)
-    {
-        assert(configAuthority || configView);
-        if (presetId < 0) return nullptr;
-        const auto& presets = Read_aimBehaviorPresets();
+        const auto& presets = Read_behaviorPresets();
         const auto item = std::find_if(presets.begin(), presets.end(),
-            [presetId](const AimBehaviorPreset& preset) { return preset.id == presetId; });
+            [presetId](const OW::Remake::BehaviorPreset& preset) { return preset.id == presetId; });
         return item != presets.end() ? &(*item) : nullptr;
     }
 
-    inline int DefaultAimBehaviorPresetId(int behavior = kAimBehaviorTracking) {
-        for (const auto& preset : Read_aimBehaviorPresets())
-            if (preset.defaultBehavior == behavior) return preset.id;
-        return -1;
-    }
-
-    inline int ClampAimMethodPresetId(int presetId)
+    inline OW::Remake::BehaviorPreset ResolveBehaviorPreset(const OW::Remake::BehaviorPresetRef& rawRef)
     {
         ScopedConfigRead configRead;
-        return FindAimMethodPreset(presetId) ? presetId : -1;
+        OW::Remake::BehaviorPresetRef ref = rawRef;
+        OW::Remake::NormalizeBehaviorPresetRef(ref);
+        if (const auto* found = FindBehaviorPreset(ref.presetId))
+            return OW::Remake::ResolveEffectiveBehaviorPreset(*found, ref);
+        const auto& presets = Read_behaviorPresets();
+        if (!presets.empty())
+            return OW::Remake::ResolveEffectiveBehaviorPreset(presets.front(), ref);
+        return OW::Remake::ResolveEffectiveBehaviorPreset(
+            OW::Remake::MakeBuiltInBehaviorPresets().front(), ref);
     }
 
-    inline int ClampAimBehaviorPresetId(int presetId)
+    inline AimBehaviorTuning BehaviorTuningFromPreset(const OW::Remake::BehaviorPreset& rawPreset)
     {
-        ScopedConfigRead configRead;
-        return FindAimBehaviorPreset(presetId) ? presetId : -1;
+        OW::Remake::BehaviorPreset p = rawPreset;
+        OW::Remake::NormalizeBehaviorPreset(p);
+        AimBehaviorTuning t{};
+        t.smooth = p.speedScale;
+        t.firePolicy = p.firePolicy;
+        t.keepFiring = p.firePolicy == static_cast<int>(OW::FirePolicyType::KeepFiring) ||
+                       p.firePolicy == static_cast<int>(OW::FirePolicyType::TrackingWithHold);
+        t.autoshot = p.firePolicy != static_cast<int>(OW::FirePolicyType::ManualOnly) && !t.keepFiring;
+        t.pitchScale = p.pitchScale;
+        t.maxAimTime = p.maxAimTimeMs > 0.0f ? std::clamp(p.maxAimTimeMs / 20.0f, 0.0f, 100.0f) : 100.0f;
+        t.minCharge = p.minCharge;
+        t.maxCharge = p.maxCharge;
+        t.trackingDeadzone = p.trackingDeadzone;
+        t.flickShotClampMs = p.flickShotClampMs;
+        t.flickPostFireDelayMs = p.flickPostFireDelayMs;
+        t.magneticShotIntervalMs = p.magneticShotIntervalMs;
+        t.magneticPostFirePauseMs = p.magneticPostFirePauseMs;
+        t.magneticRecoveryMs = p.magneticRecoveryMs;
+        t.magneticPostFireYawScale = p.magneticPostFireYawScale;
+        t.magneticPostFirePitchScale = p.magneticPostFirePitchScale;
+        t.magneticPreFireBoostWindowMs = p.magneticPreFireBoostWindowMs;
+        t.magneticPreFireBoostScale = p.magneticPreFireBoostScale;
+        t.flick2ndTriggerGate = p.flick2ndTriggerGate;
+        t.flick2ndBoxPadding = p.flick2ndBoxPadding;
+        t.flick2ndInnerRadius = p.flick2ndInnerRadius;
+        t.flick2ndInnerSmoothScale = p.flick2ndInnerSmoothScale;
+        t.flick2ndInnerMethod = OW::Remake::IsRulePlanner(p.flick2ndInnerPlanner)
+            ? OW::Remake::RulePlannerIndex(p.flick2ndInnerPlanner)
+            : 1;
+        t.startLimiter = p.startLimiter;
+        t.stopAssistInsideHitbox = p.stopAssistInsideHitbox;
+        t.releaseToFire = p.releaseToFire;
+        t.autoCharge = p.autoCharge;
+        t.chargeFallbackMs = p.chargeFallbackMs;
+        t.releaseExecution = p.releaseExecution;
+        t.releaseAimTimeoutMs = p.releaseAimTimeoutMs;
+        NormalizeBehaviorTuning(t);
+        return t;
     }
 
-    // Explicit UI action only: creates an independent optional mode without
-    // changing the user's existing mode, method preset or global Tracking.
-    inline int EnsureKoiTrackingBehaviorPreset()
-    {
-        assert(configAuthority || configView);
-        AimBehaviorPreset desired;
-        desired.name = "KOI Tracking";
-        desired.behavior = kAimBehaviorTracking;
-        desired.method = 9;
-        desired.motion.method = 9;
-        desired.smooth = 100.0f;
-        desired.baseSpeed = 100.0f;
-        desired.moveSplitEnabled = false;
-        const auto& existing = Read_aimBehaviorPresets();
-        for (const auto& preset : existing) {
-            if (preset.name == desired.name && preset.defaultBehavior < 0 &&
-                preset.behavior == desired.behavior && preset.method == desired.method &&
-                preset.methodPresetId == desired.methodPresetId && preset.motion == desired.motion &&
-                static_cast<const AimBehaviorTuning&>(preset) == static_cast<const AimBehaviorTuning&>(desired))
-                return preset.id;
-        }
-        if (std::count_if(existing.begin(), existing.end(),
-                [](const auto& preset) { return preset.defaultBehavior < 0; }) >= 64)
-            return -1;
-        int next = (std::max)(1, View_nextAimBehaviorPresetId());
-        for (const auto& preset : existing) {
-            if (preset.id == (std::numeric_limits<int>::max)()) return -1;
-            next = (std::max)(next, preset.id + 1);
-        }
-        if (next == (std::numeric_limits<int>::max)()) return -1;
-        desired.id = next;
-        View_nextAimBehaviorPresetId() = next + 1;
-        View_aimBehaviorPresets().push_back(std::move(desired));
-        return next;
-    }
+    int CountBehaviorPresetReferences(int presetId);
+    bool CanDeleteBehaviorPreset(int presetId);
+    bool DeleteBehaviorPreset(int presetId);
+    int UpsertBehaviorPreset(OW::Remake::BehaviorPreset preset);
 
     inline DynamicFovPreset* FindMutableDynamicFovPreset(int presetId)
     {
@@ -873,220 +800,44 @@ namespace OW { namespace Config {
             fallback);
     }
 
-    inline const AimBehaviorPreset* ActiveAimBehaviorPreset(int behavior)
+    inline int ActiveRuleMotionMethod()
     {
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        const AimBehaviorPreset* preset = FindAimBehaviorPreset(View_aimBehaviorPresetId());
-        if (!preset || ClampAimBehaviorIndex(preset->behavior) != normalized)
-            return nullptr;
-        return preset;
+        if (targetAimPlanEnabled && selectedAimPlan.overrideMotion)
+            return ClampAimMethodIndex(selectedAimPlan.motion.method);
+        return View_activeResolvedBehaviorPreset().EffectiveRulePlannerIndex();
     }
 
-    inline const AimMethodPreset* AimMethodPresetForBehavior(int behavior)
+    inline AimPlan::Motion ActiveBehaviorMotion(int methodOverride = -1, bool inheritTargetMotion = true)
     {
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* behaviorPreset = ActiveAimBehaviorPreset(normalized)) {
-            return FindAimMethodPreset(behaviorPreset->methodPresetId);
-        }
-
-        return FindAimMethodPreset(
-            View_aimBehaviorMethodPreset()[static_cast<size_t>(normalized)]);
+        AimPlan::Motion motion = View_activeResolvedBehaviorPreset().motionParams;
+        if (inheritTargetMotion && targetAimPlanEnabled && selectedAimPlan.overrideMotion)
+            motion = selectedAimPlan.motion;
+        if (methodOverride >= 0)
+            motion.method = ClampAimMethodIndex(methodOverride);
+        AimPlan::NormalizeMotion(motion);
+        return motion;
     }
 
-    inline int AimBehaviorMethod(int behavior)
+    inline int AimBehaviorMethod(int /*behavior*/)
     {
-        if (targetAimPlanEnabled && selectedAimPlan.overrideMotion) return ClampAimMethodIndex(selectedAimMethod.method);
-        if (View_aimModeState().enabled && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return ClampAimMethodIndex(View_aimModeState().motion.method);
-        ScopedConfigRead configRead;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimMethodPreset* methodPreset = AimMethodPresetForBehavior(normalized))
-            return ClampAimMethodIndex(methodPreset->method);
-        if (const AimBehaviorPreset* behaviorPreset = ActiveAimBehaviorPreset(normalized))
-            return ClampAimMethodIndex(behaviorPreset->method);
-        return ClampAimMethodIndex(View_aimBehaviorMethod()[static_cast<size_t>(normalized)]);
+        return ActiveRuleMotionMethod();
     }
 
-    inline float AimBehaviorBaseSpeed(int behavior)
+    inline AimStartLimiterProfile ResolveAimStartLimiterProfile(int /*behavior*/)
     {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->baseSpeed;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized)) {
-            const float value = preset->baseSpeed;
-            return std::isfinite(value) ? std::clamp(value, 0.0f, 100.0f) : 100.0f;
-        }
-        const float value = aimBehaviorBaseSpeed[static_cast<size_t>(normalized)];
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 100.0f) : 100.0f;
+        return ValidateAimStartLimiterProfile(View_activeResolvedBehaviorPreset().startLimiter);
     }
 
-    inline AimStartLimiterProfile ResolveAimStartLimiterProfile(int behavior)
+    inline bool AimBehaviorStopAssistInsideHitbox(int /*behavior*/)
     {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->startLimiter;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized))
-            return ValidateAimStartLimiterProfile(preset->startLimiter);
-        return ValidateAimStartLimiterProfile(
-            aimBehaviorStartLimiterProfiles[static_cast<size_t>(normalized)]);
+        return View_activeResolvedBehaviorPreset().stopAssistInsideHitbox;
     }
 
-    inline int ClampMoveSplitMaxPixels(int value)
+    inline float AimBehaviorSmoothInput(int /*behavior*/, float scalePercent, float runtimeScale = 1.0f)
     {
-        return std::clamp(value, 1, 50);
-    }
-
-    inline int ClampMoveSplitDelayUs(int value)
-    {
-        return std::clamp(value, 0, 10000);
-    }
-
-    inline bool AimBehaviorMoveSplitEnabled(int behavior)
-    {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->moveSplitEnabled;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized))
-            return preset->moveSplitEnabled;
-        return aimBehaviorMoveSplitEnabled[static_cast<size_t>(normalized)];
-    }
-
-    inline bool AimBehaviorStopAssistInsideHitbox(int behavior)
-    {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->stopAssistInsideHitbox;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized))
-            return preset->stopAssistInsideHitbox;
-        return true;
-    }
-
-    inline int AimBehaviorMoveSplitMaxPixels(int behavior)
-    {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->moveSplitMaxPixels;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized))
-            return ClampMoveSplitMaxPixels(preset->moveSplitMaxPixels);
-        const int value = aimBehaviorMoveSplitMaxPixels[static_cast<size_t>(normalized)];
-        return ClampMoveSplitMaxPixels(value);
-    }
-
-    inline int AimBehaviorMoveSplitDelayUs(int behavior)
-    {
-        if (const auto* tuning=ActiveSlotBehaviorTuning(); tuning && ClampAimBehaviorIndex(behavior)==ClampAimBehaviorIndex(View_aimBehavior())) return tuning->moveSplitDelayUs;
-        const int normalized = ClampAimBehaviorIndex(behavior);
-        if (const AimBehaviorPreset* preset = ActiveAimBehaviorPreset(normalized))
-            return ClampMoveSplitDelayUs(preset->moveSplitDelayUs);
-        const int value = aimBehaviorMoveSplitDelayUs[static_cast<size_t>(normalized)];
-        return ClampMoveSplitDelayUs(value);
-    }
-
-    inline float AimMethodAngularSpeedScale(int method)
-    {
-        const float value = aimMethodAngularSpeedScale[static_cast<size_t>(ClampAimMethodIndex(method))];
-        return ClampAimMethodAngularSpeedScalePercent(value) / 100.0f;
-    }
-
-    inline const AimMethodPreset* ActiveAimMethodPreset(int method,bool inheritTargetMotion=true)
-    {
-        const int normalizedMethod = ClampAimMethodIndex(method);
-        if (inheritTargetMotion && targetAimPlanEnabled && selectedAimPlan.overrideMotion && selectedAimMethod.method == normalizedMethod) return &selectedAimMethod;
-        if (View_aimModeState().enabled) {
-            thread_local AimMethodPreset slotMotion;
-            const AimPlan::Motion* resolved=nullptr;
-            if(View_aimModeState().motion.method==normalizedMethod) resolved=&View_aimModeState().motion;
-            else for(const auto& c:View_aimModeState().configs) if(c.presetId==View_aimBehaviorPresetId())
-                for(const auto& m:c.motions) if(m.method==normalizedMethod) resolved=&m;
-            if(resolved) {static_cast<AimPlan::Motion&>(slotMotion)=*resolved;return &slotMotion;}
-        }
-        const int normalizedBehavior = ClampAimBehaviorIndex(View_aimBehavior());
-        const AimMethodPreset* preset = AimMethodPresetForBehavior(normalizedBehavior);
-        if (!preset || ClampAimMethodIndex(preset->method) != normalizedMethod)
-            return nullptr;
-        return preset;
-    }
-
-    inline float RuntimeAimMethodAngularSpeedScale(int method,bool inheritTargetMotion=true)
-    {
-        if (const AimMethodPreset* preset = ActiveAimMethodPreset(method,inheritTargetMotion))
-            return ClampAimMethodAngularSpeedScalePercent(preset->angularSpeedScale) / 100.0f;
-        return AimMethodAngularSpeedScale(method);
-    }
-
-    inline float AimMethodAcceleration(int method)
-    {
-        if (ClampAimMethodIndex(method) != 4)
-            return 0.0f;
-        const float value = aimAccelLimitedAcceleration;
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 20.0f) : 0.1f;
-    }
-
-    inline float RuntimeAimMethodAcceleration(int method,bool inheritTargetMotion=true)
-    {
-        if (ClampAimMethodIndex(method) != 4)
-            return 0.0f;
-        if (const AimMethodPreset* preset = ActiveAimMethodPreset(method,inheritTargetMotion)) {
-            const float value = preset->accelLimitedAcceleration;
-            return std::isfinite(value) ? std::clamp(value, 0.0f, 20.0f) : 0.1f;
-        }
-        return AimMethodAcceleration(method);
-    }
-
-    inline float AimConstantAngularSpeedDeg()
-    {
-        return ClampAimConstantAngularSpeedDeg(aimConstantAngularSpeedDeg);
-    }
-
-    inline float RuntimeAimConstantAngularSpeedDeg(bool inheritTargetMotion=true)
-    {
-        if (const AimMethodPreset* preset = ActiveAimMethodPreset(5,inheritTargetMotion))
-            return ClampAimConstantAngularSpeedDeg(preset->constantAngularSpeedDeg);
-        return AimConstantAngularSpeedDeg();
-    }
-
-    inline float AimBehaviorAcceleration(int behavior)
-    {
-        return RuntimeAimMethodAcceleration(AimBehaviorMethod(behavior));
-    }
-
-    inline float AimPiecewiseNearDegrees(const AimMethodPreset* preset = nullptr)
-    {
-        const float value = preset ? preset->piecewiseNearDegrees : aimPiecewiseNearDegrees;
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 30.0f) : 2.0f;
-    }
-
-    inline float AimPiecewiseMidDegrees(const AimMethodPreset* preset = nullptr)
-    {
-        const float raw = preset ? preset->piecewiseMidDegrees : aimPiecewiseMidDegrees;
-        const float value = std::isfinite(raw) ? raw : 6.0f;
-        return std::clamp(value, AimPiecewiseNearDegrees(preset), 45.0f);
-    }
-
-    inline float AimPiecewiseFarDegrees(const AimMethodPreset* preset = nullptr)
-    {
-        const float raw = preset ? preset->piecewiseFarDegrees : aimPiecewiseFarDegrees;
-        const float value = std::isfinite(raw) ? raw : 12.0f;
-        return std::clamp(value, AimPiecewiseMidDegrees(preset), 60.0f);
-    }
-
-    inline float AimPiecewiseNearScale(const AimMethodPreset* preset = nullptr)
-    {
-        const float value = preset ? preset->piecewiseNearScale : aimPiecewiseNearScale;
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.20f;
-    }
-
-    inline float AimPiecewiseMidScale(const AimMethodPreset* preset = nullptr)
-    {
-        const float value = preset ? preset->piecewiseMidScale : aimPiecewiseMidScale;
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.45f;
-    }
-
-    inline float AimPiecewiseFarScale(const AimMethodPreset* preset = nullptr)
-    {
-        const float value = preset ? preset->piecewiseFarScale : aimPiecewiseFarScale;
-        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.75f;
-    }
-
-    inline float AimBehaviorSmoothInput(int behavior, float scalePercent, float runtimeScale = 1.0f)
-    {
-        const float scale = std::isfinite(scalePercent) ? std::clamp(scalePercent, 0.0f, 100.0f) : 100.0f;
+        const float scale = std::isfinite(scalePercent) ? std::clamp(scalePercent, 0.0f, 300.0f) : 100.0f;
         const float extraScale = std::isfinite(runtimeScale) ? std::clamp(runtimeScale, 0.0f, 2.0f) : 1.0f;
-        return (AimBehaviorBaseSpeed(behavior) / 100.0f) * (scale / 100.0f) * extraScale;
+        return (scale / 100.0f) * extraScale;
     }
 
     // ---- Hero-specific legacy INI migration flags ----
@@ -1303,6 +1054,8 @@ namespace OW { namespace Config {
     inline float referenceGameSensitivity = 15.0f;    // game sens used when counts-per-radian was measured
     inline bool  autoScaleByGameSensitivity = false;  // scale counts by reference/current game sensitivity
     inline bool  autoReadGameMouseSensitivity = false; // read current game sens from DMA when available
+    inline bool  autoScopedZoomCompensation = true;    // compensate counts/rad by 100/scopedRelativeSensitivityPercent when scoped
+    inline float scopedRelativeSensitivityPercent = 37.89f; // in-game relative aim sensitivity while zoomed (10-100%)
     inline float detectedGameMouseSensitivity = 0.0f;  // runtime-only DMA-read current game sens
     inline bool  gameMouseSensitivityAutoDetected = false;
     inline float& outputAimSensitivity = outputCountsPerRadian;     // legacy config/code alias
@@ -1374,6 +1127,9 @@ namespace OW { namespace Config {
         bool autoReadGameMouseSensitivity = false;
         bool gameMouseSensitivityAutoDetected = false;
         bool autoScaleByGameSensitivity = false;
+        bool autoScopedZoomCompensation = true;
+        float scopedRelativeSensitivityPercent = 37.89f;
+        float scopedCountsMultiplier = 100.0f / 37.89f;
     };
 
     inline OutputConversionSnapshot ReadOutputConversionSnapshot()
@@ -1392,6 +1148,12 @@ namespace OW { namespace Config {
         snapshot.autoReadGameMouseSensitivity = autoReadGameMouseSensitivity;
         snapshot.gameMouseSensitivityAutoDetected = gameMouseSensitivityAutoDetected;
         snapshot.autoScaleByGameSensitivity = autoScaleByGameSensitivity;
+        snapshot.autoScopedZoomCompensation = autoScopedZoomCompensation;
+        snapshot.scopedRelativeSensitivityPercent =
+            std::isfinite(scopedRelativeSensitivityPercent)
+                ? std::clamp(scopedRelativeSensitivityPercent, 10.0f, 100.0f)
+                : 37.89f;
+        snapshot.scopedCountsMultiplier = 100.0f / snapshot.scopedRelativeSensitivityPercent;
         snapshot.effectiveGameSensitivity =
             (autoReadGameMouseSensitivity &&
              gameMouseSensitivityAutoDetected &&
@@ -1453,6 +1215,20 @@ namespace OW { namespace Config {
     {
         std::lock_guard<std::mutex> lock(outputCalibrationMutex);
         autoScaleByGameSensitivity = enabled;
+    }
+
+    inline void SetAutoScopedZoomCompensation(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(outputCalibrationMutex);
+        autoScopedZoomCompensation = enabled;
+    }
+
+    inline void SetScopedRelativeSensitivityPercent(float percent)
+    {
+        if (!std::isfinite(percent))
+            return;
+        std::lock_guard<std::mutex> lock(outputCalibrationMutex);
+        scopedRelativeSensitivityPercent = std::clamp(percent, 10.0f, 100.0f);
     }
 
     inline float OutputBaseCountsPerRadian()
@@ -1518,11 +1294,6 @@ namespace OW { namespace Config {
         return ReadOutputConversionSnapshot().pitchCountsPerRadian;
     }
 
-    // ---- Mouse movement splitting ----
-    inline bool moveSplitEnabled = true;       // Enable micro-splitting of mouse moves
-    inline int moveSplitMaxPixels = 4;         // Legacy name: relative device counts per micro-move chunk (1-50)
-    inline int moveSplitDelayUs = 800;         // Microsecond delay between chunks (100-5000)
-
     // ---- Per-hero aim/trigger presets ----
     struct TriggerPreset {
         // This flag belongs to the global trigger preset. Hero trigger slots
@@ -1540,6 +1311,40 @@ namespace OW { namespace Config {
         bool ignoreInvisible = true;
         TriggerBoneMask boneMask = kDefaultTriggerBoneMask;
         bool drawHitbox = false;
+        // Pure Trigger timing, confirmed-shot release, Head-Intent Defer & sweep gate.
+        float delayMinMs = 0.0f;
+        float delayMaxMs = 0.0f;
+        float clickHoldMaxMs = 36.0f;
+        bool releaseOnShotConfirmed = true;
+        bool headIntentDeferEnabled = true;
+        float headIntentMaxWaitMs = 40.0f;
+        bool maxSweepSpeedGateEnabled = true;
+        float maxSweepSpeedDegPerSec = 450.0f;
+    };
+
+    // ---- Peer module: Ghost (1kHz passive sensitivity compression / aim slowdown) ----
+    struct GhostPreset {
+        bool enabled = false;
+        int mode = 0;                        // 0=Hold, 1=Toggle, 2=Always
+        int key = 1;                         // reuses AimActivationIndex (None=none when Always)
+        float minYawGain = 0.55f;            // [0.20, 1.00]
+        float minPitchGain = 0.70f;          // [0.20, 1.00]
+        float innerRadiusScale = 1.0f;       // [0.50, 1.50] * hitbox capsule radius
+        float outerRadiusScale = 2.2f;       // [1.20, 4.00] * hitbox capsule radius (> inner + 0.2)
+        float gainSmoothEnterMs = 12.0f;     // [2, 60] ms scalar gain enter half-life
+        float gainSmoothExitMs = 25.0f;      // [5, 100] ms scalar gain exit half-life
+        float escapeSpeedStartDeg = 260.0f;  // [0=Off, 80..900] deg/s
+        float escapeSpeedFullDeg = 460.0f;   // [escapeStart+40 .. 1200] deg/s
+        float lowSpeedReleaseGain = 0.85f;   // 0=Off; [0.50..1.00] micro-adjust release inside hitbox
+        float lowSpeedCutoffDeg = 22.0f;     // [5..80] deg/s speed cutoff for micro-adjust release
+        float exitDirectionGain = 0.0f;      // 0=isotropic; [0.50..1.00] release floor when pulling away
+        TriggerBoneMask boneMask = kTriggerBoneHead | kTriggerBoneNeck | kTriggerBoneChest;
+        int targetTeam = 0;                  // 0=Enemy, 1=Ally, 2=Both
+        bool ignoreInvisible = true;
+        bool requireTargetable = false;
+        float maxDistance = 100.0f;          // [5, 250] m
+        float detectionScale = 100.0f;       // [50, 200] %
+        bool operator==(const GhostPreset&) const = default;
     };
 
     constexpr bool ShouldBlockTriggerForReload(bool disableWhileReloading,
@@ -1549,10 +1354,12 @@ namespace OW { namespace Config {
     }
 
     struct HeroPreset : AimBehaviorTuning {
-        int modeConfigVersion = 0;
         int releaseConfigVersion = 1;
-        int resolvedModeId = -2;
-        std::vector<SlotBehaviorConfig> behaviorConfigs;
+        // Strong reference to the shared OW::Remake::BehaviorPreset library.
+        OW::Remake::BehaviorPresetRef behaviorRef{};
+        // Tracking activation charge gate (0 = disabled; fallback ms = 0 means no timeout fallback).
+        float trackingMinCharge = 0.0f;
+        float trackingChargeFallbackMs = 0.0f;
         AimPlan::Plan aimPlan{};
         float fov = kDefaultFovDeg; // angular separation from current view direction, in degrees
         int fovMode = kFovModeFixed; // 0=fixed fov, 1=dynamic preset by distance
@@ -1567,22 +1374,11 @@ namespace OW { namespace Config {
         int barrierPolicy = static_cast<int>(BarrierPolicy::IgnoreBarrier);
         int roleUtilityMode = static_cast<int>(RoleUtilityMode::Auto);
         float hitbox = kDefaultHitboxScalePercent; // percentage of resolved bone+projectile window
-        int aimMode = 0;         // 0=Tracking, 1=Flick
-        int aimBehavior = kAimBehaviorTracking; // 0=Tracking, 1=Flick, 2=Flick2nd, 3=Reacquire, 4=MagneticTrigger
-        int aimBehaviorPresetId = -1;
-        int aimMethod = 0;       // legacy: smoothing method now comes from Misc behavior profiles
-        int smoothType = 0;      // legacy
-        float pidP = 0.5f;
-        float pidI = 0.01f;
-        float pidD = 0.1f;
-        float pidMaxIntegral = 10.0f;
-        float pidDeadzone = 1.0f;
-        int bezierControlPoints = 2;
-        float bezierCurvature = 0.5f;
-        float bezierSpeed = 50.0f;
+        int aimMode = 0;         // 0=Tracking, 1=Flick (projected from resolved behaviorRef)
+        int aimBehavior = kAimBehaviorTracking; // projected from resolved behaviorRef
         int key = 1;             // aim activation key index (reuses activation key VK list)
         bool requireActionHeld = false; // legacy compatibility projection; no longer an activation gate
-        bool prediction = true; // legacy compatibility projection; prediction is always enabled in V2
+        bool prediction = true; // legacy compatibility projection; prediction is always enabled
         int predictionMode = 0;   // legacy compatibility, normalized to Auto
         int predictionAlgorithm = static_cast<int>(OW::PredictionAlgorithm::BallisticIntercept);
         bool predictFovEntry = false;
@@ -1609,126 +1405,15 @@ namespace OW { namespace Config {
         TriggerPreset trigger{};
     };
 
-    inline AimPlan::Motion CaptureBehaviorMotion(int behavior, bool classDefaults = false) {
-        ScopedConfigRead configRead;
-        AimPlan::Motion m;
-        const auto* definition=classDefaults ? nullptr : ActiveAimBehaviorPreset(behavior);
-        const int methodId=definition?definition->methodPresetId:View_aimBehaviorMethodPreset()[ClampAimBehaviorIndex(behavior)];
-        if(const auto* method=FindAimMethodPreset(methodId)) return *method;
-        m.method=definition?definition->method:View_aimBehaviorMethod()[ClampAimBehaviorIndex(behavior)];
-        m.angularSpeedScale=AimMethodAngularSpeedScale(m.method)*100;
-        m.pidP=View_aimPidP();
-        m.pidI=View_aimPidI();
-        m.pidD=View_aimPidD();
-        m.pidMaxIntegral=View_aimPidMaxIntegral();
-        m.pidDeadzone=View_aimPidDeadzone();
-        m.bezierCurvature=View_aimBezierCurvature();
-        m.bezierSpeed=View_aimBezierSpeed();
-        m.piecewiseNearDegrees=aimPiecewiseNearDegrees;
-        m.piecewiseMidDegrees=aimPiecewiseMidDegrees;
-        m.piecewiseFarDegrees=aimPiecewiseFarDegrees;
-        m.piecewiseNearScale=aimPiecewiseNearScale;
-        m.piecewiseMidScale=aimPiecewiseMidScale;
-        m.piecewiseFarScale=aimPiecewiseFarScale;
-        m.accelLimitedAcceleration=aimAccelLimitedAcceleration;
-        m.constantAngularSpeedDeg=aimConstantAngularSpeedDeg;
-        m.hybridConstantSpeedDeg=aimHybridConstantSpeedDeg;
-        m.hybridMaxSpeedDeg=aimHybridMaxSpeedDeg;
-        m.hybridAccelerationDeg=aimHybridAccelerationDeg;
-        m.hybridDecelerationDeg=aimHybridDecelerationDeg;
-        m.hybridNearRadiusDeg=aimHybridNearRadiusDeg;
-        m.hybridTargetMotionGain=aimHybridTargetMotionGain;
-        m.hybridSuddenMotionBoost=aimHybridSuddenMotionBoost;
-        m.hybridDeadzoneDeg=aimHybridDeadzoneDeg;
-        m.bezierControlPoints=View_aimBezierControlPoints();
-        AimPlan::NormalizeMotion(m); return m;
-    }
-    inline SlotBehaviorConfig& EnsureSlotBehaviorConfig(HeroPreset& p,int id) {
-        auto it=std::find_if(p.behaviorConfigs.begin(),p.behaviorConfigs.end(),[&](const auto& c){return c.presetId==id;});
-        if(it==p.behaviorConfigs.end()) {p.behaviorConfigs.push_back({id}); return p.behaviorConfigs.back();}
-        return *it;
-    }
-    inline void StoreHeroBehaviorMode(HeroPreset& p) {
-        if(p.modeConfigVersion==0 || p.resolvedModeId< -1) return;
-        auto& c=EnsureSlotBehaviorConfig(p,p.resolvedModeId);
-        auto b=std::find_if(c.behaviors.begin(),c.behaviors.end(),[&](const auto& v){return v.behavior==p.aimBehavior;});
-        AimBehaviorTuning t=p; NormalizeBehaviorTuning(t);
-        if(b==c.behaviors.end()) c.behaviors.push_back({p.aimBehavior,t}); else b->tuning=t;
-        auto motion=p.aimPlan.motion; motion.method=ClampAimMethodIndex(p.aimMethod); AimPlan::NormalizeMotion(motion);
-        auto m=std::find_if(c.motions.begin(),c.motions.end(),[&](const auto& v){return v.method==motion.method;});
-        if(m==c.motions.end()) c.motions.push_back(motion); else *m=motion;
-    }
-    inline AimPlan::Motion& EnsureSlotMotion(HeroPreset& p,int method,bool reset=false) {
-        auto& c=EnsureSlotBehaviorConfig(p,p.aimBehaviorPresetId);
-        auto m=std::find_if(c.motions.begin(),c.motions.end(),[&](const auto& v){return v.method==method;});
-        if(m==c.motions.end() || reset) {
-            auto defaults=p.aimPlan.motion;
-            if(const auto* def=FindAimBehaviorPreset(p.aimBehaviorPresetId)) defaults=def->motion;
-            defaults.method=ClampAimMethodIndex(method);AimPlan::NormalizeMotion(defaults);
-            if(m==c.motions.end()) {c.motions.push_back(defaults);m=std::prev(c.motions.end());}
-            else *m=defaults;
-        }
-        return *m;
-    }
-    inline void ResolveHeroBehaviorMode(HeroPreset& p,bool reset=false) {
-        ScopedConfigRead configRead;
-        const bool legacy=p.modeConfigVersion==0;
-        std::erase_if(p.behaviorConfigs,[](const auto& c){return c.presetId>=0&&!FindAimBehaviorPreset(c.presetId);});
-        if(p.aimBehaviorPresetId<0 && p.aimPlan.overrideMotion) p.aimMethod=ClampAimMethodIndex(p.aimPlan.motion.method);
-        const auto* legacyDefinition=FindAimBehaviorPreset(p.aimBehaviorPresetId);
-        if(legacy && legacyDefinition && p.aimPlan.overrideMotion && p.aimPlan.motion.method!=legacyDefinition->method) {
-            p.aimBehavior=legacyDefinition->behavior;p.aimBehaviorPresetId=-1;
-        }
-        const auto* def=FindAimBehaviorPreset(p.aimBehaviorPresetId);
-        const int id=def?def->id:-1;
-        const int behavior=ClampAimBehaviorIndex(def?def->behavior:p.aimBehavior);
-        AimPlan::Motion defaults=def?def->motion:CaptureBehaviorMotion(behavior);
-        defaults.method=ClampAimMethodIndex(def?def->method:(p.aimPlan.overrideMotion?p.aimPlan.motion.method:defaults.method));
-        if(legacy && p.aimPlan.overrideMotion) defaults=p.aimPlan.motion;
-        auto& initialConfig=EnsureSlotBehaviorConfig(p,id);
-        auto initialBehavior=std::find_if(initialConfig.behaviors.begin(),initialConfig.behaviors.end(),
-            [&](const auto& v){return v.behavior==behavior;});
-        const bool hasStoredBehavior = initialBehavior != initialConfig.behaviors.end();
-        const int storedFirePolicy = hasStoredBehavior
-            ? initialBehavior->tuning.firePolicy
-            : p.firePolicy;
-        // Keep the existing synchronization path for every behavior tuning
-        // field. Fire Policy is owned by the behavior entry, so protect an
-        // already stored value from the Slot-level compatibility projection.
-        StoreHeroBehaviorMode(p);
-        auto& c=EnsureSlotBehaviorConfig(p,id);
-        auto b=std::find_if(c.behaviors.begin(),c.behaviors.end(),[&](const auto& v){return v.behavior==behavior;});
-        if(hasStoredBehavior && !reset && b!=c.behaviors.end())
-            b->tuning.firePolicy=storedFirePolicy;
-        // A saved behavior configuration owns its Fire Policy and tuning.
-        // Slot-level fields are only a migration source for files that have
-        // no matching behavior entry yet.
-        AimBehaviorTuning tuning = hasStoredBehavior && !reset
-            ? b->tuning
-            : def
-                ? static_cast<const AimBehaviorTuning&>(*def)
-                : static_cast<const AimBehaviorTuning&>(p);
-        if(legacy) {
-            tuning=p;
-            tuning.baseSpeed=def?def->baseSpeed:aimBehaviorBaseSpeed[behavior];
-            tuning.startLimiter=def?def->startLimiter:aimBehaviorStartLimiterProfiles[behavior];
-            tuning.moveSplitEnabled=def?def->moveSplitEnabled:aimBehaviorMoveSplitEnabled[behavior];
-            tuning.moveSplitMaxPixels=def?def->moveSplitMaxPixels:aimBehaviorMoveSplitMaxPixels[behavior];
-            tuning.moveSplitDelayUs=def?def->moveSplitDelayUs:aimBehaviorMoveSplitDelayUs[behavior];
-        }
-        if(b==c.behaviors.end()) {c.behaviors.push_back({behavior,tuning});b=std::prev(c.behaviors.end());}
-        if(reset) b->tuning=tuning;
-        auto m=std::find_if(c.motions.begin(),c.motions.end(),[&](const auto& v){return v.method==defaults.method;});
-        if(m==c.motions.end()) {c.motions.push_back(defaults);m=std::prev(c.motions.end());}
-        if(reset) *m=defaults;
-        NormalizeBehaviorTuning(b->tuning);AimPlan::NormalizeMotion(*m);
-        static_cast<AimBehaviorTuning&>(p)=b->tuning;
-        NormalizeBehaviorTuning(p);
-        p.aimBehaviorPresetId=id;p.resolvedModeId=id;p.modeConfigVersion=1;
-        p.aimBehavior=behavior;p.aimMode=(behavior==0?0:1);
-        p.aimMethod=defaults.method;p.aimPlan.overrideMotion=true;p.aimPlan.motion=*m;
-        if(behavior==kAimBehaviorFlick2nd && p.flick2ndInnerMethod>=0 && p.flick2ndInnerMethod!=p.aimMethod)
-            EnsureSlotMotion(p,p.flick2ndInnerMethod,reset);
+    // Synchronize runtime projection fields of HeroPreset from its strong-referenced BehaviorPreset.
+    inline void ProjectBehaviorPresetToHeroPreset(HeroPreset& p) {
+        OW::Remake::NormalizeBehaviorPresetRef(p.behaviorRef);
+        const OW::Remake::BehaviorPreset resolved = ResolveBehaviorPreset(p.behaviorRef);
+        const AimBehaviorTuning tuning = BehaviorTuningFromPreset(resolved);
+        static_cast<AimBehaviorTuning&>(p) = tuning;
+        p.aimBehavior = OW::Remake::LegacyBehaviorIndexFromKind(resolved.behavior);
+        p.aimMode = IsTrackingBehavior(p.aimBehavior) ? 0 : 1;
+        p.aimPlan.motion = resolved.motionParams;
     }
 
     inline float ResolveHeroPresetFovForDistance(const HeroPreset& preset, float distanceM)
@@ -1826,21 +1511,16 @@ namespace OW { namespace Config {
     };
 
     struct HeroSkillTrackingParams {
-        int aimBehavior = kAimBehaviorTracking;
-        int method = 0;
-        float smooth = 0.0f;
-        float speedScale = 100.0f;
         float fov = 0.0f;
         int bone = kAimBoneChest;
         float hitbox = 0.0f;     // percentage of resolved bone+projectile window; 0 disables the gate
-        int aimBehaviorPresetId = -1;
-        float yawScale = 100.0f;
-        float pitchScale = 100.0f;
+        OW::Remake::BehaviorPresetRef behaviorRef{ OW::Remake::kBuiltInPresetSkillProjectile };
     };
 
     enum AutoMeleeHealthMode { kMeleeAnyHealth = 0, kMeleeHealthPercent = 1, kMeleeHealthAbsolute = 2 };
     enum ZaryaAmmoSource { kZaryaAmmoLeftHoldEstimate = 0, kZaryaAmmoHudRecognition = 1, kZaryaAmmoDmaMemory = 2 };
     enum PunchStateSource { kPunchStateInferred = 0, kPunchStateDirect = 1 };
+    enum BlinkTurnMode { kBlinkTurnTargetReacquire = 0, kBlinkTurnFixed180 = 1 };
 
     struct HeroSkillSettings {
         bool enabled = false;
@@ -1915,9 +1595,14 @@ namespace OW { namespace Config {
         int zaryaAmmoSource = kZaryaAmmoLeftHoldEstimate;
         int zaryaAmmoThreshold = 6;
         int zaryaAmmoJitter = 2;
+        int blinkTurnMode = kBlinkTurnTargetReacquire; // 0 = Target Reacquire, 1 = Fixed 180 deg Yaw Flip
+        int blinkTurnDelayMs = 90;                     // 0..250 ms post-blink settle delay (early-triggers on >= 4m jump)
+        int blinkTurnWindowMs = 240;                   // 60..500 ms bounded turn execution window
+        bool blinkTurnInstantSnap = true;              // true = directSnap fast turn, false = preset rule planner
     };
 
     using HeroSkillPresetStore = std::unordered_map<uint64_t, std::unordered_map<std::string, HeroSkillSettings>>;
+    using HeroGhostPresetStore = std::unordered_map<uint64_t, GhostPreset>;
 
     inline std::unordered_map<uint64_t, std::array<HeroSlotPreset, kMaxHeroPresetSlots>> heroAimPresets;
     inline decltype(heroAimPresets)& View_heroAimPresets();
@@ -1926,6 +1611,8 @@ namespace OW { namespace Config {
     inline decltype(heroTriggerPresets)& View_heroTriggerPresets();
     inline const decltype(heroTriggerPresets)& Read_heroTriggerPresets();
     inline HeroSkillPresetStore heroSkillPresets;
+    inline HeroGhostPresetStore heroGhostPresets;
+    inline GhostPreset systemGhostPreset{};
     using PredictionProfileStore = std::unordered_map<std::string, PredictionProfile>;
     // Shared by Aim, Trigger and Hero Skill prediction consumers.  Access is
     // serialized in WeaponSpec.cpp so runtime reads receive a complete copy.
@@ -1972,6 +1659,7 @@ namespace OW { namespace Config {
         case OW::GameData::MakeHeroId(0x13B): // Ana
         case OW::GameData::MakeHeroId(0x200): // Ashe
         case OW::GameData::MakeHeroId(0x32A): // Freja
+        case OW::GameData::MakeHeroId(0x4D8): // Emre
             return true;
         default:
             return false;
@@ -2013,6 +1701,14 @@ namespace OW { namespace Config {
     HeroPreset GetSystemHeroPreset();
     void SetSystemAimPreset(const HeroPreset& preset);
     void SetSystemTriggerPreset(const HeroPreset& preset);
+    GhostPreset ValidateGhostPreset(GhostPreset preset);
+    GhostPreset GetSystemGhostPreset();
+    void SetSystemGhostPreset(const GhostPreset& preset);
+    bool HasHeroGhostPreset(uint64_t heroId);
+    GhostPreset GetHeroGhostPresetOrDefault(uint64_t heroId);
+    void SetHeroGhostPreset(uint64_t heroId, const GhostPreset& preset);
+    void ClearHeroGhostPreset(uint64_t heroId);
+    GhostPreset ResolveEffectiveGhostPreset(uint64_t heroId);
     bool SaveHeroConfig(const std::string& path);
     bool SaveHeroConfigForHero(const std::string& path, uint64_t heroId);
     void LoadHeroConfig(const std::string& path);
@@ -2071,196 +1767,72 @@ namespace OW { namespace Config {
     };
 
     // Authority is written only under Config::mutex. Published versions own all data.
+#define OW_CONFIG_VALUE_SCALAR_FIELDS(X) \
+    X(Bone) X(Flick) X(Flick_smooth) X(Fov) X(Fov2) X(Prediction) X(Smooth) \
+    X(Tracking) X(Tracking_smooth) X(activeBehaviorRef) \
+    X(activeResolvedBehaviorPreset) X(activeBehaviorTuning) \
+    X(aimBehavior) X(aimMethod) \
+    X(aim_key) X(aimbotAttack) X(aimbotAutoshot) X(aimbotBoneMask) \
+    X(aimbotDynamicFovPresetId) X(aimbotFirePolicy) X(aimbotFlick2ndBoxPadding) \
+    X(aimbotFlick2ndInnerMethod) X(aimbotFlick2ndInnerRadius) \
+    X(aimbotFlick2ndInnerSmoothScale) X(aimbotFlick2ndTriggerGate) \
+    X(aimbotFlickPostFireDelayMs) X(aimbotFlickShotClampMs) \
+    X(aimbotFovEntryMaxOutsideDeg) \
+    X(aimbotFovEntryPredictionMs) X(aimbotFovMode) X(aimbotIgnoreInvisible) \
+    X(aimbotContourEnabled) X(aimbotKeepFiring) X(aimbotLockTime) \
+    X(aimbotMagneticPostFirePauseMs) X(aimbotMagneticPostFirePitchScale) \
+    X(aimbotMagneticPostFireYawScale) X(aimbotMagneticPreFireBoostScale) \
+    X(aimbotMagneticPreFireBoostWindowMs) X(aimbotMagneticRecoveryMs) \
+    X(aimbotMagneticShotIntervalMs) X(aimbotMaxAim) X(aimbotMaxCharge) \
+    X(aimbotMaxDist) X(aimbotMaxHead) X(aimbotMinCharge) X(aimbotMinDist) \
+    X(aimbotPitchScale) X(aimbotPredictFovEntry) X(aimbotPredictionMode) \
+    X(aimPlan) X(aimbotPriority) X(aimbotRequireActionHeld) X(aimbotStickiness) \
+    X(aimbotTeam) X(aimbotTrace) X(aimbotTrackingChargeFallbackMs) \
+    X(aimbotTrackingDeadzone) X(aimbotTrackingMinCharge) X(aimbotUnlock) \
+    X(autobone) X(autoscalefov) X(hitbox) X(triggerbot) X(triggerbot2) \
+    X(triggerbotBoneMask) X(triggerbotChargeAware) \
+    X(triggerbotDisableWhileReloading) X(triggerbotIgnoreInvisible) \
+    X(triggerbotKey) X(triggerbotMinCharge) X(triggerbotMaxCharge) \
+    X(triggerbotMode) X(triggerbotShotInterval) \
+    X(triggerbotDelayMinMs) X(triggerbotDelayMaxMs) \
+    X(triggerbotClickHoldMaxMs) X(triggerbotReleaseOnShotConfirmed) \
+    X(triggerbotHeadIntentDeferEnabled) X(triggerbotHeadIntentMaxWaitMs) \
+    X(triggerbotMaxSweepSpeedGateEnabled) X(triggerbotMaxSweepSpeedDegPerSec)
+
+#define OW_CONFIG_VALUE_MERGED_STORES(X) \
+    X(behaviorPresets) X(dynamicFovPresets)
+
+#define OW_CONFIG_VALUE_HERO_STORES(X) \
+    X(heroAimPresets) X(heroTriggerPresets)
+
     struct ConfigValues {
         std::uint64_t version = 0;
-        AimModeRuntime aimModeState{};
-        int nextAimBehaviorPresetId=1;
-        decltype(Config::Bone) Bone;
-        decltype(Config::Flick) Flick;
-        decltype(Config::Flick_smooth) Flick_smooth;
-        decltype(Config::Fov) Fov;
-        decltype(Config::Fov2) Fov2;
-        decltype(Config::Prediction) Prediction;
-        decltype(Config::Smooth) Smooth;
-        decltype(Config::Tracking) Tracking;
-        decltype(Config::Tracking_smooth) Tracking_smooth;
-        decltype(Config::aimBehavior) aimBehavior;
-        decltype(Config::aimBehaviorMethod) aimBehaviorMethod;
-        decltype(Config::aimBehaviorMethodPreset) aimBehaviorMethodPreset;
-        decltype(Config::aimBehaviorPresetId) aimBehaviorPresetId;
-        SharedConfigStore<decltype(Config::aimBehaviorPresets)> aimBehaviorPresets;
-        decltype(Config::aimBezierControlPoints) aimBezierControlPoints;
-        decltype(Config::aimBezierCurvature) aimBezierCurvature;
-        decltype(Config::aimBezierSpeed) aimBezierSpeed;
-        decltype(Config::aimMethod) aimMethod;
-        SharedConfigStore<decltype(Config::aimMethodPresets)> aimMethodPresets;
-        decltype(Config::aimPidD) aimPidD;
-        decltype(Config::aimPidDeadzone) aimPidDeadzone;
-        decltype(Config::aimPidI) aimPidI;
-        decltype(Config::aimPidMaxIntegral) aimPidMaxIntegral;
-        decltype(Config::aimPidP) aimPidP;
-        decltype(Config::aim_key) aim_key;
-        decltype(Config::aimbotAttack) aimbotAttack;
-        decltype(Config::aimbotAutoshot) aimbotAutoshot;
-        decltype(Config::aimbotBoneMask) aimbotBoneMask;
-        decltype(Config::aimbotDynamicFovPresetId) aimbotDynamicFovPresetId;
-        decltype(Config::aimbotFirePolicy) aimbotFirePolicy;
-        decltype(Config::aimbotFlick2ndBoxPadding) aimbotFlick2ndBoxPadding;
-        decltype(Config::aimbotFlick2ndInnerMethod) aimbotFlick2ndInnerMethod;
-        decltype(Config::aimbotFlick2ndInnerRadius) aimbotFlick2ndInnerRadius;
-        decltype(Config::aimbotFlick2ndInnerSmoothScale) aimbotFlick2ndInnerSmoothScale;
-        decltype(Config::aimbotFlick2ndTriggerGate) aimbotFlick2ndTriggerGate;
-        decltype(Config::aimbotFlickPostFireDelayMs) aimbotFlickPostFireDelayMs;
-        decltype(Config::aimbotFlickShotClampMs) aimbotFlickShotClampMs;
-        decltype(Config::aimbotFlickTrajectoryApexWindowMs) aimbotFlickTrajectoryApexWindowMs;
-        decltype(Config::aimbotFlickTrajectoryWait) aimbotFlickTrajectoryWait;
-        decltype(Config::aimbotFlickTrajectoryWaitMs) aimbotFlickTrajectoryWaitMs;
-        decltype(Config::aimbotFovEntryMaxOutsideDeg) aimbotFovEntryMaxOutsideDeg;
-        decltype(Config::aimbotFovEntryPredictionMs) aimbotFovEntryPredictionMs;
-        decltype(Config::aimbotFovMode) aimbotFovMode;
-        decltype(Config::aimbotIgnoreInvisible) aimbotIgnoreInvisible;
-        decltype(Config::aimbotContourEnabled) aimbotContourEnabled;
-        decltype(Config::aimbotKeepFiring) aimbotKeepFiring;
-        decltype(Config::aimbotLockTime) aimbotLockTime;
-        decltype(Config::aimbotMagneticPostFirePauseMs) aimbotMagneticPostFirePauseMs;
-        decltype(Config::aimbotMagneticPostFirePitchScale) aimbotMagneticPostFirePitchScale;
-        decltype(Config::aimbotMagneticPostFireYawScale) aimbotMagneticPostFireYawScale;
-        decltype(Config::aimbotMagneticPreFireBoostScale) aimbotMagneticPreFireBoostScale;
-        decltype(Config::aimbotMagneticPreFireBoostWindowMs) aimbotMagneticPreFireBoostWindowMs;
-        decltype(Config::aimbotMagneticRecoveryMs) aimbotMagneticRecoveryMs;
-        decltype(Config::aimbotMagneticShotIntervalMs) aimbotMagneticShotIntervalMs;
-        decltype(Config::aimbotMaxAim) aimbotMaxAim;
-        decltype(Config::aimbotMaxCharge) aimbotMaxCharge;
-        decltype(Config::aimbotMaxDist) aimbotMaxDist;
-        decltype(Config::aimbotMaxHead) aimbotMaxHead;
-        decltype(Config::aimbotMinCharge) aimbotMinCharge;
-        decltype(Config::aimbotMinDist) aimbotMinDist;
-        decltype(Config::aimbotPitchScale) aimbotPitchScale;
-        decltype(Config::aimbotPredictFovEntry) aimbotPredictFovEntry;
-        decltype(Config::aimbotPredictionMode) aimbotPredictionMode;
-        AimPlan::Plan aimPlan;
-        decltype(Config::aimbotPriority) aimbotPriority;
-        decltype(Config::aimbotRequireActionHeld) aimbotRequireActionHeld;
-        decltype(Config::aimbotStickiness) aimbotStickiness;
-        decltype(Config::aimbotTeam) aimbotTeam;
-        decltype(Config::aimbotTrace) aimbotTrace;
-        decltype(Config::aimbotTrackingDeadzone) aimbotTrackingDeadzone;
-        decltype(Config::aimbotUnlock) aimbotUnlock;
-        decltype(Config::autobone) autobone;
-        decltype(Config::autoscalefov) autoscalefov;
-        SharedConfigStore<decltype(Config::dynamicFovPresets)> dynamicFovPresets;
-        SharedConfigStore<decltype(Config::heroAimPresets)> heroAimPresets;
-        SharedConfigStore<decltype(Config::heroTriggerPresets)> heroTriggerPresets;
+        int nextBehaviorPresetId = OW::Remake::kBuiltInPresetCount;
+#define OW_CFG_DECL(name) decltype(Config::name) name{};
+        OW_CONFIG_VALUE_SCALAR_FIELDS(OW_CFG_DECL)
+#undef OW_CFG_DECL
+#define OW_CFG_STORE(name) SharedConfigStore<decltype(Config::name)> name;
+        OW_CONFIG_VALUE_MERGED_STORES(OW_CFG_STORE)
+        OW_CONFIG_VALUE_HERO_STORES(OW_CFG_STORE)
+#undef OW_CFG_STORE
         SharedConfigStore<HeroSkillPresetStore> heroSkillPresets;
-        decltype(Config::hitbox) hitbox;
-        decltype(Config::triggerbot) triggerbot;
-        decltype(Config::triggerbot2) triggerbot2;
-        decltype(Config::triggerbotBoneMask) triggerbotBoneMask;
-        decltype(Config::triggerbotChargeAware) triggerbotChargeAware;
-        decltype(Config::triggerbotDisableWhileReloading) triggerbotDisableWhileReloading;
-        decltype(Config::triggerbotIgnoreInvisible) triggerbotIgnoreInvisible;
-        decltype(Config::triggerbotKey) triggerbotKey;
-        decltype(Config::triggerbotMinCharge) triggerbotMinCharge;
-        decltype(Config::triggerbotMaxCharge) triggerbotMaxCharge;
-        decltype(Config::triggerbotMode) triggerbotMode;
-        decltype(Config::triggerbotShotInterval) triggerbotShotInterval;
+        SharedConfigStore<HeroGhostPresetStore> heroGhostPresets;
+        GhostPreset systemGhostPreset{};
     };
     inline std::atomic<std::shared_ptr<const ConfigValues>> publishedConfigValues;
     inline std::uint64_t configValuesVersion = 0; // guarded by mutex
     inline ConfigValues CaptureConfigValuesUnlocked() {
         ConfigValues value;
         value.version = configValuesVersion;
-        value.Bone = Bone;
-        value.Flick = Flick;
-        value.Flick_smooth = Flick_smooth;
-        value.Fov = Fov;
-        value.Fov2 = Fov2;
-        value.Prediction = Prediction;
-        value.Smooth = Smooth;
-        value.Tracking = Tracking;
-        value.Tracking_smooth = Tracking_smooth;
-        value.aimBehavior = aimBehavior;
-        value.aimBehaviorMethod = aimBehaviorMethod;
-        value.aimBehaviorMethodPreset = aimBehaviorMethodPreset;
-        value.aimBehaviorPresetId = aimBehaviorPresetId;
-        value.aimBehaviorPresets = aimBehaviorPresets;
-        value.aimBezierControlPoints = aimBezierControlPoints;
-        value.aimBezierCurvature = aimBezierCurvature;
-        value.aimBezierSpeed = aimBezierSpeed;
-        value.nextAimBehaviorPresetId=nextAimBehaviorPresetId;
-        value.aimModeState = aimModeState;
-        value.aimMethod = aimMethod;
-        value.aimMethodPresets = aimMethodPresets;
-        value.aimPidD = aimPidD;
-        value.aimPidDeadzone = aimPidDeadzone;
-        value.aimPidI = aimPidI;
-        value.aimPidMaxIntegral = aimPidMaxIntegral;
-        value.aimPidP = aimPidP;
-        value.aim_key = aim_key;
-        value.aimbotAttack = aimbotAttack;
-        value.aimbotAutoshot = aimbotAutoshot;
-        value.aimbotBoneMask = aimbotBoneMask;
-        value.aimbotDynamicFovPresetId = aimbotDynamicFovPresetId;
-        value.aimbotFirePolicy = aimbotFirePolicy;
-        value.aimbotFlick2ndBoxPadding = aimbotFlick2ndBoxPadding;
-        value.aimbotFlick2ndInnerMethod = aimbotFlick2ndInnerMethod;
-        value.aimbotFlick2ndInnerRadius = aimbotFlick2ndInnerRadius;
-        value.aimbotFlick2ndInnerSmoothScale = aimbotFlick2ndInnerSmoothScale;
-        value.aimbotFlick2ndTriggerGate = aimbotFlick2ndTriggerGate;
-        value.aimbotFlickPostFireDelayMs = aimbotFlickPostFireDelayMs;
-        value.aimbotFlickShotClampMs = aimbotFlickShotClampMs;
-        value.aimbotFlickTrajectoryApexWindowMs = aimbotFlickTrajectoryApexWindowMs;
-        value.aimbotFlickTrajectoryWait = aimbotFlickTrajectoryWait;
-        value.aimbotFlickTrajectoryWaitMs = aimbotFlickTrajectoryWaitMs;
-        value.aimbotFovEntryMaxOutsideDeg = aimbotFovEntryMaxOutsideDeg;
-        value.aimbotFovEntryPredictionMs = aimbotFovEntryPredictionMs;
-        value.aimbotFovMode = aimbotFovMode;
-        value.aimbotIgnoreInvisible = aimbotIgnoreInvisible;
-        value.aimbotContourEnabled = aimbotContourEnabled;
-        value.aimbotKeepFiring = aimbotKeepFiring;
-        value.aimbotLockTime = aimbotLockTime;
-        value.aimbotMagneticPostFirePauseMs = aimbotMagneticPostFirePauseMs;
-        value.aimbotMagneticPostFirePitchScale = aimbotMagneticPostFirePitchScale;
-        value.aimbotMagneticPostFireYawScale = aimbotMagneticPostFireYawScale;
-        value.aimbotMagneticPreFireBoostScale = aimbotMagneticPreFireBoostScale;
-        value.aimbotMagneticPreFireBoostWindowMs = aimbotMagneticPreFireBoostWindowMs;
-        value.aimbotMagneticRecoveryMs = aimbotMagneticRecoveryMs;
-        value.aimbotMagneticShotIntervalMs = aimbotMagneticShotIntervalMs;
-        value.aimbotMaxAim = aimbotMaxAim;
-        value.aimbotMaxCharge = aimbotMaxCharge;
-        value.aimbotMaxDist = aimbotMaxDist;
-        value.aimbotMaxHead = aimbotMaxHead;
-        value.aimbotMinCharge = aimbotMinCharge;
-        value.aimbotMinDist = aimbotMinDist;
-        value.aimbotPitchScale = aimbotPitchScale;
-        value.aimbotPredictFovEntry = aimbotPredictFovEntry;
-        value.aimbotPredictionMode = aimbotPredictionMode;
-        value.aimPlan = aimPlan;
-        value.aimbotPriority = aimbotPriority;
-        value.aimbotRequireActionHeld = aimbotRequireActionHeld;
-        value.aimbotStickiness = aimbotStickiness;
-        value.aimbotTeam = aimbotTeam;
-        value.aimbotTrace = aimbotTrace;
-        value.aimbotTrackingDeadzone = aimbotTrackingDeadzone;
-        value.aimbotUnlock = aimbotUnlock;
-        value.autobone = autobone;
-        value.autoscalefov = autoscalefov;
-        value.dynamicFovPresets = dynamicFovPresets;
-        value.heroAimPresets = heroAimPresets;
-        value.heroTriggerPresets = heroTriggerPresets;
+        value.nextBehaviorPresetId = nextBehaviorPresetId;
+#define OW_CFG_COPY(name) value.name = name;
+        OW_CONFIG_VALUE_SCALAR_FIELDS(OW_CFG_COPY)
+        OW_CONFIG_VALUE_MERGED_STORES(OW_CFG_COPY)
+        OW_CONFIG_VALUE_HERO_STORES(OW_CFG_COPY)
+#undef OW_CFG_COPY
         value.heroSkillPresets = heroSkillPresets;
-        value.hitbox = hitbox;
-        value.triggerbot = triggerbot;
-        value.triggerbot2 = triggerbot2;
-        value.triggerbotBoneMask = triggerbotBoneMask;
-        value.triggerbotChargeAware = triggerbotChargeAware;
-        value.triggerbotDisableWhileReloading = triggerbotDisableWhileReloading;
-        value.triggerbotIgnoreInvisible = triggerbotIgnoreInvisible;
-        value.triggerbotKey = triggerbotKey;
-        value.triggerbotMinCharge = triggerbotMinCharge;
-        value.triggerbotMaxCharge = triggerbotMaxCharge;
-        value.triggerbotMode = triggerbotMode;
-        value.triggerbotShotInterval = triggerbotShotInterval;
+        value.heroGhostPresets = heroGhostPresets;
+        value.systemGhostPreset = systemGhostPreset;
         return value;
     }
     inline void PublishConfigValuesUnlocked() {
@@ -2287,105 +1859,20 @@ namespace OW { namespace Config {
         single = *SnapshotConfigValues();
         return single;
     }
-    inline decltype(Bone)& View_Bone() { return configAuthority ? Bone : CurrentConfigValues().Bone; }
-    inline decltype(Flick)& View_Flick() { return configAuthority ? Flick : CurrentConfigValues().Flick; }
-    inline decltype(Flick_smooth)& View_Flick_smooth() { return configAuthority ? Flick_smooth : CurrentConfigValues().Flick_smooth; }
-    inline decltype(Fov)& View_Fov() { return configAuthority ? Fov : CurrentConfigValues().Fov; }
-    inline decltype(Fov2)& View_Fov2() { return configAuthority ? Fov2 : CurrentConfigValues().Fov2; }
-    inline decltype(Prediction)& View_Prediction() { return configAuthority ? Prediction : CurrentConfigValues().Prediction; }
-    inline decltype(Smooth)& View_Smooth() { return configAuthority ? Smooth : CurrentConfigValues().Smooth; }
-    inline decltype(Tracking)& View_Tracking() { return configAuthority ? Tracking : CurrentConfigValues().Tracking; }
-    inline decltype(Tracking_smooth)& View_Tracking_smooth() { return configAuthority ? Tracking_smooth : CurrentConfigValues().Tracking_smooth; }
-    inline decltype(aimBehavior)& View_aimBehavior() { return configAuthority ? aimBehavior : CurrentConfigValues().aimBehavior; }
-    inline decltype(aimBehaviorMethod)& View_aimBehaviorMethod() { return configAuthority ? aimBehaviorMethod : CurrentConfigValues().aimBehaviorMethod; }
-    inline decltype(aimBehaviorMethodPreset)& View_aimBehaviorMethodPreset() { return configAuthority ? aimBehaviorMethodPreset : CurrentConfigValues().aimBehaviorMethodPreset; }
-    inline decltype(aimBehaviorPresetId)& View_aimBehaviorPresetId() { return configAuthority ? aimBehaviorPresetId : CurrentConfigValues().aimBehaviorPresetId; }
-    inline decltype(aimBehaviorPresets)& View_aimBehaviorPresets() { return configAuthority ? aimBehaviorPresets : CurrentConfigValues().aimBehaviorPresets.Write(); }
-    inline const decltype(aimBehaviorPresets)& Read_aimBehaviorPresets() { return configAuthority ? aimBehaviorPresets : CurrentConfigValues().aimBehaviorPresets.Read(); }
-    inline decltype(aimBezierControlPoints)& View_aimBezierControlPoints() { return configAuthority ? aimBezierControlPoints : CurrentConfigValues().aimBezierControlPoints; }
-    inline decltype(aimBezierCurvature)& View_aimBezierCurvature() { return configAuthority ? aimBezierCurvature : CurrentConfigValues().aimBezierCurvature; }
-    inline decltype(aimBezierSpeed)& View_aimBezierSpeed() { return configAuthority ? aimBezierSpeed : CurrentConfigValues().aimBezierSpeed; }
-    inline decltype(aimMethod)& View_aimMethod() { return configAuthority ? aimMethod : CurrentConfigValues().aimMethod; }
-    inline decltype(aimMethodPresets)& View_aimMethodPresets() { return configAuthority ? aimMethodPresets : CurrentConfigValues().aimMethodPresets.Write(); }
-    inline const decltype(aimMethodPresets)& Read_aimMethodPresets() { return configAuthority ? aimMethodPresets : CurrentConfigValues().aimMethodPresets.Read(); }
-    inline decltype(aimPidD)& View_aimPidD() { return configAuthority ? aimPidD : CurrentConfigValues().aimPidD; }
-    inline decltype(aimPidDeadzone)& View_aimPidDeadzone() { return configAuthority ? aimPidDeadzone : CurrentConfigValues().aimPidDeadzone; }
-    inline decltype(aimPidI)& View_aimPidI() { return configAuthority ? aimPidI : CurrentConfigValues().aimPidI; }
-    inline decltype(aimPidMaxIntegral)& View_aimPidMaxIntegral() { return configAuthority ? aimPidMaxIntegral : CurrentConfigValues().aimPidMaxIntegral; }
-    inline decltype(aimPidP)& View_aimPidP() { return configAuthority ? aimPidP : CurrentConfigValues().aimPidP; }
-    inline decltype(aim_key)& View_aim_key() { return configAuthority ? aim_key : CurrentConfigValues().aim_key; }
-    inline decltype(aimbotAttack)& View_aimbotAttack() { return configAuthority ? aimbotAttack : CurrentConfigValues().aimbotAttack; }
-    inline decltype(aimbotAutoshot)& View_aimbotAutoshot() { return configAuthority ? aimbotAutoshot : CurrentConfigValues().aimbotAutoshot; }
-    inline decltype(aimbotBoneMask)& View_aimbotBoneMask() { return configAuthority ? aimbotBoneMask : CurrentConfigValues().aimbotBoneMask; }
-    inline decltype(aimbotDynamicFovPresetId)& View_aimbotDynamicFovPresetId() { return configAuthority ? aimbotDynamicFovPresetId : CurrentConfigValues().aimbotDynamicFovPresetId; }
-    inline decltype(aimbotFirePolicy)& View_aimbotFirePolicy() { return configAuthority ? aimbotFirePolicy : CurrentConfigValues().aimbotFirePolicy; }
-    inline decltype(aimbotFlick2ndBoxPadding)& View_aimbotFlick2ndBoxPadding() { return configAuthority ? aimbotFlick2ndBoxPadding : CurrentConfigValues().aimbotFlick2ndBoxPadding; }
-    inline decltype(aimbotFlick2ndInnerMethod)& View_aimbotFlick2ndInnerMethod() { return configAuthority ? aimbotFlick2ndInnerMethod : CurrentConfigValues().aimbotFlick2ndInnerMethod; }
-    inline decltype(aimbotFlick2ndInnerRadius)& View_aimbotFlick2ndInnerRadius() { return configAuthority ? aimbotFlick2ndInnerRadius : CurrentConfigValues().aimbotFlick2ndInnerRadius; }
-    inline decltype(aimbotFlick2ndInnerSmoothScale)& View_aimbotFlick2ndInnerSmoothScale() { return configAuthority ? aimbotFlick2ndInnerSmoothScale : CurrentConfigValues().aimbotFlick2ndInnerSmoothScale; }
-    inline decltype(aimbotFlick2ndTriggerGate)& View_aimbotFlick2ndTriggerGate() { return configAuthority ? aimbotFlick2ndTriggerGate : CurrentConfigValues().aimbotFlick2ndTriggerGate; }
-    inline decltype(aimbotFlickPostFireDelayMs)& View_aimbotFlickPostFireDelayMs() { return configAuthority ? aimbotFlickPostFireDelayMs : CurrentConfigValues().aimbotFlickPostFireDelayMs; }
-    inline decltype(aimbotFlickShotClampMs)& View_aimbotFlickShotClampMs() { return configAuthority ? aimbotFlickShotClampMs : CurrentConfigValues().aimbotFlickShotClampMs; }
-    inline decltype(aimbotFlickTrajectoryApexWindowMs)& View_aimbotFlickTrajectoryApexWindowMs() { return configAuthority ? aimbotFlickTrajectoryApexWindowMs : CurrentConfigValues().aimbotFlickTrajectoryApexWindowMs; }
-    inline decltype(aimbotFlickTrajectoryWait)& View_aimbotFlickTrajectoryWait() { return configAuthority ? aimbotFlickTrajectoryWait : CurrentConfigValues().aimbotFlickTrajectoryWait; }
-    inline decltype(aimbotFlickTrajectoryWaitMs)& View_aimbotFlickTrajectoryWaitMs() { return configAuthority ? aimbotFlickTrajectoryWaitMs : CurrentConfigValues().aimbotFlickTrajectoryWaitMs; }
-    inline decltype(aimbotFovEntryMaxOutsideDeg)& View_aimbotFovEntryMaxOutsideDeg() { return configAuthority ? aimbotFovEntryMaxOutsideDeg : CurrentConfigValues().aimbotFovEntryMaxOutsideDeg; }
-    inline decltype(aimbotFovEntryPredictionMs)& View_aimbotFovEntryPredictionMs() { return configAuthority ? aimbotFovEntryPredictionMs : CurrentConfigValues().aimbotFovEntryPredictionMs; }
-    inline decltype(aimbotFovMode)& View_aimbotFovMode() { return configAuthority ? aimbotFovMode : CurrentConfigValues().aimbotFovMode; }
-    inline decltype(aimbotIgnoreInvisible)& View_aimbotIgnoreInvisible() { return configAuthority ? aimbotIgnoreInvisible : CurrentConfigValues().aimbotIgnoreInvisible; }
-    inline decltype(aimbotContourEnabled)& View_aimbotContourEnabled() { return configAuthority ? aimbotContourEnabled : CurrentConfigValues().aimbotContourEnabled; }
-    inline decltype(aimbotKeepFiring)& View_aimbotKeepFiring() { return configAuthority ? aimbotKeepFiring : CurrentConfigValues().aimbotKeepFiring; }
-    inline decltype(aimbotLockTime)& View_aimbotLockTime() { return configAuthority ? aimbotLockTime : CurrentConfigValues().aimbotLockTime; }
-    inline decltype(aimbotMagneticPostFirePauseMs)& View_aimbotMagneticPostFirePauseMs() { return configAuthority ? aimbotMagneticPostFirePauseMs : CurrentConfigValues().aimbotMagneticPostFirePauseMs; }
-    inline decltype(aimbotMagneticPostFirePitchScale)& View_aimbotMagneticPostFirePitchScale() { return configAuthority ? aimbotMagneticPostFirePitchScale : CurrentConfigValues().aimbotMagneticPostFirePitchScale; }
-    inline decltype(aimbotMagneticPostFireYawScale)& View_aimbotMagneticPostFireYawScale() { return configAuthority ? aimbotMagneticPostFireYawScale : CurrentConfigValues().aimbotMagneticPostFireYawScale; }
-    inline decltype(aimbotMagneticPreFireBoostScale)& View_aimbotMagneticPreFireBoostScale() { return configAuthority ? aimbotMagneticPreFireBoostScale : CurrentConfigValues().aimbotMagneticPreFireBoostScale; }
-    inline decltype(aimbotMagneticPreFireBoostWindowMs)& View_aimbotMagneticPreFireBoostWindowMs() { return configAuthority ? aimbotMagneticPreFireBoostWindowMs : CurrentConfigValues().aimbotMagneticPreFireBoostWindowMs; }
-    inline decltype(aimbotMagneticRecoveryMs)& View_aimbotMagneticRecoveryMs() { return configAuthority ? aimbotMagneticRecoveryMs : CurrentConfigValues().aimbotMagneticRecoveryMs; }
-    inline decltype(aimbotMagneticShotIntervalMs)& View_aimbotMagneticShotIntervalMs() { return configAuthority ? aimbotMagneticShotIntervalMs : CurrentConfigValues().aimbotMagneticShotIntervalMs; }
-    inline decltype(aimbotMaxAim)& View_aimbotMaxAim() { return configAuthority ? aimbotMaxAim : CurrentConfigValues().aimbotMaxAim; }
-    inline decltype(aimbotMaxCharge)& View_aimbotMaxCharge() { return configAuthority ? aimbotMaxCharge : CurrentConfigValues().aimbotMaxCharge; }
-    inline decltype(aimbotMaxDist)& View_aimbotMaxDist() { return configAuthority ? aimbotMaxDist : CurrentConfigValues().aimbotMaxDist; }
-    inline decltype(aimbotMaxHead)& View_aimbotMaxHead() { return configAuthority ? aimbotMaxHead : CurrentConfigValues().aimbotMaxHead; }
-    inline decltype(aimbotMinCharge)& View_aimbotMinCharge() { return configAuthority ? aimbotMinCharge : CurrentConfigValues().aimbotMinCharge; }
-    inline decltype(aimbotMinDist)& View_aimbotMinDist() { return configAuthority ? aimbotMinDist : CurrentConfigValues().aimbotMinDist; }
-    inline decltype(aimbotPitchScale)& View_aimbotPitchScale() { return configAuthority ? aimbotPitchScale : CurrentConfigValues().aimbotPitchScale; }
-    inline decltype(aimbotPredictFovEntry)& View_aimbotPredictFovEntry() { return configAuthority ? aimbotPredictFovEntry : CurrentConfigValues().aimbotPredictFovEntry; }
-    inline decltype(aimbotPredictionMode)& View_aimbotPredictionMode() { return configAuthority ? aimbotPredictionMode : CurrentConfigValues().aimbotPredictionMode; }
-    inline AimPlan::Plan& View_aimPlan() { return configAuthority ? aimPlan : CurrentConfigValues().aimPlan; }
-    inline decltype(aimbotPriority)& View_aimbotPriority() { return configAuthority ? aimbotPriority : CurrentConfigValues().aimbotPriority; }
-    inline decltype(aimbotRequireActionHeld)& View_aimbotRequireActionHeld() { return configAuthority ? aimbotRequireActionHeld : CurrentConfigValues().aimbotRequireActionHeld; }
-    inline decltype(aimbotStickiness)& View_aimbotStickiness() { return configAuthority ? aimbotStickiness : CurrentConfigValues().aimbotStickiness; }
-    inline decltype(aimbotTeam)& View_aimbotTeam() { return configAuthority ? aimbotTeam : CurrentConfigValues().aimbotTeam; }
-    inline decltype(aimbotTrace)& View_aimbotTrace() { return configAuthority ? aimbotTrace : CurrentConfigValues().aimbotTrace; }
-    inline decltype(aimbotTrackingDeadzone)& View_aimbotTrackingDeadzone() { return configAuthority ? aimbotTrackingDeadzone : CurrentConfigValues().aimbotTrackingDeadzone; }
-    inline decltype(aimbotUnlock)& View_aimbotUnlock() { return configAuthority ? aimbotUnlock : CurrentConfigValues().aimbotUnlock; }
-    inline decltype(autobone)& View_autobone() { return configAuthority ? autobone : CurrentConfigValues().autobone; }
-    inline decltype(autoscalefov)& View_autoscalefov() { return configAuthority ? autoscalefov : CurrentConfigValues().autoscalefov; }
-    inline decltype(dynamicFovPresets)& View_dynamicFovPresets() { return configAuthority ? dynamicFovPresets : CurrentConfigValues().dynamicFovPresets.Write(); }
-    inline const decltype(dynamicFovPresets)& Read_dynamicFovPresets() { return configAuthority ? dynamicFovPresets : CurrentConfigValues().dynamicFovPresets.Read(); }
-    inline decltype(heroAimPresets)& View_heroAimPresets() { return configAuthority ? heroAimPresets : CurrentConfigValues().heroAimPresets.Write(); }
-    inline const decltype(heroAimPresets)& Read_heroAimPresets() { return configAuthority ? heroAimPresets : CurrentConfigValues().heroAimPresets.Read(); }
-    inline decltype(heroTriggerPresets)& View_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Write(); }
-    inline const decltype(heroTriggerPresets)& Read_heroTriggerPresets() { return configAuthority ? heroTriggerPresets : CurrentConfigValues().heroTriggerPresets.Read(); }
+#define OW_CFG_VIEW(name) inline decltype(name)& View_##name() { return configAuthority ? name : CurrentConfigValues().name; }
+    OW_CONFIG_VALUE_SCALAR_FIELDS(OW_CFG_VIEW)
+#undef OW_CFG_VIEW
+#define OW_CFG_STORE_VIEW(name) \
+    inline decltype(name)& View_##name() { return configAuthority ? name : CurrentConfigValues().name.Write(); } \
+    inline const decltype(name)& Read_##name() { return configAuthority ? name : CurrentConfigValues().name.Read(); }
+    OW_CONFIG_VALUE_MERGED_STORES(OW_CFG_STORE_VIEW)
+    OW_CONFIG_VALUE_HERO_STORES(OW_CFG_STORE_VIEW)
+#undef OW_CFG_STORE_VIEW
     inline const HeroSkillPresetStore& Read_heroSkillPresets() { return configAuthority ? heroSkillPresets : CurrentConfigValues().heroSkillPresets.Read(); }
-    inline decltype(hitbox)& View_hitbox() { return configAuthority ? hitbox : CurrentConfigValues().hitbox; }
-    inline decltype(triggerbot)& View_triggerbot() { return configAuthority ? triggerbot : CurrentConfigValues().triggerbot; }
-    inline decltype(triggerbot2)& View_triggerbot2() { return configAuthority ? triggerbot2 : CurrentConfigValues().triggerbot2; }
-    inline decltype(triggerbotBoneMask)& View_triggerbotBoneMask() { return configAuthority ? triggerbotBoneMask : CurrentConfigValues().triggerbotBoneMask; }
-    inline decltype(triggerbotChargeAware)& View_triggerbotChargeAware() { return configAuthority ? triggerbotChargeAware : CurrentConfigValues().triggerbotChargeAware; }
-    inline decltype(triggerbotDisableWhileReloading)& View_triggerbotDisableWhileReloading() { return configAuthority ? triggerbotDisableWhileReloading : CurrentConfigValues().triggerbotDisableWhileReloading; }
-    inline decltype(triggerbotIgnoreInvisible)& View_triggerbotIgnoreInvisible() { return configAuthority ? triggerbotIgnoreInvisible : CurrentConfigValues().triggerbotIgnoreInvisible; }
-    inline decltype(triggerbotKey)& View_triggerbotKey() { return configAuthority ? triggerbotKey : CurrentConfigValues().triggerbotKey; }
-    inline decltype(triggerbotMinCharge)& View_triggerbotMinCharge() { return configAuthority ? triggerbotMinCharge : CurrentConfigValues().triggerbotMinCharge; }
-    inline decltype(triggerbotMaxCharge)& View_triggerbotMaxCharge() { return configAuthority ? triggerbotMaxCharge : CurrentConfigValues().triggerbotMaxCharge; }
-    inline decltype(triggerbotMode)& View_triggerbotMode() { return configAuthority ? triggerbotMode : CurrentConfigValues().triggerbotMode; }
-    inline decltype(triggerbotShotInterval)& View_triggerbotShotInterval() { return configAuthority ? triggerbotShotInterval : CurrentConfigValues().triggerbotShotInterval; }
-    inline int& View_nextAimBehaviorPresetId() {return configAuthority?nextAimBehaviorPresetId:CurrentConfigValues().nextAimBehaviorPresetId;}
-    inline AimModeRuntime& View_aimModeState() { return configAuthority ? aimModeState : CurrentConfigValues().aimModeState; }
-    inline const AimBehaviorTuning* ActiveSlotBehaviorTuning() { return View_aimModeState().enabled ? &View_aimModeState().tuning : nullptr; }
-    bool AimBehaviorPresetInUse(int id);
-    void RefreshBehaviorModeSlots();
+    inline const HeroGhostPresetStore& Read_heroGhostPresets() { return configAuthority ? heroGhostPresets : CurrentConfigValues().heroGhostPresets.Read(); }
+    inline const GhostPreset& Read_systemGhostPreset() { return configAuthority ? systemGhostPreset : CurrentConfigValues().systemGhostPreset; }
+    inline int& View_nextBehaviorPresetId() { return configAuthority ? nextBehaviorPresetId : CurrentConfigValues().nextBehaviorPresetId; }
+    inline const AimBehaviorTuning* ActiveSlotBehaviorTuning() { return &View_activeBehaviorTuning(); }
     inline ScopedConfigRead::ScopedConfigRead() : previous(configView) {
         if (!previous && !configAuthority) { value = std::make_unique<ConfigValues>(*SnapshotConfigValues()); configView = value.get(); }
     }
@@ -2432,9 +1919,8 @@ namespace OW { namespace Config {
 
     inline bool ConfigEqual(const DynamicFovPoint& a, const DynamicFovPoint& b) { return ConfigEqual(a.distanceM, b.distanceM) && ConfigEqual(a.fovDeg, b.fovDeg); }
     inline bool ConfigEqual(const DynamicFovPreset& a, const DynamicFovPreset& b) { return ConfigEqual(a.id, b.id) && ConfigEqual(a.name, b.name) && ConfigEqual(a.smooth, b.smooth) && ConfigEqual(a.worldDiameterM, b.worldDiameterM) && ConfigEqual(a.pointCount, b.pointCount) && ConfigEqual(a.points, b.points); }
-    inline bool ConfigEqual(const AimMethodPreset& a, const AimMethodPreset& b) { return static_cast<const AimPlan::Motion&>(a) == static_cast<const AimPlan::Motion&>(b) && ConfigEqual(a.id, b.id) && ConfigEqual(a.name, b.name) && ConfigEqual(a.method, b.method) && ConfigEqual(a.angularSpeedScale, b.angularSpeedScale) && ConfigEqual(a.pidP, b.pidP) && ConfigEqual(a.pidI, b.pidI) && ConfigEqual(a.pidD, b.pidD) && ConfigEqual(a.pidMaxIntegral, b.pidMaxIntegral) && ConfigEqual(a.pidDeadzone, b.pidDeadzone) && ConfigEqual(a.bezierControlPoints, b.bezierControlPoints) && ConfigEqual(a.bezierCurvature, b.bezierCurvature) && ConfigEqual(a.bezierSpeed, b.bezierSpeed) && ConfigEqual(a.piecewiseNearDegrees, b.piecewiseNearDegrees) && ConfigEqual(a.piecewiseMidDegrees, b.piecewiseMidDegrees) && ConfigEqual(a.piecewiseFarDegrees, b.piecewiseFarDegrees) && ConfigEqual(a.piecewiseNearScale, b.piecewiseNearScale) && ConfigEqual(a.piecewiseMidScale, b.piecewiseMidScale) && ConfigEqual(a.piecewiseFarScale, b.piecewiseFarScale) && ConfigEqual(a.accelLimitedAcceleration, b.accelLimitedAcceleration) && ConfigEqual(a.constantAngularSpeedDeg, b.constantAngularSpeedDeg) && ConfigEqual(a.hybridConstantSpeedDeg, b.hybridConstantSpeedDeg) && ConfigEqual(a.hybridMaxSpeedDeg, b.hybridMaxSpeedDeg) && ConfigEqual(a.hybridAccelerationDeg, b.hybridAccelerationDeg) && ConfigEqual(a.hybridDecelerationDeg, b.hybridDecelerationDeg) && ConfigEqual(a.hybridNearRadiusDeg, b.hybridNearRadiusDeg) && ConfigEqual(a.hybridTargetMotionGain, b.hybridTargetMotionGain) && ConfigEqual(a.hybridSuddenMotionBoost, b.hybridSuddenMotionBoost) && ConfigEqual(a.hybridDeadzoneDeg, b.hybridDeadzoneDeg); }
     inline bool ConfigEqual(const AimStartLimiterProfile& a, const AimStartLimiterProfile& b) { return a.enabled == b.enabled && a.initialCapDegPerSec == b.initialCapDegPerSec && a.capRiseDegPerSec2 == b.capRiseDegPerSec2 && a.restartOnTargetChange == b.restartOnTargetChange; }
-    inline bool ConfigEqual(const AimBehaviorPreset& a, const AimBehaviorPreset& b) { return static_cast<const AimBehaviorTuning&>(a)==static_cast<const AimBehaviorTuning&>(b) && a.motion==b.motion && ConfigEqual(a.id, b.id) && ConfigEqual(a.name, b.name) && ConfigEqual(a.defaultBehavior, b.defaultBehavior) && ConfigEqual(a.behavior, b.behavior) && ConfigEqual(a.method, b.method) && ConfigEqual(a.methodPresetId, b.methodPresetId) && ConfigEqual(a.baseSpeed, b.baseSpeed) && ConfigEqual(a.startLimiter, b.startLimiter) && ConfigEqual(a.moveSplitEnabled, b.moveSplitEnabled) && ConfigEqual(a.moveSplitMaxPixels, b.moveSplitMaxPixels) && ConfigEqual(a.moveSplitDelayUs, b.moveSplitDelayUs); }
+    inline bool ConfigEqual(const OW::Remake::BehaviorPreset& a, const OW::Remake::BehaviorPreset& b) { return a == b; }
 
     template<class T, size_t N> inline bool ConfigEqual(const std::array<T,N>& a, const std::array<T,N>& b) {
         for (size_t i=0;i<N;++i) if (!ConfigEqual(a[i],b[i])) return false; return true;
@@ -2466,106 +1952,58 @@ namespace OW { namespace Config {
             }
         };
         // Only edited fields commit. Concurrent edits to the same field: last explicit commit wins.
-        assign(before.Bone, after.Bone, Bone);
-        assign(before.Flick, after.Flick, Flick);
-        assign(before.Flick_smooth, after.Flick_smooth, Flick_smooth);
-        assign(before.Fov, after.Fov, Fov);
-        assign(before.Fov2, after.Fov2, Fov2);
-        assign(before.Prediction, after.Prediction, Prediction);
-        assign(before.Smooth, after.Smooth, Smooth);
-        assign(before.Tracking, after.Tracking, Tracking);
-        assign(before.Tracking_smooth, after.Tracking_smooth, Tracking_smooth);
-        assign(before.aimBehavior, after.aimBehavior, aimBehavior);
-        assign(before.aimBehaviorMethod, after.aimBehaviorMethod, aimBehaviorMethod);
-        assign(before.aimBehaviorMethodPreset, after.aimBehaviorMethodPreset, aimBehaviorMethodPreset);
-        assign(before.aimBehaviorPresetId, after.aimBehaviorPresetId, aimBehaviorPresetId);
-        changed |= MergeConfigPresets(before.aimBehaviorPresets.Read(), after.aimBehaviorPresets.Read(), aimBehaviorPresets);
-        assign(before.aimBezierControlPoints, after.aimBezierControlPoints, aimBezierControlPoints);
-        assign(before.aimBezierCurvature, after.aimBezierCurvature, aimBezierCurvature);
-        assign(before.aimBezierSpeed, after.aimBezierSpeed, aimBezierSpeed);
-        nextAimBehaviorPresetId=(std::max)(nextAimBehaviorPresetId,after.nextAimBehaviorPresetId);
-        assign(before.aimModeState, after.aimModeState, aimModeState);
-        assign(before.aimMethod, after.aimMethod, aimMethod);
-        changed |= MergeConfigPresets(before.aimMethodPresets.Read(), after.aimMethodPresets.Read(), aimMethodPresets);
-        assign(before.aimPidD, after.aimPidD, aimPidD);
-        assign(before.aimPidDeadzone, after.aimPidDeadzone, aimPidDeadzone);
-        assign(before.aimPidI, after.aimPidI, aimPidI);
-        assign(before.aimPidMaxIntegral, after.aimPidMaxIntegral, aimPidMaxIntegral);
-        assign(before.aimPidP, after.aimPidP, aimPidP);
-        assign(before.aim_key, after.aim_key, aim_key);
-        assign(before.aimbotAttack, after.aimbotAttack, aimbotAttack);
-        assign(before.aimbotAutoshot, after.aimbotAutoshot, aimbotAutoshot);
-        assign(before.aimbotBoneMask, after.aimbotBoneMask, aimbotBoneMask);
-        assign(before.aimbotDynamicFovPresetId, after.aimbotDynamicFovPresetId, aimbotDynamicFovPresetId);
-        assign(before.aimbotFirePolicy, after.aimbotFirePolicy, aimbotFirePolicy);
-        assign(before.aimbotFlick2ndBoxPadding, after.aimbotFlick2ndBoxPadding, aimbotFlick2ndBoxPadding);
-        assign(before.aimbotFlick2ndInnerMethod, after.aimbotFlick2ndInnerMethod, aimbotFlick2ndInnerMethod);
-        assign(before.aimbotFlick2ndInnerRadius, after.aimbotFlick2ndInnerRadius, aimbotFlick2ndInnerRadius);
-        assign(before.aimbotFlick2ndInnerSmoothScale, after.aimbotFlick2ndInnerSmoothScale, aimbotFlick2ndInnerSmoothScale);
-        assign(before.aimbotFlick2ndTriggerGate, after.aimbotFlick2ndTriggerGate, aimbotFlick2ndTriggerGate);
-        assign(before.aimbotFlickPostFireDelayMs, after.aimbotFlickPostFireDelayMs, aimbotFlickPostFireDelayMs);
-        assign(before.aimbotFlickShotClampMs, after.aimbotFlickShotClampMs, aimbotFlickShotClampMs);
-        assign(before.aimbotFlickTrajectoryApexWindowMs, after.aimbotFlickTrajectoryApexWindowMs, aimbotFlickTrajectoryApexWindowMs);
-        assign(before.aimbotFlickTrajectoryWait, after.aimbotFlickTrajectoryWait, aimbotFlickTrajectoryWait);
-        assign(before.aimbotFlickTrajectoryWaitMs, after.aimbotFlickTrajectoryWaitMs, aimbotFlickTrajectoryWaitMs);
-        assign(before.aimbotFovEntryMaxOutsideDeg, after.aimbotFovEntryMaxOutsideDeg, aimbotFovEntryMaxOutsideDeg);
-        assign(before.aimbotFovEntryPredictionMs, after.aimbotFovEntryPredictionMs, aimbotFovEntryPredictionMs);
-        assign(before.aimbotFovMode, after.aimbotFovMode, aimbotFovMode);
-        assign(before.aimbotIgnoreInvisible, after.aimbotIgnoreInvisible, aimbotIgnoreInvisible);
-        assign(before.aimbotContourEnabled, after.aimbotContourEnabled, aimbotContourEnabled);
-        assign(before.aimbotKeepFiring, after.aimbotKeepFiring, aimbotKeepFiring);
-        assign(before.aimbotLockTime, after.aimbotLockTime, aimbotLockTime);
-        assign(before.aimbotMagneticPostFirePauseMs, after.aimbotMagneticPostFirePauseMs, aimbotMagneticPostFirePauseMs);
-        assign(before.aimbotMagneticPostFirePitchScale, after.aimbotMagneticPostFirePitchScale, aimbotMagneticPostFirePitchScale);
-        assign(before.aimbotMagneticPostFireYawScale, after.aimbotMagneticPostFireYawScale, aimbotMagneticPostFireYawScale);
-        assign(before.aimbotMagneticPreFireBoostScale, after.aimbotMagneticPreFireBoostScale, aimbotMagneticPreFireBoostScale);
-        assign(before.aimbotMagneticPreFireBoostWindowMs, after.aimbotMagneticPreFireBoostWindowMs, aimbotMagneticPreFireBoostWindowMs);
-        assign(before.aimbotMagneticRecoveryMs, after.aimbotMagneticRecoveryMs, aimbotMagneticRecoveryMs);
-        assign(before.aimbotMagneticShotIntervalMs, after.aimbotMagneticShotIntervalMs, aimbotMagneticShotIntervalMs);
-        assign(before.aimbotMaxAim, after.aimbotMaxAim, aimbotMaxAim);
-        assign(before.aimbotMaxCharge, after.aimbotMaxCharge, aimbotMaxCharge);
-        assign(before.aimbotMaxDist, after.aimbotMaxDist, aimbotMaxDist);
-        assign(before.aimbotMaxHead, after.aimbotMaxHead, aimbotMaxHead);
-        assign(before.aimbotMinCharge, after.aimbotMinCharge, aimbotMinCharge);
-        assign(before.aimbotMinDist, after.aimbotMinDist, aimbotMinDist);
-        assign(before.aimbotPitchScale, after.aimbotPitchScale, aimbotPitchScale);
-        assign(before.aimbotPredictFovEntry, after.aimbotPredictFovEntry, aimbotPredictFovEntry);
-        assign(before.aimbotPredictionMode, after.aimbotPredictionMode, aimbotPredictionMode);
-        assign(before.aimPlan, after.aimPlan, aimPlan);
-        assign(before.aimbotPriority, after.aimbotPriority, aimbotPriority);
-        assign(before.aimbotRequireActionHeld, after.aimbotRequireActionHeld, aimbotRequireActionHeld);
-        assign(before.aimbotStickiness, after.aimbotStickiness, aimbotStickiness);
-        assign(before.aimbotTeam, after.aimbotTeam, aimbotTeam);
-        assign(before.aimbotTrace, after.aimbotTrace, aimbotTrace);
-        assign(before.aimbotTrackingDeadzone, after.aimbotTrackingDeadzone, aimbotTrackingDeadzone);
-        assign(before.aimbotUnlock, after.aimbotUnlock, aimbotUnlock);
-        assign(before.autobone, after.autobone, autobone);
-        assign(before.autoscalefov, after.autoscalefov, autoscalefov);
-        changed |= MergeConfigPresets(before.dynamicFovPresets.Read(), after.dynamicFovPresets.Read(), dynamicFovPresets);
-        assign(before.hitbox, after.hitbox, hitbox);
-        assign(before.triggerbot, after.triggerbot, triggerbot);
-        assign(before.triggerbot2, after.triggerbot2, triggerbot2);
-        assign(before.triggerbotBoneMask, after.triggerbotBoneMask, triggerbotBoneMask);
-        assign(before.triggerbotChargeAware, after.triggerbotChargeAware, triggerbotChargeAware);
-        assign(before.triggerbotDisableWhileReloading, after.triggerbotDisableWhileReloading, triggerbotDisableWhileReloading);
-        assign(before.triggerbotIgnoreInvisible, after.triggerbotIgnoreInvisible, triggerbotIgnoreInvisible);
-        assign(before.triggerbotKey, after.triggerbotKey, triggerbotKey);
-        assign(before.triggerbotMinCharge, after.triggerbotMinCharge, triggerbotMinCharge);
-        assign(before.triggerbotMaxCharge, after.triggerbotMaxCharge, triggerbotMaxCharge);
-        assign(before.triggerbotMode, after.triggerbotMode, triggerbotMode);
-        assign(before.triggerbotShotInterval, after.triggerbotShotInterval, triggerbotShotInterval);
+        nextBehaviorPresetId = (std::max)(nextBehaviorPresetId, after.nextBehaviorPresetId);
+#define OW_CFG_ASSIGN(name) assign(before.name, after.name, name);
+        OW_CONFIG_VALUE_SCALAR_FIELDS(OW_CFG_ASSIGN)
+#undef OW_CFG_ASSIGN
+#define OW_CFG_MERGE(name) changed |= MergeConfigPresets(before.name.Read(), after.name.Read(), name);
+        OW_CONFIG_VALUE_MERGED_STORES(OW_CFG_MERGE)
+#undef OW_CFG_MERGE
+#undef OW_CONFIG_VALUE_SCALAR_FIELDS
+#undef OW_CONFIG_VALUE_MERGED_STORES
+#undef OW_CONFIG_VALUE_HERO_STORES
 
         // Deletion and every hero reference repair are one publication.
         auto repair = [&](auto& store) {
-            for (auto& hero : store) for (auto& slot : hero.second)
+            for (auto& hero : store) for (auto& slot : hero.second) {
                 if (slot.preset.dynamicFovPresetId >= 0 &&
                     std::none_of(dynamicFovPresets.begin(), dynamicFovPresets.end(), [&](const auto& p) { return p.id == slot.preset.dynamicFovPresetId; })) {
                     slot.preset.dynamicFovPresetId = -1; slot.preset.fovMode = kFovModeFixed; changed = true;
                 }
+                if (slot.present &&
+                    std::none_of(behaviorPresets.begin(), behaviorPresets.end(), [&](const auto& p) { return p.id == slot.preset.behaviorRef.presetId; })) {
+                    slot.preset.behaviorRef.presetId = OW::Remake::DefaultBehaviorPresetIdForBehavior(
+                        OW::Remake::BehaviorKindFromLegacyIndex(slot.preset.aimBehavior));
+                    changed = true;
+                }
+            }
         };
         repair(heroAimPresets); repair(heroTriggerPresets);
+        for (auto& hero : heroSkillPresets) {
+            for (auto& skill : hero.second) {
+                if (std::none_of(behaviorPresets.begin(), behaviorPresets.end(),
+                                 [&](const auto& p) { return p.id == skill.second.tracking.behaviorRef.presetId; })) {
+                    skill.second.tracking.behaviorRef.presetId = OW::Remake::kBuiltInPresetSkillProjectile;
+                    changed = true;
+                }
+            }
+        }
         if (aimbotDynamicFovPresetId >= 0 && std::none_of(dynamicFovPresets.begin(), dynamicFovPresets.end(), [&](const auto& p) { return p.id == aimbotDynamicFovPresetId; })) {
             aimbotDynamicFovPresetId = -1; aimbotFovMode = kFovModeFixed; changed = true;
+        }
+        OW::Remake::NormalizeBehaviorPresetRef(activeBehaviorRef);
+        if (std::none_of(behaviorPresets.begin(), behaviorPresets.end(), [&](const auto& p) { return p.id == activeBehaviorRef.presetId; })) {
+            activeBehaviorRef.presetId = OW::Remake::kBuiltInPresetHitscanTrack;
+            changed = true;
+        }
+        if (changed) {
+            const auto found = std::find_if(behaviorPresets.begin(), behaviorPresets.end(),
+                [&](const auto& p) { return p.id == activeBehaviorRef.presetId; });
+            const OW::Remake::BehaviorPreset basePreset = (found != behaviorPresets.end())
+                ? *found
+                : (!behaviorPresets.empty() ? behaviorPresets.front() : OW::Remake::MakeBuiltInBehaviorPresets().front());
+            activeResolvedBehaviorPreset = OW::Remake::ResolveEffectiveBehaviorPreset(basePreset, activeBehaviorRef);
+            activeBehaviorTuning = BehaviorTuningFromPreset(activeResolvedBehaviorPreset);
         }
         return changed;
     }
@@ -2574,6 +2012,7 @@ namespace OW { namespace Config {
     inline constexpr int kHumanizerMotionOff = 0;
     inline constexpr int kHumanizerMotionAbCurvesContinuous = 1;
     inline constexpr int kHumanizerMotionAbCurvesStatic = 2;
+    inline constexpr int kHumanizerMotionRendererOnly = 3; // Rule planner trajectory + ABCurves 1kHz GRU renderer
 
     inline int humanizerMotionMode = kHumanizerMotionOff;
     inline std::uint32_t humanizerCommitmentMs = 16u; // 8, 16, or 32 ms embedded model
@@ -2588,7 +2027,7 @@ namespace OW { namespace Config {
     inline float humanizerStaticAlignmentThreshold = 0.65f;
     inline float humanizerStaticTakeoverFovDeg = 12.0f;
     inline bool humanizerStaticMicroAdjustHandsOff = true;
-    inline float humanizerStaticMicroAdjustThresholdDeg = 0.65f;
+    inline float humanizerStaticMicroAdjustThresholdDeg = 0.85f;
 
     // Runtime backend status flags (atomic for lock-free 300Hz / 1kHz / UI reads).
     // Default fallback=true so IsHumanizerMotionActive() stays false until abcurves.dll
@@ -2599,7 +2038,19 @@ namespace OW { namespace Config {
     inline bool IsHumanizerSelected() noexcept
     {
         return humanizerMotionMode == kHumanizerMotionAbCurvesContinuous ||
+               humanizerMotionMode == kHumanizerMotionAbCurvesStatic ||
+               humanizerMotionMode == kHumanizerMotionRendererOnly;
+    }
+
+    inline bool IsHumanizerNeuralPlannerSelected() noexcept
+    {
+        return humanizerMotionMode == kHumanizerMotionAbCurvesContinuous ||
                humanizerMotionMode == kHumanizerMotionAbCurvesStatic;
+    }
+
+    inline bool IsHumanizerRendererOnlySelected() noexcept
+    {
+        return humanizerMotionMode == kHumanizerMotionRendererOnly;
     }
 
     inline bool IsHumanizerStaticSelected() noexcept
@@ -2615,13 +2066,45 @@ namespace OW { namespace Config {
 
     inline void SyncHumanizerBypassGuards() noexcept
     {
-        OW::SetAimStartLimiterBypassedForHumanizer(IsHumanizerMotionActive());
+        // Only bypass rule-side start limiter when ABCurves neural planner drives the macro trajectory.
+        OW::SetAimStartLimiterBypassedForHumanizer(
+            IsHumanizerNeuralPlannerSelected() &&
+            !humanizerFallbackToTraditional.load(std::memory_order_acquire));
     }
 
     inline void SetHumanizerMotionMode(int mode) noexcept
     {
-        humanizerMotionMode = std::clamp(mode, kHumanizerMotionOff, kHumanizerMotionAbCurvesStatic);
+        humanizerMotionMode = std::clamp(mode, kHumanizerMotionOff, kHumanizerMotionRendererOnly);
         SyncHumanizerBypassGuards();
+    }
+
+    // 3-Axis Orthogonal Sync from BehaviorPreset:
+    //   AbCurvesNeural + InitiationTakeover -> kHumanizerMotionAbCurvesStatic
+    //   AbCurvesNeural + Immediate          -> kHumanizerMotionAbCurvesContinuous
+    //   Rule planner   + AbCurves1kHzGru    -> kHumanizerMotionRendererOnly
+    //   Rule planner   + Direct300HzQ16     -> kHumanizerMotionOff
+    inline void SyncHumanizerFromBehaviorPreset(const OW::Remake::BehaviorPreset& resolved) noexcept
+    {
+        int mode = kHumanizerMotionOff;
+        if (resolved.UsesAbCurvesNeuralPlanner()) {
+            mode = resolved.UsesStaticTakeover()
+                ? kHumanizerMotionAbCurvesStatic
+                : kHumanizerMotionAbCurvesContinuous;
+        } else if (resolved.UsesAbCurves1kHzRenderer()) {
+            mode = kHumanizerMotionRendererOnly;
+        }
+        humanizerCommitmentMs = (resolved.abCurvesCommitMs == 8u ||
+                                 resolved.abCurvesCommitMs == 16u ||
+                                 resolved.abCurvesCommitMs == 32u)
+            ? resolved.abCurvesCommitMs
+            : 16u;
+        humanizerUseGlobalRenderer = resolved.UsesAbCurves1kHzRenderer();
+        humanizerStaticMinSpeedDegPerSec = resolved.abCurvesStaticMinSpeedDegPerSec;
+        humanizerStaticAlignmentThreshold = resolved.abCurvesStaticAlignThreshold;
+        humanizerStaticTakeoverFovDeg = resolved.abCurvesStaticTakeoverFovDeg;
+        humanizerStaticMicroAdjustHandsOff = resolved.abCurvesStaticMicroHandsOff;
+        humanizerStaticMicroAdjustThresholdDeg = resolved.abCurvesStaticMicroThresholdDeg;
+        SetHumanizerMotionMode(mode);
     }
 
     inline void SetHumanizerRuntimeState(bool dllLoaded, bool fallbackToTraditional) noexcept
@@ -2629,11 +2112,6 @@ namespace OW { namespace Config {
         humanizerDllLoaded.store(dllLoaded, std::memory_order_release);
         humanizerFallbackToTraditional.store(fallbackToTraditional, std::memory_order_release);
         SyncHumanizerBypassGuards();
-    }
-
-    inline bool ShouldBypassOvershootCurve() noexcept
-    {
-        return IsHumanizerMotionActive();
     }
 
     inline bool ShouldBypassAiAimNoise() noexcept
@@ -2684,100 +2162,69 @@ namespace OW { namespace Config {
         float tacticalReactionPreparedMeanMs = 50.0f;
         bool  tacticalTargetMicroOffset = true;
         bool  tacticalTelemetryGuard = true;
-
-        // Linked Static Humanizer A->B->C takeover knobs (read-through convenience)
         float staticMinSpeedDegPerSec = 18.0f;
         float staticAlignmentThreshold = 0.65f;
         float staticTakeoverFovDeg = 12.0f;
         bool  staticMicroAdjustHandsOff = true;
-        float staticMicroAdjustThresholdDeg = 0.65f;
-
+        float staticMicroAdjustThresholdDeg = 0.85f;
         bool operator==(const TacticalPolicyConfig&) const = default;
     };
 
-    inline TacticalPolicyConfig NormalizeTacticalPolicyConfig(TacticalPolicyConfig cfg) noexcept
-    {
-        auto clampFinite = [](float v, float fallback, float lo, float hi) noexcept {
+    namespace Detail {
+        inline float ClampFiniteValue(float v, float fallback, float lo, float hi) noexcept {
             return std::clamp(std::isfinite(v) ? v : fallback, lo, hi);
-        };
-        cfg.tacticalShoulderPeekMaxExposure = clampFinite(cfg.tacticalShoulderPeekMaxExposure, 0.28f, 0.05f, 0.90f);
-        cfg.tacticalShoulderPeekMaxMs = clampFinite(cfg.tacticalShoulderPeekMaxMs, 90.0f, 10.0f, 300.0f);
-        cfg.tacticalDynamicParkMarginM = clampFinite(cfg.tacticalDynamicParkMarginM, 0.25f, 0.0f, 1.50f);
-        cfg.tacticalAirborneHoldProb = clampFinite(cfg.tacticalAirborneHoldProb, 0.80f, 0.0f, 1.0f);
-        cfg.tacticalPostKillLagMinMs = clampFinite(cfg.tacticalPostKillLagMinMs, 90.0f, 20.0f, 300.0f);
-        cfg.tacticalPostKillLagMaxMs = clampFinite(cfg.tacticalPostKillLagMaxMs, 160.0f, cfg.tacticalPostKillLagMinMs, 400.0f);
-        cfg.tacticalPostKillDecayTauMs = clampFinite(cfg.tacticalPostKillDecayTauMs, 55.0f, 10.0f, 250.0f);
-        cfg.tacticalReactionStdMeanMs = clampFinite(cfg.tacticalReactionStdMeanMs, 155.0f, 40.0f, 400.0f);
-        cfg.tacticalReactionStdSigmaMs = clampFinite(cfg.tacticalReactionStdSigmaMs, 28.0f, 0.0f, 150.0f);
-        cfg.tacticalReactionHiMobMeanMs = clampFinite(cfg.tacticalReactionHiMobMeanMs, 210.0f, 60.0f, 500.0f);
-        cfg.tacticalReactionHiMobSigmaMs = clampFinite(cfg.tacticalReactionHiMobSigmaMs, 35.0f, 0.0f, 180.0f);
-        cfg.tacticalReactionPreparedMeanMs = clampFinite(cfg.tacticalReactionPreparedMeanMs, 50.0f, 10.0f, 200.0f);
-        cfg.staticMinSpeedDegPerSec = clampFinite(cfg.staticMinSpeedDegPerSec, 18.0f, 0.0f, 360.0f);
-        cfg.staticAlignmentThreshold = clampFinite(cfg.staticAlignmentThreshold, 0.65f, 0.0f, 1.0f);
-        cfg.staticTakeoverFovDeg = clampFinite(cfg.staticTakeoverFovDeg, 12.0f, 0.5f, 90.0f);
-        cfg.staticMicroAdjustThresholdDeg = clampFinite(cfg.staticMicroAdjustThresholdDeg, 0.65f, 0.0f, 5.0f);
-        return cfg;
+        }
+        template <typename Cfg, typename Fn>
+        inline void VisitTacticalPolicyBindings(Cfg& c, Fn&& fn) noexcept {
+            fn(c.tacticalEnabled, tacticalEnabled); fn(c.tacticalInitiationTakeover, tacticalInitiationTakeover);
+            fn(c.tacticalEmbreePeekHold, tacticalEmbreePeekHold); fn(c.tacticalShoulderPeekMaxExposure, tacticalShoulderPeekMaxExposure);
+            fn(c.tacticalShoulderPeekMaxMs, tacticalShoulderPeekMaxMs); fn(c.tacticalDynamicParkMarginM, tacticalDynamicParkMarginM);
+            fn(c.tacticalAirborneMixedPolicy, tacticalAirborneMixedPolicy); fn(c.tacticalAirborneHoldProb, tacticalAirborneHoldProb);
+            fn(c.tacticalPostKillInertia, tacticalPostKillInertia); fn(c.tacticalPostKillLagMinMs, tacticalPostKillLagMinMs);
+            fn(c.tacticalPostKillLagMaxMs, tacticalPostKillLagMaxMs); fn(c.tacticalPostKillDecayTauMs, tacticalPostKillDecayTauMs);
+            fn(c.tacticalRandomizedReaction, tacticalRandomizedReaction); fn(c.tacticalReactionStdMeanMs, tacticalReactionStdMeanMs);
+            fn(c.tacticalReactionStdSigmaMs, tacticalReactionStdSigmaMs); fn(c.tacticalReactionHiMobMeanMs, tacticalReactionHiMobMeanMs);
+            fn(c.tacticalReactionHiMobSigmaMs, tacticalReactionHiMobSigmaMs); fn(c.tacticalReactionPreparedMeanMs, tacticalReactionPreparedMeanMs);
+            fn(c.tacticalTargetMicroOffset, tacticalTargetMicroOffset); fn(c.tacticalTelemetryGuard, tacticalTelemetryGuard);
+            fn(c.staticMinSpeedDegPerSec, humanizerStaticMinSpeedDegPerSec); fn(c.staticAlignmentThreshold, humanizerStaticAlignmentThreshold);
+            fn(c.staticTakeoverFovDeg, humanizerStaticTakeoverFovDeg); fn(c.staticMicroAdjustHandsOff, humanizerStaticMicroAdjustHandsOff);
+            fn(c.staticMicroAdjustThresholdDeg, humanizerStaticMicroAdjustThresholdDeg);
+        }
+    }
+
+    inline TacticalPolicyConfig NormalizeTacticalPolicyConfig(TacticalPolicyConfig c) noexcept
+    {
+        using Detail::ClampFiniteValue;
+        c.tacticalShoulderPeekMaxExposure = ClampFiniteValue(c.tacticalShoulderPeekMaxExposure, 0.28f, 0.05f, 0.90f);
+        c.tacticalShoulderPeekMaxMs = ClampFiniteValue(c.tacticalShoulderPeekMaxMs, 90.0f, 10.0f, 300.0f);
+        c.tacticalDynamicParkMarginM = ClampFiniteValue(c.tacticalDynamicParkMarginM, 0.25f, 0.0f, 1.50f);
+        c.tacticalAirborneHoldProb = ClampFiniteValue(c.tacticalAirborneHoldProb, 0.80f, 0.0f, 1.0f);
+        c.tacticalPostKillLagMinMs = ClampFiniteValue(c.tacticalPostKillLagMinMs, 90.0f, 20.0f, 300.0f);
+        c.tacticalPostKillLagMaxMs = ClampFiniteValue(c.tacticalPostKillLagMaxMs, 160.0f, c.tacticalPostKillLagMinMs, 400.0f);
+        c.tacticalPostKillDecayTauMs = ClampFiniteValue(c.tacticalPostKillDecayTauMs, 55.0f, 10.0f, 250.0f);
+        c.tacticalReactionStdMeanMs = ClampFiniteValue(c.tacticalReactionStdMeanMs, 155.0f, 40.0f, 400.0f);
+        c.tacticalReactionStdSigmaMs = ClampFiniteValue(c.tacticalReactionStdSigmaMs, 28.0f, 0.0f, 150.0f);
+        c.tacticalReactionHiMobMeanMs = ClampFiniteValue(c.tacticalReactionHiMobMeanMs, 210.0f, 60.0f, 500.0f);
+        c.tacticalReactionHiMobSigmaMs = ClampFiniteValue(c.tacticalReactionHiMobSigmaMs, 35.0f, 0.0f, 180.0f);
+        c.tacticalReactionPreparedMeanMs = ClampFiniteValue(c.tacticalReactionPreparedMeanMs, 50.0f, 10.0f, 200.0f);
+        c.staticMinSpeedDegPerSec = ClampFiniteValue(c.staticMinSpeedDegPerSec, 18.0f, 0.0f, 360.0f);
+        c.staticAlignmentThreshold = ClampFiniteValue(c.staticAlignmentThreshold, 0.65f, 0.0f, 1.0f);
+        c.staticTakeoverFovDeg = ClampFiniteValue(c.staticTakeoverFovDeg, 12.0f, 0.5f, 90.0f);
+        c.staticMicroAdjustThresholdDeg = ClampFiniteValue(c.staticMicroAdjustThresholdDeg, 0.85f, 0.0f, 5.0f);
+        return c;
     }
 
     inline TacticalPolicyConfig ReadTacticalPolicyConfig() noexcept
     {
         TacticalPolicyConfig cfg{};
-        cfg.tacticalEnabled = tacticalEnabled;
-        cfg.tacticalInitiationTakeover = tacticalInitiationTakeover;
-        cfg.tacticalEmbreePeekHold = tacticalEmbreePeekHold;
-        cfg.tacticalShoulderPeekMaxExposure = tacticalShoulderPeekMaxExposure;
-        cfg.tacticalShoulderPeekMaxMs = tacticalShoulderPeekMaxMs;
-        cfg.tacticalDynamicParkMarginM = tacticalDynamicParkMarginM;
-        cfg.tacticalAirborneMixedPolicy = tacticalAirborneMixedPolicy;
-        cfg.tacticalAirborneHoldProb = tacticalAirborneHoldProb;
-        cfg.tacticalPostKillInertia = tacticalPostKillInertia;
-        cfg.tacticalPostKillLagMinMs = tacticalPostKillLagMinMs;
-        cfg.tacticalPostKillLagMaxMs = tacticalPostKillLagMaxMs;
-        cfg.tacticalPostKillDecayTauMs = tacticalPostKillDecayTauMs;
-        cfg.tacticalRandomizedReaction = tacticalRandomizedReaction;
-        cfg.tacticalReactionStdMeanMs = tacticalReactionStdMeanMs;
-        cfg.tacticalReactionStdSigmaMs = tacticalReactionStdSigmaMs;
-        cfg.tacticalReactionHiMobMeanMs = tacticalReactionHiMobMeanMs;
-        cfg.tacticalReactionHiMobSigmaMs = tacticalReactionHiMobSigmaMs;
-        cfg.tacticalReactionPreparedMeanMs = tacticalReactionPreparedMeanMs;
-        cfg.tacticalTargetMicroOffset = tacticalTargetMicroOffset;
-        cfg.tacticalTelemetryGuard = tacticalTelemetryGuard;
-        cfg.staticMinSpeedDegPerSec = humanizerStaticMinSpeedDegPerSec;
-        cfg.staticAlignmentThreshold = humanizerStaticAlignmentThreshold;
-        cfg.staticTakeoverFovDeg = humanizerStaticTakeoverFovDeg;
-        cfg.staticMicroAdjustHandsOff = humanizerStaticMicroAdjustHandsOff;
-        cfg.staticMicroAdjustThresholdDeg = humanizerStaticMicroAdjustThresholdDeg;
+        Detail::VisitTacticalPolicyBindings(cfg, [](auto& field, const auto& global) noexcept { field = global; });
         return NormalizeTacticalPolicyConfig(cfg);
     }
 
     inline void ApplyTacticalPolicyConfig(const TacticalPolicyConfig& rawCfg) noexcept
     {
         const TacticalPolicyConfig cfg = NormalizeTacticalPolicyConfig(rawCfg);
-        tacticalEnabled = cfg.tacticalEnabled;
-        tacticalInitiationTakeover = cfg.tacticalInitiationTakeover;
-        tacticalEmbreePeekHold = cfg.tacticalEmbreePeekHold;
-        tacticalShoulderPeekMaxExposure = cfg.tacticalShoulderPeekMaxExposure;
-        tacticalShoulderPeekMaxMs = cfg.tacticalShoulderPeekMaxMs;
-        tacticalDynamicParkMarginM = cfg.tacticalDynamicParkMarginM;
-        tacticalAirborneMixedPolicy = cfg.tacticalAirborneMixedPolicy;
-        tacticalAirborneHoldProb = cfg.tacticalAirborneHoldProb;
-        tacticalPostKillInertia = cfg.tacticalPostKillInertia;
-        tacticalPostKillLagMinMs = cfg.tacticalPostKillLagMinMs;
-        tacticalPostKillLagMaxMs = cfg.tacticalPostKillLagMaxMs;
-        tacticalPostKillDecayTauMs = cfg.tacticalPostKillDecayTauMs;
-        tacticalRandomizedReaction = cfg.tacticalRandomizedReaction;
-        tacticalReactionStdMeanMs = cfg.tacticalReactionStdMeanMs;
-        tacticalReactionStdSigmaMs = cfg.tacticalReactionStdSigmaMs;
-        tacticalReactionHiMobMeanMs = cfg.tacticalReactionHiMobMeanMs;
-        tacticalReactionHiMobSigmaMs = cfg.tacticalReactionHiMobSigmaMs;
-        tacticalReactionPreparedMeanMs = cfg.tacticalReactionPreparedMeanMs;
-        tacticalTargetMicroOffset = cfg.tacticalTargetMicroOffset;
-        tacticalTelemetryGuard = cfg.tacticalTelemetryGuard;
-        humanizerStaticMinSpeedDegPerSec = cfg.staticMinSpeedDegPerSec;
-        humanizerStaticAlignmentThreshold = cfg.staticAlignmentThreshold;
-        humanizerStaticTakeoverFovDeg = cfg.staticTakeoverFovDeg;
-        humanizerStaticMicroAdjustHandsOff = cfg.staticMicroAdjustHandsOff;
-        humanizerStaticMicroAdjustThresholdDeg = cfg.staticMicroAdjustThresholdDeg;
+        Detail::VisitTacticalPolicyBindings(cfg, [](const auto& field, auto& global) noexcept { global = field; });
     }
 
     // Lock-free SessionTelemetryGuard live readout published by Wave 2A (300Hz) and read by SettingsPages.cpp (UI).
@@ -2795,29 +2242,22 @@ namespace OW { namespace Config {
     };
 
     namespace TacticalTelemetryDetail {
-        inline std::atomic<std::uint32_t> sampleCount{ 0u };
-        inline std::atomic<float> rollingReactionMeanMs{ 0.0f };
-        inline std::atomic<float> rollingLockToHeadMs{ 0.0f };
-        inline std::atomic<float> rollingLockToHeadRatio{ 0.0f };
-        inline std::atomic<float> rollingHeadshotRatio{ 0.0f };
-        inline std::atomic<float> maxBaselineDriftPercent{ 0.0f };
+        inline std::atomic<std::uint32_t> sampleCount{ 0u }, shoulderPeekSuppressedCount{ 0u }, airborneHoldCount{ 0u }, airborneApexFlickCount{ 0u };
+        inline std::atomic<float> rollingReactionMeanMs{ 0.0f }, rollingLockToHeadMs{ 0.0f }, rollingLockToHeadRatio{ 0.0f }, rollingHeadshotRatio{ 0.0f }, maxBaselineDriftPercent{ 0.0f };
         inline std::atomic<bool> abruptJumpFlagged{ false };
-        inline std::atomic<std::uint32_t> shoulderPeekSuppressedCount{ 0u };
-        inline std::atomic<std::uint32_t> airborneHoldCount{ 0u };
-        inline std::atomic<std::uint32_t> airborneApexFlickCount{ 0u };
+        template <typename R, typename Fn>
+        inline void VisitRelaxed(R& r, Fn&& fn) noexcept {
+            fn(r.sampleCount, sampleCount); fn(r.rollingReactionMeanMs, rollingReactionMeanMs);
+            fn(r.rollingLockToHeadMs, rollingLockToHeadMs); fn(r.rollingLockToHeadRatio, rollingLockToHeadRatio);
+            fn(r.rollingHeadshotRatio, rollingHeadshotRatio); fn(r.maxBaselineDriftPercent, maxBaselineDriftPercent);
+            fn(r.shoulderPeekSuppressedCount, shoulderPeekSuppressedCount); fn(r.airborneHoldCount, airborneHoldCount);
+            fn(r.airborneApexFlickCount, airborneApexFlickCount);
+        }
     }
 
     inline void PublishTacticalTelemetryReadout(const TacticalTelemetryReadout& r) noexcept
     {
-        TacticalTelemetryDetail::sampleCount.store(r.sampleCount, std::memory_order_relaxed);
-        TacticalTelemetryDetail::rollingReactionMeanMs.store(r.rollingReactionMeanMs, std::memory_order_relaxed);
-        TacticalTelemetryDetail::rollingLockToHeadMs.store(r.rollingLockToHeadMs, std::memory_order_relaxed);
-        TacticalTelemetryDetail::rollingLockToHeadRatio.store(r.rollingLockToHeadRatio, std::memory_order_relaxed);
-        TacticalTelemetryDetail::rollingHeadshotRatio.store(r.rollingHeadshotRatio, std::memory_order_relaxed);
-        TacticalTelemetryDetail::maxBaselineDriftPercent.store(r.maxBaselineDriftPercent, std::memory_order_relaxed);
-        TacticalTelemetryDetail::shoulderPeekSuppressedCount.store(r.shoulderPeekSuppressedCount, std::memory_order_relaxed);
-        TacticalTelemetryDetail::airborneHoldCount.store(r.airborneHoldCount, std::memory_order_relaxed);
-        TacticalTelemetryDetail::airborneApexFlickCount.store(r.airborneApexFlickCount, std::memory_order_relaxed);
+        TacticalTelemetryDetail::VisitRelaxed(r, [](const auto& v, auto& a) noexcept { a.store(v, std::memory_order_relaxed); });
         TacticalTelemetryDetail::abruptJumpFlagged.store(r.abruptJumpFlagged, std::memory_order_release);
     }
 
@@ -2825,22 +2265,11 @@ namespace OW { namespace Config {
     {
         TacticalTelemetryReadout r{};
         r.abruptJumpFlagged = TacticalTelemetryDetail::abruptJumpFlagged.load(std::memory_order_acquire);
-        r.sampleCount = TacticalTelemetryDetail::sampleCount.load(std::memory_order_relaxed);
-        r.rollingReactionMeanMs = TacticalTelemetryDetail::rollingReactionMeanMs.load(std::memory_order_relaxed);
-        r.rollingLockToHeadMs = TacticalTelemetryDetail::rollingLockToHeadMs.load(std::memory_order_relaxed);
-        r.rollingLockToHeadRatio = TacticalTelemetryDetail::rollingLockToHeadRatio.load(std::memory_order_relaxed);
-        r.rollingHeadshotRatio = TacticalTelemetryDetail::rollingHeadshotRatio.load(std::memory_order_relaxed);
-        r.maxBaselineDriftPercent = TacticalTelemetryDetail::maxBaselineDriftPercent.load(std::memory_order_relaxed);
-        r.shoulderPeekSuppressedCount = TacticalTelemetryDetail::shoulderPeekSuppressedCount.load(std::memory_order_relaxed);
-        r.airborneHoldCount = TacticalTelemetryDetail::airborneHoldCount.load(std::memory_order_relaxed);
-        r.airborneApexFlickCount = TacticalTelemetryDetail::airborneApexFlickCount.load(std::memory_order_relaxed);
+        TacticalTelemetryDetail::VisitRelaxed(r, [](auto& v, const auto& a) noexcept { v = a.load(std::memory_order_relaxed); });
         return r;
     }
 
     // ---- Read-Only Kinematic Extrapolation (append-only section) ----
-    // Compensates local external pipeline latency (DMA + processing + output transport)
-    // using strictly read-only kinematics and optional read-only game SimulationClock sync.
-    // NEVER adds network RTT / IND to hitscan aim.
     inline constexpr int kExtrapolationModeOff = 0;
     inline constexpr int kExtrapolationModeSampleAgeOnly = 1;
     inline constexpr int kExtrapolationModeAdaptiveKinematic = 2;
@@ -2849,17 +2278,17 @@ namespace OW { namespace Config {
 
     inline bool  extrapolationEnabled = true;
     inline int   extrapolationMode = kExtrapolationModeAdaptiveKinematic;
-    inline float extrapolationPipelineLatencyMs = 8.0f;    // [0.0, 35.0] ms local pipeline delay
-    inline float extrapolationMaxHorizonMs = 45.0f;        // [0.0, 80.0] ms hard cap
-    inline float extrapolationMaxDisplacementM = 0.65f;    // [0.05, 1.50] m hard spatial clamp
-    inline float extrapolationAccelWeight = 0.35f;         // [0.0, 1.0] damped horizontal accel weight
-    inline float extrapolationReversalDampMs = 110.0f;     // [20.0, 250.0] ms reversal cubic recovery
-    inline float extrapolationStationaryDeadbandMps = 0.30f; // [0.0, 2.0] m/s deadband
-    inline bool  extrapolationBallisticGravity = true;     // Empirical g0=17.5, v_term=30.0
-    inline bool  extrapolationEmbreeWorldClip = true;      // Clip against static Embree world
-    inline bool  extrapolationSimClockSync = true;         // Read-only interp_context tick sync
-    inline bool  extrapolationApplyToTriggerbot = true;    // Unify triggerbot hit-window extrapolation
-    inline bool  extrapolationVisualDebugOverlay = false;  // Draw raw->extrapolated lead marker on ESP
+    inline float extrapolationPipelineLatencyMs = 8.0f;
+    inline float extrapolationMaxHorizonMs = 45.0f;
+    inline float extrapolationMaxDisplacementM = 0.65f;
+    inline float extrapolationAccelWeight = 0.35f;
+    inline float extrapolationReversalDampMs = 110.0f;
+    inline float extrapolationStationaryDeadbandMps = 0.30f;
+    inline bool  extrapolationBallisticGravity = true;
+    inline bool  extrapolationEmbreeWorldClip = true;
+    inline bool  extrapolationSimClockSync = true;
+    inline bool  extrapolationApplyToTriggerbot = true;
+    inline bool  extrapolationVisualDebugOverlay = false;
 
     struct ExtrapolationSettings {
         bool  enabled = true;
@@ -2875,60 +2304,46 @@ namespace OW { namespace Config {
         bool  simClockSync = true;
         bool  applyToTriggerbot = true;
         bool  visualDebugOverlay = false;
-
         bool operator==(const ExtrapolationSettings&) const = default;
     };
 
-    inline ExtrapolationSettings NormalizeExtrapolationSettings(ExtrapolationSettings cfg) noexcept
+    namespace Detail {
+        template <typename Cfg, typename Fn>
+        inline void VisitExtrapolationBindings(Cfg& c, Fn&& fn) noexcept {
+            fn(c.enabled, extrapolationEnabled); fn(c.mode, extrapolationMode);
+            fn(c.pipelineLatencyMs, extrapolationPipelineLatencyMs); fn(c.maxHorizonMs, extrapolationMaxHorizonMs);
+            fn(c.maxDisplacementM, extrapolationMaxDisplacementM); fn(c.accelWeight, extrapolationAccelWeight);
+            fn(c.reversalDampMs, extrapolationReversalDampMs); fn(c.stationaryDeadbandMps, extrapolationStationaryDeadbandMps);
+            fn(c.ballisticGravity, extrapolationBallisticGravity); fn(c.embreeWorldClip, extrapolationEmbreeWorldClip);
+            fn(c.simClockSync, extrapolationSimClockSync); fn(c.applyToTriggerbot, extrapolationApplyToTriggerbot);
+            fn(c.visualDebugOverlay, extrapolationVisualDebugOverlay);
+        }
+    }
+
+    inline ExtrapolationSettings NormalizeExtrapolationSettings(ExtrapolationSettings c) noexcept
     {
-        auto clampFinite = [](float v, float fallback, float lo, float hi) noexcept {
-            return std::clamp(std::isfinite(v) ? v : fallback, lo, hi);
-        };
-        cfg.mode = std::clamp(cfg.mode, 0, kExtrapolationModeCount - 1);
-        cfg.pipelineLatencyMs = clampFinite(cfg.pipelineLatencyMs, 8.0f, 0.0f, 35.0f);
-        cfg.maxHorizonMs = clampFinite(cfg.maxHorizonMs, 45.0f, 0.0f, 80.0f);
-        cfg.maxDisplacementM = clampFinite(cfg.maxDisplacementM, 0.65f, 0.05f, 1.50f);
-        cfg.accelWeight = clampFinite(cfg.accelWeight, 0.35f, 0.0f, 1.0f);
-        cfg.reversalDampMs = clampFinite(cfg.reversalDampMs, 110.0f, 20.0f, 250.0f);
-        cfg.stationaryDeadbandMps = clampFinite(cfg.stationaryDeadbandMps, 0.30f, 0.0f, 2.0f);
-        return cfg;
+        using Detail::ClampFiniteValue;
+        c.mode = std::clamp(c.mode, 0, kExtrapolationModeCount - 1);
+        c.pipelineLatencyMs = ClampFiniteValue(c.pipelineLatencyMs, 8.0f, 0.0f, 35.0f);
+        c.maxHorizonMs = ClampFiniteValue(c.maxHorizonMs, 45.0f, 0.0f, 80.0f);
+        c.maxDisplacementM = ClampFiniteValue(c.maxDisplacementM, 0.65f, 0.05f, 1.50f);
+        c.accelWeight = ClampFiniteValue(c.accelWeight, 0.35f, 0.0f, 1.0f);
+        c.reversalDampMs = ClampFiniteValue(c.reversalDampMs, 110.0f, 20.0f, 250.0f);
+        c.stationaryDeadbandMps = ClampFiniteValue(c.stationaryDeadbandMps, 0.30f, 0.0f, 2.0f);
+        return c;
     }
 
     inline ExtrapolationSettings ReadExtrapolationSettings() noexcept
     {
         ExtrapolationSettings cfg{};
-        cfg.enabled = extrapolationEnabled;
-        cfg.mode = extrapolationMode;
-        cfg.pipelineLatencyMs = extrapolationPipelineLatencyMs;
-        cfg.maxHorizonMs = extrapolationMaxHorizonMs;
-        cfg.maxDisplacementM = extrapolationMaxDisplacementM;
-        cfg.accelWeight = extrapolationAccelWeight;
-        cfg.reversalDampMs = extrapolationReversalDampMs;
-        cfg.stationaryDeadbandMps = extrapolationStationaryDeadbandMps;
-        cfg.ballisticGravity = extrapolationBallisticGravity;
-        cfg.embreeWorldClip = extrapolationEmbreeWorldClip;
-        cfg.simClockSync = extrapolationSimClockSync;
-        cfg.applyToTriggerbot = extrapolationApplyToTriggerbot;
-        cfg.visualDebugOverlay = extrapolationVisualDebugOverlay;
+        Detail::VisitExtrapolationBindings(cfg, [](auto& field, const auto& global) noexcept { field = global; });
         return NormalizeExtrapolationSettings(cfg);
     }
 
     inline void ApplyExtrapolationSettings(const ExtrapolationSettings& rawCfg) noexcept
     {
         const ExtrapolationSettings cfg = NormalizeExtrapolationSettings(rawCfg);
-        extrapolationEnabled = cfg.enabled;
-        extrapolationMode = cfg.mode;
-        extrapolationPipelineLatencyMs = cfg.pipelineLatencyMs;
-        extrapolationMaxHorizonMs = cfg.maxHorizonMs;
-        extrapolationMaxDisplacementM = cfg.maxDisplacementM;
-        extrapolationAccelWeight = cfg.accelWeight;
-        extrapolationReversalDampMs = cfg.reversalDampMs;
-        extrapolationStationaryDeadbandMps = cfg.stationaryDeadbandMps;
-        extrapolationBallisticGravity = cfg.ballisticGravity;
-        extrapolationEmbreeWorldClip = cfg.embreeWorldClip;
-        extrapolationSimClockSync = cfg.simClockSync;
-        extrapolationApplyToTriggerbot = cfg.applyToTriggerbot;
-        extrapolationVisualDebugOverlay = cfg.visualDebugOverlay;
+        Detail::VisitExtrapolationBindings(cfg, [](const auto& field, auto& global) noexcept { global = field; });
     }
 
 }} // namespace OW::Config

@@ -8,7 +8,7 @@
 #include "config/ContourSettings.hpp"
 #include "vision/ContourDetection.hpp"
 #include "config/AimPlanJson.hpp"
-#include "config/AimModeJson.hpp"
+#include "config/BehaviorPresetJson.hpp"
 #include "config/AimTargetMigration.hpp"
 #include "config/AlertJson.hpp"
 #include "config/HumanizerTacticalConfig.hpp"
@@ -230,7 +230,7 @@ namespace OW { namespace Config {
 
     std::string ConfigDirectoryPath()
     {
-        const std::string directory = JoinPathRaw(ExecutableDirectoryPath(), "config");
+        const std::string directory = JoinPathRaw(ExecutableDirectoryPath(), "config_remake");
         if (!PathIsDirectory(directory))
             CreateDirectoryA(directory.c_str(), nullptr);
         return directory;
@@ -256,6 +256,19 @@ namespace OW { namespace Config {
     std::string HeroConfigPath()
     {
         return HeroConfigPath(ConfigPath());
+    }
+
+    std::string BehaviorPresetsPath(const std::string& configPath)
+    {
+        const size_t slash = configPath.find_last_of("\\/");
+        if (slash == std::string::npos)
+            return JoinPathRaw(ConfigDirectoryPath(), "behavior_presets.json");
+        return JoinPathRaw(configPath.substr(0, slash), "behavior_presets.json");
+    }
+
+    std::string BehaviorPresetsPath()
+    {
+        return JoinPathRaw(ConfigDirectoryPath(), "behavior_presets.json");
     }
 
     int NormalizeAimBone(int aimBone)
@@ -289,8 +302,6 @@ namespace OW { namespace Config {
         constexpr int kPresetBonesStoredAsAimBonesVersion = 3;
         constexpr int kFovAnglesStoredAsHalfAnglesVersion = 5;
         constexpr int kAimBehaviorSemanticsVersion = 6;
-        constexpr int kVisualOverlayCleanupVersion = 8;
-        constexpr int kDefaultAimPolicyVersion = 14;
         // Version 21 records the Action Profile / Fire Policy and shared
         // Prediction Profile normalization.  Loading an older sidecar marks
         // it for the normal save path so legacy booleans are projected back
@@ -298,19 +309,13 @@ namespace OW { namespace Config {
         constexpr int kCurrentHeroConfigVersion = 21;
         constexpr int kHeroFovAnglesStoredAsHalfAnglesVersion = 2;
         constexpr int kHeroAimBehaviorSemanticsVersion = 3;
-        constexpr int kRoadhogChainHookFullHealthDefaultVersion = 5;
-        constexpr int kBadAnaAbilityKeyLayoutVersion = 7;
-        constexpr int kAnaSleepDartFullHealthDefaultVersion = 8;
-        constexpr int kDocumentedHeroSlotDefaultsVersion = 9;
-        constexpr int kAimScopeRequirementVersion = 14;
         constexpr int kAsheKoiComboVersion = 20;
-        constexpr int kHeroDefaultAimPolicyVersion = 16;
         constexpr const char* kMetaSection = "Meta";
         constexpr const char* kVersionKey = "config_version";
+        constexpr const char* kRemakeSchemaVersionKey = "remake_schema_version";
         constexpr const char* kAimbotSection = "Aimbot";
         constexpr const char* kAimMethodSection = "AimMethod";
         constexpr int kMaxAimCustomPresets = 64;
-        constexpr int kMaxAimBehaviorPresets = kMaxAimCustomPresets + kAimBehaviorCount;
         constexpr int kDefaultOutputPort = V2::Output::KmBoxNetConfig::Settings{}.commandPort;
         constexpr int kDefaultOutputInputDelayMs = 0;
         constexpr float kDefaultHostMouseDpi = 1600.0f;
@@ -423,127 +428,17 @@ namespace OW { namespace Config {
             return value;
         }
 
-        AimMethodPreset ValidateAimMethodPresetValue(AimMethodPreset preset, int fallbackIndex = -1)
-        {
-            AimPlan::NormalizeMotion(preset);
-            preset.name = NormalizeAimPresetName(preset.name, "Method Preset", fallbackIndex);
-            preset.method = ClampAimMethodIndex(preset.method);
-            preset.angularSpeedScale = ClampAimMethodAngularSpeedScalePercent(preset.angularSpeedScale);
-            preset.pidP = std::isfinite(preset.pidP) ? std::clamp(preset.pidP, 0.0f, 2.0f) : 0.5f;
-            preset.pidI = std::isfinite(preset.pidI) ? std::clamp(preset.pidI, 0.0f, 0.5f) : 0.01f;
-            preset.pidD = std::isfinite(preset.pidD) ? std::clamp(preset.pidD, 0.0f, 1.0f) : 0.1f;
-            preset.pidMaxIntegral = std::isfinite(preset.pidMaxIntegral)
-                ? std::clamp(preset.pidMaxIntegral, 1.0f, 50.0f)
-                : 10.0f;
-            preset.pidDeadzone = std::isfinite(preset.pidDeadzone)
-                ? std::clamp(preset.pidDeadzone, 0.0f, 10.0f)
-                : 1.0f;
-            preset.bezierControlPoints = std::clamp(preset.bezierControlPoints, 2, 6);
-            preset.bezierCurvature = std::isfinite(preset.bezierCurvature)
-                ? std::clamp(preset.bezierCurvature, 0.0f, 1.0f)
-                : 0.5f;
-            preset.bezierSpeed = std::isfinite(preset.bezierSpeed)
-                ? std::clamp(preset.bezierSpeed, 1.0f, 200.0f)
-                : 50.0f;
-            preset.piecewiseNearDegrees = std::isfinite(preset.piecewiseNearDegrees)
-                ? std::clamp(preset.piecewiseNearDegrees, 0.0f, 30.0f)
-                : 2.0f;
-            preset.piecewiseMidDegrees = std::isfinite(preset.piecewiseMidDegrees)
-                ? std::clamp(preset.piecewiseMidDegrees, preset.piecewiseNearDegrees, 45.0f)
-                : 6.0f;
-            preset.piecewiseFarDegrees = std::isfinite(preset.piecewiseFarDegrees)
-                ? std::clamp(preset.piecewiseFarDegrees, preset.piecewiseMidDegrees, 60.0f)
-                : 12.0f;
-            preset.piecewiseNearScale = std::isfinite(preset.piecewiseNearScale)
-                ? std::clamp(preset.piecewiseNearScale, 0.0f, 1.0f)
-                : 0.20f;
-            preset.piecewiseMidScale = std::isfinite(preset.piecewiseMidScale)
-                ? std::clamp(preset.piecewiseMidScale, 0.0f, 1.0f)
-                : 0.45f;
-            preset.piecewiseFarScale = std::isfinite(preset.piecewiseFarScale)
-                ? std::clamp(preset.piecewiseFarScale, 0.0f, 1.0f)
-                : 0.75f;
-            preset.accelLimitedAcceleration = std::isfinite(preset.accelLimitedAcceleration)
-                ? std::clamp(preset.accelLimitedAcceleration, 0.0f, 20.0f)
-                : 0.1f;
-            preset.constantAngularSpeedDeg = ClampAimConstantAngularSpeedDeg(preset.constantAngularSpeedDeg);
-            preset.hybridConstantSpeedDeg = std::clamp(
-                std::isfinite(preset.hybridConstantSpeedDeg) ? preset.hybridConstantSpeedDeg : 45.0f,
-                0.0f, kAimConstantAngularSpeedMaxDeg);
-            preset.hybridMaxSpeedDeg = std::clamp(
-                std::isfinite(preset.hybridMaxSpeedDeg) ? preset.hybridMaxSpeedDeg : 720.0f,
-                1.0f, kAimConstantAngularSpeedMaxDeg);
-            preset.hybridAccelerationDeg = std::clamp(
-                std::isfinite(preset.hybridAccelerationDeg) ? preset.hybridAccelerationDeg : 1800.0f,
-                1.0f, 100000.0f);
-            preset.hybridDecelerationDeg = std::clamp(
-                std::isfinite(preset.hybridDecelerationDeg) ? preset.hybridDecelerationDeg : 2600.0f,
-                1.0f, 100000.0f);
-            preset.hybridNearRadiusDeg = std::clamp(
-                std::isfinite(preset.hybridNearRadiusDeg) ? preset.hybridNearRadiusDeg : 3.0f,
-                0.05f, 30.0f);
-            preset.hybridTargetMotionGain = std::clamp(
-                std::isfinite(preset.hybridTargetMotionGain) ? preset.hybridTargetMotionGain : 0.35f,
-                0.0f, 2.0f);
-            preset.hybridSuddenMotionBoost = std::clamp(
-                std::isfinite(preset.hybridSuddenMotionBoost) ? preset.hybridSuddenMotionBoost : 2.5f,
-                1.0f, 8.0f);
-            preset.hybridDeadzoneDeg = std::clamp(
-                std::isfinite(preset.hybridDeadzoneDeg) ? preset.hybridDeadzoneDeg : 0.10f,
-                0.0f, 2.0f);
-            return preset;
-        }
-
-        AimBehaviorPreset ValidateAimBehaviorPresetValue(AimBehaviorPreset preset, int fallbackIndex = -1)
-        {
-            preset.name = NormalizeAimPresetName(preset.name, "Behavior Preset", fallbackIndex);
-            if (preset.defaultBehavior < -1 || preset.defaultBehavior >= kAimBehaviorCount)
-                preset.defaultBehavior = -1;
-            if (preset.defaultBehavior >= 0) preset.behavior = preset.defaultBehavior;
-            preset.behavior = ClampAimBehaviorIndex(preset.behavior);
-            preset.methodPresetId = ClampAimMethodPresetId(preset.methodPresetId);
-            if (const AimMethodPreset* methodPreset = FindAimMethodPreset(preset.methodPresetId))
-                preset.method = ClampAimMethodIndex(methodPreset->method);
-            else
-                preset.method = ClampAimMethodIndex(preset.method);
-
-            preset.baseSpeed = std::isfinite(preset.baseSpeed)
-                ? std::clamp(preset.baseSpeed, 0.0f, 100.0f)
-                : 100.0f;
-            preset.startLimiter = ValidateAimStartLimiterProfile(preset.startLimiter);
-            preset.moveSplitMaxPixels = ClampMoveSplitMaxPixels(preset.moveSplitMaxPixels);
-            preset.moveSplitDelayUs = ClampMoveSplitDelayUs(preset.moveSplitDelayUs);
-            NormalizeBehaviorTuning(preset);
-            preset.motion.method=preset.method;AimPlan::NormalizeMotion(preset.motion);
-            return preset;
-        }
-
         DynamicFovPreset ValidateDynamicFovPresetForConfig(DynamicFovPreset preset, int fallbackIndex = -1)
         {
             preset.name = NormalizeAimPresetName(preset.name, "Dynamic FOV", fallbackIndex);
             return ValidateDynamicFovPresetValue(preset, fallbackIndex);
         }
 
-        int NextCustomPresetId(const std::vector<AimMethodPreset>& presets)
+        template <typename Preset>
+        int NextCustomPresetId(const std::vector<Preset>& presets)
         {
             int nextId = 1;
-            for (const AimMethodPreset& preset : presets)
-                nextId = (std::max)(nextId, preset.id + 1);
-            return nextId;
-        }
-
-        int NextCustomPresetId(const std::vector<AimBehaviorPreset>& presets)
-        {
-            int nextId = 1;
-            for (const AimBehaviorPreset& preset : presets)
-                nextId = (std::max)(nextId, preset.id + 1);
-            return nextId;
-        }
-
-        int NextCustomPresetId(const std::vector<DynamicFovPreset>& presets)
-        {
-            int nextId = 1;
-            for (const DynamicFovPreset& preset : presets)
+            for (const Preset& preset : presets)
                 nextId = (std::max)(nextId, preset.id + 1);
             return nextId;
         }
@@ -580,7 +475,9 @@ namespace OW { namespace Config {
             { OW::eHero::HERO_VENDETTA,     "Vendetta",     nullptr,          nullptr },
             { OW::eHero::HERO_ANRAN,        "Anran",        nullptr,          nullptr },
             { OW::eHero::HERO_SHION,        "Shion",        nullptr,          nullptr },
+            { OW::eHero::HERO_HUDSON,       "Hudson",       nullptr,          nullptr },
             { OW::eHero::HERO_DMON,         "DMon",         "D.Mon",          nullptr },
+            { OW::eHero::HERO_DOMINA,       "Domina",       nullptr,          nullptr },
             { OW::eHero::HERO_REINHARDT,    "Reinhardt",    "Reinhardt",      nullptr },
             { OW::eHero::HERO_WINSTON,      "Winston",      "Winston",        nullptr },
             { OW::eHero::HERO_ZARYA,        "Zarya",        "Zarya",          nullptr },
@@ -617,13 +514,17 @@ namespace OW { namespace Config {
         HeroPreset MakeHeroTriggerPresetFromCurrentUnlocked();
         HeroPreset gSystemHeroFallback{};
         bool gSystemHeroFallbackReady = false;
+        std::atomic<int> gSystemHeroFallbackPresetId{ -1 };
+        void SyncSystemHeroFallbackPresetIdUnlocked() noexcept {
+            gSystemHeroFallbackPresetId.store(
+                gSystemHeroFallbackReady ? gSystemHeroFallback.behaviorRef.presetId : -1,
+                std::memory_order_release);
+        }
         TriggerPreset ValidateTriggerPresetValue(TriggerPreset preset);
         HeroPreset ValidateHeroPresetValue(HeroPreset preset);
 
         HeroPreset ValidateHeroPresetValueForHero(uint64_t heroId, HeroPreset preset);
         bool gLastHeroConfigNeedsSave = false;
-        bool gDefaultBehaviorModesChanged = false;
-        void MigrateDefaultBehaviorModesUnlocked();
         int gLoadedHeroConfigVersion = kCurrentHeroConfigVersion;
 
         struct IniFile {
@@ -889,29 +790,6 @@ namespace OW { namespace Config {
             const std::string setting = name ? name : "";
             return setting == "Tracking_smooth" ||
                    setting == "Flick_smooth" ||
-                   setting == "aimPidDeadzone" ||
-                   setting == "aimBezierSpeed" ||
-                   setting == "aimPiecewiseNearDegrees" ||
-                   setting == "aimPiecewiseMidDegrees" ||
-                   setting == "aimPiecewiseFarDegrees" ||
-                   setting == "aimAccelLimitedAcceleration" ||
-                   setting == "aimConstantAngularSpeedDeg" ||
-                   setting == "aimHybridConstantSpeedDeg" ||
-                   setting == "aimHybridMaxSpeedDeg" ||
-                   setting == "aimHybridAccelerationDeg" ||
-                   setting == "aimHybridDecelerationDeg" ||
-                   setting == "aimHybridNearRadiusDeg" ||
-                   setting == "aimHybridTargetMotionGain" ||
-                   setting == "aimHybridSuddenMotionBoost" ||
-                   setting == "aimHybridDeadzoneDeg" ||
-                   setting == "linearAngularSpeedScale" ||
-                   setting == "pidAngularSpeedScale" ||
-                   setting == "bezierAngularSpeedScale" ||
-                   setting == "piecewiseAngularSpeedScale" ||
-                   setting == "accelLimitedAngularSpeedScale" ||
-                   setting == "constantAngularSpeedScale" ||
-                   setting == "hybridPidAngularSpeedScale" ||
-                   setting == "shuwuAngularSpeedScale" ||
                    setting == "aim_key" ||
                    setting == "catBoxPort" ||
                    setting == "catBoxMonitorPort" ||
@@ -1493,6 +1371,7 @@ namespace OW { namespace Config {
             int action = kActionPrimary;
             int key = kKeyMouse4;
             bool enabled = true;
+            int mode = 0;
             int targetTeam = kTargetEnemies;
             bool chargeAware = false;
             float minCharge = 30.0f;
@@ -1551,6 +1430,17 @@ namespace OW { namespace Config {
         DocumentedTriggerSlotSpec DisabledTriggerSlot(const char* name = "No Trigger")
         {
             return TriggerSlot(name, kActionPrimary, kKeyMouse4, false);
+        }
+
+        DocumentedTriggerSlotSpec AlwaysTriggerSlot(const char* name, int action)
+        {
+            DocumentedTriggerSlotSpec spec = TriggerSlot(
+                name,
+                action,
+                OW::Labels::kAimActivationKeyNoneIndex,
+                true);
+            spec.mode = 2;
+            return spec;
         }
 
         std::vector<DocumentedAimSlotSpec> DocumentedAimSlotSpecs(uint64_t heroId)
@@ -1701,21 +1591,30 @@ namespace OW { namespace Config {
                 return { AimSlot("Primary Tracking", kActionPrimary, kAimBehaviorTracking, kKeyLeftMouse) };
             case static_cast<uint64_t>(OW::eHero::HERO_VENTURE):
                 return { AimSlot("Primary Flick", kActionPrimary, kAimBehaviorFlick, kKeyMouse5) };
-            default:
-                return {};
-            }
-        }
-
-        std::vector<DocumentedAimSlotSpec> LegacyAimScopeLayoutSpecsV13(uint64_t heroId)
-        {
-            switch (heroId) {
-            case static_cast<uint64_t>(OW::eHero::HERO_ASHE):
-                return { AimSlot("Unscoped Flick", kActionPrimary, kAimBehaviorFlick, kKeyMouse5) };
-            case static_cast<uint64_t>(OW::eHero::HERO_EMRE):
+            case static_cast<uint64_t>(OW::eHero::HERO_KIRIKO):
                 return {
-                    AimSlot("Unscoped Flick", kActionPrimary, kAimBehaviorFlick, kKeyMouse5),
-                    AimSlot("Scoped Flick", kActionScoped, kAimBehaviorFlick, kKeyMouse5),
+                    AimSlot("Primary Tracking", kActionPrimary, kAimBehaviorTracking, kKeyLeftMouse),
+                    AimSlot("Secondary Flick", kActionSecondary, kAimBehaviorFlick, kKeyMouse5),
                 };
+            case static_cast<uint64_t>(OW::eHero::HERO_ANRAN):
+                return {
+                    AimSlot("Primary Flick", kActionPrimary, kAimBehaviorFlick, kKeyMouse5),
+                    AimSlot("Secondary Tracking", kActionSecondary, kAimBehaviorTracking, kKeyRightMouse),
+                };
+            case static_cast<uint64_t>(OW::eHero::HERO_VENDETTA):
+                return { AimSlot("Secondary Flick", kActionSecondary, kAimBehaviorFlick, kKeyMouse5) };
+            case static_cast<uint64_t>(OW::eHero::HERO_SHION):
+                return {
+                    AimSlot("Primary Tracking", kActionPrimary, kAimBehaviorTracking, kKeyLeftMouse),
+                    AimSlot("Secondary Flick", kActionSecondary, kAimBehaviorFlick, kKeyMouse5),
+                };
+            case static_cast<uint64_t>(OW::eHero::HERO_MIZUKI):
+            case static_cast<uint64_t>(OW::eHero::HERO_DOCTRINE):
+            case static_cast<uint64_t>(OW::eHero::HERO_HUDSON):
+                return { AimSlot("Primary Flick", kActionPrimary, kAimBehaviorFlick, kKeyMouse5) };
+            case static_cast<uint64_t>(OW::eHero::HERO_DOMINA):
+            case static_cast<uint64_t>(OW::eHero::HERO_DMON):
+                return { AimSlot("Primary Tracking", kActionPrimary, kAimBehaviorTracking, kKeyLeftMouse) };
             default:
                 return {};
             }
@@ -1725,7 +1624,17 @@ namespace OW { namespace Config {
         {
             switch (heroId) {
             case static_cast<uint64_t>(OW::eHero::HERO_KIRIKO):
-                return {};
+            case static_cast<uint64_t>(OW::eHero::HERO_VENDETTA):
+            case static_cast<uint64_t>(OW::eHero::HERO_SHION):
+                return { AlwaysTriggerSlot("Secondary Trigger", kActionSecondary) };
+            case static_cast<uint64_t>(OW::eHero::HERO_ANRAN):
+            case static_cast<uint64_t>(OW::eHero::HERO_MIZUKI):
+            case static_cast<uint64_t>(OW::eHero::HERO_DOCTRINE):
+            case static_cast<uint64_t>(OW::eHero::HERO_HUDSON):
+                return { AlwaysTriggerSlot("Primary Trigger", kActionPrimary) };
+            case static_cast<uint64_t>(OW::eHero::HERO_DOMINA):
+            case static_cast<uint64_t>(OW::eHero::HERO_DMON):
+                return { DisabledTriggerSlot() };
             case static_cast<uint64_t>(OW::eHero::HERO_REAPER):
                 return { TriggerSlot("Primary Trigger", kActionPrimary, kKeyMouse4) };
             case static_cast<uint64_t>(OW::eHero::HERO_HANJO): {
@@ -1751,14 +1660,6 @@ namespace OW { namespace Config {
                     : std::vector<DocumentedTriggerSlotSpec>{ DisabledTriggerSlot() };
             }
             }
-        }
-
-        int DefaultDocumentedFirePolicy(uint64_t heroId, int action, int behavior)
-        {
-            (void)heroId;
-            (void)action;
-            return static_cast<int>(OW::DefaultFirePolicyForBehavior(
-                OW::ClampAimBehavior(behavior)));
         }
 
         void DeriveLegacyFireFlagsFromPolicy(int firePolicy,
@@ -1799,6 +1700,18 @@ namespace OW { namespace Config {
                 : currentPolicy;
         }
 
+        int DefaultBehaviorPresetIdForDocumentedSpec(OW::Remake::BehaviorKind behaviorKind,
+                                                     int specFirePolicy)
+        {
+            if (specFirePolicy == static_cast<int>(OW::FirePolicyType::ManualOnly)) {
+                if (behaviorKind == OW::Remake::BehaviorKind::Flick)
+                    return OW::Remake::kBuiltInPresetSkillProjectile;
+                if (behaviorKind == OW::Remake::BehaviorKind::Tracking)
+                    return OW::Remake::kBuiltInPresetSequenceCombo;
+            }
+            return OW::Remake::DefaultBehaviorPresetIdForBehavior(behaviorKind);
+        }
+
         HeroPreset MakeDocumentedAimPreset(uint64_t heroId,
                                            const HeroPreset& basePreset,
                                            const DocumentedAimSlotSpec& spec)
@@ -1808,46 +1721,17 @@ namespace OW { namespace Config {
             preset.key = std::clamp(spec.key, 0, MaxAimActivationKeyIndex());
             preset.aimBehavior = ClampAimBehaviorIndex(spec.aimBehavior);
             preset.aimMode = IsTrackingBehavior(preset.aimBehavior) ? 0 : 1;
-            const int defaultModeId = DefaultAimBehaviorPresetId(preset.aimBehavior);
-            const AimBehaviorPreset* defaultMode = FindAimBehaviorPreset(defaultModeId);
-            const size_t behaviorIdx = static_cast<size_t>(preset.aimBehavior);
-            if (preset.aimBehavior != ClampAimBehaviorIndex(basePreset.aimBehavior)) {
-                preset.aimBehaviorPresetId = defaultMode ? defaultMode->id : -1;
-                preset.resolvedModeId = preset.aimBehaviorPresetId;
-                preset.behaviorConfigs.clear();
-                preset.modeConfigVersion = 0;
-                preset.baseSpeed = defaultMode ? defaultMode->baseSpeed : aimBehaviorBaseSpeed[behaviorIdx];
-                preset.startLimiter = defaultMode ? defaultMode->startLimiter : aimBehaviorStartLimiterProfiles[behaviorIdx];
-                preset.moveSplitEnabled = defaultMode ? defaultMode->moveSplitEnabled : aimBehaviorMoveSplitEnabled[behaviorIdx];
-                preset.moveSplitMaxPixels = defaultMode ? defaultMode->moveSplitMaxPixels : aimBehaviorMoveSplitMaxPixels[behaviorIdx];
-                preset.moveSplitDelayUs = defaultMode ? defaultMode->moveSplitDelayUs : aimBehaviorMoveSplitDelayUs[behaviorIdx];
-                if (defaultMode) {
-                    preset.aimMethod = defaultMode->method;
-                    preset.aimPlan.motion = defaultMode->motion;
-                }
-            }
-            preset.firePolicy = spec.firePolicy >= 0
-                ? spec.firePolicy
-                : DefaultDocumentedFirePolicy(heroId, preset.trigger.action, preset.aimBehavior);
-            DeriveLegacyFireFlagsFromPolicy(
-                preset.firePolicy,
-                preset.keepFiring,
-                preset.autoshot);
+            const auto behaviorKind = OW::Remake::BehaviorKindFromLegacyIndex(preset.aimBehavior);
+            preset.behaviorRef.presetId = DefaultBehaviorPresetIdForDocumentedSpec(
+                behaviorKind,
+                spec.firePolicy);
+            ProjectBehaviorPresetToHeroPreset(preset);
             preset.requireActionHeld = spec.requireActionHeld;
             preset.targetTeam = spec.targetTeam;
-            preset.trackingDeadzone = UsesTrackingDeadzone(preset.aimBehavior)
-                ? kTrackingDefaultDeadzonePx
-                : basePreset.trackingDeadzone;
             if (spec.minDistance >= 0.0f)
                 preset.minDistance = spec.minDistance;
             if (spec.maxDistance >= 0.0f)
                 preset.maxDistance = spec.maxDistance;
-            if (spec.maxAimTime >= 0.0f)
-                preset.maxAimTime = spec.maxAimTime;
-            if (spec.smooth >= 0.0f)
-                preset.smooth = spec.smooth;
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOJOURN))
-                preset.maxCharge = 150.0f;
             return ValidateHeroPresetValueForHero(heroId, preset);
         }
 
@@ -1860,7 +1744,7 @@ namespace OW { namespace Config {
             preset.trigger.enabled = spec.enabled;
             preset.trigger.action = NormalizeHeroWeaponAction(heroId, spec.action);
             preset.trigger.key = std::clamp(spec.key, 0, MaxActivationKeyIndex());
-            preset.trigger.mode = 0;
+            preset.trigger.mode = std::clamp(spec.mode, 0, 2);
             preset.trigger.chargeAware = spec.chargeAware;
             preset.trigger.minCharge = spec.minCharge;
             if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOJOURN)) {
@@ -1885,57 +1769,89 @@ namespace OW { namespace Config {
             preset.minCharge = std::clamp(preset.minCharge, 0.0f, 150.0f);
             preset.maxCharge = std::clamp(preset.maxCharge, preset.minCharge, 150.0f);
             preset.boneMask = NormalizeTriggerBoneMask(preset.boneMask);
+            preset.delayMinMs = std::clamp(
+                std::isfinite(preset.delayMinMs) ? preset.delayMinMs : 0.0f, 0.0f, 200.0f);
+            preset.delayMaxMs = std::clamp(
+                std::isfinite(preset.delayMaxMs) ? preset.delayMaxMs : 0.0f, preset.delayMinMs, 200.0f);
+            preset.clickHoldMaxMs = std::clamp(
+                std::isfinite(preset.clickHoldMaxMs) ? preset.clickHoldMaxMs : 36.0f, 16.0f, 80.0f);
+            preset.headIntentMaxWaitMs = std::clamp(
+                std::isfinite(preset.headIntentMaxWaitMs) ? preset.headIntentMaxWaitMs : 40.0f, 15.0f, 70.0f);
+            preset.maxSweepSpeedDegPerSec = std::clamp(
+                std::isfinite(preset.maxSweepSpeedDegPerSec) ? preset.maxSweepSpeedDegPerSec : 450.0f, 100.0f, 1000.0f);
             return preset;
+        }
+
+        GhostPreset ValidateGhostPresetValue(GhostPreset preset)
+        {
+            const auto clampF = [](float v, float def, float lo, float hi) {
+                return std::clamp(std::isfinite(v) ? v : def, lo, hi);
+            };
+            preset.mode = std::clamp(preset.mode, 0, 2);
+            preset.key = std::clamp(preset.key, 0, MaxAimActivationKeyIndex());
+            if (preset.mode == 2)
+                preset.key = OW::Labels::kAimActivationKeyNoneIndex;
+            preset.minYawGain = clampF(preset.minYawGain, 0.55f, 0.20f, 1.00f);
+            preset.minPitchGain = clampF(preset.minPitchGain, 0.70f, 0.20f, 1.00f);
+            preset.innerRadiusScale = clampF(preset.innerRadiusScale, 1.0f, 0.50f, 1.50f);
+            preset.outerRadiusScale = clampF(
+                preset.outerRadiusScale, 2.2f, (std::max)(1.20f, preset.innerRadiusScale + 0.20f), 4.00f);
+            preset.gainSmoothEnterMs = clampF(preset.gainSmoothEnterMs, 12.0f, 2.0f, 60.0f);
+            preset.gainSmoothExitMs = clampF(preset.gainSmoothExitMs, 25.0f, 5.0f, 100.0f);
+            if (!std::isfinite(preset.escapeSpeedStartDeg) || preset.escapeSpeedStartDeg <= 0.0f) {
+                preset.escapeSpeedStartDeg = 0.0f;
+                preset.escapeSpeedFullDeg = clampF(preset.escapeSpeedFullDeg, 460.0f, 120.0f, 1200.0f);
+            } else {
+                preset.escapeSpeedStartDeg = std::clamp(preset.escapeSpeedStartDeg, 80.0f, 900.0f);
+                preset.escapeSpeedFullDeg = clampF(
+                    preset.escapeSpeedFullDeg,
+                    (std::max)(460.0f, preset.escapeSpeedStartDeg + 40.0f),
+                    preset.escapeSpeedStartDeg + 40.0f,
+                    1200.0f);
+            }
+            if (!std::isfinite(preset.lowSpeedReleaseGain) || preset.lowSpeedReleaseGain <= 0.0f) {
+                preset.lowSpeedReleaseGain = 0.0f;
+            } else {
+                preset.lowSpeedReleaseGain = std::clamp(preset.lowSpeedReleaseGain, 0.50f, 1.00f);
+            }
+            preset.lowSpeedCutoffDeg = clampF(preset.lowSpeedCutoffDeg, 22.0f, 5.0f, 80.0f);
+            if (!std::isfinite(preset.exitDirectionGain) || preset.exitDirectionGain <= 0.0f) {
+                preset.exitDirectionGain = 0.0f;
+            } else {
+                preset.exitDirectionGain = std::clamp(preset.exitDirectionGain, 0.50f, 1.00f);
+            }
+            preset.boneMask = NormalizeTriggerBoneMask(preset.boneMask);
+            preset.targetTeam = std::clamp(preset.targetTeam, 0, 2);
+            preset.maxDistance = clampF(preset.maxDistance, 100.0f, 5.0f, 250.0f);
+            preset.detectionScale = clampF(preset.detectionScale, 100.0f, 50.0f, 200.0f);
+            return preset;
+        }
+
+        void ValidateHeroGhostPresetsUnlocked()
+        {
+            systemGhostPreset = ValidateGhostPresetValue(systemGhostPreset);
+            for (auto it = heroGhostPresets.begin(); it != heroGhostPresets.end(); ) {
+                if (it->first == 0) {
+                    it = heroGhostPresets.erase(it);
+                } else {
+                    it->second = ValidateGhostPresetValue(it->second);
+                    ++it;
+                }
+            }
+        }
+
+        inline float ClampFinite(float v, float def, float lo, float hi)
+        {
+            return std::clamp(std::isfinite(v) ? v : def, lo, hi);
         }
 
         HeroPreset ValidateHeroPresetValue(HeroPreset preset)
         {
-            if (!std::isfinite(preset.fov)) preset.fov = kDefaultFovDeg;
-            if (!std::isfinite(preset.smooth)) preset.smooth = 20.0f;
-            if (!std::isfinite(preset.hitbox)) preset.hitbox = kDefaultHitboxScalePercent;
-            if (!std::isfinite(preset.pidP)) preset.pidP = 0.5f;
-            if (!std::isfinite(preset.pidI)) preset.pidI = 0.01f;
-            if (!std::isfinite(preset.pidD)) preset.pidD = 0.1f;
-            if (!std::isfinite(preset.pidMaxIntegral)) preset.pidMaxIntegral = 10.0f;
-            if (!std::isfinite(preset.pidDeadzone)) preset.pidDeadzone = 1.0f;
-            if (!std::isfinite(preset.bezierCurvature)) preset.bezierCurvature = 0.5f;
-            if (!std::isfinite(preset.bezierSpeed)) preset.bezierSpeed = 50.0f;
-            if (!std::isfinite(preset.maxHeadDistance)) preset.maxHeadDistance = 100.0f;
-            if (!std::isfinite(preset.stickiness)) preset.stickiness = 100.0f;
-            if (!std::isfinite(preset.pitchScale)) preset.pitchScale = 1.0f;
-            if (!std::isfinite(preset.maxAimTime)) preset.maxAimTime = 100.0f;
-            if (!std::isfinite(preset.minCharge)) preset.minCharge = 5.0f;
-            if (!std::isfinite(preset.maxCharge)) preset.maxCharge = 100.0f;
-            if (!std::isfinite(preset.lockTime)) preset.lockTime = 20.0f;
-            if (!std::isfinite(preset.maxDistance)) preset.maxDistance = 100.0f;
-            if (!std::isfinite(preset.minDistance)) preset.minDistance = 0.0f;
-            if (!std::isfinite(preset.maxTargetSpeedMps)) preset.maxTargetSpeedMps = 0.0f;
-            if (!std::isfinite(preset.trackingDeadzone)) preset.trackingDeadzone = 0.0f;
-            if (!std::isfinite(preset.flickShotClampMs)) preset.flickShotClampMs = 0.0f;
-            if (!std::isfinite(preset.flickPostFireDelayMs)) preset.flickPostFireDelayMs = 0.0f;
-            if (!std::isfinite(preset.magneticShotIntervalMs)) preset.magneticShotIntervalMs = 0.0f;
-            if (!std::isfinite(preset.magneticPostFirePauseMs)) preset.magneticPostFirePauseMs = 35.0f;
-            if (!std::isfinite(preset.magneticRecoveryMs)) preset.magneticRecoveryMs = 90.0f;
-            if (!std::isfinite(preset.magneticPostFireYawScale)) preset.magneticPostFireYawScale = 0.35f;
-            if (!std::isfinite(preset.magneticPostFirePitchScale)) preset.magneticPostFirePitchScale = 0.0f;
-            if (!std::isfinite(preset.magneticPreFireBoostWindowMs)) preset.magneticPreFireBoostWindowMs = 45.0f;
-            if (!std::isfinite(preset.magneticPreFireBoostScale)) preset.magneticPreFireBoostScale = 1.35f;
-            if (!std::isfinite(preset.fovEntryPredictionMs)) preset.fovEntryPredictionMs = 60.0f;
-            if (!std::isfinite(preset.fovEntryMaxOutsideDeg)) preset.fovEntryMaxOutsideDeg = 1.5f;
-            if (!std::isfinite(preset.flickTrajectoryWaitMs)) preset.flickTrajectoryWaitMs = 120.0f;
-            if (!std::isfinite(preset.flickTrajectoryApexWindowMs)) preset.flickTrajectoryApexWindowMs = 60.0f;
-            if (!std::isfinite(preset.flick2ndBoxPadding)) preset.flick2ndBoxPadding = 8.0f;
-            if (!std::isfinite(preset.flick2ndInnerRadius)) preset.flick2ndInnerRadius = 34.0f;
-            if (!std::isfinite(preset.flick2ndInnerSmoothScale)) preset.flick2ndInnerSmoothScale = 0.55f;
-
-            preset.fov = ClampFovDeg(preset.fov);
+            preset.fov = ClampFovDeg(std::isfinite(preset.fov) ? preset.fov : kDefaultFovDeg);
             preset.fovMode = ClampFovMode(preset.fovMode);
-            preset.dynamicFovPresetId = preset.fovMode == kFovModeDynamicPreset
-                ? ClampDynamicFovPresetId(preset.dynamicFovPresetId)
-                : -1;
-            if (preset.fovMode == kFovModeDynamicPreset && preset.dynamicFovPresetId < 0)
-                preset.fovMode = kFovModeFixed;
-            preset.smooth = std::clamp(preset.smooth, 0.0f, 100.0f);
+            preset.dynamicFovPresetId = preset.fovMode == kFovModeDynamicPreset ? ClampDynamicFovPresetId(preset.dynamicFovPresetId) : -1;
+            if (preset.fovMode == kFovModeDynamicPreset && preset.dynamicFovPresetId < 0) preset.fovMode = kFovModeFixed;
+            preset.smooth = ClampFinite(preset.smooth, 100.0f, 0.0f, 300.0f);
             preset.bone = NormalizeAimBone(preset.bone);
             preset.aimBoneMask = NormalizeSkeletonBoneMask(preset.aimBoneMask);
             preset.boneSelectionMode = std::clamp(preset.boneSelectionMode, 0, 2);
@@ -1944,79 +1860,69 @@ namespace OW { namespace Config {
             preset.hitAcceptance = static_cast<int>(ClampHitAcceptance(preset.hitAcceptance));
             preset.barrierPolicy = static_cast<int>(ClampBarrierPolicy(preset.barrierPolicy));
             preset.roleUtilityMode = static_cast<int>(ClampRoleUtilityMode(preset.roleUtilityMode));
-            preset.hitbox = ClampHitboxScalePercent(preset.hitbox);
+            preset.hitbox = ClampHitboxScalePercent(std::isfinite(preset.hitbox) ? preset.hitbox : kDefaultHitboxScalePercent);
             preset.aimMode = std::clamp(preset.aimMode, 0, 1);
-            if (preset.aimMode == 1 && preset.aimBehavior == 0)
-                preset.aimBehavior = kAimBehaviorFlick;
+            if (preset.aimMode == 1 && preset.aimBehavior == 0) preset.aimBehavior = kAimBehaviorFlick;
             preset.aimBehavior = ClampAimBehaviorIndex(preset.aimBehavior);
-            preset.aimBehaviorPresetId = ClampAimBehaviorPresetId(preset.aimBehaviorPresetId);
+            OW::Remake::NormalizeBehaviorPresetRef(preset.behaviorRef);
+            {
+                ScopedConfigRead configRead;
+                if (!FindBehaviorPreset(preset.behaviorRef.presetId)) {
+                    preset.behaviorRef.presetId = OW::Remake::DefaultBehaviorPresetIdForBehavior(
+                        OW::Remake::BehaviorKindFromLegacyIndex(preset.aimBehavior));
+                }
+            }
+            preset.trackingMinCharge = ClampFinite(preset.trackingMinCharge, 0.0f, 0.0f, 150.0f);
+            preset.trackingChargeFallbackMs = ClampFinite(preset.trackingChargeFallbackMs, 0.0f, 0.0f, 10000.0f);
             preset.aimMode = IsTrackingBehavior(preset.aimBehavior) ? 0 : 1;
-            preset.aimMethod = ClampAimMethodIndex(preset.aimMethod);
-            preset.smoothType = std::clamp(preset.smoothType, 0, 2);
-            preset.pidP = std::clamp(preset.pidP, 0.0f, 2.0f);
-            preset.pidI = std::clamp(preset.pidI, 0.0f, 0.5f);
-            preset.pidD = std::clamp(preset.pidD, 0.0f, 1.0f);
-            preset.pidMaxIntegral = std::clamp(preset.pidMaxIntegral, 1.0f, 50.0f);
-            preset.pidDeadzone = std::clamp(preset.pidDeadzone, 0.0f, 10.0f);
-            preset.bezierControlPoints = std::clamp(preset.bezierControlPoints, 2, 6);
-            preset.bezierCurvature = std::clamp(preset.bezierCurvature, 0.0f, 1.0f);
-            preset.bezierSpeed = std::clamp(preset.bezierSpeed, 1.0f, 200.0f);
             preset.key = std::clamp(preset.key, 0, MaxAimActivationKeyIndex());
-            // The old physical-action gate no longer participates in V2 slot
-            // activation.  Keep the key readable for migration, then publish
-            // one normalized value so runtime and saved config agree.
             preset.requireActionHeld = false;
             preset.predictionMode = 0;
             preset.predictionAlgorithm = OW::ClampPredictionAlgorithm(preset.predictionAlgorithm);
             preset.prediction = true;
-            preset.fovEntryPredictionMs = ClampFovEntryPredictionMs(preset.fovEntryPredictionMs);
-            preset.fovEntryMaxOutsideDeg = ClampFovEntryMaxOutsideDeg(preset.fovEntryMaxOutsideDeg);
+            preset.fovEntryPredictionMs = ClampFovEntryPredictionMs(std::isfinite(preset.fovEntryPredictionMs) ? preset.fovEntryPredictionMs : 60.0f);
+            preset.fovEntryMaxOutsideDeg = ClampFovEntryMaxOutsideDeg(std::isfinite(preset.fovEntryMaxOutsideDeg) ? preset.fovEntryMaxOutsideDeg : 1.5f);
             preset.firePolicy = std::clamp(preset.firePolicy, 0, 6);
-            DeriveLegacyFireFlagsFromPolicy(
-                preset.firePolicy,
-                preset.keepFiring,
-                preset.autoshot);
-            preset.maxHeadDistance = std::clamp(preset.maxHeadDistance, 0.0f, 500.0f);
-            preset.stickiness = std::clamp(preset.stickiness, 0.0f, 100.0f);
-            preset.pitchScale = std::clamp(preset.pitchScale, 0.1f, 3.0f);
+            DeriveLegacyFireFlagsFromPolicy(preset.firePolicy, preset.keepFiring, preset.autoshot);
+            preset.maxHeadDistance = ClampFinite(preset.maxHeadDistance, 100.0f, 0.0f, 500.0f);
+            preset.stickiness = ClampFinite(preset.stickiness, 100.0f, 0.0f, 100.0f);
+            preset.pitchScale = ClampFinite(preset.pitchScale, 1.0f, 0.1f, 3.0f);
             preset.priority = std::clamp(preset.priority, 0, 3);
             AimPlan::Normalize(preset.aimPlan);
-            auto known=[](uint64_t h) { return !GameData::IsKnownHeroId(h); };
-            std::erase_if(preset.aimPlan.selection.heroes,known);
-            for(auto& rule:preset.aimPlan.selection.onlyRules) std::erase_if(rule.heroes,known);
-            for(auto& rule:preset.aimPlan.selection.preferRules) std::erase_if(rule.heroes,known);
-            for(auto& group:preset.aimPlan.groups) std::erase_if(group.heroes,known);
-            preset.allyKey = std::clamp(preset.allyKey,0,OW::Labels::AimActivationKeyCount()-1);
-            preset.allyHealthMaxPercent = std::isfinite(preset.allyHealthMaxPercent) ? std::clamp(preset.allyHealthMaxPercent,0.f,100.f) : 100.f;
+            auto unknown = [](uint64_t h) { return !GameData::IsKnownHeroId(h); };
+            std::erase_if(preset.aimPlan.selection.heroes, unknown);
+            for (auto& rule : preset.aimPlan.selection.onlyRules) std::erase_if(rule.heroes, unknown);
+            for (auto& rule : preset.aimPlan.selection.preferRules) std::erase_if(rule.heroes, unknown);
+            for (auto& group : preset.aimPlan.groups) std::erase_if(group.heroes, unknown);
+            preset.allyKey = std::clamp(preset.allyKey, 0, OW::Labels::AimActivationKeyCount() - 1);
+            preset.allyHealthMaxPercent = ClampFinite(preset.allyHealthMaxPercent, 100.f, 0.f, 100.f);
             preset.allyBoneMask = NormalizeSkeletonBoneMask(preset.allyBoneMask);
             preset.targetTeam = std::clamp(preset.targetTeam, 0, 2);
-            preset.maxAimTime = std::clamp(preset.maxAimTime, 0.0f, 100.0f);
-            preset.minCharge = std::clamp(preset.minCharge, 0.0f, 150.0f);
-            preset.maxCharge = std::clamp(preset.maxCharge, preset.minCharge, 150.0f);
+            preset.maxAimTime = ClampFinite(preset.maxAimTime, 100.0f, 0.0f, 100.0f);
+            preset.minCharge = ClampFinite(preset.minCharge, 5.0f, 0.0f, 150.0f);
+            preset.maxCharge = ClampFinite(preset.maxCharge, 100.0f, preset.minCharge, 150.0f);
             preset.traceCondition = std::clamp(preset.traceCondition, 0, 2);
             preset.unlockCondition = std::clamp(preset.unlockCondition, 0, 2);
-            preset.lockTime = std::clamp(preset.lockTime, 0.0f, 5000.0f);
-            preset.maxDistance = std::clamp(preset.maxDistance, 0.0f, 500.0f);
-            preset.minDistance = std::clamp(preset.minDistance, 0.0f, 500.0f);
-            preset.maxTargetSpeedMps = std::clamp(preset.maxTargetSpeedMps, 0.0f, 250.0f);
-            preset.trackingDeadzone = ClampTrackingDeadzonePixels(preset.trackingDeadzone);
-            preset.flickShotClampMs = ClampFlickShotClampMs(preset.flickShotClampMs);
-            preset.flickPostFireDelayMs = ClampFlickPostFireDelayMs(preset.flickPostFireDelayMs);
-            preset.magneticShotIntervalMs = ClampMagneticShotIntervalMs(preset.magneticShotIntervalMs);
-            preset.magneticPostFirePauseMs = ClampMagneticTimingMs(preset.magneticPostFirePauseMs, 35.0f);
-            preset.magneticRecoveryMs = ClampMagneticTimingMs(preset.magneticRecoveryMs, 90.0f);
-            preset.magneticPostFireYawScale = ClampMagneticAxisScale(preset.magneticPostFireYawScale, 0.35f);
-            preset.magneticPostFirePitchScale = ClampMagneticAxisScale(preset.magneticPostFirePitchScale, 0.0f);
-            preset.magneticPreFireBoostWindowMs = ClampMagneticTimingMs(preset.magneticPreFireBoostWindowMs, 45.0f);
-            preset.magneticPreFireBoostScale = ClampMagneticBoostScale(preset.magneticPreFireBoostScale);
-            preset.flickTrajectoryWaitMs = ClampTrajectoryWaitMs(preset.flickTrajectoryWaitMs);
-            preset.flickTrajectoryApexWindowMs = ClampTrajectoryApexWindowMs(preset.flickTrajectoryApexWindowMs);
-            preset.flick2ndBoxPadding = std::clamp(preset.flick2ndBoxPadding, 0.0f, 80.0f);
-            preset.flick2ndInnerRadius = std::clamp(preset.flick2ndInnerRadius, 0.0f, 250.0f);
-            preset.flick2ndInnerSmoothScale = std::clamp(preset.flick2ndInnerSmoothScale, 0.1f, 1.0f);
+            preset.lockTime = ClampFinite(preset.lockTime, 20.0f, 0.0f, 5000.0f);
+            preset.maxDistance = ClampFinite(preset.maxDistance, 100.0f, 0.0f, 500.0f);
+            preset.minDistance = ClampFinite(preset.minDistance, 0.0f, 0.0f, 500.0f);
+            preset.maxTargetSpeedMps = ClampFinite(preset.maxTargetSpeedMps, 0.0f, 0.0f, 250.0f);
+            preset.trackingDeadzone = ClampTrackingDeadzonePixels(std::isfinite(preset.trackingDeadzone) ? preset.trackingDeadzone : 0.0f);
+            preset.flickShotClampMs = ClampFlickShotClampMs(std::isfinite(preset.flickShotClampMs) ? preset.flickShotClampMs : 0.0f);
+            preset.flickPostFireDelayMs = ClampFlickPostFireDelayMs(std::isfinite(preset.flickPostFireDelayMs) ? preset.flickPostFireDelayMs : 0.0f);
+            preset.magneticShotIntervalMs = ClampMagneticShotIntervalMs(std::isfinite(preset.magneticShotIntervalMs) ? preset.magneticShotIntervalMs : 0.0f);
+            preset.magneticPostFirePauseMs = ClampMagneticTimingMs(std::isfinite(preset.magneticPostFirePauseMs) ? preset.magneticPostFirePauseMs : 35.0f, 35.0f);
+            preset.magneticRecoveryMs = ClampMagneticTimingMs(std::isfinite(preset.magneticRecoveryMs) ? preset.magneticRecoveryMs : 90.0f, 90.0f);
+            preset.magneticPostFireYawScale = ClampMagneticAxisScale(std::isfinite(preset.magneticPostFireYawScale) ? preset.magneticPostFireYawScale : 0.35f, 0.35f);
+            preset.magneticPostFirePitchScale = ClampMagneticAxisScale(std::isfinite(preset.magneticPostFirePitchScale) ? preset.magneticPostFirePitchScale : 0.0f, 0.0f);
+            preset.magneticPreFireBoostWindowMs = ClampMagneticTimingMs(std::isfinite(preset.magneticPreFireBoostWindowMs) ? preset.magneticPreFireBoostWindowMs : 45.0f, 45.0f);
+            preset.magneticPreFireBoostScale = ClampMagneticBoostScale(std::isfinite(preset.magneticPreFireBoostScale) ? preset.magneticPreFireBoostScale : 1.35f);
+            preset.flick2ndBoxPadding = ClampFinite(preset.flick2ndBoxPadding, 8.0f, 0.0f, 80.0f);
+            preset.flick2ndInnerRadius = ClampFinite(preset.flick2ndInnerRadius, 34.0f, 0.0f, 250.0f);
+            preset.flick2ndInnerSmoothScale = ClampFinite(preset.flick2ndInnerSmoothScale, 0.55f, 0.1f, 1.0f);
             preset.flick2ndInnerMethod = ClampAimMethodOverride(preset.flick2ndInnerMethod);
             preset.trigger = ValidateTriggerPresetValue(preset.trigger);
-            ResolveHeroBehaviorMode(preset);
+            NormalizeBehaviorTuning(preset);
             return preset;
         }
 
@@ -2030,14 +1936,12 @@ namespace OW { namespace Config {
                 preset.releaseExecution=1;
                 preset.minCharge=(std::max)(preset.minCharge,65.f);
                 preset.chargeFallbackMs=(std::clamp)(200.f+preset.minCharge*8.f,250.f,1000.f);
-                StoreHeroBehaviorMode(preset);
             }
             preset.trigger.action = NormalizeHeroWeaponAction(heroId, preset.trigger.action);
             if(migrate && heroId!=eHero::HERO_HANJO && UsesFlickFireControls(preset.aimBehavior)) {
                 const auto* weapon=OW::ResolveWeaponSpec(heroId,preset.trigger.action);
                 if(weapon && weapon->firePolicy.type==OW::FirePolicyType::ChargeRelease) {
                     preset.releaseToFire=true;preset.autoCharge=false;preset.chargeFallbackMs=0;
-                    StoreHeroBehaviorMode(preset);
                 }
             }
             if (OW::MouseButtonForAttackAction(preset.trigger.action) < 0)
@@ -2049,120 +1953,82 @@ namespace OW { namespace Config {
             return preset;
         }
 
-        HeroSkillSettings ValidateHeroSkillSettingsValue(HeroSkillSettings settings)
+        HeroSkillSettings ValidateHeroSkillSettingsValue(HeroSkillSettings s)
         {
-            if (!std::isfinite(settings.healthThreshold)) settings.healthThreshold = 50.0f;
-            if (!std::isfinite(settings.enemyHealthThreshold)) settings.enemyHealthThreshold = 50.0f;
-            if (!std::isfinite(settings.allyHealthThreshold)) settings.allyHealthThreshold = 50.0f;
-            if (!std::isfinite(settings.distance)) settings.distance = 30.0f;
-            if (!std::isfinite(settings.cooldown)) settings.cooldown = 0.0f;
-            if (!std::isfinite(settings.radius)) settings.radius = 0.0f;
-            if (!std::isfinite(settings.meleeRadius)) settings.meleeRadius = 0.35f;
-            if (!std::isfinite(settings.meleeHealthPercent)) settings.meleeHealthPercent = 50.0f;
-            if (settings.meleeHealthMode < kMeleeAnyHealth || settings.meleeHealthMode > kMeleeHealthAbsolute)
-                settings.meleeHealthMode = kMeleeHealthAbsolute;
-            settings.meleeHealthPercent = std::clamp(settings.meleeHealthPercent, 0.0f, 100.0f);
-            if (!std::isfinite(settings.tracking.smooth)) settings.tracking.smooth = 0.0f;
-            if (!std::isfinite(settings.tracking.speedScale)) settings.tracking.speedScale = 100.0f;
-            if (!std::isfinite(settings.tracking.fov)) settings.tracking.fov = 0.0f;
-            if (!std::isfinite(settings.tracking.hitbox)) settings.tracking.hitbox = 0.0f;
-            if (!std::isfinite(settings.sequencePostFirePauseMs)) settings.sequencePostFirePauseMs = 35.0f;
-            if (!std::isfinite(settings.sequenceRecoveryMs)) settings.sequenceRecoveryMs = 90.0f;
-            if (!std::isfinite(settings.sequencePostFireYawScale)) settings.sequencePostFireYawScale = 0.35f;
-            if (!std::isfinite(settings.sequencePostFirePitchScale)) settings.sequencePostFirePitchScale = 0.0f;
-            if (!std::isfinite(settings.sequencePreFireBoostWindowMs)) settings.sequencePreFireBoostWindowMs = 45.0f;
-            if (!std::isfinite(settings.sequencePreFireBoostScale)) settings.sequencePreFireBoostScale = 1.35f;
-            if (!std::isfinite(settings.pitchDownDurationJitter)) settings.pitchDownDurationJitter = 10.0f;
-            if (!std::isfinite(settings.pitchDownTargetAngle)) settings.pitchDownTargetAngle = 90.0f;
-            if (!std::isfinite(settings.pitchUpOffsetJitter)) settings.pitchUpOffsetJitter = 1.5f;
-            if (!std::isfinite(settings.projectileSpeed)) settings.projectileSpeed = 0.0f;
-            if (!std::isfinite(settings.projectileRadius)) settings.projectileRadius = 0.0f;
-            if (!std::isfinite(settings.preFireDelayMs)) settings.preFireDelayMs = 0.0f;
-            if (!std::isfinite(settings.maxAimTimeMs)) settings.maxAimTimeMs = 650.0f;
-            if (!std::isfinite(settings.punchMaxHeightAbove)) settings.punchMaxHeightAbove = 2.0f;
-            if (!std::isfinite(settings.punchMaxHeightBelow)) settings.punchMaxHeightBelow = 2.0f;
-            if (!std::isfinite(settings.punchFullChargeMs)) settings.punchFullChargeMs = 1000.0f;
-            if (!std::isfinite(settings.punchMaxHoldMs)) settings.punchMaxHoldMs = 2000.0f;
-            if (!std::isfinite(settings.punchReleaseLeadMs)) settings.punchReleaseLeadMs = 80.0f;
-
-            settings.key = std::clamp(settings.key, 0, MaxActivationKeyIndex());
-            settings.skillKey = settings.skillKey < 0
-                ? settings.key
-                : std::clamp(settings.skillKey, 0, MaxActivationKeyIndex());
-            settings.healthThreshold = std::clamp(settings.healthThreshold, 0.0f, 500.0f);
-            settings.enemyHealthThreshold = std::clamp(settings.enemyHealthThreshold, 0.0f, 500.0f);
-            settings.allyHealthThreshold = std::clamp(settings.allyHealthThreshold, 0.0f, 500.0f);
-            settings.distance = std::clamp(settings.distance, 0.0f, 100.0f);
-            settings.mode = std::clamp(settings.mode, 0, 2);
-            settings.cooldown = std::clamp(settings.cooldown, 0.0f, 60.0f);
-            // Prediction is a shared V2 runtime capability.  The legacy
-            // boolean is retained only as a compatibility projection.
-            settings.prediction = true;
-            settings.predictionAlgorithm = OW::ClampPredictionAlgorithm(settings.predictionAlgorithm);
-            settings.minTargets = std::clamp(settings.minTargets, 1, 8);
-            settings.radius = std::clamp(settings.radius, 0.0f, 30.0f);
-            if (settings.sequenceSteps.size() > static_cast<size_t>(kMaxHeroSkillSequenceSteps))
-                settings.sequenceSteps.resize(static_cast<size_t>(kMaxHeroSkillSequenceSteps));
-            for (HeroSkillSequenceStep& step : settings.sequenceSteps) {
-                if (!std::isfinite(step.speedScale)) step.speedScale = 1.0f;
+            if (s.meleeHealthMode < kMeleeAnyHealth || s.meleeHealthMode > kMeleeHealthAbsolute)
+                s.meleeHealthMode = kMeleeHealthAbsolute;
+            s.key = std::clamp(s.key, 0, MaxActivationKeyIndex());
+            s.skillKey = s.skillKey < 0 ? s.key : std::clamp(s.skillKey, 0, MaxActivationKeyIndex());
+            s.healthThreshold = ClampFinite(s.healthThreshold, 50.0f, 0.0f, 500.0f);
+            s.enemyHealthThreshold = ClampFinite(s.enemyHealthThreshold, 50.0f, 0.0f, 500.0f);
+            s.allyHealthThreshold = ClampFinite(s.allyHealthThreshold, 50.0f, 0.0f, 500.0f);
+            s.distance = ClampFinite(s.distance, 30.0f, 0.0f, 100.0f);
+            s.mode = std::clamp(s.mode, 0, 2);
+            s.cooldown = ClampFinite(s.cooldown, 0.0f, 0.0f, 60.0f);
+            s.prediction = true;
+            s.predictionAlgorithm = OW::ClampPredictionAlgorithm(s.predictionAlgorithm);
+            s.minTargets = std::clamp(s.minTargets, 1, 8);
+            s.radius = ClampFinite(s.radius, 0.0f, 0.0f, 30.0f);
+            s.meleeRadius = ClampFinite(s.meleeRadius, 0.35f, 0.0f, 2.0f);
+            s.meleeHealthPercent = ClampFinite(s.meleeHealthPercent, 50.0f, 0.0f, 100.0f);
+            if (s.sequenceSteps.size() > static_cast<size_t>(kMaxHeroSkillSequenceSteps))
+                s.sequenceSteps.resize(static_cast<size_t>(kMaxHeroSkillSequenceSteps));
+            for (HeroSkillSequenceStep& step : s.sequenceSteps) {
                 step.buttonMask = std::clamp(step.buttonMask, 0, 7);
                 step.durationMs = std::clamp(step.durationMs, 0, 1000);
-                step.speedScale = std::clamp(step.speedScale, 0.5f, 2.0f);
+                step.speedScale = ClampFinite(step.speedScale, 1.0f, 0.5f, 2.0f);
                 step.jitterMs = std::clamp(step.jitterMs, 0, 50);
             }
-            settings.tracking.aimBehavior = ClampAimBehaviorIndex(settings.tracking.aimBehavior);
-            settings.tracking.aimBehaviorPresetId = ClampAimBehaviorPresetId(settings.tracking.aimBehaviorPresetId);
-            if (const AimBehaviorPreset* behaviorPreset = FindAimBehaviorPreset(settings.tracking.aimBehaviorPresetId))
-                settings.tracking.aimBehavior = ClampAimBehaviorIndex(behaviorPreset->behavior);
-            settings.tracking.method = ClampAimMethodIndex(settings.tracking.method);
-            settings.tracking.smooth = std::clamp(settings.tracking.smooth, 0.0f, 100.0f);
-            settings.tracking.speedScale = std::clamp(settings.tracking.speedScale, 0.0f, 100.0f);
-            settings.tracking.yawScale = std::clamp(std::isfinite(settings.tracking.yawScale) ? settings.tracking.yawScale : 100.f,0.f,200.f);
-            settings.tracking.pitchScale = std::clamp(std::isfinite(settings.tracking.pitchScale) ? settings.tracking.pitchScale : 100.f,0.f,200.f);
-            settings.targetPriority = std::clamp(settings.targetPriority, 0, 2);
-            settings.assistanceDelayMs = std::clamp(std::isfinite(settings.assistanceDelayMs) ? settings.assistanceDelayMs : 0.0f, 0.0f, 1000.0f);
-            float* skillColor = &settings.skillFovColor.x;
-            for (int c = 0; c < 4; ++c) skillColor[c] = std::clamp(std::isfinite(skillColor[c]) ? skillColor[c] : 1.0f, 0.0f, 1.0f);
-            settings.tracking.fov = ClampFovDeg(settings.tracking.fov);
-            settings.tracking.bone = settings.tracking.bone == kAimBoneClosest
-                ? kAimBoneClosest
-                : NormalizeAimBone(settings.tracking.bone);
-            settings.tracking.hitbox = ClampHitboxScalePercent(settings.tracking.hitbox);
-            settings.sequencePostFirePauseMs = std::clamp(settings.sequencePostFirePauseMs, 0.0f, 500.0f);
-            settings.sequenceRecoveryMs = std::clamp(settings.sequenceRecoveryMs, 0.0f, 1000.0f);
-            settings.sequencePostFireYawScale = std::clamp(settings.sequencePostFireYawScale, 0.0f, 1.0f);
-            settings.sequencePostFirePitchScale = std::clamp(settings.sequencePostFirePitchScale, 0.0f, 1.0f);
-            settings.sequencePreFireBoostWindowMs = std::clamp(settings.sequencePreFireBoostWindowMs, 0.0f, 500.0f);
-            settings.sequencePreFireBoostScale = std::clamp(settings.sequencePreFireBoostScale, 1.0f, 3.0f);
-            settings.pitchDownDurationMs = std::clamp(settings.pitchDownDurationMs, 20, 100);
-            settings.pitchDownDurationJitter = std::clamp(settings.pitchDownDurationJitter, 0.0f, 50.0f);
-            settings.pitchDownTargetAngle = std::clamp(settings.pitchDownTargetAngle, 0.0f, 180.0f);
-            settings.pitchUpOffsetJitter = std::clamp(settings.pitchUpOffsetJitter, 0.0f, 20.0f);
-            settings.fireDelayMs = std::clamp(settings.fireDelayMs, 0, 100);
-            settings.jumpKeyCode = std::clamp(settings.jumpKeyCode, 0, 255);
-            settings.ammoGuardReserve = std::clamp(settings.ammoGuardReserve, 0, 50);
-            settings.zaryaAmmoSource = (settings.zaryaAmmoSource >= kZaryaAmmoLeftHoldEstimate &&
-                                        settings.zaryaAmmoSource <= kZaryaAmmoDmaMemory)
-                ? settings.zaryaAmmoSource : kZaryaAmmoLeftHoldEstimate;
-            settings.zaryaAmmoThreshold = std::clamp(settings.zaryaAmmoThreshold, 1, 100);
-            settings.zaryaAmmoJitter = std::clamp(settings.zaryaAmmoJitter, 0, 99);
-            settings.projectileSpeed = std::clamp(settings.projectileSpeed, 0.0f, 300.0f);
-            settings.projectileRadius = std::clamp(settings.projectileRadius, 0.0f, 2.0f);
-            settings.preFireDelayMs = std::clamp(settings.preFireDelayMs, 0.0f, 1000.0f);
-            settings.maxAimTimeMs = std::clamp(settings.maxAimTimeMs, 0.0f, 5000.0f);
-            settings.targetRoleMask &= 7;
-            settings.normalThreatMask &= (1 << OW::SkillConditions::kNormalThreats.size())-1;
-            settings.projectileThreatMask &= 3;
-            settings.moveForwardMs = std::clamp(settings.moveForwardMs,50,1000);
-            settings.jumpLeadMs = std::clamp(settings.jumpLeadMs,0,500);
-            settings.meleeRadius = std::clamp(settings.meleeRadius, 0.0f, 2.0f);
-            settings.punchMaxHeightAbove = std::clamp(settings.punchMaxHeightAbove, 0.0f, 5.0f);
-            settings.punchMaxHeightBelow = std::clamp(settings.punchMaxHeightBelow, 0.0f, 5.0f);
-            settings.punchFullChargeMs = std::clamp(settings.punchFullChargeMs, 200.0f, 2000.0f);
-            settings.punchMaxHoldMs = std::clamp(settings.punchMaxHoldMs, settings.punchFullChargeMs + 100.0f, 5000.0f);
-            settings.punchReleaseLeadMs = std::clamp(settings.punchReleaseLeadMs, 20.0f, settings.punchMaxHoldMs - 50.0f);
-            settings.punchStateSource = settings.punchStateSource == kPunchStateDirect ? kPunchStateDirect : kPunchStateInferred;
-            return settings;
+            OW::Remake::NormalizeBehaviorPresetRef(s.tracking.behaviorRef);
+            {
+                ScopedConfigRead configRead;
+                if (!FindBehaviorPreset(s.tracking.behaviorRef.presetId)) {
+                    s.tracking.behaviorRef.presetId = OW::Remake::kBuiltInPresetSkillProjectile;
+                }
+            }
+            s.tracking.fov = ClampFovDeg(std::isfinite(s.tracking.fov) ? s.tracking.fov : 0.0f);
+            s.tracking.bone = s.tracking.bone == kAimBoneClosest ? kAimBoneClosest : NormalizeAimBone(s.tracking.bone);
+            s.tracking.hitbox = ClampHitboxScalePercent(std::isfinite(s.tracking.hitbox) ? s.tracking.hitbox : 0.0f);
+            s.targetPriority = std::clamp(s.targetPriority, 0, 2);
+            s.assistanceDelayMs = ClampFinite(s.assistanceDelayMs, 0.0f, 0.0f, 1000.0f);
+            float* skillColor = &s.skillFovColor.x;
+            for (int c = 0; c < 4; ++c) skillColor[c] = ClampFinite(skillColor[c], 1.0f, 0.0f, 1.0f);
+            s.sequencePostFirePauseMs = ClampFinite(s.sequencePostFirePauseMs, 35.0f, 0.0f, 500.0f);
+            s.sequenceRecoveryMs = ClampFinite(s.sequenceRecoveryMs, 90.0f, 0.0f, 1000.0f);
+            s.sequencePostFireYawScale = ClampFinite(s.sequencePostFireYawScale, 0.35f, 0.0f, 1.0f);
+            s.sequencePostFirePitchScale = ClampFinite(s.sequencePostFirePitchScale, 0.0f, 0.0f, 1.0f);
+            s.sequencePreFireBoostWindowMs = ClampFinite(s.sequencePreFireBoostWindowMs, 45.0f, 0.0f, 500.0f);
+            s.sequencePreFireBoostScale = ClampFinite(s.sequencePreFireBoostScale, 1.35f, 1.0f, 3.0f);
+            s.pitchDownDurationMs = std::clamp(s.pitchDownDurationMs, 20, 100);
+            s.pitchDownDurationJitter = ClampFinite(s.pitchDownDurationJitter, 10.0f, 0.0f, 50.0f);
+            s.pitchDownTargetAngle = ClampFinite(s.pitchDownTargetAngle, 90.0f, 0.0f, 180.0f);
+            s.pitchUpOffsetJitter = ClampFinite(s.pitchUpOffsetJitter, 1.5f, 0.0f, 20.0f);
+            s.fireDelayMs = std::clamp(s.fireDelayMs, 0, 100);
+            s.jumpKeyCode = std::clamp(s.jumpKeyCode, 0, 255);
+            s.ammoGuardReserve = std::clamp(s.ammoGuardReserve, 0, 50);
+            s.zaryaAmmoSource = (s.zaryaAmmoSource >= kZaryaAmmoLeftHoldEstimate && s.zaryaAmmoSource <= kZaryaAmmoDmaMemory)
+                ? s.zaryaAmmoSource : kZaryaAmmoLeftHoldEstimate;
+            s.zaryaAmmoThreshold = std::clamp(s.zaryaAmmoThreshold, 1, 100);
+            s.zaryaAmmoJitter = std::clamp(s.zaryaAmmoJitter, 0, 99);
+            s.projectileSpeed = ClampFinite(s.projectileSpeed, 0.0f, 0.0f, 300.0f);
+            s.projectileRadius = ClampFinite(s.projectileRadius, 0.0f, 0.0f, 2.0f);
+            s.preFireDelayMs = ClampFinite(s.preFireDelayMs, 0.0f, 0.0f, 1000.0f);
+            s.maxAimTimeMs = ClampFinite(s.maxAimTimeMs, 650.0f, 0.0f, 5000.0f);
+            s.targetRoleMask &= 7;
+            s.normalThreatMask &= (1 << OW::SkillConditions::kNormalThreats.size()) - 1;
+            s.projectileThreatMask &= 3;
+            s.moveForwardMs = std::clamp(s.moveForwardMs, 50, 1000);
+            s.jumpLeadMs = std::clamp(s.jumpLeadMs, 0, 500);
+            s.punchMaxHeightAbove = ClampFinite(s.punchMaxHeightAbove, 2.0f, 0.0f, 5.0f);
+            s.punchMaxHeightBelow = ClampFinite(s.punchMaxHeightBelow, 2.0f, 0.0f, 5.0f);
+            s.punchFullChargeMs = ClampFinite(s.punchFullChargeMs, 1000.0f, 200.0f, 2000.0f);
+            s.punchMaxHoldMs = ClampFinite(s.punchMaxHoldMs, 2000.0f, s.punchFullChargeMs + 100.0f, 5000.0f);
+            s.punchReleaseLeadMs = ClampFinite(s.punchReleaseLeadMs, 80.0f, 20.0f, s.punchMaxHoldMs - 50.0f);
+            s.punchStateSource = s.punchStateSource == kPunchStateDirect ? kPunchStateDirect : kPunchStateInferred;
+            s.blinkTurnMode = s.blinkTurnMode == kBlinkTurnFixed180 ? kBlinkTurnFixed180 : kBlinkTurnTargetReacquire;
+            s.blinkTurnDelayMs = std::clamp(s.blinkTurnDelayMs, 0, 250);
+            s.blinkTurnWindowMs = std::clamp(s.blinkTurnWindowMs, 60, 500);
+            return s;
         }
 
         uint64_t NewSlotIdentity()
@@ -2228,15 +2094,13 @@ namespace OW { namespace Config {
                 ResetHeroPresetSlot(slot, slotIndex);
                 slot.name = BasicHeroSlotName(heroId, action, slotIndex);
                 slot.present = true;
-                slot.enabled = true;
+                slot.enabled = (kind == HeroPresetSlotKind::Aim);
                 slot.preset = basePreset;
                 slot.preset.key = DefaultAimActivationKeyForAction(action);
                 slot.preset.trigger.action = action;
                 slot.preset.trigger.key = DefaultTriggerActivationKeyForAction(action);
                 slot.preset = ValidateHeroPresetValueForHero(heroId, slot.preset);
-                slot.scopeRequirement = kind == HeroPresetSlotKind::Aim
-                    ? DefaultAimScopeRequirementForHeroAction(heroId, slot.preset.trigger.action)
-                    : AimScopeRequirement::All;
+                slot.scopeRequirement = DefaultAimScopeRequirementForHeroAction(heroId, slot.preset.trigger.action);
             }
         }
 
@@ -2290,6 +2154,7 @@ namespace OW { namespace Config {
                 slot.present = true;
                 slot.enabled = spec.enabled;
                 slot.preset = MakeDocumentedTriggerPreset(heroId, basePreset, spec);
+                slot.scopeRequirement = DefaultAimScopeRequirementForHeroAction(heroId, slot.preset.trigger.action);
             }
             return true;
         }
@@ -2324,306 +2189,6 @@ namespace OW { namespace Config {
             return std::fabs(lhs - rhs) <= 0.001f;
         }
 
-        bool SameTriggerPresetForDefaultMigration(const TriggerPreset& lhs,
-                                                  const TriggerPreset& rhs)
-        {
-            return lhs.enabled == rhs.enabled &&
-                lhs.action == rhs.action &&
-                lhs.mode == rhs.mode &&
-                lhs.key == rhs.key &&
-                SameFloatForDefaultMigration(lhs.shotInterval, rhs.shotInterval) &&
-                lhs.chargeAware == rhs.chargeAware &&
-                SameFloatForDefaultMigration(lhs.minCharge, rhs.minCharge) &&
-                SameFloatForDefaultMigration(lhs.maxCharge, rhs.maxCharge) &&
-                lhs.disableWhileReloading == rhs.disableWhileReloading &&
-                lhs.ignoreInvisible == rhs.ignoreInvisible &&
-                lhs.boneMask == rhs.boneMask &&
-                lhs.drawHitbox == rhs.drawHitbox;
-        }
-
-        bool SameHeroPresetForDefaultMigration(const HeroPreset& lhs,
-                                               const HeroPreset& rhs)
-        {
-            return lhs.behaviorConfigs==rhs.behaviorConfigs && static_cast<const AimBehaviorTuning&>(lhs)==static_cast<const AimBehaviorTuning&>(rhs) && lhs.aimPlan == rhs.aimPlan && SameFloatForDefaultMigration(lhs.fov, rhs.fov) &&
-                lhs.fovMode == rhs.fovMode &&
-                lhs.dynamicFovPresetId == rhs.dynamicFovPresetId &&
-                SameFloatForDefaultMigration(lhs.smooth, rhs.smooth) &&
-                lhs.bone == rhs.bone &&
-                lhs.autoBone == rhs.autoBone &&
-                lhs.aimBoneMask == rhs.aimBoneMask &&
-                lhs.boneSelectionMode == rhs.boneSelectionMode &&
-                lhs.preferredBone == rhs.preferredBone &&
-                lhs.aimPriority == rhs.aimPriority &&
-                lhs.hitAcceptance == rhs.hitAcceptance &&
-                lhs.barrierPolicy == rhs.barrierPolicy &&
-                lhs.roleUtilityMode == rhs.roleUtilityMode &&
-                SameFloatForDefaultMigration(lhs.hitbox, rhs.hitbox) &&
-                lhs.aimMode == rhs.aimMode &&
-                lhs.aimBehavior == rhs.aimBehavior &&
-                lhs.aimBehaviorPresetId == rhs.aimBehaviorPresetId &&
-                lhs.aimMethod == rhs.aimMethod &&
-                lhs.smoothType == rhs.smoothType &&
-                SameFloatForDefaultMigration(lhs.pidP, rhs.pidP) &&
-                SameFloatForDefaultMigration(lhs.pidI, rhs.pidI) &&
-                SameFloatForDefaultMigration(lhs.pidD, rhs.pidD) &&
-                SameFloatForDefaultMigration(lhs.pidMaxIntegral, rhs.pidMaxIntegral) &&
-                SameFloatForDefaultMigration(lhs.pidDeadzone, rhs.pidDeadzone) &&
-                lhs.bezierControlPoints == rhs.bezierControlPoints &&
-                SameFloatForDefaultMigration(lhs.bezierCurvature, rhs.bezierCurvature) &&
-                SameFloatForDefaultMigration(lhs.bezierSpeed, rhs.bezierSpeed) &&
-                lhs.key == rhs.key &&
-                lhs.autoshot == rhs.autoshot &&
-                lhs.keepFiring == rhs.keepFiring &&
-                lhs.requireActionHeld == rhs.requireActionHeld &&
-                lhs.prediction == rhs.prediction &&
-                lhs.predictionMode == rhs.predictionMode &&
-                lhs.predictionAlgorithm == rhs.predictionAlgorithm &&
-                lhs.predictFovEntry == rhs.predictFovEntry &&
-                SameFloatForDefaultMigration(lhs.fovEntryPredictionMs, rhs.fovEntryPredictionMs) &&
-                SameFloatForDefaultMigration(lhs.fovEntryMaxOutsideDeg, rhs.fovEntryMaxOutsideDeg) &&
-                lhs.firePolicy == rhs.firePolicy &&
-                SameFloatForDefaultMigration(lhs.maxHeadDistance, rhs.maxHeadDistance) &&
-                SameFloatForDefaultMigration(lhs.stickiness, rhs.stickiness) &&
-                SameFloatForDefaultMigration(lhs.pitchScale, rhs.pitchScale) &&
-                lhs.priority == rhs.priority &&
-                lhs.targetTeam == rhs.targetTeam &&
-                SameFloatForDefaultMigration(lhs.maxAimTime, rhs.maxAimTime) &&
-                SameFloatForDefaultMigration(lhs.minCharge, rhs.minCharge) &&
-                SameFloatForDefaultMigration(lhs.maxCharge, rhs.maxCharge) &&
-                lhs.ignoreInvisible == rhs.ignoreInvisible &&
-                lhs.traceCondition == rhs.traceCondition &&
-                lhs.contourEnabled == rhs.contourEnabled &&
-                lhs.unlockCondition == rhs.unlockCondition &&
-                SameFloatForDefaultMigration(lhs.lockTime, rhs.lockTime) &&
-                SameFloatForDefaultMigration(lhs.maxDistance, rhs.maxDistance) &&
-                SameFloatForDefaultMigration(lhs.minDistance, rhs.minDistance) &&
-                SameFloatForDefaultMigration(lhs.trackingDeadzone, rhs.trackingDeadzone) &&
-                SameFloatForDefaultMigration(lhs.flickShotClampMs, rhs.flickShotClampMs) &&
-                SameFloatForDefaultMigration(lhs.flickPostFireDelayMs, rhs.flickPostFireDelayMs) &&
-                SameFloatForDefaultMigration(lhs.magneticShotIntervalMs, rhs.magneticShotIntervalMs) &&
-                SameFloatForDefaultMigration(lhs.magneticPostFirePauseMs, rhs.magneticPostFirePauseMs) &&
-                SameFloatForDefaultMigration(lhs.magneticRecoveryMs, rhs.magneticRecoveryMs) &&
-                SameFloatForDefaultMigration(lhs.magneticPostFireYawScale, rhs.magneticPostFireYawScale) &&
-                SameFloatForDefaultMigration(lhs.magneticPostFirePitchScale, rhs.magneticPostFirePitchScale) &&
-                SameFloatForDefaultMigration(lhs.magneticPreFireBoostWindowMs, rhs.magneticPreFireBoostWindowMs) &&
-                SameFloatForDefaultMigration(lhs.magneticPreFireBoostScale, rhs.magneticPreFireBoostScale) &&
-                lhs.flickTrajectoryWait == rhs.flickTrajectoryWait &&
-                SameFloatForDefaultMigration(lhs.flickTrajectoryWaitMs, rhs.flickTrajectoryWaitMs) &&
-                SameFloatForDefaultMigration(lhs.flickTrajectoryApexWindowMs, rhs.flickTrajectoryApexWindowMs) &&
-                lhs.flick2ndTriggerGate == rhs.flick2ndTriggerGate &&
-                SameFloatForDefaultMigration(lhs.flick2ndBoxPadding, rhs.flick2ndBoxPadding) &&
-                SameFloatForDefaultMigration(lhs.flick2ndInnerRadius, rhs.flick2ndInnerRadius) &&
-                SameFloatForDefaultMigration(lhs.flick2ndInnerSmoothScale, rhs.flick2ndInnerSmoothScale) &&
-                lhs.flick2ndInnerMethod == rhs.flick2ndInnerMethod &&
-                SameTriggerPresetForDefaultMigration(lhs.trigger, rhs.trigger);
-        }
-
-        bool SameHeroSlotForDefaultMigration(const HeroSlotPreset& lhs,
-                                             const HeroSlotPreset& rhs)
-        {
-            if (lhs.present != rhs.present)
-                return false;
-            if (!lhs.present)
-                return true;
-            return lhs.enabled == rhs.enabled &&
-                lhs.name == rhs.name &&
-                SameHeroPresetForDefaultMigration(
-                    ValidateHeroPresetValue(lhs.preset),
-                    ValidateHeroPresetValue(rhs.preset));
-        }
-
-        bool SlotsStillMatchLegacyGeneratedDefaults(
-            const std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            std::array<HeroSlotPreset, kHeroPresetSlotCount> expected{};
-            InitializeWeaponGeneratedHeroPresetSlots(expected, heroId, kind);
-            for (int slotIndex = 0; slotIndex < kHeroPresetSlotCount; ++slotIndex) {
-                if (!SameHeroSlotForDefaultMigration(
-                        slots[static_cast<size_t>(slotIndex)],
-                        expected[static_cast<size_t>(slotIndex)])) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        bool MigrateDocumentedHeroSlotsIfLegacyDefault(
-            std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            if (gLoadedHeroConfigVersion >= kDocumentedHeroSlotDefaultsVersion)
-                return false;
-            if ((kind == HeroPresetSlotKind::Aim && DocumentedAimSlotSpecs(heroId).empty()) ||
-                (kind == HeroPresetSlotKind::Trigger && DocumentedTriggerSlotSpecs(heroId).empty())) {
-                return false;
-            }
-            if (!SlotsStillMatchLegacyGeneratedDefaults(slots, heroId, kind))
-                return false;
-
-            InitializeBasicHeroPresetSlots(slots, heroId, kind);
-            gLastHeroConfigNeedsSave = true;
-            return true;
-        }
-
-        bool MigrateAimScopeLayoutIfV13Default(
-            std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            if (kind != HeroPresetSlotKind::Aim ||
-                gLoadedHeroConfigVersion >= kAimScopeRequirementVersion) {
-                return false;
-            }
-
-            const std::vector<DocumentedAimSlotSpec> legacySpecs =
-                LegacyAimScopeLayoutSpecsV13(heroId);
-            if (legacySpecs.empty())
-                return false;
-
-            std::array<HeroSlotPreset, kHeroPresetSlotCount> expected{};
-            InitializeAimPresetSlotsFromSpecs(expected, heroId, legacySpecs);
-            for (int slotIndex = 0; slotIndex < kHeroPresetSlotCount; ++slotIndex) {
-                if (!SameHeroSlotForDefaultMigration(
-                        slots[static_cast<size_t>(slotIndex)],
-                        expected[static_cast<size_t>(slotIndex)])) {
-                    return false;
-                }
-            }
-
-            InitializeBasicHeroPresetSlots(slots, heroId, kind);
-            gLastHeroConfigNeedsSave = true;
-            return true;
-        }
-
-        bool MigrateDoomOrisaActionHeldSlotsIfV15Default(
-            std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            if (kind != HeroPresetSlotKind::Aim ||
-                gLoadedHeroConfigVersion >= kHeroDefaultAimPolicyVersion ||
-                (heroId != static_cast<uint64_t>(OW::eHero::HERO_DOOMFIST) &&
-                 heroId != static_cast<uint64_t>(OW::eHero::HERO_ORISA))) {
-                return false;
-            }
-
-            HeroPreset legacyPrimary{};
-            legacyPrimary.fov = 100.0f;
-            legacyPrimary.smooth = 5.0f;
-            legacyPrimary.aimBehavior = kAimBehaviorTracking;
-            legacyPrimary.aimMode = 0;
-            legacyPrimary.firePolicy = static_cast<int>(OW::FirePolicyType::HoldWhileTracking);
-            legacyPrimary.keepFiring = true;
-            legacyPrimary.autoshot = false;
-            legacyPrimary.trackingDeadzone = kTrackingDefaultDeadzonePx;
-            legacyPrimary.trigger.action = kActionPrimary;
-            legacyPrimary = ValidateHeroPresetValueForHero(heroId, legacyPrimary);
-
-            const HeroSlotPreset& primary = slots[0];
-            if (!primary.present || !primary.enabled ||
-                primary.name != "Primary Tracking" ||
-                primary.scopeRequirement != AimScopeRequirement::All ||
-                !SameHeroPresetForDefaultMigration(primary.preset, legacyPrimary)) {
-                return false;
-            }
-            for (int slotIndex = 1; slotIndex < kHeroPresetSlotCount; ++slotIndex) {
-                if (slots[static_cast<size_t>(slotIndex)].present)
-                    return false;
-            }
-
-            InitializeBasicHeroPresetSlots(slots, heroId, kind);
-            gLastHeroConfigNeedsSave = true;
-            return true;
-        }
-
-        int LegacyV15DefaultDocumentedFirePolicy(uint64_t heroId,
-                                                 int action,
-                                                 int behavior)
-        {
-            if (IsTrackingBehavior(behavior))
-                return static_cast<int>(OW::FirePolicyType::HoldWhileTracking);
-            if (IsMagneticTriggerBehavior(behavior))
-                return static_cast<int>(OW::FirePolicyType::TapOnHitWindow);
-            if (const OW::WeaponSpec* weapon = OW::ResolveWeaponSpec(heroId, action))
-                return static_cast<int>(weapon->firePolicy.type);
-            return static_cast<int>(OW::FirePolicyType::TapOnHitWindow);
-        }
-
-        bool SlotsStillMatchV15DocumentedAimDefaults(
-            const std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId)
-        {
-            const std::vector<DocumentedAimSlotSpec> specs = DocumentedAimSlotSpecs(heroId);
-            if (specs.empty())
-                return false;
-
-            std::array<HeroSlotPreset, kHeroPresetSlotCount> expected{};
-            InitializeAimPresetSlotsFromSpecs(expected, heroId, specs);
-            const int presentCount = (std::min)(
-                static_cast<int>(specs.size()),
-                kHeroPresetSlotCount);
-            for (int slotIndex = 0; slotIndex < presentCount; ++slotIndex) {
-                const DocumentedAimSlotSpec& spec = specs[static_cast<size_t>(slotIndex)];
-                HeroPreset& preset = expected[static_cast<size_t>(slotIndex)].preset;
-                preset.fov = 100.0f;
-                preset.smooth = 5.0f;
-                preset.requireActionHeld = false;
-                preset.firePolicy = spec.firePolicy >= 0
-                    ? spec.firePolicy
-                    : LegacyV15DefaultDocumentedFirePolicy(
-                        heroId,
-                        preset.trigger.action,
-                        preset.aimBehavior);
-                DeriveLegacyFireFlagsFromPolicy(
-                    preset.firePolicy,
-                    preset.keepFiring,
-                    preset.autoshot);
-                preset = ValidateHeroPresetValueForHero(heroId, preset);
-            }
-
-            for (int slotIndex = 0; slotIndex < kHeroPresetSlotCount; ++slotIndex) {
-                if (!SameHeroSlotForDefaultMigration(
-                        slots[static_cast<size_t>(slotIndex)],
-                        expected[static_cast<size_t>(slotIndex)])) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        bool MigrateHeroAimDefaultsV16(
-            std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            if (kind != HeroPresetSlotKind::Aim ||
-                gLoadedHeroConfigVersion >= kHeroDefaultAimPolicyVersion ||
-                !SlotsStillMatchV15DocumentedAimDefaults(slots, heroId)) {
-                return false;
-            }
-
-            InitializeBasicHeroPresetSlots(slots, heroId, kind);
-            gLastHeroConfigNeedsSave = true;
-            return true;
-        }
-
-        bool MigrateHeroSlotsIfLegacyDefault(
-            std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
-            uint64_t heroId,
-            HeroPresetSlotKind kind)
-        {
-            if (MigrateDocumentedHeroSlotsIfLegacyDefault(slots, heroId, kind))
-                return true;
-            if (MigrateAimScopeLayoutIfV13Default(slots, heroId, kind))
-                return true;
-            if (MigrateDoomOrisaActionHeldSlotsIfV15Default(slots, heroId, kind))
-                return true;
-            return MigrateHeroAimDefaultsV16(slots, heroId, kind);
-        }
-
         void NormalizeHeroPresetSlots(std::array<HeroSlotPreset, kHeroPresetSlotCount>& slots,
                                       uint64_t heroId,
                                       HeroPresetSlotKind kind)
@@ -2643,11 +2208,9 @@ namespace OW { namespace Config {
 
                 slot.present = true;
                 slot.preset = ValidateHeroPresetValueForHero(heroId, slot.preset);
-                slot.scopeRequirement = kind == HeroPresetSlotKind::Aim
-                    ? DefaultAimScopeRequirementForHeroAction(
-                        heroId,
-                        slot.preset.trigger.action)
-                    : AimScopeRequirement::All;
+                slot.scopeRequirement = DefaultAimScopeRequirementForHeroAction(
+                    heroId,
+                    slot.preset.trigger.action);
                 slot.name = NormalizeHeroSlotName(slot.name, writeIndex);
                 if (slot.name == DefaultHeroSlotName(writeIndex))
                     slot.name = BasicHeroSlotName(heroId, slot.preset.trigger.action, writeIndex);
@@ -2674,10 +2237,8 @@ namespace OW { namespace Config {
         void ValidateHeroPresetsUnlocked()
         {
             auto validateStore = [](HeroPresetStore& store, HeroPresetSlotKind kind) {
-                for (auto& item : store) {
-                    if (!MigrateHeroSlotsIfLegacyDefault(item.second, item.first, kind))
-                        NormalizeHeroPresetSlots(item.second, item.first, kind);
-                }
+                for (auto& item : store)
+                    NormalizeHeroPresetSlots(item.second, item.first, kind);
             };
             validateStore(heroAimPresets, HeroPresetSlotKind::Aim);
             validateStore(heroTriggerPresets, HeroPresetSlotKind::Trigger);
@@ -2687,91 +2248,12 @@ namespace OW { namespace Config {
                     auto [item, inserted] = store.try_emplace(def.heroId);
                     if (inserted)
                         InitializeBasicHeroPresetSlots(item->second, def.heroId, kind);
-                    else if (!MigrateHeroSlotsIfLegacyDefault(item->second, def.heroId, kind))
+                    else
                         NormalizeHeroPresetSlots(item->second, def.heroId, kind);
                 }
             };
             ensureBasicStore(heroAimPresets, HeroPresetSlotKind::Aim);
             ensureBasicStore(heroTriggerPresets, HeroPresetSlotKind::Trigger);
-            MigrateDefaultBehaviorModesUnlocked();
-        }
-
-        int EnsureDefaultBehaviorModeUnlocked(int behavior, int method)
-        {
-            constexpr const char* names[] = {
-                "Default Tracking", "Default Flick", "Default Flick2nd",
-                "Default Reacquire", "Default Magnetic Trigger"
-            };
-            constexpr const char* methods[] = {
-                "Linear", "PID", "Bezier", "Piecewise", "Accel Limited",
-                "Constant", "Hybrid PID", "Shuwu", "Error Response Curve", "Koi Proportional"
-            };
-            const auto motion = CaptureBehaviorMotion(behavior, true);
-            const bool builtin = method < 0;
-            if (builtin) {
-                if (const int id = DefaultAimBehaviorPresetId(behavior); id >= 0) return id;
-                method = motion.method;
-            }
-            std::string name = names[behavior];
-            if (method != motion.method)
-                name += std::string(" (") + methods[method] + ")";
-            for (auto& mode : aimBehaviorPresets)
-                if (mode.name == name && mode.behavior == behavior && mode.method == method) {
-                    if (builtin) { mode.defaultBehavior = behavior; gDefaultBehaviorModesChanged = true; }
-                    return mode.id;
-                }
-            if (aimBehaviorPresets.size() >= static_cast<size_t>(kMaxAimBehaviorPresets)) {
-                LogConfig(Diagnostics::LogLevel::Warn,
-                    "Cannot migrate %s: behavior mode list is full; keeping Slot custom.", name.c_str());
-                return -1;
-            }
-            AimBehaviorPreset mode;
-            nextAimBehaviorPresetId = (std::max)(nextAimBehaviorPresetId, NextCustomPresetId(aimBehaviorPresets));
-            mode.id = nextAimBehaviorPresetId++;
-            mode.defaultBehavior = builtin ? behavior : -1;
-            mode.name = name;
-            mode.behavior = behavior;
-            mode.firePolicy = static_cast<int>(OW::DefaultFirePolicyForBehavior(
-                static_cast<OW::AimBehaviorType>(behavior)));
-            mode.keepFiring = mode.firePolicy == static_cast<int>(OW::FirePolicyType::KeepFiring) ||
-                mode.firePolicy == static_cast<int>(OW::FirePolicyType::TrackingWithHold);
-            mode.method = method;
-            mode.motion = motion;
-            mode.motion.method = method;
-            mode.baseSpeed = aimBehaviorBaseSpeed[behavior];
-            mode.startLimiter = aimBehaviorStartLimiterProfiles[behavior];
-            mode.moveSplitEnabled = aimBehaviorMoveSplitEnabled[behavior];
-            mode.moveSplitMaxPixels = aimBehaviorMoveSplitMaxPixels[behavior];
-            mode.moveSplitDelayUs = aimBehaviorMoveSplitDelayUs[behavior];
-            aimBehaviorPresets.push_back(ValidateAimBehaviorPresetValue(mode));
-            gDefaultBehaviorModesChanged = true;
-            return mode.id;
-        }
-
-        void MigrateDefaultBehaviorModesUnlocked()
-        {
-            for (int behavior = 0; behavior < kAimBehaviorCount; ++behavior)
-                EnsureDefaultBehaviorModeUnlocked(behavior);
-            for (auto& [hero, slots] : heroAimPresets) {
-                for (auto& slot : slots) {
-                    auto& preset = slot.preset;
-                    if (!slot.present || preset.aimBehaviorPresetId >= 0)
-                        continue;
-                    const auto* base = FindAimBehaviorPreset(DefaultAimBehaviorPresetId(preset.aimBehavior));
-                    const int id = base && base->method == preset.aimMethod ? base->id :
-                        EnsureDefaultBehaviorModeUnlocked(preset.aimBehavior, preset.aimMethod);
-                    if (id < 0) continue;
-                    StoreHeroBehaviorMode(preset);
-                    // Copy the Slot's effective values before binding the shared structure.
-                    auto config = EnsureSlotBehaviorConfig(preset, -1);
-                    config.presetId = id;
-                    EnsureSlotBehaviorConfig(preset, id) = std::move(config);
-                    preset.aimBehaviorPresetId = id;
-                    preset.resolvedModeId = id;
-                    ResolveHeroBehaviorMode(preset);
-                    gLastHeroConfigNeedsSave = true;
-                }
-            }
         }
 
         void ValidateHeroSkillPresetsUnlocked()
@@ -2804,28 +2286,16 @@ namespace OW { namespace Config {
                 return false;
             };
 
-            int nextMethodId = NextCustomPresetId(aimMethodPresets);
-            if (aimMethodPresets.size() > static_cast<size_t>(kMaxAimCustomPresets))
-                aimMethodPresets.resize(static_cast<size_t>(kMaxAimCustomPresets));
-            for (size_t index = 0; index < aimMethodPresets.size(); ++index) {
-                if (aimMethodPresets[index].id < 0 || idUsed(aimMethodPresets, aimMethodPresets[index].id, index))
-                    aimMethodPresets[index].id = nextMethodId++;
-                aimMethodPresets[index] = ValidateAimMethodPresetValue(
-                    aimMethodPresets[index],
-                    static_cast<int>(index));
-            }
+            BehaviorPresetJson::EnsureBuiltInPresets(behaviorPresets);
+            nextBehaviorPresetId = (std::max)(
+                OW::Remake::kBuiltInPresetCount,
+                (std::max)(nextBehaviorPresetId, NextCustomPresetId(behaviorPresets)));
 
-            int nextBehaviorId = NextCustomPresetId(aimBehaviorPresets);
-            if (aimBehaviorPresets.size() > static_cast<size_t>(kMaxAimBehaviorPresets))
-                aimBehaviorPresets.resize(static_cast<size_t>(kMaxAimBehaviorPresets));
-            for (size_t index = 0; index < aimBehaviorPresets.size(); ++index) {
-                if (aimBehaviorPresets[index].id < 0 || idUsed(aimBehaviorPresets, aimBehaviorPresets[index].id, index))
-                    aimBehaviorPresets[index].id = nextBehaviorId++;
-                nextAimBehaviorPresetId=(std::max)(nextAimBehaviorPresetId,aimBehaviorPresets[index].id+1);
-                aimBehaviorPresets[index] = ValidateAimBehaviorPresetValue(
-                    aimBehaviorPresets[index],
-                    static_cast<int>(index));
-            }
+            OW::Remake::NormalizeBehaviorPresetRef(activeBehaviorRef);
+            if (!FindBehaviorPreset(activeBehaviorRef.presetId))
+                activeBehaviorRef.presetId = OW::Remake::kBuiltInPresetHitscanTrack;
+            activeResolvedBehaviorPreset = ResolveBehaviorPreset(activeBehaviorRef);
+            activeBehaviorTuning = BehaviorTuningFromPreset(activeResolvedBehaviorPreset);
 
             int nextDynamicFovId = NextCustomPresetId(dynamicFovPresets);
             if (dynamicFovPresets.size() > static_cast<size_t>(kMaxAimCustomPresets))
@@ -2838,17 +2308,16 @@ namespace OW { namespace Config {
                     static_cast<int>(index));
             }
 
-            for (int& presetId : aimBehaviorMethodPreset)
-                presetId = ClampAimMethodPresetId(presetId);
-            aimBehaviorPresetId = ClampAimBehaviorPresetId(aimBehaviorPresetId);
             aimbotFovMode = ClampFovMode(aimbotFovMode);
             aimbotDynamicFovPresetId = aimbotFovMode == kFovModeDynamicPreset
                 ? ClampDynamicFovPresetId(aimbotDynamicFovPresetId)
                 : -1;
             if (aimbotFovMode == kFovModeDynamicPreset && aimbotDynamicFovPresetId < 0)
                 aimbotFovMode = kFovModeFixed;
-            if (gSystemHeroFallbackReady)
+            if (gSystemHeroFallbackReady) {
                 gSystemHeroFallback = ValidateHeroPresetValue(gSystemHeroFallback);
+                SyncSystemHeroFallbackPresetIdUnlocked();
+            }
         }
 
         void ResetHeroDefaultsUnlocked()
@@ -2941,8 +2410,9 @@ namespace OW { namespace Config {
             aimbotTeam = 0;
             aimbotPriority = 0;
             aimPlan = {};
-            aimModeState = {};
             aimbotTrackingDeadzone = 0.0f;
+            aimbotTrackingMinCharge = 0.0f;
+            aimbotTrackingChargeFallbackMs = 0.0f;
             aimbotFlickShotClampMs = 0.0f;
             aimbotFlickPostFireDelayMs = 0.0f;
             aimbotMagneticShotIntervalMs = 0.0f;
@@ -2952,17 +2422,11 @@ namespace OW { namespace Config {
             aimbotMagneticPostFirePitchScale = 0.0f;
             aimbotMagneticPreFireBoostWindowMs = 45.0f;
             aimbotMagneticPreFireBoostScale = 1.35f;
-            aimbotFlickTrajectoryWait = false;
-            aimbotFlickTrajectoryWaitMs = 120.0f;
-            aimbotFlickTrajectoryApexWindowMs = 60.0f;
             aimbotFlick2ndTriggerGate = true;
             aimbotFlick2ndBoxPadding = 8.0f;
             aimbotFlick2ndInnerRadius = 34.0f;
             aimbotFlick2ndInnerSmoothScale = 0.55f;
             aimbotFlick2ndInnerMethod = 2;
-            aimOvershootCurve = false;
-            aimOvershootGain = 0.25f;
-            aimOvershootResetPixels = 56.0f;
             aimDryRun = false;
             aimVerboseLog = false;
             aimDryRunLogIntervalMs = 100;
@@ -2975,6 +2439,17 @@ namespace OW { namespace Config {
             triggerbotDisableWhileReloading = false;
             triggerbotIgnoreInvisible = true;
             triggerbotBoneMask = kDefaultTriggerBoneMask;
+            triggerbotDelayMinMs = 0.0f;
+            triggerbotDelayMaxMs = 0.0f;
+            triggerbotClickHoldMaxMs = 36.0f;
+            triggerbotReleaseOnShotConfirmed = true;
+            triggerbotHeadIntentDeferEnabled = true;
+            triggerbotHeadIntentMaxWaitMs = 40.0f;
+            triggerbotMaxSweepSpeedGateEnabled = true;
+            triggerbotMaxSweepSpeedDegPerSec = 450.0f;
+            systemGhostPreset = {};
+            heroGhostPresets.clear();
+            ghostToggleActive = false;
         }
 
         void ResetAimMethodDefaultsUnlocked()
@@ -2982,43 +2457,12 @@ namespace OW { namespace Config {
             flickRepeatWindowMs = 120.0f;
             flickRepeatMaxSpeedDegPerSec = 180.0f;
             aimMethod = 0;
-            aimBehaviorMethod = { 0, 0, 0, 0, 0 };
-            aimBehaviorMethodPreset = { -1, -1, -1, -1, -1 };
-            aimBehaviorBaseSpeed = { 100.0f, 100.0f, 100.0f, 100.0f, 100.0f };
-            aimBehaviorStartLimiterProfiles = {};
-            aimBehaviorMoveSplitEnabled = { true, false, false, true, true };
-            aimBehaviorMoveSplitMaxPixels = { 4, 50, 50, 4, 4 };
-            aimBehaviorMoveSplitDelayUs = { 800, 0, 0, 800, 800 };
-            aimMethodAngularSpeedScale.fill(100.0f);
-            aimPidP = 0.5f;
-            aimPidI = 0.01f;
-            aimPidD = 0.1f;
-            aimPidMaxIntegral = 10.0f;
-            aimPidDeadzone = 1.0f;
-            aimBezierControlPoints = 2;
-            aimBezierCurvature = 0.5f;
-            aimBezierSpeed = 50.0f;
-            aimPiecewiseNearDegrees = 2.0f;
-            aimPiecewiseMidDegrees = 6.0f;
-            aimPiecewiseFarDegrees = 12.0f;
-            aimPiecewiseNearScale = 0.20f;
-            aimPiecewiseMidScale = 0.45f;
-            aimPiecewiseFarScale = 0.75f;
-            aimAccelLimitedAcceleration = 0.1f;
-            aimConstantAngularSpeedDeg = 30.0f;
-            aimHybridConstantSpeedDeg = 45.0f;
-            aimHybridMaxSpeedDeg = 720.0f;
-            aimHybridAccelerationDeg = 1800.0f;
-            aimHybridDecelerationDeg = 2600.0f;
-            aimHybridNearRadiusDeg = 3.0f;
-            aimHybridTargetMotionGain = 0.35f;
-            aimHybridSuddenMotionBoost = 2.5f;
-            aimHybridDeadzoneDeg = 0.10f;
-            aimBehaviorPresetId = -1;
-            aimMethodPresets.clear();
-            aimBehaviorPresets.clear();
+            behaviorPresets = OW::Remake::MakeBuiltInBehaviorPresets();
+            nextBehaviorPresetId = OW::Remake::kBuiltInPresetCount;
+            activeBehaviorRef = {};
+            activeResolvedBehaviorPreset = behaviorPresets.front();
+            activeBehaviorTuning = BehaviorTuningFromPreset(activeResolvedBehaviorPreset);
             dynamicFovPresets.clear();
-            gDefaultBehaviorModesChanged = false;
             aimbotFovMode = kFovModeFixed;
             aimbotDynamicFovPresetId = -1;
         }
@@ -3090,6 +2534,8 @@ namespace OW { namespace Config {
             referenceGameSensitivity = 15.0f;    // default calibration point
             autoScaleByGameSensitivity = false;  // default: manual counts-per-radian only
             autoReadGameMouseSensitivity = false; // default: preserve manual game sensitivity
+            autoScopedZoomCompensation = true;
+            scopedRelativeSensitivityPercent = 37.89f;
             detectedGameMouseSensitivity = 0.0f;
             gameMouseSensitivityAutoDetected = false;
             calibratedCountsPerRadian = 0.0f;
@@ -3140,109 +2586,104 @@ namespace OW { namespace Config {
             return 0;
         }
 
+        template <typename Preset, typename Bind>
+        void VisitHeroAimGlobalBindings(Preset& p, Bind&& bind)
+        {
+            bind(p.fov, Fov);
+            bind(p.autoBone, autobone);
+            bind(p.aimBoneMask, aimbotBoneMask);
+            bind(p.boneSelectionMode, aimBoneSelectionMode);
+            bind(p.preferredBone, aimPreferredBone);
+            bind(p.aimPriority, aimPriority);
+            bind(p.hitAcceptance, aimHitAcceptance);
+            bind(p.barrierPolicy, aimBarrierPolicy);
+            bind(p.roleUtilityMode, aimRoleUtilityMode);
+            bind(p.hitbox, hitbox);
+            bind(p.aimBehavior, aimBehavior);
+            bind(p.behaviorRef, activeBehaviorRef);
+            bind(p.trackingMinCharge, aimbotTrackingMinCharge);
+            bind(p.trackingChargeFallbackMs, aimbotTrackingChargeFallbackMs);
+            bind(p.key, aim_key);
+            bind(p.autoshot, aimbotAutoshot);
+            bind(p.keepFiring, aimbotKeepFiring);
+            bind(p.requireActionHeld, aimbotRequireActionHeld);
+            bind(p.predictFovEntry, aimbotPredictFovEntry);
+            bind(p.fovEntryPredictionMs, aimbotFovEntryPredictionMs);
+            bind(p.fovEntryMaxOutsideDeg, aimbotFovEntryMaxOutsideDeg);
+            bind(p.firePolicy, aimbotFirePolicy);
+            bind(p.maxHeadDistance, aimbotMaxHead);
+            bind(p.stickiness, aimbotStickiness);
+            bind(p.pitchScale, aimbotPitchScale);
+            bind(p.priority, aimbotPriority);
+            bind(p.aimPlan, aimPlan);
+            bind(p.targetTeam, aimbotTeam);
+            bind(p.maxAimTime, aimbotMaxAim);
+            bind(p.minCharge, aimbotMinCharge);
+            bind(p.maxCharge, aimbotMaxCharge);
+            bind(p.ignoreInvisible, aimbotIgnoreInvisible);
+            bind(p.contourEnabled, aimbotContourEnabled);
+            bind(p.traceCondition, aimbotTrace);
+            bind(p.unlockCondition, aimbotUnlock);
+            bind(p.lockTime, aimbotLockTime);
+            bind(p.maxDistance, aimbotMaxDist);
+            bind(p.minDistance, aimbotMinDist);
+            bind(p.trackingDeadzone, aimbotTrackingDeadzone);
+            bind(p.flickShotClampMs, aimbotFlickShotClampMs);
+            bind(p.flickPostFireDelayMs, aimbotFlickPostFireDelayMs);
+            bind(p.magneticShotIntervalMs, aimbotMagneticShotIntervalMs);
+            bind(p.magneticPostFirePauseMs, aimbotMagneticPostFirePauseMs);
+            bind(p.magneticRecoveryMs, aimbotMagneticRecoveryMs);
+            bind(p.magneticPostFireYawScale, aimbotMagneticPostFireYawScale);
+            bind(p.magneticPostFirePitchScale, aimbotMagneticPostFirePitchScale);
+            bind(p.magneticPreFireBoostWindowMs, aimbotMagneticPreFireBoostWindowMs);
+            bind(p.magneticPreFireBoostScale, aimbotMagneticPreFireBoostScale);
+            bind(p.flick2ndTriggerGate, aimbotFlick2ndTriggerGate);
+            bind(p.flick2ndBoxPadding, aimbotFlick2ndBoxPadding);
+            bind(p.flick2ndInnerRadius, aimbotFlick2ndInnerRadius);
+            bind(p.flick2ndInnerSmoothScale, aimbotFlick2ndInnerSmoothScale);
+            bind(p.flick2ndInnerMethod, aimbotFlick2ndInnerMethod);
+        }
+
+        template <typename Trigger, typename Bind>
+        void VisitHeroTriggerGlobalBindings(Trigger& t, Bind&& bind)
+        {
+            bind(t.enabled, triggerbot);
+            bind(t.action, aimbotAttack);
+            bind(t.mode, triggerbotMode);
+            bind(t.key, triggerbotKey);
+            bind(t.shotInterval, triggerbotShotInterval);
+            bind(t.chargeAware, triggerbotChargeAware);
+            bind(t.minCharge, triggerbotMinCharge);
+            bind(t.maxCharge, triggerbotMaxCharge);
+            bind(t.disableWhileReloading, triggerbotDisableWhileReloading);
+            bind(t.ignoreInvisible, triggerbotIgnoreInvisible);
+            bind(t.boneMask, triggerbotBoneMask);
+            bind(t.delayMinMs, triggerbotDelayMinMs);
+            bind(t.delayMaxMs, triggerbotDelayMaxMs);
+            bind(t.clickHoldMaxMs, triggerbotClickHoldMaxMs);
+            bind(t.releaseOnShotConfirmed, triggerbotReleaseOnShotConfirmed);
+            bind(t.headIntentDeferEnabled, triggerbotHeadIntentDeferEnabled);
+            bind(t.headIntentMaxWaitMs, triggerbotHeadIntentMaxWaitMs);
+            bind(t.maxSweepSpeedGateEnabled, triggerbotMaxSweepSpeedGateEnabled);
+            bind(t.maxSweepSpeedDegPerSec, triggerbotMaxSweepSpeedDegPerSec);
+        }
+
         HeroPreset MakeHeroPresetFromCurrentUnlocked()
         {
             HeroPreset preset{};
-            if(aimModeState.enabled) {
-                static_cast<AimBehaviorTuning&>(preset)=aimModeState.tuning;
-                preset.modeConfigVersion=1;preset.resolvedModeId=aimBehaviorPresetId;
-                preset.behaviorConfigs=aimModeState.configs;
-            }
-
-            preset.fov = Fov;
+            static_cast<AimBehaviorTuning&>(preset) = activeBehaviorTuning;
+            VisitHeroAimGlobalBindings(preset, [](auto& field, const auto& global) { field = global; });
+            VisitHeroTriggerGlobalBindings(preset.trigger, [](auto& field, const auto& global) { field = global; });
             preset.fovMode = ClampFovMode(aimbotFovMode);
-            preset.dynamicFovPresetId = preset.fovMode == kFovModeDynamicPreset
-                ? ClampDynamicFovPresetId(aimbotDynamicFovPresetId)
-                : -1;
-            preset.smooth = Smooth;
-            if (preset.smooth <= 0.0f)
-                preset.smooth = Tracking_smooth > 0.0f ? Tracking_smooth : Flick_smooth;
+            preset.dynamicFovPresetId = preset.fovMode == kFovModeDynamicPreset ? ClampDynamicFovPresetId(aimbotDynamicFovPresetId) : -1;
+            preset.smooth = Smooth > 0.0f ? Smooth : (Tracking_smooth > 0.0f ? Tracking_smooth : Flick_smooth);
             preset.bone = NormalizeAimBone(Bone);
-            preset.autoBone = autobone;
-            preset.aimBoneMask = aimbotBoneMask;
-            preset.boneSelectionMode = aimBoneSelectionMode;
-            preset.preferredBone = aimPreferredBone;
-            preset.aimPriority = aimPriority;
-            preset.hitAcceptance = aimHitAcceptance;
-            preset.barrierPolicy = aimBarrierPolicy;
-            preset.roleUtilityMode = aimRoleUtilityMode;
-            preset.hitbox = hitbox;
-            preset.aimMode = CurrentAimMode();
-            if (preset.aimMode < 0 || preset.aimMode > 1)
-                preset.aimMode = 0;
-            preset.aimBehavior = aimBehavior;
-            preset.aimBehaviorPresetId = aimBehaviorPresetId;
-            preset.aimMethod = AimBehaviorMethod(aimBehavior);
-            preset.pidP = aimPidP;
-            preset.pidI = aimPidI;
-            preset.pidD = aimPidD;
-            preset.pidMaxIntegral = aimPidMaxIntegral;
-            preset.pidDeadzone = aimPidDeadzone;
-            preset.bezierControlPoints = aimBezierControlPoints;
-            preset.bezierCurvature = aimBezierCurvature;
-            preset.bezierSpeed = aimBezierSpeed;
-            preset.key = aim_key;
-            preset.autoshot = aimbotAutoshot;
-            preset.keepFiring = aimbotKeepFiring;
-            preset.requireActionHeld = aimbotRequireActionHeld;
-            preset.prediction = true;
-            preset.predictionMode = 0;
-            preset.predictFovEntry = aimbotPredictFovEntry;
-            preset.fovEntryPredictionMs = aimbotFovEntryPredictionMs;
-            preset.fovEntryMaxOutsideDeg = aimbotFovEntryMaxOutsideDeg;
-            preset.firePolicy = aimbotFirePolicy;
-            preset.maxHeadDistance = aimbotMaxHead;
-            preset.stickiness = aimbotStickiness;
-            preset.pitchScale = aimbotPitchScale;
-            preset.priority = aimbotPriority;
-            preset.aimPlan = aimPlan;
-            preset.targetTeam = aimbotTeam;
-            preset.maxAimTime = aimbotMaxAim;
-            preset.minCharge = aimbotMinCharge;
-            preset.maxCharge = aimbotMaxCharge;
-            preset.ignoreInvisible = aimbotIgnoreInvisible;
-            preset.contourEnabled = aimbotContourEnabled;
-            preset.traceCondition = aimbotTrace;
-            preset.unlockCondition = aimbotUnlock;
-            preset.lockTime = aimbotLockTime;
-            preset.maxDistance = aimbotMaxDist;
-            preset.minDistance = aimbotMinDist;
-            preset.trackingDeadzone = aimbotTrackingDeadzone;
-            preset.flickShotClampMs = aimbotFlickShotClampMs;
-            preset.flickPostFireDelayMs = aimbotFlickPostFireDelayMs;
-            preset.magneticShotIntervalMs = aimbotMagneticShotIntervalMs;
-            preset.magneticPostFirePauseMs = aimbotMagneticPostFirePauseMs;
-            preset.magneticRecoveryMs = aimbotMagneticRecoveryMs;
-            preset.magneticPostFireYawScale = aimbotMagneticPostFireYawScale;
-            preset.magneticPostFirePitchScale = aimbotMagneticPostFirePitchScale;
-            preset.magneticPreFireBoostWindowMs = aimbotMagneticPreFireBoostWindowMs;
-            preset.magneticPreFireBoostScale = aimbotMagneticPreFireBoostScale;
-            preset.flickTrajectoryWait = aimbotFlickTrajectoryWait;
-            preset.flickTrajectoryWaitMs = aimbotFlickTrajectoryWaitMs;
-            preset.flickTrajectoryApexWindowMs = aimbotFlickTrajectoryApexWindowMs;
-            preset.flick2ndTriggerGate = aimbotFlick2ndTriggerGate;
-            preset.flick2ndBoxPadding = aimbotFlick2ndBoxPadding;
-            preset.flick2ndInnerRadius = aimbotFlick2ndInnerRadius;
-            preset.flick2ndInnerSmoothScale = aimbotFlick2ndInnerSmoothScale;
-            preset.flick2ndInnerMethod = aimbotFlick2ndInnerMethod;
-            preset.trigger.enabled = triggerbot;
-            preset.trigger.action = aimbotAttack;
-            preset.trigger.mode = triggerbotMode;
-            preset.trigger.key = triggerbotKey;
-            preset.trigger.shotInterval = triggerbotShotInterval;
-            preset.trigger.chargeAware = triggerbotChargeAware;
-            preset.trigger.minCharge = triggerbotMinCharge;
-            preset.trigger.maxCharge = triggerbotMaxCharge;
-            preset.trigger.disableWhileReloading = triggerbotDisableWhileReloading;
-            preset.trigger.ignoreInvisible = triggerbotIgnoreInvisible;
-            preset.trigger.boneMask = triggerbotBoneMask;
+            preset.aimMode = (CurrentAimMode() < 0 || CurrentAimMode() > 1) ? 0 : CurrentAimMode();
+            preset.prediction = true; preset.predictionMode = 0;
             return ValidateHeroPresetValue(preset);
         }
 
-        HeroPreset MakeHeroAimPresetFromCurrentUnlocked()
-        {
-            return MakeHeroPresetFromCurrentUnlocked();
-        }
+        HeroPreset MakeHeroAimPresetFromCurrentUnlocked() { return MakeHeroPresetFromCurrentUnlocked(); }
 
         HeroPreset MakeHeroTriggerPresetFromCurrentUnlocked()
         {
@@ -3252,104 +2693,88 @@ namespace OW { namespace Config {
             return preset;
         }
 
-        void ApplyHeroAimPresetUnlocked(const HeroPreset& rawPreset)
+        void SyncActiveGlobalsFromResolvedPresetUnlocked(bool syncHumanizer = true)
         {
-            const HeroPreset preset = ValidateHeroPresetValue(rawPreset);
-            aimModeState={true,static_cast<const AimBehaviorTuning&>(preset),preset.aimPlan.motion,preset.behaviorConfigs};
-            Fov = preset.fov;
+            OW::Remake::NormalizeBehaviorPresetRef(activeBehaviorRef);
+            if (!FindBehaviorPreset(activeBehaviorRef.presetId))
+                activeBehaviorRef.presetId = OW::Remake::kBuiltInPresetHitscanTrack;
+            activeResolvedBehaviorPreset = ResolveBehaviorPreset(activeBehaviorRef);
+            activeBehaviorTuning = BehaviorTuningFromPreset(activeResolvedBehaviorPreset);
+            const int resolvedBehavior = OW::Remake::LegacyBehaviorIndexFromKind(activeResolvedBehaviorPreset.behavior);
+            aimBehavior = resolvedBehavior;
+            aimMethod = ActiveRuleMotionMethod();
+            Smooth = Tracking_smooth = Flick_smooth = activeBehaviorTuning.smooth;
+            aimbotAutoshot = activeBehaviorTuning.autoshot;
+            aimbotKeepFiring = activeBehaviorTuning.keepFiring;
+            aimbotFirePolicy = activeBehaviorTuning.firePolicy;
+            aimbotPitchScale = activeBehaviorTuning.pitchScale;
+            aimbotMaxAim = activeBehaviorTuning.maxAimTime;
+            aimbotMinCharge = activeBehaviorTuning.minCharge;
+            aimbotMaxCharge = activeBehaviorTuning.maxCharge;
+            aimbotTrackingDeadzone = activeBehaviorTuning.trackingDeadzone;
+            aimbotFlickShotClampMs = activeBehaviorTuning.flickShotClampMs;
+            aimbotFlickPostFireDelayMs = activeBehaviorTuning.flickPostFireDelayMs;
+            aimbotMagneticShotIntervalMs = activeBehaviorTuning.magneticShotIntervalMs;
+            aimbotMagneticPostFirePauseMs = activeBehaviorTuning.magneticPostFirePauseMs;
+            aimbotMagneticRecoveryMs = activeBehaviorTuning.magneticRecoveryMs;
+            aimbotMagneticPostFireYawScale = activeBehaviorTuning.magneticPostFireYawScale;
+            aimbotMagneticPostFirePitchScale = activeBehaviorTuning.magneticPostFirePitchScale;
+            aimbotMagneticPreFireBoostWindowMs = activeBehaviorTuning.magneticPreFireBoostWindowMs;
+            aimbotMagneticPreFireBoostScale = activeBehaviorTuning.magneticPreFireBoostScale;
+            aimbotFlick2ndTriggerGate = activeBehaviorTuning.flick2ndTriggerGate;
+            aimbotFlick2ndBoxPadding = activeBehaviorTuning.flick2ndBoxPadding;
+            aimbotFlick2ndInnerRadius = activeBehaviorTuning.flick2ndInnerRadius;
+            aimbotFlick2ndInnerSmoothScale = activeBehaviorTuning.flick2ndInnerSmoothScale;
+            aimbotFlick2ndInnerMethod = activeBehaviorTuning.flick2ndInnerMethod;
+            ApplyAimMode(IsTrackingBehavior(resolvedBehavior) ? 0 : 1);
+            if (syncHumanizer)
+                SyncHumanizerFromBehaviorPreset(activeResolvedBehaviorPreset);
+        }
+
+        void ReprojectHeroStoresForPresetUnlocked(int presetId)
+        {
+            for (auto& [heroId, slots] : heroAimPresets) {
+                (void)heroId;
+                for (auto& slot : slots) {
+                    if (slot.present && slot.preset.behaviorRef.presetId == presetId) {
+                        ProjectBehaviorPresetToHeroPreset(slot.preset);
+                    }
+                }
+            }
+            if (gSystemHeroFallbackReady && gSystemHeroFallback.behaviorRef.presetId == presetId) {
+                ProjectBehaviorPresetToHeroPreset(gSystemHeroFallback);
+                SyncSystemHeroFallbackPresetIdUnlocked();
+            }
+        }
+
+        void ApplyHeroAimPresetUnlocked(const HeroPreset& rawPreset, bool syncHumanizer = true)
+        {
+            HeroPreset preset = ValidateHeroPresetValue(rawPreset);
+            ProjectBehaviorPresetToHeroPreset(preset);
+            activeBehaviorRef = preset.behaviorRef;
+            VisitHeroAimGlobalBindings(preset, [](const auto& field, auto& global) { global = field; });
             aimbotFovMode = preset.fovMode;
             aimbotDynamicFovPresetId = preset.dynamicFovPresetId;
-            Smooth = preset.smooth;
-            Tracking_smooth = preset.smooth;
-            Flick_smooth = preset.smooth;
             Bone = NormalizeAimBone(preset.bone);
-            autobone = preset.autoBone;
-            aimbotBoneMask = preset.aimBoneMask;
-            aimBoneSelectionMode = preset.boneSelectionMode;
-            aimPreferredBone = preset.preferredBone;
-            aimPriority = preset.aimPriority;
-            aimHitAcceptance = preset.hitAcceptance;
-            aimBarrierPolicy = preset.barrierPolicy;
-            aimRoleUtilityMode = preset.roleUtilityMode;
-            hitbox = preset.hitbox;
-            Prediction = true;
-            aimbotPredictionMode = 0;
-            aimbotPredictFovEntry = preset.predictFovEntry;
-            aimbotFovEntryPredictionMs = preset.fovEntryPredictionMs;
-            aimbotFovEntryMaxOutsideDeg = preset.fovEntryMaxOutsideDeg;
-            aimbotPriority = preset.priority;
-            aimPlan = preset.aimPlan;
-            aimbotTeam = preset.targetTeam;
+            Prediction = true; aimbotPredictionMode = 0;
             aimbotAttack = preset.trigger.action;
-            aimBehavior = preset.aimBehavior;
-            aimBehaviorPresetId = preset.aimBehaviorPresetId;
-            aim_key = preset.key;
-            aimbotAutoshot = preset.autoshot;
-            aimbotKeepFiring = preset.keepFiring;
-            aimbotRequireActionHeld = preset.requireActionHeld;
-            aimbotFirePolicy = preset.firePolicy;
-            aimbotMaxHead = preset.maxHeadDistance;
-            aimbotStickiness = preset.stickiness;
-            aimbotPitchScale = preset.pitchScale;
-            aimbotMaxAim = preset.maxAimTime;
-            aimbotMinCharge = preset.minCharge;
-            aimbotMaxCharge = preset.maxCharge;
-            aimbotIgnoreInvisible = preset.ignoreInvisible;
-            aimbotContourEnabled = preset.contourEnabled;
-            aimbotTrace = preset.traceCondition;
-            aimbotUnlock = preset.unlockCondition;
-            aimbotLockTime = preset.lockTime;
-            aimbotMaxDist = preset.maxDistance;
-            aimbotMinDist = preset.minDistance;
-            aimbotTrackingDeadzone = preset.trackingDeadzone;
-            aimbotFlickShotClampMs = preset.flickShotClampMs;
-            aimbotFlickPostFireDelayMs = preset.flickPostFireDelayMs;
-            aimbotMagneticShotIntervalMs = preset.magneticShotIntervalMs;
-            aimbotMagneticPostFirePauseMs = preset.magneticPostFirePauseMs;
-            aimbotMagneticRecoveryMs = preset.magneticRecoveryMs;
-            aimbotMagneticPostFireYawScale = preset.magneticPostFireYawScale;
-            aimbotMagneticPostFirePitchScale = preset.magneticPostFirePitchScale;
-            aimbotMagneticPreFireBoostWindowMs = preset.magneticPreFireBoostWindowMs;
-            aimbotMagneticPreFireBoostScale = preset.magneticPreFireBoostScale;
-            aimbotFlickTrajectoryWait = preset.flickTrajectoryWait;
-            aimbotFlickTrajectoryWaitMs = preset.flickTrajectoryWaitMs;
-            aimbotFlickTrajectoryApexWindowMs = preset.flickTrajectoryApexWindowMs;
-            aimbotFlick2ndTriggerGate = preset.flick2ndTriggerGate;
-            aimbotFlick2ndBoxPadding = preset.flick2ndBoxPadding;
-            aimbotFlick2ndInnerRadius = preset.flick2ndInnerRadius;
-            aimbotFlick2ndInnerSmoothScale = preset.flick2ndInnerSmoothScale;
-            aimbotFlick2ndInnerMethod = preset.flick2ndInnerMethod;
-            ApplyAimMode(IsTrackingBehavior(preset.aimBehavior) ? 0 : 1);
+            SyncActiveGlobalsFromResolvedPresetUnlocked(syncHumanizer);
         }
 
         void ApplyHeroTriggerPresetUnlocked(const HeroPreset& rawPreset)
         {
             const HeroPreset preset = ValidateHeroPresetValue(rawPreset);
             aimPlan = preset.aimPlan;
-            triggerbot = preset.trigger.enabled;
-            aimbotAttack = preset.trigger.action;
-            triggerbotMode = preset.trigger.mode;
-            triggerbotKey = preset.trigger.key;
-            if (triggerbotMode == 2)
-                triggerbotToggleActive = false;
-            triggerbotShotInterval = preset.trigger.shotInterval;
-            triggerbotChargeAware = preset.trigger.chargeAware;
-            triggerbotMinCharge = preset.trigger.minCharge;
-            triggerbotMaxCharge = preset.trigger.maxCharge;
-            triggerbotDisableWhileReloading = preset.trigger.disableWhileReloading;
-            triggerbotIgnoreInvisible = preset.trigger.ignoreInvisible;
-            triggerbotBoneMask = preset.trigger.boneMask;
+            VisitHeroTriggerGlobalBindings(preset.trigger, [](const auto& field, auto& global) { global = field; });
+            if (triggerbotMode == 2) triggerbotToggleActive = false;
             aimBarrierPolicy = preset.barrierPolicy;
-            triggerbot2 = false;
-            triggerbotToggleActive2 = false;
-            hitbox = preset.hitbox;
-            Prediction = true;
-            aimbotTeam = preset.targetTeam;
+            triggerbot2 = false; triggerbotToggleActive2 = false;
+            hitbox = preset.hitbox; Prediction = true; aimbotTeam = preset.targetTeam;
         }
 
-        void ApplyHeroPresetUnlocked(const HeroPreset& rawPreset)
+        void ApplyHeroPresetUnlocked(const HeroPreset& rawPreset, bool syncHumanizer = true)
         {
-            ApplyHeroAimPresetUnlocked(rawPreset);
+            ApplyHeroAimPresetUnlocked(rawPreset, syncHumanizer);
             ApplyHeroTriggerPresetUnlocked(rawPreset);
         }
 
@@ -3363,33 +2788,34 @@ namespace OW { namespace Config {
             object.AddMember(jsonKey, jsonValue, allocator);
         }
 
-        template <typename Allocator>
-        void AddJsonBool(rapidjson::Value& object, const char* key, bool value, Allocator& allocator)
+        template <typename T, typename Allocator>
+        void AddJsonVal(rapidjson::Value& object, const char* key, T value, Allocator& allocator)
         {
             rapidjson::Value jsonKey;
             jsonKey.SetString(key, allocator);
             object.AddMember(jsonKey, value, allocator);
         }
+        template <typename Allocator> void AddJsonBool(rapidjson::Value& o, const char* k, bool v, Allocator& a) { AddJsonVal(o, k, v, a); }
+        template <typename Allocator> void AddJsonInt(rapidjson::Value& o, const char* k, int v, Allocator& a) { AddJsonVal(o, k, v, a); }
+        template <typename Allocator> void AddJsonFloat(rapidjson::Value& o, const char* k, float v, Allocator& a) { AddJsonVal(o, k, v, a); }
 
-        template <typename Allocator>
-        void AddJsonInt(rapidjson::Value& object, const char* key, int value, Allocator& allocator)
+        template <typename P, typename VB, typename VF>
+        void VisitPredictionProjectileFields(P& p, VB&& onBool, VF&& onFloat)
         {
-            rapidjson::Value jsonKey;
-            jsonKey.SetString(key, allocator);
-            object.AddMember(jsonKey, value, allocator);
+            onBool("enabledByDefault", p.enabledByDefault);
+            onFloat("projectileSpeed", p.projectileSpeed);
+            onBool("gravity", p.gravity);
+            onFloat("gravityAcceleration", p.gravityAcceleration);
+            onFloat("projectileRadius", p.projectileRadius);
+            onFloat("chargeMinSpeed", p.chargeMinSpeed);
+            onFloat("chargeMaxSpeed", p.chargeMaxSpeed);
+            onBool("directHitOnly", p.directHitOnly);
+            onFloat("launchDirectionUpBias", p.launchDirectionUpBias);
+            onFloat("castDelayMs", p.castDelayMs);
         }
 
         template <typename Allocator>
-        void AddJsonFloat(rapidjson::Value& object, const char* key, float value, Allocator& allocator)
-        {
-            rapidjson::Value jsonKey;
-            jsonKey.SetString(key, allocator);
-            object.AddMember(jsonKey, value, allocator);
-        }
-
-        template <typename Allocator>
-        rapidjson::Value PredictionProfileToJson(const PredictionProfile& profile,
-                                                 Allocator& allocator)
+        rapidjson::Value PredictionProfileToJson(const PredictionProfile& profile, Allocator& allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
             AddJsonString(value, "profileId", profile.profileId, allocator);
@@ -3398,18 +2824,11 @@ namespace OW { namespace Config {
             AddJsonInt(value, "actionId", profile.actionId, allocator);
             AddJsonString(value, "algorithmProfileId", profile.algorithmProfileId, allocator);
             AddJsonInt(value, "algorithm", OW::ClampPredictionAlgorithm(profile.algorithm), allocator);
-            AddJsonBool(value, "enabledByDefault", profile.projectile.enabledByDefault, allocator);
-            AddJsonFloat(value, "projectileSpeed", profile.projectile.projectileSpeed, allocator);
-            AddJsonBool(value, "gravity", profile.projectile.gravity, allocator);
-            AddJsonFloat(value, "gravityAcceleration", profile.projectile.gravityAcceleration, allocator);
-            AddJsonFloat(value, "projectileRadius", profile.projectile.projectileRadius, allocator);
             if (profile.inheritInstantHitRadius)
                 AddJsonBool(value, "inheritInstantHitRadius", *profile.inheritInstantHitRadius, allocator);
-            AddJsonFloat(value, "chargeMinSpeed", profile.projectile.chargeMinSpeed, allocator);
-            AddJsonFloat(value, "chargeMaxSpeed", profile.projectile.chargeMaxSpeed, allocator);
-            AddJsonBool(value, "directHitOnly", profile.projectile.directHitOnly, allocator);
-            AddJsonFloat(value, "launchDirectionUpBias", profile.projectile.launchDirectionUpBias, allocator);
-            AddJsonFloat(value, "castDelayMs", profile.projectile.castDelayMs, allocator);
+            VisitPredictionProjectileFields(profile.projectile,
+                [&](const char* k, bool v) { AddJsonBool(value, k, v, allocator); },
+                [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); });
             return value;
         }
 
@@ -3419,12 +2838,93 @@ namespace OW { namespace Config {
             rapidjson::Value value(rapidjson::kObjectType);
             for (const PredictionProfile& profile : SnapshotPredictionProfiles(&instantHitRadius)) {
                 rapidjson::Value key;
-                key.SetString(profile.profileId.c_str(),
-                              static_cast<rapidjson::SizeType>(profile.profileId.size()),
-                              allocator);
+                key.SetString(profile.profileId.c_str(), static_cast<rapidjson::SizeType>(profile.profileId.size()), allocator);
                 value.AddMember(key, PredictionProfileToJson(profile, allocator), allocator);
             }
             return value;
+        }
+
+        template <typename T, typename VB, typename VI, typename VF>
+        void VisitTriggerPresetScalars(T& t, VB&& onBool, VI&& onInt, VF&& onFloat)
+        {
+            onBool("enabled", t.enabled);
+            onInt("action", t.action);
+            onInt("mode", t.mode);
+            onInt("key", t.key);
+            onFloat("shotInterval", t.shotInterval);
+            onBool("chargeAware", t.chargeAware);
+            onFloat("minCharge", t.minCharge);
+            onFloat("maxCharge", t.maxCharge);
+            onBool("disableWhileReloading", t.disableWhileReloading);
+            onBool("drawHitbox", t.drawHitbox);
+            onFloat("delayMinMs", t.delayMinMs);
+            onFloat("delayMaxMs", t.delayMaxMs);
+            onFloat("clickHoldMaxMs", t.clickHoldMaxMs);
+            onBool("releaseOnShotConfirmed", t.releaseOnShotConfirmed);
+            onBool("headIntentDeferEnabled", t.headIntentDeferEnabled);
+            onFloat("headIntentMaxWaitMs", t.headIntentMaxWaitMs);
+            onBool("maxSweepSpeedGateEnabled", t.maxSweepSpeedGateEnabled);
+            onFloat("maxSweepSpeedDegPerSec", t.maxSweepSpeedDegPerSec);
+        }
+
+        template <typename G, typename VB, typename VI, typename VF>
+        void VisitGhostPresetScalars(G& g, VB&& onBool, VI&& onInt, VF&& onFloat)
+        {
+            onBool("enabled", g.enabled);
+            onInt("mode", g.mode);
+            onInt("key", g.key);
+            onFloat("minYawGain", g.minYawGain);
+            onFloat("minPitchGain", g.minPitchGain);
+            onFloat("innerRadiusScale", g.innerRadiusScale);
+            onFloat("outerRadiusScale", g.outerRadiusScale);
+            onFloat("gainSmoothEnterMs", g.gainSmoothEnterMs);
+            onFloat("gainSmoothExitMs", g.gainSmoothExitMs);
+            onFloat("escapeSpeedStartDeg", g.escapeSpeedStartDeg);
+            onFloat("escapeSpeedFullDeg", g.escapeSpeedFullDeg);
+            onFloat("lowSpeedReleaseGain", g.lowSpeedReleaseGain);
+            onFloat("lowSpeedCutoffDeg", g.lowSpeedCutoffDeg);
+            onFloat("exitDirectionGain", g.exitDirectionGain);
+            onInt("targetTeam", g.targetTeam);
+            onBool("ignoreInvisible", g.ignoreInvisible);
+            onBool("requireTargetable", g.requireTargetable);
+            onFloat("maxDistance", g.maxDistance);
+            onFloat("detectionScale", g.detectionScale);
+        }
+
+        template <typename Allocator>
+        rapidjson::Value GhostPresetToJson(const GhostPreset& rawPreset, Allocator& allocator)
+        {
+            const GhostPreset preset = ValidateGhostPresetValue(rawPreset);
+            rapidjson::Value value(rapidjson::kObjectType);
+            VisitGhostPresetScalars(preset,
+                [&](const char* k, bool v) { AddJsonBool(value, k, v, allocator); },
+                [&](const char* k, int v) { AddJsonInt(value, k, v, allocator); },
+                [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); });
+            AddJsonInt(value, "boneMask", static_cast<int>(preset.boneMask), allocator);
+            return value;
+        }
+
+        template <typename Allocator>
+        rapidjson::Value HeroGhostPresetStoreToJson(const HeroGhostPresetStore& store, Allocator& allocator)
+        {
+            rapidjson::Value object(rapidjson::kObjectType);
+            std::vector<uint64_t> heroIds;
+            heroIds.reserve(store.size());
+            for (const auto& [heroId, preset] : store) {
+                if (heroId != 0)
+                    heroIds.push_back(heroId);
+            }
+            std::sort(heroIds.begin(), heroIds.end());
+            for (uint64_t heroId : heroIds) {
+                const auto it = store.find(heroId);
+                if (it == store.end())
+                    continue;
+                rapidjson::Value key;
+                const std::string heroText = ToText(heroId);
+                key.SetString(heroText.c_str(), static_cast<rapidjson::SizeType>(heroText.size()), allocator);
+                object.AddMember(key, GhostPresetToJson(it->second, allocator), allocator);
+            }
+            return object;
         }
 
         template <typename Allocator>
@@ -3432,20 +2932,71 @@ namespace OW { namespace Config {
         {
             const TriggerPreset preset = ValidateTriggerPresetValue(rawPreset);
             rapidjson::Value value(rapidjson::kObjectType);
-            AddJsonBool(value, "enabled", preset.enabled, allocator);
-            AddJsonInt(value, "action", preset.action, allocator);
-            AddJsonInt(value, "mode", preset.mode, allocator);
-            AddJsonInt(value, "key", preset.key, allocator);
-            AddJsonFloat(value, "shotInterval", preset.shotInterval, allocator);
-            AddJsonBool(value, "chargeAware", preset.chargeAware, allocator);
-            AddJsonFloat(value, "minCharge", preset.minCharge, allocator);
-            AddJsonFloat(value, "maxCharge", preset.maxCharge, allocator);
-            AddJsonBool(value, "disableWhileReloading", preset.disableWhileReloading, allocator);
+            VisitTriggerPresetScalars(preset,
+                [&](const char* k, bool v) { AddJsonBool(value, k, v, allocator); },
+                [&](const char* k, int v) { AddJsonInt(value, k, v, allocator); },
+                [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); });
             AddJsonInt(value, "visibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(preset.ignoreInvisible)), allocator);
             AddJsonInt(value, "boneMask", static_cast<int>(preset.boneMask), allocator);
-            AddJsonBool(value, "drawHitbox", preset.drawHitbox, allocator);
             return value;
+        }
+
+        template <typename Preset, typename VisitBool, typename VisitInt, typename VisitFloat>
+        void VisitHeroPresetCombatFields(Preset& preset, VisitBool&& onBool, VisitInt&& onInt, VisitFloat&& onFloat)
+        {
+            onInt("traceCondition", preset.traceCondition);
+            onInt("unlockCondition", preset.unlockCondition);
+            onFloat("lockTime", preset.lockTime);
+            onFloat("maxDistance", preset.maxDistance);
+            onFloat("minDistance", preset.minDistance);
+            onFloat("maxTargetSpeedMps", preset.maxTargetSpeedMps);
+            onFloat("trackingDeadzone", preset.trackingDeadzone);
+            onFloat("flickShotClampMs", preset.flickShotClampMs);
+            onFloat("flickPostFireDelayMs", preset.flickPostFireDelayMs);
+            onFloat("magneticShotIntervalMs", preset.magneticShotIntervalMs);
+            onFloat("magneticPostFirePauseMs", preset.magneticPostFirePauseMs);
+            onFloat("magneticRecoveryMs", preset.magneticRecoveryMs);
+            onFloat("magneticPostFireYawScale", preset.magneticPostFireYawScale);
+            onFloat("magneticPostFirePitchScale", preset.magneticPostFirePitchScale);
+            onFloat("magneticPreFireBoostWindowMs", preset.magneticPreFireBoostWindowMs);
+            onFloat("magneticPreFireBoostScale", preset.magneticPreFireBoostScale);
+            onBool("flick2ndTriggerGate", preset.flick2ndTriggerGate);
+            onFloat("flick2ndBoxPadding", preset.flick2ndBoxPadding);
+            onFloat("flick2ndInnerRadius", preset.flick2ndInnerRadius);
+            onFloat("flick2ndInnerSmoothScale", preset.flick2ndInnerSmoothScale);
+            onInt("flick2ndInnerMethod", preset.flick2ndInnerMethod);
+            onFloat("trackingMinCharge", preset.trackingMinCharge);
+            onFloat("trackingChargeFallbackMs", preset.trackingChargeFallbackMs);
+        }
+
+        template <typename Preset, typename VisitBool, typename VisitInt, typename VisitFloat>
+        void VisitHeroPresetSimpleJsonFields(Preset& p, VisitBool&& onBool, VisitInt&& onInt, VisitFloat&& onFloat)
+        {
+            onInt("fovMode", p.fovMode);
+            onInt("dynamicFovPresetId", p.dynamicFovPresetId);
+            onFloat("smooth", p.smooth);
+            onInt("bone", p.bone);
+            onBool("autoBone", p.autoBone);
+            onInt("aimMode", p.aimMode);
+            onInt("key", p.key);
+            onBool("requireActionHeld", p.requireActionHeld);
+            onBool("prediction", p.prediction);
+            onBool("predictFovEntry", p.predictFovEntry);
+            onFloat("fovEntryPredictionMs", p.fovEntryPredictionMs);
+            onFloat("fovEntryMaxOutsideDeg", p.fovEntryMaxOutsideDeg);
+            onFloat("maxHeadDistance", p.maxHeadDistance);
+            onFloat("stickiness", p.stickiness);
+            onFloat("pitchScale", p.pitchScale);
+            onInt("priority", p.priority);
+            onInt("allyKey", p.allyKey);
+            onFloat("allyHealthMaxPercent", p.allyHealthMaxPercent);
+            onBool("ignoreSombraStealth", p.ignoreSombraStealth);
+            onBool("requireTargetable", p.requireTargetable);
+            onInt("targetTeam", p.targetTeam);
+            onFloat("maxAimTime", p.maxAimTime);
+            onFloat("minCharge", p.minCharge);
+            onFloat("maxCharge", p.maxCharge);
         }
 
         template <typename Allocator>
@@ -3453,81 +3004,30 @@ namespace OW { namespace Config {
         {
             const HeroPreset preset = ValidateHeroPresetValue(rawPreset);
             rapidjson::Value value(rapidjson::kObjectType);
-            AddJsonFloat(value, "fov", preset.fov, allocator);
-            AddJsonInt(value, "fovMode", preset.fovMode, allocator);
-            AddJsonInt(value, "dynamicFovPresetId", preset.dynamicFovPresetId, allocator);
-            AddJsonFloat(value, "smooth", preset.smooth, allocator);
-            AddJsonInt(value, "bone", preset.bone, allocator);
-            AddJsonBool(value, "autoBone", preset.autoBone, allocator);
-            AddJsonInt(value, "aimBoneMask", static_cast<int>(preset.aimBoneMask), allocator);
-            AddJsonInt(value, "boneSelectionMode", preset.boneSelectionMode, allocator);
-            AddJsonInt(value, "preferredBone", preset.preferredBone, allocator);
-            AddJsonInt(value, "aimPriority", preset.aimPriority, allocator);
-            AddJsonInt(value, "hitAcceptance", preset.hitAcceptance, allocator);
-            AddJsonInt(value, "barrierPolicy", preset.barrierPolicy, allocator);
-            AddJsonInt(value, "roleUtilityMode", preset.roleUtilityMode, allocator);
-            AddJsonFloat(value, "hitboxScale", preset.hitbox, allocator);
-            AddJsonInt(value, "aimMode", preset.aimMode, allocator);
-            AddJsonInt(value, "aimBehavior", preset.aimBehavior, allocator);
-            AddJsonInt(value, "aimBehaviorPresetId", preset.aimBehaviorPresetId, allocator);
-            AddJsonInt(value,"aimMethod",preset.aimMethod,allocator);
-            AddJsonInt(value, "key", preset.key, allocator);
-            AddJsonBool(value, "requireActionHeld", preset.requireActionHeld, allocator);
-            AddJsonBool(value, "prediction", preset.prediction, allocator);
-            AddJsonInt(value, "predictionMode", preset.predictionMode, allocator);
-            AddJsonInt(value, "predictionAlgorithm", preset.predictionAlgorithm, allocator);
-            AddJsonBool(value, "predictFovEntry", preset.predictFovEntry, allocator);
-            AddJsonFloat(value, "fovEntryPredictionMs", preset.fovEntryPredictionMs, allocator);
-            AddJsonFloat(value, "fovEntryMaxOutsideDeg", preset.fovEntryMaxOutsideDeg, allocator);
-            AddJsonFloat(value, "maxHeadDistance", preset.maxHeadDistance, allocator);
-            AddJsonFloat(value, "stickiness", preset.stickiness, allocator);
-            AddJsonFloat(value, "pitchScale", preset.pitchScale, allocator);
-            AddJsonInt(value, "priority", preset.priority, allocator);
-            value.AddMember("aimPlan", AimPlan::Json::PlanJson(preset.aimPlan,allocator),allocator);
-            AddJsonInt(value,"modeConfigVersion",1,allocator);
-            AddJsonInt(value,"releaseConfigVersion",preset.releaseConfigVersion,allocator);
-            value.AddMember("modeTuning",ModeJson::TuningJson(preset,allocator),allocator);
-            value.AddMember("behaviorConfigs",ModeJson::ConfigsJson(preset.behaviorConfigs,allocator),allocator);
-            AddJsonInt(value, "allyKey", preset.allyKey, allocator);
-            AddJsonFloat(value, "allyHealthMaxPercent", preset.allyHealthMaxPercent, allocator);
-            AddJsonInt(value, "allyBoneMask", static_cast<int>(preset.allyBoneMask), allocator);
-            AddJsonBool(value, "ignoreSombraStealth", preset.ignoreSombraStealth, allocator);
-            AddJsonBool(value, "requireTargetable", preset.requireTargetable, allocator);
-            AddJsonInt(value, "targetTeam", preset.targetTeam, allocator);
-            AddJsonBool(value, "contourEnabled", preset.contourEnabled, allocator);
-            AddJsonFloat(value, "maxAimTime", preset.maxAimTime, allocator);
-            AddJsonFloat(value, "minCharge", preset.minCharge, allocator);
-            AddJsonFloat(value, "maxCharge", preset.maxCharge, allocator);
-            AddJsonInt(value, "visibilityMode",
-                static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(preset.ignoreInvisible)), allocator);
-            AddJsonInt(value, "traceCondition", preset.traceCondition, allocator);
-            AddJsonInt(value, "unlockCondition", preset.unlockCondition, allocator);
-            AddJsonFloat(value, "lockTime", preset.lockTime, allocator);
-            AddJsonFloat(value, "maxDistance", preset.maxDistance, allocator);
-            AddJsonFloat(value, "minDistance", preset.minDistance, allocator);
-            AddJsonFloat(value, "maxTargetSpeedMps", preset.maxTargetSpeedMps, allocator);
-            AddJsonFloat(value, "trackingDeadzone", preset.trackingDeadzone, allocator);
-            AddJsonFloat(value, "flickShotClampMs", preset.flickShotClampMs, allocator);
-            AddJsonFloat(value, "flickPostFireDelayMs", preset.flickPostFireDelayMs, allocator);
-            AddJsonFloat(value, "magneticShotIntervalMs", preset.magneticShotIntervalMs, allocator);
-            AddJsonFloat(value, "magneticPostFirePauseMs", preset.magneticPostFirePauseMs, allocator);
-            AddJsonFloat(value, "magneticRecoveryMs", preset.magneticRecoveryMs, allocator);
-            AddJsonFloat(value, "magneticPostFireYawScale", preset.magneticPostFireYawScale, allocator);
-            AddJsonFloat(value, "magneticPostFirePitchScale", preset.magneticPostFirePitchScale, allocator);
-            AddJsonFloat(value, "magneticPreFireBoostWindowMs", preset.magneticPreFireBoostWindowMs, allocator);
-            AddJsonFloat(value, "magneticPreFireBoostScale", preset.magneticPreFireBoostScale, allocator);
-            AddJsonBool(value, "flickTrajectoryWait", preset.flickTrajectoryWait, allocator);
-            AddJsonFloat(value, "flickTrajectoryWaitMs", preset.flickTrajectoryWaitMs, allocator);
-            AddJsonFloat(value, "flickTrajectoryApexWindowMs", preset.flickTrajectoryApexWindowMs, allocator);
-            AddJsonBool(value, "flick2ndTriggerGate", preset.flick2ndTriggerGate, allocator);
-            AddJsonFloat(value, "flick2ndBoxPadding", preset.flick2ndBoxPadding, allocator);
-            AddJsonFloat(value, "flick2ndInnerRadius", preset.flick2ndInnerRadius, allocator);
-            AddJsonFloat(value, "flick2ndInnerSmoothScale", preset.flick2ndInnerSmoothScale, allocator);
-            AddJsonInt(value, "flick2ndInnerMethod", preset.flick2ndInnerMethod, allocator);
-            rapidjson::Value trigger = TriggerPresetToJson(preset.trigger, allocator);
-            rapidjson::Value triggerKey;
-            triggerKey.SetString("trigger", allocator);
-            value.AddMember(triggerKey, trigger, allocator);
+            auto addB = [&](const char* k, bool v) { AddJsonBool(value, k, v, allocator); };
+            auto addI = [&](const char* k, int v) { AddJsonInt(value, k, v, allocator); };
+            auto addF = [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); };
+            addF("fov", preset.fov);
+            VisitHeroPresetSimpleJsonFields(preset, addB, addI, addF);
+            addI("aimBoneMask", static_cast<int>(preset.aimBoneMask));
+            addI("boneSelectionMode", preset.boneSelectionMode);
+            addI("preferredBone", preset.preferredBone);
+            addI("aimPriority", preset.aimPriority);
+            addI("hitAcceptance", preset.hitAcceptance);
+            addI("barrierPolicy", preset.barrierPolicy);
+            addI("roleUtilityMode", preset.roleUtilityMode);
+            addF("hitboxScale", preset.hitbox);
+            addI("aimBehavior", preset.aimBehavior);
+            addI("predictionMode", preset.predictionMode);
+            addI("predictionAlgorithm", preset.predictionAlgorithm);
+            value.AddMember("aimPlan", AimPlan::Json::PlanJson(preset.aimPlan, allocator), allocator);
+            value.AddMember("behaviorRef", BehaviorPresetJson::RefToJson(preset.behaviorRef, allocator), allocator);
+            addI("releaseConfigVersion", preset.releaseConfigVersion);
+            addI("allyBoneMask", static_cast<int>(preset.allyBoneMask));
+            addB("contourEnabled", preset.contourEnabled);
+            addI("visibilityMode", static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(preset.ignoreInvisible)));
+            VisitHeroPresetCombatFields(preset, addB, addI, addF);
+            AddJsonVal(value, "trigger", TriggerPresetToJson(preset.trigger, allocator), allocator);
             return value;
         }
 
@@ -3578,40 +3078,129 @@ namespace OW { namespace Config {
             return heroObject;
         }
 
+        template <typename Map, typename KeyFilter, typename KeyToString, typename ValueToJson, typename Allocator>
+        rapidjson::Value SortedMapToJson(const Map& map, KeyFilter&& includeKey, KeyToString&& formatKey, ValueToJson&& toJson, Allocator& allocator)
+        {
+            rapidjson::Value value(rapidjson::kObjectType);
+            using KeyT = typename Map::key_type;
+            std::vector<KeyT> keys;
+            keys.reserve(map.size());
+            for (const auto& item : map)
+                if (includeKey(item)) keys.push_back(item.first);
+            std::sort(keys.begin(), keys.end());
+            for (const KeyT& k : keys) {
+                const auto it = map.find(k);
+                if (it == map.end()) continue;
+                const std::string keyText = formatKey(it->first);
+                rapidjson::Value jsonKey;
+                jsonKey.SetString(keyText.c_str(), static_cast<rapidjson::SizeType>(keyText.size()), allocator);
+                value.AddMember(jsonKey, toJson(it->second), allocator);
+            }
+            return value;
+        }
+
         template <typename Allocator>
         rapidjson::Value HeroPresetStoreToJson(const HeroPresetStore& store, Allocator& allocator)
         {
-            rapidjson::Value value(rapidjson::kObjectType);
-            // Stable key order keeps autosave comparisons and snapshot serialization deterministic.
-            std::vector<uint64_t> heroIds;
-            heroIds.reserve(store.size());
-            for (const auto& item : store)
-                heroIds.push_back(item.first);
-            std::sort(heroIds.begin(), heroIds.end());
-            for (uint64_t heroId : heroIds) {
-                const auto item = store.find(heroId);
-                if (item == store.end())
-                    continue;
-                const std::string heroKeyText = ToText(item->first);
-                rapidjson::Value heroKey;
-                heroKey.SetString(heroKeyText.c_str(),
-                                  static_cast<rapidjson::SizeType>(heroKeyText.size()),
-                                  allocator);
-                rapidjson::Value heroSlots = HeroSlotsToJson(item->second, allocator);
-                value.AddMember(heroKey, heroSlots, allocator);
-            }
-            return value;
+            return SortedMapToJson(store,
+                [](const auto&) { return true; },
+                [](uint64_t id) { return ToText(id); },
+                [&](const auto& slots) { return HeroSlotsToJson(slots, allocator); },
+                allocator);
+        }
+
+        template <typename Step, typename VI, typename VF>
+        void VisitHeroSkillSequenceStepFields(Step& s, VI&& onInt, VF&& onFloat)
+        {
+            onInt("buttonMask", s.buttonMask);
+            onInt("durationMs", s.durationMs);
+            onFloat("speedScale", s.speedScale);
+            onInt("jitterMs", s.jitterMs);
         }
 
         template <typename Allocator>
         rapidjson::Value HeroSkillSequenceStepToJson(const HeroSkillSequenceStep& step, Allocator& allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
-            AddJsonInt(value, "buttonMask", step.buttonMask, allocator);
-            AddJsonInt(value, "durationMs", step.durationMs, allocator);
-            AddJsonFloat(value, "speedScale", step.speedScale, allocator);
-            AddJsonInt(value, "jitterMs", step.jitterMs, allocator);
+            VisitHeroSkillSequenceStepFields(step,
+                [&](const char* k, int v) { AddJsonInt(value, k, v, allocator); },
+                [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); });
             return value;
+        }
+
+        template <typename S, typename VB, typename VI, typename VF>
+        void VisitHeroSkillSettingsScalars(S& s, VB&& onBool, VI&& onInt, VF&& onFloat)
+        {
+            onBool("enabled", s.enabled);
+            onInt("skillKey", s.skillKey);
+            onFloat("healthThreshold", s.healthThreshold);
+            onFloat("enemyHealthThreshold", s.enemyHealthThreshold);
+            onFloat("allyHealthThreshold", s.allyHealthThreshold);
+            onFloat("distance", s.distance);
+            onInt("mode", s.mode);
+            onFloat("cooldown", s.cooldown);
+            onBool("cooldownGuard", s.cooldownGuard);
+            onBool("prediction", s.prediction);
+            onInt("minTargets", s.minTargets);
+            onFloat("radius", s.radius);
+            onInt("targetPriority", s.targetPriority);
+            onBool("healthTriggerEnabled", s.healthTriggerEnabled);
+            onBool("threatTriggerEnabled", s.threatTriggerEnabled);
+            onInt("normalThreatMask", s.normalThreatMask);
+            onInt("projectileThreatMask", s.projectileThreatMask);
+            onBool("projectileThreatEnabled", s.projectileThreatEnabled);
+            onBool("automaticAim", s.automaticAim);
+            onInt("moveForwardMs", s.moveForwardMs);
+            onInt("jumpLeadMs", s.jumpLeadMs);
+            onBool("requireVisible", s.requireVisible);
+            onBool("allowInvisibleSombra", s.allowInvisibleSombra);
+            onInt("targetRoleMask", s.targetRoleMask);
+            onBool("pauseAim", s.pauseAim);
+            onBool("pauseTrigger", s.pauseTrigger);
+            onBool("pauseSkills", s.pauseSkills);
+            onFloat("assistanceDelayMs", s.assistanceDelayMs);
+            onBool("drawSkillFov", s.drawSkillFov);
+            onFloat("skillFovR", s.skillFovColor.x);
+            onFloat("skillFovG", s.skillFovColor.y);
+            onFloat("skillFovB", s.skillFovColor.z);
+            onFloat("skillFovA", s.skillFovColor.w);
+            onInt("trackingBone", s.tracking.bone);
+            onFloat("meleeRadius", s.meleeRadius);
+            onInt("meleeHealthMode", s.meleeHealthMode);
+            onFloat("meleeHealthPercent", s.meleeHealthPercent);
+            onBool("sequencePhaseAwareTracking", s.sequencePhaseAwareTracking);
+            onFloat("sequencePostFirePauseMs", s.sequencePostFirePauseMs);
+            onFloat("sequenceRecoveryMs", s.sequenceRecoveryMs);
+            onFloat("sequencePostFireYawScale", s.sequencePostFireYawScale);
+            onFloat("sequencePostFirePitchScale", s.sequencePostFirePitchScale);
+            onFloat("sequencePreFireBoostWindowMs", s.sequencePreFireBoostWindowMs);
+            onFloat("sequencePreFireBoostScale", s.sequencePreFireBoostScale);
+            onInt("pitchDownDurationMs", s.pitchDownDurationMs);
+            onFloat("pitchDownDurationJitter", s.pitchDownDurationJitter);
+            onFloat("pitchDownTargetAngle", s.pitchDownTargetAngle);
+            onFloat("pitchUpOffsetJitter", s.pitchUpOffsetJitter);
+            onInt("fireDelayMs", s.fireDelayMs);
+            onInt("jumpKeyCode", s.jumpKeyCode);
+            onBool("ammoGuard", s.ammoGuard);
+            onInt("ammoGuardReserve", s.ammoGuardReserve);
+            onInt("zaryaAmmoSource", s.zaryaAmmoSource);
+            onInt("zaryaAmmoThreshold", s.zaryaAmmoThreshold);
+            onInt("zaryaAmmoJitter", s.zaryaAmmoJitter);
+            onFloat("projectileSpeed", s.projectileSpeed);
+            onFloat("projectileRadius", s.projectileRadius);
+            onBool("projectileGravity", s.projectileGravity);
+            onFloat("preFireDelayMs", s.preFireDelayMs);
+            onFloat("maxAimTimeMs", s.maxAimTimeMs);
+            onFloat("punchMaxHeightAbove", s.punchMaxHeightAbove);
+            onFloat("punchMaxHeightBelow", s.punchMaxHeightBelow);
+            onFloat("punchFullChargeMs", s.punchFullChargeMs);
+            onFloat("punchMaxHoldMs", s.punchMaxHoldMs);
+            onFloat("punchReleaseLeadMs", s.punchReleaseLeadMs);
+            onInt("punchStateSource", s.punchStateSource);
+            onInt("blinkTurnMode", s.blinkTurnMode);
+            onInt("blinkTurnDelayMs", s.blinkTurnDelayMs);
+            onInt("blinkTurnWindowMs", s.blinkTurnWindowMs);
+            onBool("blinkTurnInstantSnap", s.blinkTurnInstantSnap);
         }
 
         template <typename Allocator>
@@ -3619,156 +3208,94 @@ namespace OW { namespace Config {
         {
             const HeroSkillSettings settings = ValidateHeroSkillSettingsValue(rawSettings);
             rapidjson::Value value(rapidjson::kObjectType);
-            AddJsonBool(value, "enabled", settings.enabled, allocator);
             AddJsonInt(value, "key", settings.key, allocator);
-            AddJsonInt(value, "skillKey", settings.skillKey, allocator);
-            AddJsonFloat(value, "healthThreshold", settings.healthThreshold, allocator);
-            AddJsonFloat(value, "enemyHealthThreshold", settings.enemyHealthThreshold, allocator);
-            AddJsonFloat(value, "allyHealthThreshold", settings.allyHealthThreshold, allocator);
-            AddJsonFloat(value, "distance", settings.distance, allocator);
-            AddJsonInt(value, "mode", settings.mode, allocator);
-            AddJsonFloat(value, "cooldown", settings.cooldown, allocator);
-            AddJsonBool(value, "cooldownGuard", settings.cooldownGuard, allocator);
-            AddJsonBool(value, "prediction", settings.prediction, allocator);
             AddJsonInt(value, "predictionAlgorithm", OW::ClampPredictionAlgorithm(settings.predictionAlgorithm), allocator);
-            AddJsonInt(value, "minTargets", settings.minTargets, allocator);
-            AddJsonFloat(value, "radius", settings.radius, allocator);
-
+            AddJsonVal(value, "trackingBehaviorRef",
+                BehaviorPresetJson::RefToJson(settings.tracking.behaviorRef, allocator), allocator);
+            AddJsonFloat(value, "trackingFov", settings.tracking.fov, allocator);
+            AddJsonFloat(value, "trackingHitboxScale", settings.tracking.hitbox, allocator);
+            VisitHeroSkillSettingsScalars(settings,
+                [&](const char* k, bool v) { AddJsonBool(value, k, v, allocator); },
+                [&](const char* k, int v) { AddJsonInt(value, k, v, allocator); },
+                [&](const char* k, float v) { AddJsonFloat(value, k, v, allocator); });
             rapidjson::Value sequenceSteps(rapidjson::kArrayType);
             for (const HeroSkillSequenceStep& step : settings.sequenceSteps)
                 sequenceSteps.PushBack(HeroSkillSequenceStepToJson(step, allocator), allocator);
-            rapidjson::Value sequenceStepsKey;
-            sequenceStepsKey.SetString("sequenceSteps", allocator);
-            value.AddMember(sequenceStepsKey, sequenceSteps, allocator);
-
-            AddJsonInt(value, "trackingAimBehavior", settings.tracking.aimBehavior, allocator);
-            AddJsonInt(value, "trackingAimBehaviorPresetId", settings.tracking.aimBehaviorPresetId, allocator);
-            AddJsonFloat(value, "trackingSpeedScale", settings.tracking.speedScale, allocator);
-            AddJsonInt(value, "trackingMethod", settings.tracking.method, allocator);
-            AddJsonFloat(value, "trackingSmooth", settings.tracking.smooth, allocator);
-            AddJsonInt(value, "targetPriority", settings.targetPriority, allocator);
-            AddJsonBool(value, "healthTriggerEnabled", settings.healthTriggerEnabled, allocator);
-            AddJsonBool(value, "threatTriggerEnabled", settings.threatTriggerEnabled, allocator);
-            AddJsonInt(value, "normalThreatMask", settings.normalThreatMask, allocator);
-            AddJsonInt(value, "projectileThreatMask", settings.projectileThreatMask, allocator);
-            AddJsonBool(value, "projectileThreatEnabled", settings.projectileThreatEnabled, allocator);
-            AddJsonBool(value,"automaticAim",settings.automaticAim,allocator);
-            AddJsonInt(value,"moveForwardMs",settings.moveForwardMs,allocator);
-            AddJsonInt(value,"jumpLeadMs",settings.jumpLeadMs,allocator);
-            AddJsonBool(value, "requireVisible", settings.requireVisible, allocator);
-            AddJsonBool(value, "allowInvisibleSombra", settings.allowInvisibleSombra, allocator);
-            AddJsonInt(value, "targetRoleMask", settings.targetRoleMask, allocator);
-            AddJsonBool(value, "pauseAim", settings.pauseAim, allocator);
-            AddJsonBool(value, "pauseTrigger", settings.pauseTrigger, allocator);
-            AddJsonBool(value, "pauseSkills", settings.pauseSkills, allocator);
-            AddJsonFloat(value, "assistanceDelayMs", settings.assistanceDelayMs, allocator);
-            AddJsonBool(value, "drawSkillFov", settings.drawSkillFov, allocator);
-            AddJsonFloat(value, "skillFovR", settings.skillFovColor.x, allocator);
-            AddJsonFloat(value, "skillFovG", settings.skillFovColor.y, allocator);
-            AddJsonFloat(value, "skillFovB", settings.skillFovColor.z, allocator);
-            AddJsonFloat(value, "skillFovA", settings.skillFovColor.w, allocator);
-            AddJsonFloat(value, "trackingFov", settings.tracking.fov, allocator);
-            AddJsonInt(value, "trackingBone", settings.tracking.bone, allocator);
-            AddJsonFloat(value,"trackingYawScale",settings.tracking.yawScale,allocator);
-            AddJsonFloat(value,"trackingPitchScale",settings.tracking.pitchScale,allocator);
-            AddJsonFloat(value, "trackingHitboxScale", settings.tracking.hitbox, allocator);
-            AddJsonFloat(value, "meleeRadius", settings.meleeRadius, allocator);
-            AddJsonInt(value, "meleeHealthMode", settings.meleeHealthMode, allocator);
-            AddJsonFloat(value, "meleeHealthPercent", settings.meleeHealthPercent, allocator);
-            AddJsonBool(value, "sequencePhaseAwareTracking", settings.sequencePhaseAwareTracking, allocator);
-            AddJsonFloat(value, "sequencePostFirePauseMs", settings.sequencePostFirePauseMs, allocator);
-            AddJsonFloat(value, "sequenceRecoveryMs", settings.sequenceRecoveryMs, allocator);
-            AddJsonFloat(value, "sequencePostFireYawScale", settings.sequencePostFireYawScale, allocator);
-            AddJsonFloat(value, "sequencePostFirePitchScale", settings.sequencePostFirePitchScale, allocator);
-            AddJsonFloat(value, "sequencePreFireBoostWindowMs", settings.sequencePreFireBoostWindowMs, allocator);
-            AddJsonFloat(value, "sequencePreFireBoostScale", settings.sequencePreFireBoostScale, allocator);
-            AddJsonInt(value, "pitchDownDurationMs", settings.pitchDownDurationMs, allocator);
-            AddJsonFloat(value, "pitchDownDurationJitter", settings.pitchDownDurationJitter, allocator);
-            AddJsonFloat(value, "pitchDownTargetAngle", settings.pitchDownTargetAngle, allocator);
-            AddJsonFloat(value, "pitchUpOffsetJitter", settings.pitchUpOffsetJitter, allocator);
-            AddJsonInt(value, "fireDelayMs", settings.fireDelayMs, allocator);
-            AddJsonInt(value, "jumpKeyCode", settings.jumpKeyCode, allocator);
-            AddJsonBool(value, "ammoGuard", settings.ammoGuard, allocator);
-            AddJsonInt(value, "ammoGuardReserve", settings.ammoGuardReserve, allocator);
-            AddJsonInt(value, "zaryaAmmoSource", settings.zaryaAmmoSource, allocator);
-            AddJsonInt(value, "zaryaAmmoThreshold", settings.zaryaAmmoThreshold, allocator);
-            AddJsonInt(value, "zaryaAmmoJitter", settings.zaryaAmmoJitter, allocator);
-            AddJsonFloat(value, "projectileSpeed", settings.projectileSpeed, allocator);
-            AddJsonFloat(value, "projectileRadius", settings.projectileRadius, allocator);
-            AddJsonBool(value, "projectileGravity", settings.projectileGravity, allocator);
-            AddJsonFloat(value, "preFireDelayMs", settings.preFireDelayMs, allocator);
-            AddJsonFloat(value, "maxAimTimeMs", settings.maxAimTimeMs, allocator);
-            AddJsonFloat(value, "punchMaxHeightAbove", settings.punchMaxHeightAbove, allocator);
-            AddJsonFloat(value, "punchMaxHeightBelow", settings.punchMaxHeightBelow, allocator);
-            AddJsonFloat(value, "punchFullChargeMs", settings.punchFullChargeMs, allocator);
-            AddJsonFloat(value, "punchMaxHoldMs", settings.punchMaxHoldMs, allocator);
-            AddJsonFloat(value, "punchReleaseLeadMs", settings.punchReleaseLeadMs, allocator);
-            AddJsonInt(value, "punchStateSource", settings.punchStateSource, allocator);
+            AddJsonVal(value, "sequenceSteps", std::move(sequenceSteps), allocator);
             return value;
         }
 
         template <typename Allocator>
-        rapidjson::Value HeroSkillMapToJson(const std::unordered_map<std::string, HeroSkillSettings>& skills,
-                                            Allocator& allocator)
+        rapidjson::Value HeroSkillMapToJson(const std::unordered_map<std::string, HeroSkillSettings>& skills, Allocator& allocator)
         {
-            rapidjson::Value value(rapidjson::kObjectType);
-            std::vector<std::string> skillIds;
-            skillIds.reserve(skills.size());
-            for (const auto& skill : skills) {
-                if (!skill.first.empty())
-                    skillIds.push_back(skill.first);
-            }
-            std::sort(skillIds.begin(), skillIds.end());
-            for (const std::string& skillId : skillIds) {
-                const auto skill = skills.find(skillId);
-                if (skill == skills.end())
-                    continue;
-
-                rapidjson::Value skillKey;
-                skillKey.SetString(skill->first.c_str(),
-                                   static_cast<rapidjson::SizeType>(skill->first.size()),
-                                   allocator);
-                rapidjson::Value settings = HeroSkillSettingsToJson(skill->second, allocator);
-                value.AddMember(skillKey, settings, allocator);
-            }
-            return value;
+            return SortedMapToJson(skills,
+                [](const auto& item) { return !item.first.empty(); },
+                [](const std::string& id) { return id; },
+                [&](const auto& s) { return HeroSkillSettingsToJson(s, allocator); },
+                allocator);
         }
 
         template <typename Allocator>
         rapidjson::Value HeroSkillPresetStoreToJson(const HeroSkillPresetStore& store, Allocator& allocator)
         {
-            rapidjson::Value value(rapidjson::kObjectType);
-            std::vector<uint64_t> heroIds;
-            heroIds.reserve(store.size());
-            for (const auto& item : store) {
-                if (item.first != 0 && !item.second.empty())
-                    heroIds.push_back(item.first);
-            }
-            std::sort(heroIds.begin(), heroIds.end());
-            for (uint64_t heroId : heroIds) {
-                const auto item = store.find(heroId);
-                if (item == store.end())
-                    continue;
-
-                const std::string heroKeyText = ToText(item->first);
-                rapidjson::Value heroKey;
-                heroKey.SetString(heroKeyText.c_str(),
-                                  static_cast<rapidjson::SizeType>(heroKeyText.size()),
-                                  allocator);
-                rapidjson::Value heroSkills = HeroSkillMapToJson(item->second, allocator);
-                value.AddMember(heroKey, heroSkills, allocator);
-            }
-            return value;
+            return SortedMapToJson(store,
+                [](const auto& item) { return item.first != 0 && !item.second.empty(); },
+                [](uint64_t id) { return ToText(id); },
+                [&](const auto& m) { return HeroSkillMapToJson(m, allocator); },
+                allocator);
         }
 
         // A failed load must not later be replaced by auto-save or a manual save.
         // Clear only after an explicit successful reload of that sidecar.
         std::vector<std::string> failedHeroLoads;
+        std::vector<std::string> failedBehaviorPresetLoads;
         bool HeroSaveAllowed(const std::string& path)
         {
             for (const auto& failed : failedHeroLoads)
                 if (SamePathText(failed, path))
                     return PersistenceFailure(path, "Reload hero config before saving", ERROR_INVALID_DATA);
+            return true;
+        }
+        bool BehaviorPresetsSaveAllowed(const std::string& path)
+        {
+            for (const auto& failed : failedBehaviorPresetLoads)
+                if (SamePathText(failed, path))
+                    return PersistenceFailure(path, "Reload behavior presets before saving", ERROR_INVALID_DATA);
+            return true;
+        }
+        bool ReadBehaviorPresetsForLoad(const std::string& path,
+                                        std::vector<OW::Remake::BehaviorPreset>& outPresets)
+        {
+            std::string backupPath;
+            std::string detailError;
+            const auto status = BehaviorPresetJson::LoadLibraryFromFileDetailed(
+                path, outPresets, true, &backupPath, &detailError);
+            if (status == BehaviorPresetJson::LoadLibraryStatus::Invalid) {
+                AddUniquePath(failedBehaviorPresetLoads, path);
+                LogConfig(Diagnostics::LogLevel::Warn,
+                    "Ignoring malformed or unsupported behavior presets JSON: %s (%s). Original file preserved.",
+                    path.c_str(),
+                    detailError.empty() ? "invalid schema or syntax" : detailError.c_str());
+                const std::string op = detailError.empty()
+                    ? std::string("Load behavior presets; original file preserved")
+                    : ("Load behavior presets (" + detailError + "); original file preserved");
+                return PersistenceFailure(path, op.c_str(), ERROR_INVALID_DATA);
+            }
+            if (status == BehaviorPresetJson::LoadLibraryStatus::MigratedFromV1) {
+                size_t customCount = 0;
+                for (const auto& preset : outPresets) {
+                    if (!preset.builtIn)
+                        ++customCount;
+                }
+                LogConfig(Diagnostics::LogLevel::Info,
+                    "Migrated behavior presets JSON from schema v1 to v%d: %s (backup=%s, total=%zu, custom=%zu).",
+                    OW::Remake::kRemakeSchemaVersion,
+                    path.c_str(),
+                    backupPath.c_str(),
+                    outPresets.size(),
+                    customCount);
+            }
+            std::erase_if(failedBehaviorPresetLoads, [&](const auto& failed) { return SamePathText(failed, path); });
             return true;
         }
 
@@ -3966,17 +3493,25 @@ namespace OW { namespace Config {
             rapidjson::Value aimStore = HeroPresetStoreToJson(snapshot->heroAimPresets.Read(), allocator);
             rapidjson::Value triggerStore = HeroPresetStoreToJson(snapshot->heroTriggerPresets.Read(), allocator);
             rapidjson::Value skillStore = HeroSkillPresetStoreToJson(snapshot->heroSkillPresets.Read(), allocator);
+            rapidjson::Value ghostStore = HeroGhostPresetStoreToJson(snapshot->heroGhostPresets.Read(), allocator);
+            rapidjson::Value systemGhostValue = GhostPresetToJson(snapshot->systemGhostPreset, allocator);
             rapidjson::Value aimKey;
             aimKey.SetString("heroAimPresets", allocator);
             rapidjson::Value triggerKey;
             triggerKey.SetString("heroTriggerPresets", allocator);
             rapidjson::Value skillKey;
             skillKey.SetString("heroSkillPresets", allocator);
+            rapidjson::Value ghostKey;
+            ghostKey.SetString("heroGhostPresets", allocator);
+            rapidjson::Value systemGhostKey;
+            systemGhostKey.SetString("systemGhost", allocator);
             rapidjson::Value predictionKey;
             predictionKey.SetString("predictionProfiles", allocator);
             document.AddMember(aimKey, aimStore, allocator);
             document.AddMember(triggerKey, triggerStore, allocator);
             document.AddMember(skillKey, skillStore, allocator);
+            document.AddMember(ghostKey, ghostStore, allocator);
+            document.AddMember(systemGhostKey, systemGhostValue, allocator);
             float instantHitRadius = kDefaultInstantHitRadius;
             auto predictionProfilesValue = PredictionProfilesToJson(allocator, instantHitRadius);
             document.AddMember(predictionKey, predictionProfilesValue, allocator);
@@ -4066,6 +3601,18 @@ namespace OW { namespace Config {
                 }
             }
 
+            rapidjson::Value* ghostObject = FindOrAddObjectMember(document, "heroGhostPresets");
+            const auto& ghostPresets = snapshot->heroGhostPresets.Read();
+            if (ghostObject) {
+                const auto item = ghostPresets.find(heroId);
+                if (item != ghostPresets.end()) {
+                    UpsertJsonMember(*ghostObject, heroKey, GhostPresetToJson(item->second, allocator), allocator);
+                } else {
+                    ghostObject->RemoveMember(heroKey.c_str());
+                }
+            }
+            UpsertJsonMember(document, "systemGhost", GhostPresetToJson(snapshot->systemGhostPreset, allocator), allocator);
+
             float instantHitRadius = kDefaultInstantHitRadius;
             UpsertJsonMember(
                 document,
@@ -4139,17 +3686,25 @@ namespace OW { namespace Config {
             rapidjson::Value aimStore = HeroPresetStoreToJson(heroAimPresets, allocator);
             rapidjson::Value triggerStore = HeroPresetStoreToJson(heroTriggerPresets, allocator);
             rapidjson::Value skillStore = HeroSkillPresetStoreToJson(heroSkillPresets, allocator);
+            rapidjson::Value ghostStore = HeroGhostPresetStoreToJson(heroGhostPresets, allocator);
+            rapidjson::Value systemGhostValue = GhostPresetToJson(systemGhostPreset, allocator);
             rapidjson::Value aimKey;
             aimKey.SetString("heroAimPresets", allocator);
             rapidjson::Value triggerKey;
             triggerKey.SetString("heroTriggerPresets", allocator);
             rapidjson::Value skillKey;
             skillKey.SetString("heroSkillPresets", allocator);
+            rapidjson::Value ghostKey;
+            ghostKey.SetString("heroGhostPresets", allocator);
+            rapidjson::Value systemGhostKey;
+            systemGhostKey.SetString("systemGhost", allocator);
             rapidjson::Value predictionKey;
             predictionKey.SetString("predictionProfiles", allocator);
             document.AddMember(aimKey, aimStore, allocator);
             document.AddMember(triggerKey, triggerStore, allocator);
             document.AddMember(skillKey, skillStore, allocator);
+            document.AddMember(ghostKey, ghostStore, allocator);
+            document.AddMember(systemGhostKey, systemGhostValue, allocator);
             float instantHitRadius = kDefaultInstantHitRadius;
             auto predictionProfilesValue = PredictionProfilesToJson(allocator, instantHitRadius);
             document.AddMember(predictionKey, predictionProfilesValue, allocator);
@@ -4244,6 +3799,17 @@ namespace OW { namespace Config {
                     UpsertJsonMember(*skillObject, heroKey, std::move(heroSkills), allocator);
                 }
             }
+
+            rapidjson::Value* ghostObject = FindOrAddObjectMember(document, "heroGhostPresets");
+            if (ghostObject) {
+                const auto item = heroGhostPresets.find(heroId);
+                if (item != heroGhostPresets.end()) {
+                    UpsertJsonMember(*ghostObject, heroKey, GhostPresetToJson(item->second, allocator), allocator);
+                } else {
+                    ghostObject->RemoveMember(heroKey.c_str());
+                }
+            }
+            UpsertJsonMember(document, "systemGhost", GhostPresetToJson(systemGhostPreset, allocator), allocator);
 
             float instantHitRadius = kDefaultInstantHitRadius;
             UpsertJsonMember(
@@ -4396,19 +3962,12 @@ namespace OW { namespace Config {
                 profile.algorithmProfileId == "legacy_linear_relative_motion" ||
                 profile.algorithmProfileId == "ballistic_intercept_relative_motion")
                 profile.algorithmProfileId = OW::PredictionAlgorithmId(profile.algorithm);
-            profile.projectile.enabledByDefault = ReadJsonBool(value, "enabledByDefault", false);
-            profile.projectile.projectileSpeed = ReadJsonFloat(value, "projectileSpeed", 0.0f);
-            profile.projectile.gravity = ReadJsonBool(value, "gravity", false);
-            profile.projectile.gravityAcceleration = ReadJsonFloat(value, "gravityAcceleration", 9.8f);
-            profile.projectile.projectileRadius = ReadJsonFloat(value, "projectileRadius", 0.0f);
             const auto inheritance = value.FindMember("inheritInstantHitRadius");
             if (inheritance != value.MemberEnd() && inheritance->value.IsBool())
                 profile.inheritInstantHitRadius = inheritance->value.GetBool();
-            profile.projectile.chargeMinSpeed = ReadJsonFloat(value, "chargeMinSpeed", 0.0f);
-            profile.projectile.chargeMaxSpeed = ReadJsonFloat(value, "chargeMaxSpeed", 0.0f);
-            profile.projectile.directHitOnly = ReadJsonBool(value, "directHitOnly", true);
-            profile.projectile.launchDirectionUpBias = ReadJsonFloat(value, "launchDirectionUpBias", 0.0f);
-            profile.projectile.castDelayMs = ReadJsonFloat(value, "castDelayMs", 0.0f);
+            VisitPredictionProjectileFields(profile.projectile,
+                [&](const char* k, bool& v) { v = ReadJsonBool(value, k, v); },
+                [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); });
             if (profile.profileId.empty())
                 profile.profileId = fallbackId;
             return profile;
@@ -4446,11 +4005,9 @@ namespace OW { namespace Config {
         {
             if (!value.IsObject())
                 return defaults;
-
-            defaults.buttonMask = ReadJsonInt(value, "buttonMask", defaults.buttonMask);
-            defaults.durationMs = ReadJsonInt(value, "durationMs", defaults.durationMs);
-            defaults.speedScale = ReadJsonFloat(value, "speedScale", defaults.speedScale);
-            defaults.jitterMs = ReadJsonInt(value, "jitterMs", defaults.jitterMs);
+            VisitHeroSkillSequenceStepFields(defaults,
+                [&](const char* k, int& v) { v = ReadJsonInt(value, k, v); },
+                [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); });
             return defaults;
         }
 
@@ -4461,26 +4018,24 @@ namespace OW { namespace Config {
             if (!value.IsObject())
                 return ValidateHeroSkillSettingsValue(defaults);
 
-            defaults.enabled = ReadJsonBool(value, "enabled", defaults.enabled);
             const auto keyItem = value.FindMember("key");
             defaults.key = keyItem != value.MemberEnd()
                 ? ReadJsonInt(value, "key", defaults.key)
                 : ReadJsonInt(value, "activationKey", defaults.key);
-            defaults.skillKey = ReadJsonInt(value, "skillKey", defaults.skillKey);
-            defaults.healthThreshold = ReadJsonFloat(value, "healthThreshold", defaults.healthThreshold);
-            defaults.enemyHealthThreshold = ReadJsonFloat(value, "enemyHealthThreshold", defaults.enemyHealthThreshold);
-            defaults.allyHealthThreshold = ReadJsonFloat(value, "allyHealthThreshold", defaults.allyHealthThreshold);
-            defaults.distance = ReadJsonFloat(value, "distance", defaults.distance);
-            defaults.mode = ReadJsonInt(value, "mode", defaults.mode);
-            defaults.cooldown = ReadJsonFloat(value, "cooldown", defaults.cooldown);
-            defaults.cooldownGuard = ReadJsonBool(value, "cooldownGuard", defaults.cooldownGuard);
-            // Read the legacy key for compatibility, then normalize below to
-            // the V2 always-on prediction contract.
-            defaults.prediction = ReadJsonBool(value, "prediction", defaults.prediction);
             defaults.predictionAlgorithm = OW::ClampPredictionAlgorithm(
                 ReadJsonInt(value, "predictionAlgorithm", defaults.predictionAlgorithm));
-            defaults.minTargets = ReadJsonInt(value, "minTargets", defaults.minTargets);
-            defaults.radius = ReadJsonFloat(value, "radius", defaults.radius);
+            if (value.HasMember("trackingBehaviorRef") && value["trackingBehaviorRef"].IsObject()) {
+                defaults.tracking.behaviorRef = BehaviorPresetJson::RefFromJson(
+                    value["trackingBehaviorRef"], defaults.tracking.behaviorRef);
+            }
+            defaults.tracking.fov = ReadJsonFov(value, "trackingFov", defaults.tracking.fov, legacyFovApertureValues);
+            defaults.tracking.hitbox = ReadJsonHitboxScaleCompat(value, "trackingHitboxScale", "trackingHitbox", defaults.tracking.hitbox);
+            VisitHeroSkillSettingsScalars(defaults,
+                [&](const char* k, bool& v) { v = ReadJsonBool(value, k, v); },
+                [&](const char* k, int& v) { v = ReadJsonInt(value, k, v); },
+                [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); });
+            // Normalize legacy prediction flag to the V2 always-on prediction contract.
+            defaults.prediction = true;
 
             const auto sequenceSteps = value.FindMember("sequenceSteps");
             if (sequenceSteps != value.MemberEnd() && sequenceSteps->value.IsArray()) {
@@ -4489,98 +4044,9 @@ namespace OW { namespace Config {
                     sequenceSteps->value.Size(),
                     static_cast<rapidjson::SizeType>(kMaxHeroSkillSequenceSteps));
                 defaults.sequenceSteps.reserve(static_cast<size_t>(count));
-                for (rapidjson::SizeType index = 0; index < count; ++index) {
-                    defaults.sequenceSteps.push_back(
-                        ReadHeroSkillSequenceStepJson(sequenceSteps->value[index], HeroSkillSequenceStep{}));
-                }
+                for (rapidjson::SizeType index = 0; index < count; ++index)
+                    defaults.sequenceSteps.push_back(ReadHeroSkillSequenceStepJson(sequenceSteps->value[index], HeroSkillSequenceStep{}));
             }
-
-            defaults.tracking.aimBehavior = ClampAimBehaviorIndex(
-                ReadJsonInt(value, "trackingAimBehavior", defaults.tracking.aimBehavior));
-            defaults.tracking.aimBehaviorPresetId = ReadJsonInt(
-                value,
-                "trackingAimBehaviorPresetId",
-                defaults.tracking.aimBehaviorPresetId);
-            defaults.tracking.speedScale = ReadJsonFloat(
-                value,
-                "trackingSpeedScale",
-                defaults.tracking.speedScale);
-            defaults.tracking.method = ReadJsonInt(value, "trackingMethod", defaults.tracking.method);
-            defaults.tracking.smooth = ReadJsonFloat(value, "trackingSmooth", defaults.tracking.smooth);
-            defaults.tracking.fov = ReadJsonFov(
-                value,
-                "trackingFov",
-                defaults.tracking.fov,
-                legacyFovApertureValues);
-            defaults.targetPriority = ReadJsonInt(value, "targetPriority", defaults.targetPriority);
-            defaults.prediction = true;
-            defaults.healthTriggerEnabled = ReadJsonBool(value, "healthTriggerEnabled", defaults.healthTriggerEnabled);
-            defaults.threatTriggerEnabled = ReadJsonBool(value, "threatTriggerEnabled", defaults.threatTriggerEnabled);
-            defaults.normalThreatMask = ReadJsonInt(value, "normalThreatMask", defaults.normalThreatMask);
-            defaults.projectileThreatMask = ReadJsonInt(value, "projectileThreatMask", defaults.projectileThreatMask);
-            defaults.projectileThreatEnabled = ReadJsonBool(value, "projectileThreatEnabled", defaults.projectileThreatEnabled);
-            defaults.automaticAim=ReadJsonBool(value,"automaticAim",defaults.automaticAim);
-            defaults.moveForwardMs=ReadJsonInt(value,"moveForwardMs",defaults.moveForwardMs);
-            defaults.jumpLeadMs=ReadJsonInt(value,"jumpLeadMs",defaults.jumpLeadMs);
-            defaults.requireVisible = ReadJsonBool(value, "requireVisible", defaults.requireVisible);
-            defaults.allowInvisibleSombra = ReadJsonBool(value, "allowInvisibleSombra", defaults.allowInvisibleSombra);
-            defaults.targetRoleMask = ReadJsonInt(value, "targetRoleMask", defaults.targetRoleMask);
-            defaults.pauseAim = ReadJsonBool(value, "pauseAim", defaults.pauseAim);
-            defaults.pauseTrigger = ReadJsonBool(value, "pauseTrigger", defaults.pauseTrigger);
-            defaults.pauseSkills = ReadJsonBool(value, "pauseSkills", defaults.pauseSkills);
-            defaults.assistanceDelayMs = ReadJsonFloat(value, "assistanceDelayMs", defaults.assistanceDelayMs);
-            defaults.drawSkillFov = ReadJsonBool(value, "drawSkillFov", defaults.drawSkillFov);
-            defaults.skillFovColor.x = ReadJsonFloat(value, "skillFovR", defaults.skillFovColor.x);
-            defaults.skillFovColor.y = ReadJsonFloat(value, "skillFovG", defaults.skillFovColor.y);
-            defaults.skillFovColor.z = ReadJsonFloat(value, "skillFovB", defaults.skillFovColor.z);
-            defaults.skillFovColor.w = ReadJsonFloat(value, "skillFovA", defaults.skillFovColor.w);
-            defaults.tracking.bone = ReadJsonInt(value, "trackingBone", defaults.tracking.bone);
-            defaults.tracking.yawScale=ReadJsonFloat(value,"trackingYawScale",defaults.tracking.yawScale);
-            defaults.tracking.pitchScale=ReadJsonFloat(value,"trackingPitchScale",defaults.tracking.pitchScale);
-            defaults.meleeRadius = ReadJsonFloat(value, "meleeRadius", defaults.meleeRadius);
-            defaults.meleeHealthMode = ReadJsonInt(value, "meleeHealthMode", defaults.meleeHealthMode);
-            defaults.meleeHealthPercent = ReadJsonFloat(value, "meleeHealthPercent", defaults.meleeHealthPercent);
-            defaults.tracking.hitbox = ReadJsonHitboxScaleCompat(
-                value,
-                "trackingHitboxScale",
-                "trackingHitbox",
-                defaults.tracking.hitbox);
-            defaults.sequencePhaseAwareTracking = ReadJsonBool(
-                value, "sequencePhaseAwareTracking", defaults.sequencePhaseAwareTracking);
-            defaults.sequencePostFirePauseMs = ReadJsonFloat(
-                value, "sequencePostFirePauseMs", defaults.sequencePostFirePauseMs);
-            defaults.sequenceRecoveryMs = ReadJsonFloat(
-                value, "sequenceRecoveryMs", defaults.sequenceRecoveryMs);
-            defaults.sequencePostFireYawScale = ReadJsonFloat(
-                value, "sequencePostFireYawScale", defaults.sequencePostFireYawScale);
-            defaults.sequencePostFirePitchScale = ReadJsonFloat(
-                value, "sequencePostFirePitchScale", defaults.sequencePostFirePitchScale);
-            defaults.sequencePreFireBoostWindowMs = ReadJsonFloat(
-                value, "sequencePreFireBoostWindowMs", defaults.sequencePreFireBoostWindowMs);
-            defaults.sequencePreFireBoostScale = ReadJsonFloat(
-                value, "sequencePreFireBoostScale", defaults.sequencePreFireBoostScale);
-            defaults.pitchDownDurationMs = ReadJsonInt(value, "pitchDownDurationMs", defaults.pitchDownDurationMs);
-            defaults.pitchDownDurationJitter = ReadJsonFloat(value, "pitchDownDurationJitter", defaults.pitchDownDurationJitter);
-            defaults.pitchDownTargetAngle = ReadJsonFloat(value, "pitchDownTargetAngle", defaults.pitchDownTargetAngle);
-            defaults.pitchUpOffsetJitter = ReadJsonFloat(value, "pitchUpOffsetJitter", defaults.pitchUpOffsetJitter);
-            defaults.fireDelayMs = ReadJsonInt(value, "fireDelayMs", defaults.fireDelayMs);
-            defaults.jumpKeyCode = ReadJsonInt(value, "jumpKeyCode", defaults.jumpKeyCode);
-            defaults.ammoGuard = ReadJsonBool(value, "ammoGuard", defaults.ammoGuard);
-            defaults.ammoGuardReserve = ReadJsonInt(value, "ammoGuardReserve", defaults.ammoGuardReserve);
-            defaults.zaryaAmmoSource = ReadJsonInt(value, "zaryaAmmoSource", defaults.zaryaAmmoSource);
-            defaults.zaryaAmmoThreshold = ReadJsonInt(value, "zaryaAmmoThreshold", defaults.zaryaAmmoThreshold);
-            defaults.zaryaAmmoJitter = ReadJsonInt(value, "zaryaAmmoJitter", defaults.zaryaAmmoJitter);
-            defaults.projectileSpeed = ReadJsonFloat(value, "projectileSpeed", defaults.projectileSpeed);
-            defaults.projectileRadius = ReadJsonFloat(value, "projectileRadius", defaults.projectileRadius);
-            defaults.projectileGravity = ReadJsonBool(value, "projectileGravity", defaults.projectileGravity);
-            defaults.preFireDelayMs = ReadJsonFloat(value, "preFireDelayMs", defaults.preFireDelayMs);
-            defaults.maxAimTimeMs = ReadJsonFloat(value, "maxAimTimeMs", defaults.maxAimTimeMs);
-            defaults.punchMaxHeightAbove = ReadJsonFloat(value, "punchMaxHeightAbove", defaults.punchMaxHeightAbove);
-            defaults.punchMaxHeightBelow = ReadJsonFloat(value, "punchMaxHeightBelow", defaults.punchMaxHeightBelow);
-            defaults.punchFullChargeMs = ReadJsonFloat(value, "punchFullChargeMs", defaults.punchFullChargeMs);
-            defaults.punchMaxHoldMs = ReadJsonFloat(value, "punchMaxHoldMs", defaults.punchMaxHoldMs);
-            defaults.punchReleaseLeadMs = ReadJsonFloat(value, "punchReleaseLeadMs", defaults.punchReleaseLeadMs);
-            defaults.punchStateSource = ReadJsonInt(value, "punchStateSource", defaults.punchStateSource);
             return ValidateHeroSkillSettingsValue(defaults);
         }
 
@@ -4596,24 +4062,13 @@ namespace OW { namespace Config {
             const auto defaults = MakeAsheComboSequenceDefaults();
             bool changed = false;
             if (heroConfigVersion < kAsheKoiComboVersion) {
-                // Only the exact old, unnamed compile-time tracking default is
-                // upgraded. In particular, a user's named Shuwu preset is not
-                // identified by its numeric ID and must remain selected.
                 const auto& tracking = settings.tracking;
-                const bool oldDefault = tracking.aimBehaviorPresetId < 0 &&
-                    tracking.aimBehavior == kAimBehaviorTracking &&
-                    (tracking.method == 6 || (heroConfigVersion < 15 && tracking.method == 0)) &&
-                    SameFloatForDefaultMigration(tracking.smooth, 0.0f) &&
-                    (SameFloatForDefaultMigration(tracking.speedScale, 40.0f) ||
-                     (heroConfigVersion < 13 && SameFloatForDefaultMigration(tracking.speedScale, 100.0f))) &&
+                const bool oldDefault = tracking.behaviorRef.presetId == OW::Remake::kBuiltInPresetSkillProjectile &&
                     SameFloatForDefaultMigration(tracking.fov, kDefaultFovDeg) &&
                     tracking.bone == kAimBoneHead &&
-                    SameFloatForDefaultMigration(tracking.hitbox, kDefaultHitboxScalePercent) &&
-                    SameFloatForDefaultMigration(tracking.yawScale, 100.0f) &&
-                    SameFloatForDefaultMigration(tracking.pitchScale, 100.0f);
+                    SameFloatForDefaultMigration(tracking.hitbox, kDefaultHitboxScalePercent);
                 const bool missingLegacyTracking = value.IsObject() &&
-                    !value.HasMember("trackingAimBehavior") && !value.HasMember("trackingMethod") &&
-                    !value.HasMember("trackingSpeedScale") && tracking.aimBehaviorPresetId < 0 &&
+                    !value.HasMember("trackingBehaviorRef") &&
                     tracking.fov <= 0.001f;
                 if (oldDefault || missingLegacyTracking) {
                     settings.tracking = defaults.tracking;
@@ -4642,91 +4097,36 @@ namespace OW { namespace Config {
             return changed;
         }
 
+        struct ProjectileAimSkillEntry {
+            uint64_t heroId;
+            const char* skillId;
+            HeroSkillSettings (*makeDefaults)();
+        };
+        const ProjectileAimSkillEntry* FindProjectileAimSkill(uint64_t heroId, const std::string& skillId)
+        {
+            static constexpr ProjectileAimSkillEntry kTable[] = {
+                { static_cast<uint64_t>(OW::eHero::HERO_ANA),       "sleep-dart",    &OW::MakeAnaSleepDartDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_ANA),       "biotic-grenade",&OW::MakeAnaBioticGrenadeDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_ROADHOG),   "chain-hook",    &OW::MakeRoadhogChainHookDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_HANJO),     "storm-arrows",  &OW::MakeHanzoStormArrowsDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_TRACER),    "pulse-bomb",    &OW::MakeTracerPulseBombDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_SOLDIER76), "helix-rockets", &OW::MakeSoldierHelixRocketsDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_ECHO),      "sticky-bombs",  &OW::MakeEchoStickyBombsDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_BRIGITTE),  "whip-shot",     &OW::MakeBrigitteWhipShotDefaults },
+                { static_cast<uint64_t>(OW::eHero::HERO_SIGMA),     "accretion",     &OW::MakeSigmaAccretionDefaults },
+            };
+            for (const auto& entry : kTable)
+                if (entry.heroId == heroId && skillId == entry.skillId) return &entry;
+            return nullptr;
+        }
         bool IsProjectileAimSkill(uint64_t heroId, const std::string& skillId)
         {
-            return (heroId == static_cast<uint64_t>(OW::eHero::HERO_ANA) && skillId == "sleep-dart") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_ROADHOG) && skillId == "chain-hook") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_HANJO) && skillId == "storm-arrows") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_TRACER) && skillId == "pulse-bomb") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOLDIER76) && skillId == "helix-rockets") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_ECHO) && skillId == "sticky-bombs") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_BRIGITTE) && skillId == "whip-shot") ||
-                (heroId == static_cast<uint64_t>(OW::eHero::HERO_SIGMA) && skillId == "accretion");
+            return FindProjectileAimSkill(heroId, skillId) != nullptr;
         }
-
         HeroSkillSettings ProjectileAimSkillDefaults(uint64_t heroId, const std::string& skillId)
         {
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_ANA) && skillId == "sleep-dart")
-                return OW::MakeAnaSleepDartDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_ROADHOG) && skillId == "chain-hook")
-                return OW::MakeRoadhogChainHookDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_HANJO) && skillId == "storm-arrows")
-                return OW::MakeHanzoStormArrowsDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_TRACER) && skillId == "pulse-bomb")
-                return OW::MakeTracerPulseBombDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SOLDIER76) && skillId == "helix-rockets")
-                return OW::MakeSoldierHelixRocketsDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_ECHO) && skillId == "sticky-bombs")
-                return OW::MakeEchoStickyBombsDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_BRIGITTE) && skillId == "whip-shot")
-                return OW::MakeBrigitteWhipShotDefaults();
-            if (heroId == static_cast<uint64_t>(OW::eHero::HERO_SIGMA) && skillId == "accretion")
-                return OW::MakeSigmaAccretionDefaults();
-            return HeroSkillSettings{};
-        }
-
-        bool ShouldMigrateRoadhogChainHookHealthThreshold(int heroConfigVersion,
-                                                          uint64_t heroId,
-                                                          const std::string& skillId,
-                                                          const HeroSkillSettings& settings)
-        {
-            if (heroConfigVersion >= kRoadhogChainHookFullHealthDefaultVersion)
-                return false;
-            if (heroId != static_cast<uint64_t>(OW::eHero::HERO_ROADHOG) || skillId != "chain-hook")
-                return false;
-            return std::fabs(settings.enemyHealthThreshold - 50.0f) <= 0.001f;
-        }
-
-        bool ShouldMigrateAnaSleepDartHealthThreshold(int heroConfigVersion,
-                                                      uint64_t heroId,
-                                                      const std::string& skillId,
-                                                      const HeroSkillSettings& settings)
-        {
-            if (heroConfigVersion >= kAnaSleepDartFullHealthDefaultVersion)
-                return false;
-            if (heroId != static_cast<uint64_t>(OW::eHero::HERO_ANA) || skillId != "sleep-dart")
-                return false;
-            return std::fabs(settings.enemyHealthThreshold - 50.0f) <= 0.001f;
-        }
-
-        bool RepairBadAnaAbilityKeyLayout(int heroConfigVersion,
-                                          uint64_t heroId,
-                                          const std::string& skillId,
-                                          HeroSkillSettings& settings)
-        {
-            if (heroConfigVersion != kBadAnaAbilityKeyLayoutVersion)
-                return false;
-            if (heroId != static_cast<uint64_t>(OW::eHero::HERO_ANA))
-                return false;
-
-            bool migrated = false;
-            if (skillId == "sleep-dart") {
-                if (settings.skillKey == OW::HeroSkillHotkey::EKey) {
-                    settings.skillKey = OW::HeroSkillHotkey::LeftShift;
-                    migrated = true;
-                }
-            } else if (skillId == "biotic-grenade") {
-                if (settings.key == OW::HeroSkillHotkey::LeftShift) {
-                    settings.key = OW::HeroSkillHotkey::EKey;
-                    migrated = true;
-                }
-                if (settings.skillKey == OW::HeroSkillHotkey::LeftShift) {
-                    settings.skillKey = OW::HeroSkillHotkey::EKey;
-                    migrated = true;
-                }
-            }
-
-            return migrated;
+            const auto* entry = FindProjectileAimSkill(heroId, skillId);
+            return entry ? entry->makeDefaults() : HeroSkillSettings{};
         }
 
         bool ShouldRestoreProjectileAimDefaults(uint64_t heroId,
@@ -4738,7 +4138,7 @@ namespace OW { namespace Config {
             if (!value.IsObject())
                 return true;
 
-            return value.FindMember("trackingAimBehavior") == value.MemberEnd() ||
+            return value.FindMember("trackingBehaviorRef") == value.MemberEnd() ||
                 value.FindMember("projectileSpeed") == value.MemberEnd() ||
                 value.FindMember("preFireDelayMs") == value.MemberEnd();
         }
@@ -4806,25 +4206,44 @@ namespace OW { namespace Config {
         {
             if (!value.IsObject())
                 return ValidateTriggerPresetValue(defaults);
-
-            defaults.enabled = ReadJsonBool(value, "enabled", defaults.enabled);
-            defaults.action = ReadJsonInt(value, "action", defaults.action);
-            defaults.mode = ReadJsonInt(value, "mode", defaults.mode);
-            defaults.key = ReadJsonInt(value, "key", defaults.key);
-            defaults.shotInterval = ReadJsonFloat(value, "shotInterval", defaults.shotInterval);
-            defaults.chargeAware = ReadJsonBool(value, "chargeAware", defaults.chargeAware);
-            defaults.minCharge = ReadJsonFloat(value, "minCharge", defaults.minCharge);
-            defaults.maxCharge = ReadJsonFloat(value, "maxCharge", defaults.maxCharge);
-            defaults.disableWhileReloading = ReadJsonBool(
-                value,
-                "disableWhileReloading",
-                defaults.disableWhileReloading);
+            VisitTriggerPresetScalars(defaults,
+                [&](const char* k, bool& v) { v = ReadJsonBool(value, k, v); },
+                [&](const char* k, int& v) { v = ReadJsonInt(value, k, v); },
+                [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); });
             defaults.ignoreInvisible = LegacyIgnoreInvisible(ReadTargetVisibilityMode(
                 value, "visibilityMode", "ignoreInvisible", defaults.ignoreInvisible));
             defaults.boneMask = static_cast<TriggerBoneMask>(
                 ReadJsonInt(value, "boneMask", static_cast<int>(defaults.boneMask)));
-            defaults.drawHitbox = ReadJsonBool(value, "drawHitbox", defaults.drawHitbox);
             return ValidateTriggerPresetValue(defaults);
+        }
+
+        GhostPreset ReadGhostPresetJson(const rapidjson::Value& value, GhostPreset defaults = {})
+        {
+            if (!value.IsObject())
+                return ValidateGhostPresetValue(defaults);
+            VisitGhostPresetScalars(defaults,
+                [&](const char* k, bool& v) { v = ReadJsonBool(value, k, v); },
+                [&](const char* k, int& v) { v = ReadJsonInt(value, k, v); },
+                [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); });
+            if (value.HasMember("boneMask")) {
+                defaults.boneMask = NormalizeTriggerBoneMask(
+                    static_cast<TriggerBoneMask>(ReadJsonInt(value, "boneMask", static_cast<int>(defaults.boneMask))));
+            }
+            return ValidateGhostPresetValue(defaults);
+        }
+
+        void LoadHeroGhostPresetStoreJson(const rapidjson::Value& storeObject)
+        {
+            if (!storeObject.IsObject())
+                return;
+            for (auto it = storeObject.MemberBegin(); it != storeObject.MemberEnd(); ++it) {
+                if (!it->name.IsString() || !it->value.IsObject())
+                    continue;
+                uint64_t heroId = 0;
+                if (!ParseStrictUint64(it->name.GetString(), heroId) || heroId == 0)
+                    continue;
+                heroGhostPresets[heroId] = ReadGhostPresetJson(it->value, GhostPreset{});
+            }
         }
 
         HeroPreset ReadHeroPresetJson(const rapidjson::Value& value,
@@ -4834,13 +4253,11 @@ namespace OW { namespace Config {
         {
             if (!value.IsObject())
                 return ValidateHeroPresetValue(defaults);
-
+            auto rdB = [&](const char* k, bool& v) { v = ReadJsonBool(value, k, v); };
+            auto rdI = [&](const char* k, int& v) { v = ReadJsonInt(value, k, v); };
+            auto rdF = [&](const char* k, float& v) { v = ReadJsonFloat(value, k, v); };
             defaults.fov = ReadJsonFov(value, "fov", defaults.fov, legacyFovApertureValues);
-            defaults.fovMode = ReadJsonInt(value, "fovMode", defaults.fovMode);
-            defaults.dynamicFovPresetId = ReadJsonInt(value, "dynamicFovPresetId", defaults.dynamicFovPresetId);
-            defaults.smooth = ReadJsonFloat(value, "smooth", defaults.smooth);
-            defaults.bone = ReadJsonInt(value, "bone", defaults.bone);
-            defaults.autoBone = ReadJsonBool(value, "autoBone", defaults.autoBone);
+            VisitHeroPresetSimpleJsonFields(defaults, rdB, rdI, rdF);
             const auto aimBoneMask = value.FindMember("aimBoneMask");
             defaults.aimBoneMask = aimBoneMask != value.MemberEnd() && aimBoneMask->value.IsInt()
                 ? static_cast<SkeletonBoneMask>(aimBoneMask->value.GetInt())
@@ -4848,145 +4265,47 @@ namespace OW { namespace Config {
             defaults.boneSelectionMode = std::clamp(ReadJsonInt(value, "boneSelectionMode", defaults.boneSelectionMode), 0, 2);
             defaults.preferredBone = NormalizeAimBone(ReadJsonInt(value, "preferredBone", defaults.preferredBone));
             {
-                const bool hasAimPriority = value.HasMember("aimPriority") && value["aimPriority"].IsInt();
-                const bool hasHitAcceptance = value.HasMember("hitAcceptance") && value["hitAcceptance"].IsInt();
-                AimPriority migratedPriority = ClampAimPriority(defaults.aimPriority);
-                HitAcceptance migratedAcceptance = ClampHitAcceptance(defaults.hitAcceptance);
-                MigrateAimTargetFields(
-                    hasAimPriority,
-                    hasAimPriority ? value["aimPriority"].GetInt() : defaults.aimPriority,
-                    hasHitAcceptance,
-                    hasHitAcceptance ? value["hitAcceptance"].GetInt() : defaults.hitAcceptance,
-                    defaults.aimBoneMask,
-                    defaults.boneSelectionMode,
-                    defaults.preferredBone,
-                    migratedPriority,
-                    migratedAcceptance);
-                defaults.aimPriority = static_cast<int>(migratedPriority);
-                defaults.hitAcceptance = static_cast<int>(migratedAcceptance);
+                const bool hasP = value.HasMember("aimPriority") && value["aimPriority"].IsInt();
+                const bool hasA = value.HasMember("hitAcceptance") && value["hitAcceptance"].IsInt();
+                AimPriority mp = ClampAimPriority(defaults.aimPriority);
+                HitAcceptance ma = ClampHitAcceptance(defaults.hitAcceptance);
+                MigrateAimTargetFields(hasP, hasP ? value["aimPriority"].GetInt() : defaults.aimPriority,
+                    hasA, hasA ? value["hitAcceptance"].GetInt() : defaults.hitAcceptance,
+                    defaults.aimBoneMask, defaults.boneSelectionMode, defaults.preferredBone, mp, ma);
+                defaults.aimPriority = static_cast<int>(mp);
+                defaults.hitAcceptance = static_cast<int>(ma);
             }
-            defaults.barrierPolicy = static_cast<int>(ClampBarrierPolicy(
-                ReadJsonInt(value, "barrierPolicy", defaults.barrierPolicy)));
-            defaults.roleUtilityMode = static_cast<int>(ClampRoleUtilityMode(
-                ReadJsonInt(value, "roleUtilityMode", defaults.roleUtilityMode)));
-            defaults.hitbox = ReadJsonHitboxScaleCompat(
-                value,
-                "hitboxScale",
-                "hitbox",
-                defaults.hitbox);
-            defaults.aimMode = ReadJsonInt(value, "aimMode", defaults.aimMode);
+            defaults.barrierPolicy = static_cast<int>(ClampBarrierPolicy(ReadJsonInt(value, "barrierPolicy", defaults.barrierPolicy)));
+            defaults.roleUtilityMode = static_cast<int>(ClampRoleUtilityMode(ReadJsonInt(value, "roleUtilityMode", defaults.roleUtilityMode)));
+            defaults.hitbox = ReadJsonHitboxScaleCompat(value, "hitboxScale", "hitbox", defaults.hitbox);
             const bool hasAimBehavior = value.HasMember("aimBehavior");
             defaults.aimBehavior = NormalizeAimBehaviorForLoad(
-                ReadJsonInt(value, "aimBehavior", hasAimBehavior ? defaults.aimBehavior : defaults.aimMode),
-                legacyAimBehaviorValues);
-            defaults.aimBehaviorPresetId = ReadJsonInt(
-                value,
-                "aimBehaviorPresetId",
-                defaults.aimBehaviorPresetId);
-            defaults.aimMethod = ReadJsonInt(value, "aimMethod", defaults.aimMethod);
-            defaults.smoothType = ReadJsonInt(value, "smoothType", defaults.smoothType);
-            defaults.pidP = ReadJsonFloat(value, "pidP", defaults.pidP);
-            defaults.pidI = ReadJsonFloat(value, "pidI", defaults.pidI);
-            defaults.pidD = ReadJsonFloat(value, "pidD", defaults.pidD);
-            defaults.pidMaxIntegral = ReadJsonFloat(value, "pidMaxIntegral", defaults.pidMaxIntegral);
-            defaults.pidDeadzone = ReadJsonFloat(value, "pidDeadzone", defaults.pidDeadzone);
-            defaults.bezierControlPoints = ReadJsonInt(value, "bezierControlPoints", defaults.bezierControlPoints);
-            defaults.bezierCurvature = ReadJsonFloat(value, "bezierCurvature", defaults.bezierCurvature);
-            defaults.bezierSpeed = ReadJsonFloat(value, "bezierSpeed", defaults.bezierSpeed);
-            defaults.key = ReadJsonInt(value, "key", defaults.key);
+                ReadJsonInt(value, "aimBehavior", hasAimBehavior ? defaults.aimBehavior : defaults.aimMode), legacyAimBehaviorValues);
+            if (value.HasMember("behaviorRef") && value["behaviorRef"].IsObject()) {
+                defaults.behaviorRef = BehaviorPresetJson::RefFromJson(value["behaviorRef"], defaults.behaviorRef);
+            } else {
+                defaults.behaviorRef.presetId = OW::Remake::DefaultBehaviorPresetIdForBehavior(
+                    OW::Remake::BehaviorKindFromLegacyIndex(defaults.aimBehavior));
+            }
             const bool hasAutoshot = value.HasMember("autoshot");
             const bool hasKeepFiring = value.HasMember("keepFiring");
             defaults.autoshot = ReadJsonBool(value, "autoshot", defaults.autoshot);
             defaults.keepFiring = ReadJsonBool(value, "keepFiring", defaults.keepFiring);
-            defaults.requireActionHeld = ReadJsonBool(
-                value,
-                "requireActionHeld",
-                defaults.requireActionHeld);
-            defaults.prediction = ReadJsonBool(value, "prediction", defaults.prediction);
             const bool hasPredictionMode = value.HasMember("predictionMode");
-            defaults.predictionMode = ReadJsonInt(
-                value,
-                "predictionMode",
-                hasPredictionMode ? defaults.predictionMode : (defaults.prediction ? 1 : 2));
-            defaults.predictionAlgorithm = OW::ClampPredictionAlgorithm(
-                ReadJsonInt(value, "predictionAlgorithm", defaults.predictionAlgorithm));
-            defaults.predictFovEntry = ReadJsonBool(value, "predictFovEntry", defaults.predictFovEntry);
-            defaults.fovEntryPredictionMs = ReadJsonFloat(value, "fovEntryPredictionMs", defaults.fovEntryPredictionMs);
-            defaults.fovEntryMaxOutsideDeg = ReadJsonFloat(value, "fovEntryMaxOutsideDeg", defaults.fovEntryMaxOutsideDeg);
+            defaults.predictionMode = ReadJsonInt(value, "predictionMode", hasPredictionMode ? defaults.predictionMode : (defaults.prediction ? 1 : 2));
+            defaults.predictionAlgorithm = OW::ClampPredictionAlgorithm(ReadJsonInt(value, "predictionAlgorithm", defaults.predictionAlgorithm));
             const bool hasFirePolicy = value.HasMember("firePolicy");
             defaults.firePolicy = ResolveFirePolicyWithLegacyFallback(
-                ReadJsonInt(value, "firePolicy", defaults.firePolicy),
-                defaults.aimBehavior,
-                hasFirePolicy,
-                hasKeepFiring,
-                defaults.keepFiring,
-                hasAutoshot,
-                defaults.autoshot);
-            defaults.maxHeadDistance = ReadJsonFloat(value, "maxHeadDistance", defaults.maxHeadDistance);
-            defaults.stickiness = ReadJsonFloat(value, "stickiness", defaults.stickiness);
-            defaults.pitchScale = ReadJsonFloat(value, "pitchScale", defaults.pitchScale);
-            defaults.priority = ReadJsonInt(value, "priority", defaults.priority);
-            if(value.HasMember("aimPlan")) defaults.aimPlan = AimPlan::Json::ReadPlan(value["aimPlan"]);
-            else defaults.aimPlan = {};
-            defaults.allyKey = ReadJsonInt(value,"allyKey",defaults.allyKey);
-            defaults.allyHealthMaxPercent = ReadJsonFloat(value,"allyHealthMaxPercent",defaults.allyHealthMaxPercent);
-            defaults.allyBoneMask = static_cast<SkeletonBoneMask>(ReadJsonInt(value,"allyBoneMask",static_cast<int>(defaults.allyBoneMask)));
-            defaults.ignoreSombraStealth = ReadJsonBool(value,"ignoreSombraStealth",defaults.ignoreSombraStealth);
-            defaults.requireTargetable = ReadJsonBool(value,"requireTargetable",defaults.requireTargetable);
-            defaults.targetTeam = ReadJsonInt(value, "targetTeam", defaults.targetTeam);
+                ReadJsonInt(value, "firePolicy", defaults.firePolicy), defaults.aimBehavior,
+                hasFirePolicy, hasKeepFiring, defaults.keepFiring, hasAutoshot, defaults.autoshot);
+            defaults.aimPlan = value.HasMember("aimPlan") ? AimPlan::Json::ReadPlan(value["aimPlan"]) : AimPlan::Plan{};
+            defaults.allyBoneMask = static_cast<SkeletonBoneMask>(ReadJsonInt(value, "allyBoneMask", static_cast<int>(defaults.allyBoneMask)));
             defaults.contourEnabled = ReadJsonBool(value, "contourEnabled", false);
-            defaults.maxAimTime = ReadJsonFloat(value, "maxAimTime", defaults.maxAimTime);
-            defaults.minCharge = ReadJsonFloat(value, "minCharge", defaults.minCharge);
-            defaults.maxCharge = ReadJsonFloat(value, "maxCharge", defaults.maxCharge);
-            defaults.ignoreInvisible = LegacyIgnoreInvisible(ReadTargetVisibilityMode(
-                value, "visibilityMode", "ignoreInvisible", defaults.ignoreInvisible));
-            defaults.traceCondition = ReadJsonInt(value, "traceCondition", defaults.traceCondition);
-            defaults.unlockCondition = ReadJsonInt(value, "unlockCondition", defaults.unlockCondition);
-            defaults.lockTime = ReadJsonFloat(value, "lockTime", defaults.lockTime);
-            defaults.maxDistance = ReadJsonFloat(value, "maxDistance", defaults.maxDistance);
-            defaults.minDistance = ReadJsonFloat(value, "minDistance", defaults.minDistance);
-            defaults.maxTargetSpeedMps = ReadJsonFloat(value, "maxTargetSpeedMps", defaults.maxTargetSpeedMps);
-            defaults.trackingDeadzone = ReadJsonFloat(value, "trackingDeadzone", defaults.trackingDeadzone);
-            defaults.flickShotClampMs = ReadJsonFloat(value, "flickShotClampMs", defaults.flickShotClampMs);
-            defaults.flickPostFireDelayMs = ReadJsonFloat(value, "flickPostFireDelayMs", defaults.flickPostFireDelayMs);
-            defaults.magneticShotIntervalMs = ReadJsonFloat(value, "magneticShotIntervalMs", defaults.magneticShotIntervalMs);
-            defaults.magneticPostFirePauseMs = ReadJsonFloat(value, "magneticPostFirePauseMs", defaults.magneticPostFirePauseMs);
-            defaults.magneticRecoveryMs = ReadJsonFloat(value, "magneticRecoveryMs", defaults.magneticRecoveryMs);
-            defaults.magneticPostFireYawScale = ReadJsonFloat(value, "magneticPostFireYawScale", defaults.magneticPostFireYawScale);
-            defaults.magneticPostFirePitchScale = ReadJsonFloat(value, "magneticPostFirePitchScale", defaults.magneticPostFirePitchScale);
-            defaults.magneticPreFireBoostWindowMs = ReadJsonFloat(value, "magneticPreFireBoostWindowMs", defaults.magneticPreFireBoostWindowMs);
-            defaults.magneticPreFireBoostScale = ReadJsonFloat(value, "magneticPreFireBoostScale", defaults.magneticPreFireBoostScale);
-            defaults.flickTrajectoryWait = ReadJsonBool(value, "flickTrajectoryWait", defaults.flickTrajectoryWait);
-            defaults.flickTrajectoryWaitMs = ReadJsonFloat(value, "flickTrajectoryWaitMs", defaults.flickTrajectoryWaitMs);
-            defaults.flickTrajectoryApexWindowMs = ReadJsonFloat(value, "flickTrajectoryApexWindowMs", defaults.flickTrajectoryApexWindowMs);
-            defaults.flick2ndTriggerGate = ReadJsonBool(value, "flick2ndTriggerGate", defaults.flick2ndTriggerGate);
-            defaults.flick2ndBoxPadding = ReadJsonFloat(value, "flick2ndBoxPadding", defaults.flick2ndBoxPadding);
-            defaults.flick2ndInnerRadius = ReadJsonFloat(value, "flick2ndInnerRadius", defaults.flick2ndInnerRadius);
-            defaults.flick2ndInnerSmoothScale = ReadJsonFloat(value, "flick2ndInnerSmoothScale", defaults.flick2ndInnerSmoothScale);
-            defaults.flick2ndInnerMethod = ReadJsonInt(value, "flick2ndInnerMethod", defaults.flick2ndInnerMethod);
-            const auto trigger = value.FindMember("trigger");
-            if (trigger != value.MemberEnd())
+            defaults.ignoreInvisible = LegacyIgnoreInvisible(ReadTargetVisibilityMode(value, "visibilityMode", "ignoreInvisible", defaults.ignoreInvisible));
+            VisitHeroPresetCombatFields(defaults, rdB, rdI, rdF);
+            if (const auto trigger = value.FindMember("trigger"); trigger != value.MemberEnd())
                 defaults.trigger = ReadTriggerPresetJson(trigger->value, defaults.trigger);
-            defaults.modeConfigVersion=ReadJsonInt(value,"modeConfigVersion",0);
-            defaults.releaseConfigVersion=ReadJsonInt(value,"releaseConfigVersion",0);
-            defaults.resolvedModeId=defaults.modeConfigVersion?defaults.aimBehaviorPresetId:-2;
-            if(defaults.modeConfigVersion&&!value.HasMember("aimMethod")) defaults.aimMethod=defaults.aimPlan.motion.method;
-            defaults.behaviorConfigs=value.HasMember("behaviorConfigs")?ModeJson::ReadConfigs(value["behaviorConfigs"]):std::vector<SlotBehaviorConfig>{};
-            if(value.HasMember("modeTuning")) {
-                const int slotFirePolicy = defaults.firePolicy;
-                const auto& modeTuning = value["modeTuning"];
-                const bool modeTuningHasFireFields = modeTuning.IsObject() &&
-                    (modeTuning.HasMember("firePolicy") ||
-                     modeTuning.HasMember("keepFiring") ||
-                     modeTuning.HasMember("autoshot"));
-                static_cast<AimBehaviorTuning&>(defaults)=ModeJson::ReadTuning(
-                    modeTuning, defaults, defaults.aimBehavior);
-                // New behavior tuning owns Fire Policy. A top-level policy is
-                // only a fallback for old files whose mode tuning has no fire
-                // fields at all.
-                if (hasFirePolicy && !modeTuningHasFireFields)
-                    defaults.firePolicy = slotFirePolicy;
-            }
+            defaults.releaseConfigVersion = ReadJsonInt(value, "releaseConfigVersion", 1);
             return defaults;
         }
 
@@ -5120,24 +4439,8 @@ namespace OW { namespace Config {
                             settings.projectileGravity = defaults.projectileGravity;
                             settings.preFireDelayMs = defaults.preFireDelayMs;
                         }
-                        if (ShouldMigrateRoadhogChainHookHealthThreshold(
-                                heroConfigVersion,
-                                heroId,
-                                skillId,
-                                settings)) {
-                            settings.enemyHealthThreshold = defaults.enemyHealthThreshold;
-                        }
-                        if (ShouldMigrateAnaSleepDartHealthThreshold(
-                                heroConfigVersion,
-                                heroId,
-                                skillId,
-                                settings)) {
-                            settings.enemyHealthThreshold = defaults.enemyHealthThreshold;
-                        }
                         settings = ValidateHeroSkillSettingsValue(settings);
                     }
-                    if (RepairBadAnaAbilityKeyLayout(heroConfigVersion, heroId, skillId, settings))
-                        settings = ValidateHeroSkillSettingsValue(settings);
                     if (MigrateAsheKoiCombo(heroConfigVersion, heroId, skillId, skill->value, settings)) {
                         settings = ValidateHeroSkillSettingsValue(settings);
                         gLastHeroConfigNeedsSave = true;
@@ -5192,6 +4495,8 @@ namespace OW { namespace Config {
             heroAimPresets.clear();
             heroTriggerPresets.clear();
             heroSkillPresets.clear();
+            heroGhostPresets.clear();
+            systemGhostPreset = {};
             const auto predictionStore = document.FindMember("predictionProfiles");
             LoadPredictionProfilesJson(document);
             if (predictionStore == document.MemberEnd())
@@ -5222,6 +4527,16 @@ namespace OW { namespace Config {
                     heroConfigVersion,
                     legacyFovApertureValues);
 
+            const auto ghostStore = document.FindMember("heroGhostPresets");
+            if (ghostStore != document.MemberEnd())
+                LoadHeroGhostPresetStoreJson(ghostStore->value);
+
+            const auto sysGhost = document.FindMember("systemGhost");
+            if (sysGhost != document.MemberEnd() && sysGhost->value.IsObject())
+                systemGhostPreset = ReadGhostPresetJson(sysGhost->value, GhostPreset{});
+
+            ValidateHeroGhostPresetsUnlocked();
+
             // Old hero JSON/INI stores kept projectile fields on each skill.
             // Materialize those values into the shared Profile store before
             // any UI snapshot can create default rows for the same skill.
@@ -5231,8 +4546,6 @@ namespace OW { namespace Config {
             const bool needsSaveBeforeGeneratedSlots = gLastHeroConfigNeedsSave;
             ValidateHeroPresetsUnlocked();
             ValidateHeroSkillPresetsUnlocked();
-            if (heroConfigVersion < 19)
-                MigrateDefaultBehaviorModesUnlocked();
             if (aimStore == document.MemberEnd() || (aimStore->value.IsObject() && aimStore->value.ObjectEmpty()))
                 gLastHeroConfigNeedsSave = needsSaveBeforeGeneratedSlots;
             LogConfig(Diagnostics::LogLevel::Info,
@@ -5256,6 +4569,16 @@ namespace OW { namespace Config {
                     skillStore->value,
                     heroConfigVersion,
                     legacyFovApertureValues);
+
+            const auto ghostStore = document.FindMember("heroGhostPresets");
+            if (ghostStore != document.MemberEnd())
+                LoadHeroGhostPresetStoreJson(ghostStore->value);
+
+            const auto sysGhost = document.FindMember("systemGhost");
+            if (sysGhost != document.MemberEnd() && sysGhost->value.IsObject())
+                systemGhostPreset = ReadGhostPresetJson(sysGhost->value, GhostPreset{});
+
+            ValidateHeroGhostPresetsUnlocked();
 
             ValidateHeroSkillPresetsUnlocked();
             LogConfig(Diagnostics::LogLevel::Info,
@@ -5313,21 +4636,8 @@ namespace OW { namespace Config {
             preset.aimBehavior = NormalizeAimBehaviorForLoad(
                 ReadInt(ini, section, "aimBehavior", preset.aimMode),
                 legacyAimBehaviorValues);
-            preset.aimBehaviorPresetId = ReadInt(
-                ini,
-                section,
-                "aimBehaviorPresetId",
-                preset.aimBehaviorPresetId);
-            preset.aimMethod = ReadInt(ini, section, "aimMethod", preset.aimMethod);
-            preset.smoothType = ReadInt(ini, section, "aimbotSmoothType", preset.smoothType);
-            preset.pidP = ReadFixedFloat(ini, section, "aimPidP", preset.pidP);
-            preset.pidI = ReadFixedFloat(ini, section, "aimPidI", preset.pidI);
-            preset.pidD = ReadFixedFloat(ini, section, "aimPidD", preset.pidD);
-            preset.pidMaxIntegral = ReadFixedFloat(ini, section, "aimPidMaxIntegral", preset.pidMaxIntegral);
-            preset.pidDeadzone = ReadFixedFloat(ini, section, "aimPidDeadzone", preset.pidDeadzone);
-            preset.bezierControlPoints = ReadInt(ini, section, "aimBezierControlPoints", preset.bezierControlPoints);
-            preset.bezierCurvature = ReadFixedFloat(ini, section, "aimBezierCurvature", preset.bezierCurvature);
-            preset.bezierSpeed = ReadFixedFloat(ini, section, "aimBezierSpeed", preset.bezierSpeed);
+            preset.behaviorRef.presetId = OW::Remake::DefaultBehaviorPresetIdForBehavior(
+                OW::Remake::BehaviorKindFromLegacyIndex(preset.aimBehavior));
             preset.key = ReadInt(ini, section, "aim_key", preset.key);
             const bool hasAutoshot = KeyExists(ini, section, "aimbotAutoshot");
             const bool hasKeepFiring = KeyExists(ini, section, "aimbotKeepFiring");
@@ -5367,9 +4677,6 @@ namespace OW { namespace Config {
             preset.trackingDeadzone = ReadFixedFloat(ini, section, "trackingDeadzone", preset.trackingDeadzone);
             preset.flickShotClampMs = ReadFixedFloat(ini, section, "flickShotClampMs", preset.flickShotClampMs);
             preset.flickPostFireDelayMs = ReadFixedFloat(ini, section, "flickPostFireDelayMs", preset.flickPostFireDelayMs);
-            preset.flickTrajectoryWait = ReadBool(ini, section, "flickTrajectoryWait", preset.flickTrajectoryWait);
-            preset.flickTrajectoryWaitMs = ReadFixedFloat(ini, section, "flickTrajectoryWaitMs", preset.flickTrajectoryWaitMs);
-            preset.flickTrajectoryApexWindowMs = ReadFixedFloat(ini, section, "flickTrajectoryApexWindowMs", preset.flickTrajectoryApexWindowMs);
             preset.flick2ndTriggerGate = ReadBool(ini, section, "flick2ndTriggerGate",
                 ReadBool(ini, section, "aimbotTwoStageTriggerGate", preset.flick2ndTriggerGate));
             preset.flick2ndBoxPadding = ReadFixedFloat(ini, section, "flick2ndBoxPadding",
@@ -5461,21 +4768,8 @@ namespace OW { namespace Config {
                 "aimBehavior",
                 hasAimBehavior ? slot.preset.aimBehavior : slot.preset.aimMode),
                 legacyAimBehaviorValues);
-            slot.preset.aimBehaviorPresetId = ReadInt(
-                ini,
-                section,
-                "aimBehaviorPresetId",
-                slot.preset.aimBehaviorPresetId);
-            slot.preset.aimMethod = ReadInt(ini, section, "aimMethod", slot.preset.aimMethod);
-            slot.preset.smoothType = ReadInt(ini, section, "aimbotSmoothType", slot.preset.smoothType);
-            slot.preset.pidP = ReadFixedFloat(ini, section, "aimPidP", slot.preset.pidP);
-            slot.preset.pidI = ReadFixedFloat(ini, section, "aimPidI", slot.preset.pidI);
-            slot.preset.pidD = ReadFixedFloat(ini, section, "aimPidD", slot.preset.pidD);
-            slot.preset.pidMaxIntegral = ReadFixedFloat(ini, section, "aimPidMaxIntegral", slot.preset.pidMaxIntegral);
-            slot.preset.pidDeadzone = ReadFixedFloat(ini, section, "aimPidDeadzone", slot.preset.pidDeadzone);
-            slot.preset.bezierControlPoints = ReadInt(ini, section, "aimBezierControlPoints", slot.preset.bezierControlPoints);
-            slot.preset.bezierCurvature = ReadFixedFloat(ini, section, "aimBezierCurvature", slot.preset.bezierCurvature);
-            slot.preset.bezierSpeed = ReadFixedFloat(ini, section, "aimBezierSpeed", slot.preset.bezierSpeed);
+            slot.preset.behaviorRef.presetId = OW::Remake::DefaultBehaviorPresetIdForBehavior(
+                OW::Remake::BehaviorKindFromLegacyIndex(slot.preset.aimBehavior));
             if (KeyExists(ini, section, "key"))
                 slot.preset.key = ReadInt(ini, section, "key", slot.preset.key);
             else
@@ -5534,9 +4828,6 @@ namespace OW { namespace Config {
             slot.preset.magneticPostFirePitchScale = ReadFixedFloat(ini, section, "magneticPostFirePitchScale", slot.preset.magneticPostFirePitchScale);
             slot.preset.magneticPreFireBoostWindowMs = ReadFixedFloat(ini, section, "magneticPreFireBoostWindowMs", slot.preset.magneticPreFireBoostWindowMs);
             slot.preset.magneticPreFireBoostScale = ReadFixedFloat(ini, section, "magneticPreFireBoostScale", slot.preset.magneticPreFireBoostScale);
-            slot.preset.flickTrajectoryWait = ReadBool(ini, section, "flickTrajectoryWait", slot.preset.flickTrajectoryWait);
-            slot.preset.flickTrajectoryWaitMs = ReadFixedFloat(ini, section, "flickTrajectoryWaitMs", slot.preset.flickTrajectoryWaitMs);
-            slot.preset.flickTrajectoryApexWindowMs = ReadFixedFloat(ini, section, "flickTrajectoryApexWindowMs", slot.preset.flickTrajectoryApexWindowMs);
             slot.preset.flick2ndTriggerGate = ReadBool(ini, section, "flick2ndTriggerGate",
                 ReadBool(ini, section, "aimbotTwoStageTriggerGate", slot.preset.flick2ndTriggerGate));
             slot.preset.flick2ndBoxPadding = ReadFixedFloat(ini, section, "flick2ndBoxPadding",
@@ -5607,6 +4898,8 @@ namespace OW { namespace Config {
             heroAimPresets.clear();
             heroTriggerPresets.clear();
             heroSkillPresets.clear();
+            heroGhostPresets.clear();
+            systemGhostPreset = {};
             gLoadedHeroConfigVersion = 0;
             const HeroPreset presetDefaults = MakeHeroPresetFromCurrentUnlocked();
             const int fileVersion = ReadInt(ini, kMetaSection, kVersionKey, 0);
@@ -5705,7 +4998,6 @@ namespace OW { namespace Config {
             }
 
             ValidateHeroPresetsUnlocked();
-            MigrateDefaultBehaviorModesUnlocked();
         }
 
         bool IniHasHeroPresetSections(const IniFile& ini)
@@ -5773,6 +5065,8 @@ namespace OW { namespace Config {
             heroAimPresets.clear();
             heroTriggerPresets.clear();
             heroSkillPresets.clear();
+            heroGhostPresets.clear();
+            systemGhostPreset = {};
             if (legacyIni && IniHasHeroPresetSections(*legacyIni)) {
                 LoadHeroPresetsUnlocked(*legacyIni);
                 MigrateLegacyGenjiSkillUnlocked(legacyIni);
@@ -5783,7 +5077,6 @@ namespace OW { namespace Config {
                 return saved;
             }
             ValidateHeroPresetsUnlocked();
-            MigrateDefaultBehaviorModesUnlocked();
             gLastHeroConfigNeedsSave = false; // No existing sidecar or legacy data to migrate.
             return true;
         }
@@ -5860,6 +5153,63 @@ namespace OW { namespace Config {
             }
         }
 
+        template <typename VisitBool, typename VisitInt, typename VisitFloat>
+        void VisitAimbotDirectSettings(VisitBool&& onBool, VisitInt&& onInt, VisitFloat&& onFloat)
+        {
+            onBool("aimbotAutoshot", aimbotAutoshot);
+            onBool("aimbotKeepFiring", aimbotKeepFiring);
+            onBool("aimbotRequireActionHeld", aimbotRequireActionHeld);
+            onInt("aimbotPredictionMode", aimbotPredictionMode);
+            onBool("aimbotPredictFovEntry", aimbotPredictFovEntry);
+            onFloat("aimbotMaxHead", aimbotMaxHead);
+            onFloat("aimbotStickiness", aimbotStickiness);
+            onFloat("aimbotPitchScale", aimbotPitchScale);
+            onFloat("aimbotMaxAim", aimbotMaxAim);
+            onFloat("aimbotMinCharge", aimbotMinCharge);
+            onFloat("aimbotMaxCharge", aimbotMaxCharge);
+            onInt("aimbotTrace", aimbotTrace);
+            onInt("aimbotUnlock", aimbotUnlock);
+            onFloat("aimbotLockTime", aimbotLockTime);
+            onFloat("aimbotMaxDist", aimbotMaxDist);
+            onFloat("aimbotMinDist", aimbotMinDist);
+            onInt("aimbotAttack", aimbotAttack);
+            onInt("aimbotTeam", aimbotTeam);
+            onInt("aimbotPriority", aimbotPriority);
+            onFloat("aimbotTrackingDeadzone", aimbotTrackingDeadzone);
+            onFloat("aimbotFlickShotClampMs", aimbotFlickShotClampMs);
+            onFloat("aimbotFlickPostFireDelayMs", aimbotFlickPostFireDelayMs);
+            onFloat("aimbotMagneticShotIntervalMs", aimbotMagneticShotIntervalMs);
+            onFloat("aimbotMagneticPostFirePauseMs", aimbotMagneticPostFirePauseMs);
+            onFloat("aimbotMagneticRecoveryMs", aimbotMagneticRecoveryMs);
+            onFloat("aimbotMagneticPostFireYawScale", aimbotMagneticPostFireYawScale);
+            onFloat("aimbotMagneticPostFirePitchScale", aimbotMagneticPostFirePitchScale);
+            onFloat("aimbotMagneticPreFireBoostWindowMs", aimbotMagneticPreFireBoostWindowMs);
+            onFloat("aimbotMagneticPreFireBoostScale", aimbotMagneticPreFireBoostScale);
+            onBool("aimbotFlick2ndTriggerGate", aimbotFlick2ndTriggerGate);
+            onFloat("aimbotFlick2ndBoxPadding", aimbotFlick2ndBoxPadding);
+            onFloat("aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius);
+            onFloat("aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
+            onFloat("aimbotTrackingMinCharge", aimbotTrackingMinCharge);
+            onFloat("aimbotTrackingChargeFallbackMs", aimbotTrackingChargeFallbackMs);
+            onBool("aimDryRun", aimDryRun);
+            onInt("aimDryRunLogIntervalMs", aimDryRunLogIntervalMs);
+            onInt("triggerbotMode", triggerbotMode);
+            onInt("triggerbotKey", triggerbotKey);
+            onFloat("triggerbotShotInterval", triggerbotShotInterval);
+            onBool("triggerbotChargeAware", triggerbotChargeAware);
+            onFloat("triggerbotMinCharge", triggerbotMinCharge);
+            onFloat("triggerbotMaxCharge", triggerbotMaxCharge);
+            onBool("triggerbotDisableWhileReloading", triggerbotDisableWhileReloading);
+            onFloat("triggerbotDelayMinMs", triggerbotDelayMinMs);
+            onFloat("triggerbotDelayMaxMs", triggerbotDelayMaxMs);
+            onFloat("triggerbotClickHoldMaxMs", triggerbotClickHoldMaxMs);
+            onBool("triggerbotReleaseOnShotConfirmed", triggerbotReleaseOnShotConfirmed);
+            onBool("triggerbotHeadIntentDeferEnabled", triggerbotHeadIntentDeferEnabled);
+            onFloat("triggerbotHeadIntentMaxWaitMs", triggerbotHeadIntentMaxWaitMs);
+            onBool("triggerbotMaxSweepSpeedGateEnabled", triggerbotMaxSweepSpeedGateEnabled);
+            onFloat("triggerbotMaxSweepSpeedDegPerSec", triggerbotMaxSweepSpeedDegPerSec);
+        }
+
         void LoadAimbotSettingsUnlocked(const IniFile& ini)
         {
             constexpr const char* section = kAimbotSection;
@@ -5867,15 +5217,10 @@ namespace OW { namespace Config {
             const bool hasAutoshot = KeyExists(ini, section, "aimbotAutoshot");
             const bool hasKeepFiring = KeyExists(ini, section, "aimbotKeepFiring");
             const bool hasFirePolicy = KeyExists(ini, section, "aimbotFirePolicy");
-            aimbotAutoshot = ReadBool(ini, section, "aimbotAutoshot", aimbotAutoshot);
-            aimbotKeepFiring = ReadBool(ini, section, "aimbotKeepFiring", aimbotKeepFiring);
-            aimbotRequireActionHeld = ReadBool(
-                ini,
-                section,
-                "aimbotRequireActionHeld",
-                aimbotRequireActionHeld);
-            aimbotPredictionMode = ReadInt(ini, section, "aimbotPredictionMode", aimbotPredictionMode);
-            aimbotPredictFovEntry = ReadBool(ini, section, "aimbotPredictFovEntry", aimbotPredictFovEntry);
+            VisitAimbotDirectSettings(
+                [&](const char* key, bool& v) { v = ReadBool(ini, section, key, v); },
+                [&](const char* key, int& v) { v = ReadInt(ini, section, key, v); },
+                [&](const char* key, float& v) { v = ReadFixedFloat(ini, section, key, v); });
             aimbotFovEntryPredictionMs = ReadFixedFloat(ini, section, "aimbotFovEntryPredictionMs", aimbotFovEntryPredictionMs);
             aimbotFovEntryMaxOutsideDeg = ReadFixedFloat(ini, section, "aimbotFovEntryMaxOutsideDeg", aimbotFovEntryMaxOutsideDeg);
             aimBehavior = ReadInt(ini, section, "aimBehavior", aimBehavior);
@@ -5887,45 +5232,14 @@ namespace OW { namespace Config {
                 aimbotKeepFiring,
                 hasAutoshot,
                 aimbotAutoshot);
-            aimbotMaxHead = ReadFixedFloat(ini, section, "aimbotMaxHead", aimbotMaxHead);
-            aimbotStickiness = ReadFixedFloat(ini, section, "aimbotStickiness", aimbotStickiness);
-            aimbotPitchScale = ReadFixedFloat(ini, section, "aimbotPitchScale", aimbotPitchScale);
-            aimbotMaxAim = ReadFixedFloat(ini, section, "aimbotMaxAim", aimbotMaxAim);
-            aimbotMinCharge = ReadFixedFloat(ini, section, "aimbotMinCharge", aimbotMinCharge);
-            aimbotMaxCharge = ReadFixedFloat(ini, section, "aimbotMaxCharge", aimbotMaxCharge);
             aimbotIgnoreInvisible = LegacyIgnoreInvisible(ReadTargetVisibilityMode(
                 ini, section, "visibilityMode", "aimbotIgnoreInvisible", aimbotIgnoreInvisible));
             aimbotContourEnabled = ReadBool(ini, section, "aimbotContourEnabled", false);
-            aimbotTrace = ReadInt(ini, section, "aimbotTrace", aimbotTrace);
-            aimbotUnlock = ReadInt(ini, section, "aimbotUnlock", aimbotUnlock);
-            aimbotLockTime = ReadFixedFloat(ini, section, "aimbotLockTime", aimbotLockTime);
-            aimbotMaxDist = ReadFixedFloat(ini, section, "aimbotMaxDist", aimbotMaxDist);
-            aimbotMinDist = ReadFixedFloat(ini, section, "aimbotMinDist", aimbotMinDist);
-            aimbotAttack = ReadInt(ini, section, "aimbotAttack", aimbotAttack);
-            aimbotTeam = ReadInt(ini, section, "aimbotTeam", aimbotTeam);
-            aimbotPriority = ReadInt(ini, section, "aimbotPriority", aimbotPriority);
             aimPlan = AimPlan::Json::Decode(ReadString(ini,section,"aimPlanJson","{}"));
-            rapidjson::Document modeState;modeState.Parse(ReadString(ini,section,"modeStateJson","{}").c_str());
-            aimModeState=ModeJson::ReadState(modeState);
-            aimbotTrackingDeadzone = ReadFixedFloat(ini, section, "aimbotTrackingDeadzone", aimbotTrackingDeadzone);
+            activeBehaviorRef.presetId = ReadInt(ini, section, "activeBehaviorPresetId", activeBehaviorRef.presetId);
+            OW::Remake::NormalizeBehaviorPresetRef(activeBehaviorRef);
             aimbotBoneMask = static_cast<SkeletonBoneMask>(
                 ReadInt(ini, section, "aimbotBoneMask", static_cast<int>(aimbotBoneMask)));
-            aimbotFlickShotClampMs = ReadFixedFloat(ini, section, "aimbotFlickShotClampMs", aimbotFlickShotClampMs);
-            aimbotFlickPostFireDelayMs = ReadFixedFloat(ini, section, "aimbotFlickPostFireDelayMs", aimbotFlickPostFireDelayMs);
-            aimbotMagneticShotIntervalMs = ReadFixedFloat(ini, section, "aimbotMagneticShotIntervalMs", aimbotMagneticShotIntervalMs);
-            aimbotMagneticPostFirePauseMs = ReadFixedFloat(ini, section, "aimbotMagneticPostFirePauseMs", aimbotMagneticPostFirePauseMs);
-            aimbotMagneticRecoveryMs = ReadFixedFloat(ini, section, "aimbotMagneticRecoveryMs", aimbotMagneticRecoveryMs);
-            aimbotMagneticPostFireYawScale = ReadFixedFloat(ini, section, "aimbotMagneticPostFireYawScale", aimbotMagneticPostFireYawScale);
-            aimbotMagneticPostFirePitchScale = ReadFixedFloat(ini, section, "aimbotMagneticPostFirePitchScale", aimbotMagneticPostFirePitchScale);
-            aimbotMagneticPreFireBoostWindowMs = ReadFixedFloat(ini, section, "aimbotMagneticPreFireBoostWindowMs", aimbotMagneticPreFireBoostWindowMs);
-            aimbotMagneticPreFireBoostScale = ReadFixedFloat(ini, section, "aimbotMagneticPreFireBoostScale", aimbotMagneticPreFireBoostScale);
-            aimbotFlickTrajectoryWait = ReadBool(ini, section, "aimbotFlickTrajectoryWait", aimbotFlickTrajectoryWait);
-            aimbotFlickTrajectoryWaitMs = ReadFixedFloat(ini, section, "aimbotFlickTrajectoryWaitMs", aimbotFlickTrajectoryWaitMs);
-            aimbotFlickTrajectoryApexWindowMs = ReadFixedFloat(ini, section, "aimbotFlickTrajectoryApexWindowMs", aimbotFlickTrajectoryApexWindowMs);
-            aimbotFlick2ndTriggerGate = ReadBool(ini, section, "aimbotFlick2ndTriggerGate", aimbotFlick2ndTriggerGate);
-            aimbotFlick2ndBoxPadding = ReadFixedFloat(ini, section, "aimbotFlick2ndBoxPadding", aimbotFlick2ndBoxPadding);
-            aimbotFlick2ndInnerRadius = ReadFixedFloat(ini, section, "aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius);
-            aimbotFlick2ndInnerSmoothScale = ReadFixedFloat(ini, section, "aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
             aimbotFlick2ndInnerMethod = ReadInt(ini, section, "aimbotFlick2ndInnerMethod", aimbotFlick2ndInnerMethod);
             const bool legacyTwoStage = ReadBool(ini, section, "aimbotTwoStage", false);
             if (!KeyExists(ini, section, "aimbotFlick2ndTriggerGate"))
@@ -5942,28 +5256,11 @@ namespace OW { namespace Config {
                 fileVersion < kAimBehaviorSemanticsVersion);
             if (legacyTwoStage && IsFlickBehavior(aimBehavior))
                 aimBehavior = kAimBehaviorFlick2nd;
-            aimOvershootCurve = ReadBool(ini, section, "aimOvershootCurve", aimOvershootCurve);
-            aimOvershootGain = ReadFixedFloat(ini, section, "aimOvershootGain", aimOvershootGain);
-            aimOvershootResetPixels = ReadFixedFloat(ini, section, "aimOvershootResetPixels", aimOvershootResetPixels);
-            aimDryRun = ReadBool(ini, section, "aimDryRun", aimDryRun);
             aimVerboseLog = ReadBool(ini, section, "aimVerboseLog", aimVerboseLog);
             if (aimVerboseLogSessionOverride) {
                 aimVerboseLogPersistedPreference = aimVerboseLog;
                 aimVerboseLog = true;
             }
-            aimDryRunLogIntervalMs = ReadInt(ini, section, "aimDryRunLogIntervalMs", aimDryRunLogIntervalMs);
-
-            triggerbotMode = ReadInt(ini, section, "triggerbotMode", triggerbotMode);
-            triggerbotKey = ReadInt(ini, section, "triggerbotKey", triggerbotKey);
-            triggerbotShotInterval = ReadFixedFloat(ini, section, "triggerbotShotInterval", triggerbotShotInterval);
-            triggerbotChargeAware = ReadBool(ini, section, "triggerbotChargeAware", triggerbotChargeAware);
-            triggerbotMinCharge = ReadFixedFloat(ini, section, "triggerbotMinCharge", triggerbotMinCharge);
-            triggerbotMaxCharge = ReadFixedFloat(ini, section, "triggerbotMaxCharge", triggerbotMaxCharge);
-            triggerbotDisableWhileReloading = ReadBool(
-                ini,
-                section,
-                "triggerbotDisableWhileReloading",
-                triggerbotDisableWhileReloading);
             triggerbotIgnoreInvisible = LegacyIgnoreInvisible(ReadTargetVisibilityMode(
                 ini, section, "triggerVisibilityMode", "triggerbotIgnoreInvisible", triggerbotIgnoreInvisible));
             triggerbotBoneMask = static_cast<TriggerBoneMask>(
@@ -5972,75 +5269,6 @@ namespace OW { namespace Config {
             triggerbotToggleActive = false;
             triggerbotToggleActive2 = false;
             triggerbotLastFireTick = 0;
-        }
-
-        AimMethodPreset ReadAimMethodPresetSection(const IniFile& ini, const char* section, int fallbackIndex)
-        {
-            AimMethodPreset preset{};
-            preset.id = ReadInt(ini, section, "id", fallbackIndex + 1);
-            preset.name = ReadString(ini, section, "name", NormalizeAimPresetName("", "Method Preset", fallbackIndex).c_str());
-            preset.method = ReadInt(ini, section, "method", preset.method);
-            preset.angularSpeedScale = ReadFixedFloat(ini, section, "angularSpeedScale", preset.angularSpeedScale);
-            preset.pidP = ReadFixedFloat(ini, section, "pidP", preset.pidP);
-            preset.pidI = ReadFixedFloat(ini, section, "pidI", preset.pidI);
-            preset.pidD = ReadFixedFloat(ini, section, "pidD", preset.pidD);
-            preset.pidMaxIntegral = ReadFixedFloat(ini, section, "pidMaxIntegral", preset.pidMaxIntegral);
-            preset.pidDeadzone = ReadFixedFloat(ini, section, "pidDeadzone", preset.pidDeadzone);
-            preset.bezierControlPoints = ReadInt(ini, section, "bezierControlPoints", preset.bezierControlPoints);
-            preset.bezierCurvature = ReadFixedFloat(ini, section, "bezierCurvature", preset.bezierCurvature);
-            preset.bezierSpeed = ReadFixedFloat(ini, section, "bezierSpeed", preset.bezierSpeed);
-            preset.piecewiseNearDegrees = ReadFixedFloat(ini, section, "piecewiseNearDegrees", preset.piecewiseNearDegrees);
-            preset.piecewiseMidDegrees = ReadFixedFloat(ini, section, "piecewiseMidDegrees", preset.piecewiseMidDegrees);
-            preset.piecewiseFarDegrees = ReadFixedFloat(ini, section, "piecewiseFarDegrees", preset.piecewiseFarDegrees);
-            preset.piecewiseNearScale = ReadFixedFloat(ini, section, "piecewiseNearScale", preset.piecewiseNearScale);
-            preset.piecewiseMidScale = ReadFixedFloat(ini, section, "piecewiseMidScale", preset.piecewiseMidScale);
-            preset.piecewiseFarScale = ReadFixedFloat(ini, section, "piecewiseFarScale", preset.piecewiseFarScale);
-            preset.accelLimitedAcceleration = ReadFixedFloat(ini, section, "accelLimitedAcceleration", preset.accelLimitedAcceleration);
-            preset.constantAngularSpeedDeg = ReadFixedFloat(ini, section, "constantAngularSpeedDeg", preset.constantAngularSpeedDeg);
-            preset.hybridConstantSpeedDeg = ReadFixedFloat(ini, section, "hybridConstantSpeedDeg", preset.hybridConstantSpeedDeg);
-            preset.hybridMaxSpeedDeg = ReadFixedFloat(ini, section, "hybridMaxSpeedDeg", preset.hybridMaxSpeedDeg);
-            preset.hybridAccelerationDeg = ReadFixedFloat(ini, section, "hybridAccelerationDeg", preset.hybridAccelerationDeg);
-            preset.hybridDecelerationDeg = ReadFixedFloat(ini, section, "hybridDecelerationDeg", preset.hybridDecelerationDeg);
-            preset.hybridNearRadiusDeg = ReadFixedFloat(ini, section, "hybridNearRadiusDeg", preset.hybridNearRadiusDeg);
-            preset.hybridTargetMotionGain = ReadFixedFloat(ini, section, "hybridTargetMotionGain", preset.hybridTargetMotionGain);
-            preset.hybridSuddenMotionBoost = ReadFixedFloat(ini, section, "hybridSuddenMotionBoost", preset.hybridSuddenMotionBoost);
-            preset.hybridDeadzoneDeg = ReadFixedFloat(ini, section, "hybridDeadzoneDeg", preset.hybridDeadzoneDeg);
-            rapidjson::Document motion;motion.Parse(ReadString(ini,section,"motionJson","{}").c_str());
-            if(motion.IsObject()) static_cast<AimPlan::Motion&>(preset)=AimPlan::Json::ReadMotion(
-                motion.HasMember("motion")?motion["motion"]:static_cast<const rapidjson::Value&>(motion),preset);
-            return ValidateAimMethodPresetValue(preset, fallbackIndex);
-        }
-
-        AimBehaviorPreset ReadAimBehaviorPresetSection(const IniFile& ini, const char* section, int fallbackIndex)
-        {
-            AimBehaviorPreset preset{};
-            preset.id = ReadInt(ini, section, "id", fallbackIndex + 1);
-            preset.name = ReadString(ini, section, "name", NormalizeAimPresetName("", "Behavior Preset", fallbackIndex).c_str());
-            preset.behavior = ReadInt(ini, section, "behavior", preset.behavior);
-            preset.defaultBehavior = ReadInt(ini, section, "defaultBehavior", -1);
-            preset.method = ReadInt(ini, section, "method", preset.method);
-            preset.methodPresetId = ReadInt(ini, section, "methodPresetId", preset.methodPresetId);
-            preset.baseSpeed = ReadFixedFloat(ini, section, "baseSpeed", preset.baseSpeed);
-            preset.startLimiter.enabled = ReadBool(
-                ini, section, "startLimiterEnabled", preset.startLimiter.enabled);
-            preset.startLimiter.initialCapDegPerSec = ReadFixedFloat(
-                ini, section, "startLimiterInitialCapDegPerSec", preset.startLimiter.initialCapDegPerSec);
-            preset.startLimiter.capRiseDegPerSec2 = ReadFixedFloat(
-                ini, section, "startLimiterCapRiseDegPerSec2", preset.startLimiter.capRiseDegPerSec2);
-            preset.startLimiter.restartOnTargetChange = ReadBool(
-                ini, section, "startLimiterRestartOnTargetChange", preset.startLimiter.restartOnTargetChange);
-            preset.moveSplitEnabled = ReadBool(ini, section, "moveSplitEnabled", preset.moveSplitEnabled);
-            preset.moveSplitMaxPixels = ReadInt(ini, section, "moveSplitMaxPixels", preset.moveSplitMaxPixels);
-            preset.moveSplitDelayUs = ReadInt(ini, section, "moveSplitDelayUs", preset.moveSplitDelayUs);
-            if(const auto* method=FindAimMethodPreset(preset.methodPresetId)) preset.motion=*method;
-            else preset.motion=CaptureBehaviorMotion(preset.behavior);
-            rapidjson::Document mode;mode.Parse(ReadString(ini,section,"modeDefaultsJson","{}").c_str());
-            if(mode.IsObject()) {
-                if(mode.HasMember("tuning")) static_cast<AimBehaviorTuning&>(preset)=ModeJson::ReadTuning(
-                    mode["tuning"], preset, preset.behavior);
-                if(mode.HasMember("motion")) preset.motion=AimPlan::Json::ReadMotion(mode["motion"],preset.motion);
-            }
-            return ValidateAimBehaviorPresetValue(preset, fallbackIndex);
         }
 
         DynamicFovPreset ReadDynamicFovPresetSection(const IniFile& ini, const char* section, int fallbackIndex)
@@ -6064,54 +5292,21 @@ namespace OW { namespace Config {
             return ValidateDynamicFovPresetForConfig(preset, fallbackIndex);
         }
 
+        template <typename Vec, typename Reader>
+        void LoadPresetVector(const IniFile& ini, const char* countKey, int maxCount, const char* sectionFmt, Vec& dst, Reader&& readFn)
+        {
+            const int count = std::clamp(ReadInt(ini, kAimMethodSection, countKey, 0), 0, maxCount);
+            dst.clear(); dst.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                char sec[64] = {}; std::snprintf(sec, sizeof(sec), sectionFmt, i);
+                if (SectionExists(ini, sec)) dst.push_back(readFn(ini, sec, i));
+            }
+            ValidateAimCustomPresetsUnlocked();
+        }
+
         void LoadAimCustomPresetsUnlocked(const IniFile& ini)
         {
-            constexpr const char* section = kAimMethodSection;
-            const int methodPresetCount = std::clamp(
-                ReadInt(ini, section, "methodPresetCount", 0),
-                0,
-                kMaxAimCustomPresets);
-            aimMethodPresets.clear();
-            aimMethodPresets.reserve(static_cast<size_t>(methodPresetCount));
-            for (int index = 0; index < methodPresetCount; ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "AimMethodPreset.%d", index);
-                if (!SectionExists(ini, presetSection))
-                    continue;
-                aimMethodPresets.push_back(ReadAimMethodPresetSection(ini, presetSection, index));
-            }
-            ValidateAimCustomPresetsUnlocked();
-
-            const int behaviorPresetCount = std::clamp(
-                ReadInt(ini, section, "behaviorPresetCount", 0),
-                0,
-                kMaxAimBehaviorPresets);
-            nextAimBehaviorPresetId=(std::max)(1,ReadInt(ini,section,"nextBehaviorPresetId",1));
-            aimBehaviorPresets.clear();
-            aimBehaviorPresets.reserve(static_cast<size_t>(behaviorPresetCount));
-            for (int index = 0; index < behaviorPresetCount; ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "AimBehaviorPreset.%d", index);
-                if (!SectionExists(ini, presetSection))
-                    continue;
-                aimBehaviorPresets.push_back(ReadAimBehaviorPresetSection(ini, presetSection, index));
-            }
-            ValidateAimCustomPresetsUnlocked();
-
-            const int dynamicFovPresetCount = std::clamp(
-                ReadInt(ini, section, "dynamicFovPresetCount", 0),
-                0,
-                kMaxAimCustomPresets);
-            dynamicFovPresets.clear();
-            dynamicFovPresets.reserve(static_cast<size_t>(dynamicFovPresetCount));
-            for (int index = 0; index < dynamicFovPresetCount; ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "DynamicFovPreset.%d", index);
-                if (!SectionExists(ini, presetSection))
-                    continue;
-                dynamicFovPresets.push_back(ReadDynamicFovPresetSection(ini, presetSection, index));
-            }
-            ValidateAimCustomPresetsUnlocked();
+            LoadPresetVector(ini, "dynamicFovPresetCount", kMaxAimCustomPresets, "DynamicFovPreset.%d", dynamicFovPresets, ReadDynamicFovPresetSection);
         }
 
         void LoadAimMethodSettingsUnlocked(const IniFile& ini)
@@ -6121,331 +5316,35 @@ namespace OW { namespace Config {
                 ini, section, "flickRepeatWindowMs", flickRepeatWindowMs));
             flickRepeatMaxSpeedDegPerSec = OW::FlickRepeat::MaxSpeedDegPerSec(ReadFixedFloat(
                 ini, section, "flickRepeatMaxSpeedDegPerSec", flickRepeatMaxSpeedDegPerSec));
-            constexpr std::array<const char*, kAimBehaviorCount> methodKeys = {
-                "trackingMethod",
-                "flickMethod",
-                "flick2ndMethod",
-                "reacquireMethod",
-                "magneticTriggerMethod"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> speedKeys = {
-                "trackingBaseSpeed",
-                "flickBaseSpeed",
-                "flick2ndBaseSpeed",
-                "reacquireBaseSpeed",
-                "magneticTriggerBaseSpeed"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterEnabledKeys = {
-                "trackingStartLimiterEnabled",
-                "flickStartLimiterEnabled",
-                "flick2ndStartLimiterEnabled",
-                "reacquireStartLimiterEnabled",
-                "magneticTriggerStartLimiterEnabled"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterInitialCapKeys = {
-                "trackingStartLimiterInitialCapDegPerSec",
-                "flickStartLimiterInitialCapDegPerSec",
-                "flick2ndStartLimiterInitialCapDegPerSec",
-                "reacquireStartLimiterInitialCapDegPerSec",
-                "magneticTriggerStartLimiterInitialCapDegPerSec"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterCapRiseKeys = {
-                "trackingStartLimiterCapRiseDegPerSec2",
-                "flickStartLimiterCapRiseDegPerSec2",
-                "flick2ndStartLimiterCapRiseDegPerSec2",
-                "reacquireStartLimiterCapRiseDegPerSec2",
-                "magneticTriggerStartLimiterCapRiseDegPerSec2"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterRestartKeys = {
-                "trackingStartLimiterRestartOnTargetChange",
-                "flickStartLimiterRestartOnTargetChange",
-                "flick2ndStartLimiterRestartOnTargetChange",
-                "reacquireStartLimiterRestartOnTargetChange",
-                "magneticTriggerStartLimiterRestartOnTargetChange"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> methodPresetKeys = {
-                "trackingMethodPresetId",
-                "flickMethodPresetId",
-                "flick2ndMethodPresetId",
-                "reacquireMethodPresetId",
-                "magneticTriggerMethodPresetId"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitEnabledKeys = {
-                "trackingMoveSplitEnabled",
-                "flickMoveSplitEnabled",
-                "flick2ndMoveSplitEnabled",
-                "reacquireMoveSplitEnabled",
-                "magneticTriggerMoveSplitEnabled"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitMaxPixelsKeys = {
-                "trackingMoveSplitMaxPixels",
-                "flickMoveSplitMaxPixels",
-                "flick2ndMoveSplitMaxPixels",
-                "reacquireMoveSplitMaxPixels",
-                "magneticTriggerMoveSplitMaxPixels"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitDelayUsKeys = {
-                "trackingMoveSplitDelayUs",
-                "flickMoveSplitDelayUs",
-                "flick2ndMoveSplitDelayUs",
-                "reacquireMoveSplitDelayUs",
-                "magneticTriggerMoveSplitDelayUs"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacyMethodKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickMethod"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacySpeedKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickBaseSpeed"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacyMethodPresetKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickMethodPresetId"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacySplitEnabledKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickMoveSplitEnabled"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacySplitMaxPixelsKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickMoveSplitMaxPixels"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> legacySplitDelayUsKeys = {
-                nullptr, nullptr, nullptr, nullptr, "assistFlickMoveSplitDelayUs"
-            };
-            constexpr std::array angularSpeedKeys = {
-                "linearAngularSpeedScale",
-                "pidAngularSpeedScale",
-                "bezierAngularSpeedScale",
-                "piecewiseAngularSpeedScale",
-                "accelLimitedAngularSpeedScale",
-                "constantAngularSpeedScale",
-                "hybridPidAngularSpeedScale",
-                "shuwuAngularSpeedScale",
-                "errorResponseCurveAngularSpeedScale",
-                "koiProportionalAngularSpeedScale"
-            };
-            static_assert(angularSpeedKeys.size() == kAimMethodCount);
-
-            aimMethod = ReadInt(ini, section, "aimMethod", aimMethod);
-            aimPidP = ReadFixedFloat(ini, section, "aimPidP", aimPidP);
-            aimPidI = ReadFixedFloat(ini, section, "aimPidI", aimPidI);
-            aimPidD = ReadFixedFloat(ini, section, "aimPidD", aimPidD);
-            aimPidMaxIntegral = ReadFixedFloat(ini, section, "aimPidMaxIntegral", aimPidMaxIntegral);
-            aimPidDeadzone = ReadFixedFloat(ini, section, "aimPidDeadzone", aimPidDeadzone);
-            aimBezierControlPoints = ReadInt(ini, section, "aimBezierControlPoints", aimBezierControlPoints);
-            aimBezierCurvature = ReadFixedFloat(ini, section, "aimBezierCurvature", aimBezierCurvature);
-            aimBezierSpeed = ReadFixedFloat(ini, section, "aimBezierSpeed", aimBezierSpeed);
-            aimPiecewiseNearDegrees = ReadFixedFloat(ini, section, "aimPiecewiseNearDegrees", aimPiecewiseNearDegrees);
-            aimPiecewiseMidDegrees = ReadFixedFloat(ini, section, "aimPiecewiseMidDegrees", aimPiecewiseMidDegrees);
-            aimPiecewiseFarDegrees = ReadFixedFloat(ini, section, "aimPiecewiseFarDegrees", aimPiecewiseFarDegrees);
-            aimPiecewiseNearScale = ReadFixedFloat(ini, section, "aimPiecewiseNearScale", aimPiecewiseNearScale);
-            aimPiecewiseMidScale = ReadFixedFloat(ini, section, "aimPiecewiseMidScale", aimPiecewiseMidScale);
-            aimPiecewiseFarScale = ReadFixedFloat(ini, section, "aimPiecewiseFarScale", aimPiecewiseFarScale);
-            aimAccelLimitedAcceleration = ReadFixedFloat(ini, section, "aimAccelLimitedAcceleration", aimAccelLimitedAcceleration);
-            aimConstantAngularSpeedDeg = ReadFixedFloat(ini, section, "aimConstantAngularSpeedDeg", aimConstantAngularSpeedDeg);
-            aimHybridConstantSpeedDeg = ReadFixedFloat(ini, section, "aimHybridConstantSpeedDeg", aimHybridConstantSpeedDeg);
-            aimHybridMaxSpeedDeg = ReadFixedFloat(ini, section, "aimHybridMaxSpeedDeg", aimHybridMaxSpeedDeg);
-            aimHybridAccelerationDeg = ReadFixedFloat(ini, section, "aimHybridAccelerationDeg", aimHybridAccelerationDeg);
-            aimHybridDecelerationDeg = ReadFixedFloat(ini, section, "aimHybridDecelerationDeg", aimHybridDecelerationDeg);
-            aimHybridNearRadiusDeg = ReadFixedFloat(ini, section, "aimHybridNearRadiusDeg", aimHybridNearRadiusDeg);
-            aimHybridTargetMotionGain = ReadFixedFloat(ini, section, "aimHybridTargetMotionGain", aimHybridTargetMotionGain);
-            aimHybridSuddenMotionBoost = ReadFixedFloat(ini, section, "aimHybridSuddenMotionBoost", aimHybridSuddenMotionBoost);
-            aimHybridDeadzoneDeg = ReadFixedFloat(ini, section, "aimHybridDeadzoneDeg", aimHybridDeadzoneDeg);
-
-            for (size_t index = 0; index < aimBehaviorMethod.size(); ++index) {
-                const int methodFallback = legacyMethodKeys[index] && KeyExists(ini, section, legacyMethodKeys[index])
-                    ? ReadInt(ini, section, legacyMethodKeys[index], aimMethod)
-                    : aimMethod;
-                const float speedFallback = legacySpeedKeys[index] && KeyExists(ini, section, legacySpeedKeys[index])
-                    ? ReadFixedFloat(ini, section, legacySpeedKeys[index], 100.0f)
-                    : 100.0f;
-                const bool splitEnabledFallback = legacySplitEnabledKeys[index] && KeyExists(ini, section, legacySplitEnabledKeys[index])
-                    ? ReadBool(ini, section, legacySplitEnabledKeys[index], aimBehaviorMoveSplitEnabled[index])
-                    : aimBehaviorMoveSplitEnabled[index];
-                const int splitMaxPixelsFallback = legacySplitMaxPixelsKeys[index] && KeyExists(ini, section, legacySplitMaxPixelsKeys[index])
-                    ? ReadInt(ini, section, legacySplitMaxPixelsKeys[index], aimBehaviorMoveSplitMaxPixels[index])
-                    : aimBehaviorMoveSplitMaxPixels[index];
-                const int splitDelayUsFallback = legacySplitDelayUsKeys[index] && KeyExists(ini, section, legacySplitDelayUsKeys[index])
-                    ? ReadInt(ini, section, legacySplitDelayUsKeys[index], aimBehaviorMoveSplitDelayUs[index])
-                    : aimBehaviorMoveSplitDelayUs[index];
-                aimBehaviorMethod[index] = ReadInt(ini, section, methodKeys[index], methodFallback);
-                aimBehaviorBaseSpeed[index] = ReadFixedFloat(ini, section, speedKeys[index], speedFallback);
-                AimStartLimiterProfile startLimiter = aimBehaviorStartLimiterProfiles[index];
-                startLimiter.enabled = ReadBool(
-                    ini, section, startLimiterEnabledKeys[index], startLimiter.enabled);
-                startLimiter.initialCapDegPerSec = ReadFixedFloat(
-                    ini, section, startLimiterInitialCapKeys[index], startLimiter.initialCapDegPerSec);
-                startLimiter.capRiseDegPerSec2 = ReadFixedFloat(
-                    ini, section, startLimiterCapRiseKeys[index], startLimiter.capRiseDegPerSec2);
-                startLimiter.restartOnTargetChange = ReadBool(
-                    ini, section, startLimiterRestartKeys[index], startLimiter.restartOnTargetChange);
-                aimBehaviorStartLimiterProfiles[index] =
-                    ValidateAimStartLimiterProfile(startLimiter);
-                aimBehaviorMoveSplitEnabled[index] = ReadBool(
-                    ini,
-                    section,
-                    splitEnabledKeys[index],
-                    splitEnabledFallback);
-                aimBehaviorMoveSplitMaxPixels[index] = ReadInt(
-                    ini,
-                    section,
-                    splitMaxPixelsKeys[index],
-                    splitMaxPixelsFallback);
-                aimBehaviorMoveSplitDelayUs[index] = ReadInt(
-                    ini,
-                    section,
-                    splitDelayUsKeys[index],
-                    splitDelayUsFallback);
-            }
-            if (!KeyExists(ini, section, "flick2ndMethod"))
-                aimBehaviorMethod[static_cast<size_t>(kAimBehaviorFlick2nd)] =
-                    ReadInt(ini, section, "flickClampMethod", aimBehaviorMethod[static_cast<size_t>(kAimBehaviorFlick2nd)]);
-            if (!KeyExists(ini, section, "flick2ndBaseSpeed"))
-                aimBehaviorBaseSpeed[static_cast<size_t>(kAimBehaviorFlick2nd)] =
-                    ReadFixedFloat(ini, section, "flickClampBaseSpeed", aimBehaviorBaseSpeed[static_cast<size_t>(kAimBehaviorFlick2nd)]);
-            for (size_t index = 0; index < aimMethodAngularSpeedScale.size(); ++index)
-                aimMethodAngularSpeedScale[index] = ReadFixedFloat(ini, section, angularSpeedKeys[index], 100.0f);
+            aimMethod = ClampAimMethodIndex(ReadInt(ini, section, "aimMethod", aimMethod));
             LoadAimCustomPresetsUnlocked(ini);
-            for (size_t index = 0; index < aimBehaviorMethodPreset.size(); ++index) {
-                const int methodPresetFallback = legacyMethodPresetKeys[index] && KeyExists(ini, section, legacyMethodPresetKeys[index])
-                    ? ReadInt(ini, section, legacyMethodPresetKeys[index], -1)
-                    : -1;
-                aimBehaviorMethodPreset[index] = ReadInt(ini, section, methodPresetKeys[index], methodPresetFallback);
-            }
-            aimBehaviorPresetId = ReadInt(ini, section, "aimBehaviorPresetId", aimBehaviorPresetId);
         }
 
         void SaveAimbotSettingsUnlocked(const std::string& path)
         {
             constexpr const char* section = kAimbotSection;
-
-            WriteBoolValue(path, section, "aimbotAutoshot", aimbotAutoshot);
-            WriteBoolValue(path, section, "aimbotKeepFiring", aimbotKeepFiring);
-            WriteBoolValue(path, section, "aimbotRequireActionHeld", aimbotRequireActionHeld);
-            WriteIntValue(path, section, "aimbotPredictionMode", aimbotPredictionMode);
-            WriteBoolValue(path, section, "aimbotPredictFovEntry", aimbotPredictFovEntry);
+            VisitAimbotDirectSettings(
+                [&](const char* key, bool v) { WriteBoolValue(path, section, key, v); },
+                [&](const char* key, int v) { WriteIntValue(path, section, key, v); },
+                [&](const char* key, float v) { WriteFixedFloatValue(path, section, key, v); });
             WriteFixedFloatValue(path, section, "aimbotFovEntryPredictionMs", ClampFovEntryPredictionMs(aimbotFovEntryPredictionMs));
             WriteFixedFloatValue(path, section, "aimbotFovEntryMaxOutsideDeg", ClampFovEntryMaxOutsideDeg(aimbotFovEntryMaxOutsideDeg));
             WriteIntValue(path, section, "aimBehavior", aimBehavior);
             WriteIntValue(path, section, "aimbotFirePolicy", aimbotFirePolicy);
-            WriteFixedFloatValue(path, section, "aimbotMaxHead", aimbotMaxHead);
-            WriteFixedFloatValue(path, section, "aimbotStickiness", aimbotStickiness);
-            WriteFixedFloatValue(path, section, "aimbotPitchScale", aimbotPitchScale);
-            WriteFixedFloatValue(path, section, "aimbotMaxAim", aimbotMaxAim);
-            WriteFixedFloatValue(path, section, "aimbotMinCharge", aimbotMinCharge);
-            WriteFixedFloatValue(path, section, "aimbotMaxCharge", aimbotMaxCharge);
             WriteIntValue(path, section, "visibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(aimbotIgnoreInvisible)));
             WriteBoolValue(path, section, "aimbotContourEnabled", aimbotContourEnabled);
-            WriteIntValue(path, section, "aimbotTrace", aimbotTrace);
-            WriteIntValue(path, section, "aimbotUnlock", aimbotUnlock);
-            WriteFixedFloatValue(path, section, "aimbotLockTime", aimbotLockTime);
-            WriteFixedFloatValue(path, section, "aimbotMaxDist", aimbotMaxDist);
-            WriteFixedFloatValue(path, section, "aimbotMinDist", aimbotMinDist);
-            WriteIntValue(path, section, "aimbotAttack", aimbotAttack);
-            WriteIntValue(path, section, "aimbotTeam", aimbotTeam);
-            WriteIntValue(path, section, "aimbotPriority", aimbotPriority);
             WriteStringValue(path,section,"aimPlanJson",AimPlan::Json::Encode(aimPlan).c_str());
-            rapidjson::Document modeState;auto stateValue=ModeJson::StateJson(aimModeState,modeState.GetAllocator());
-            WriteStringValue(path,section,"modeStateJson",ModeJson::Encode(stateValue).c_str());
-            WriteFixedFloatValue(path, section, "aimbotTrackingDeadzone", aimbotTrackingDeadzone);
+            OW::Remake::BehaviorPresetRef normRef = activeBehaviorRef;
+            OW::Remake::NormalizeBehaviorPresetRef(normRef);
+            WriteIntValue(path, section, "activeBehaviorPresetId", normRef.presetId);
             WriteIntValue(path, section, "aimbotBoneMask", static_cast<int>(aimbotBoneMask));
-            WriteFixedFloatValue(path, section, "aimbotFlickShotClampMs", aimbotFlickShotClampMs);
-            WriteFixedFloatValue(path, section, "aimbotFlickPostFireDelayMs", aimbotFlickPostFireDelayMs);
-            WriteFixedFloatValue(path, section, "aimbotMagneticShotIntervalMs", aimbotMagneticShotIntervalMs);
-            WriteFixedFloatValue(path, section, "aimbotMagneticPostFirePauseMs", aimbotMagneticPostFirePauseMs);
-            WriteFixedFloatValue(path, section, "aimbotMagneticRecoveryMs", aimbotMagneticRecoveryMs);
-            WriteFixedFloatValue(path, section, "aimbotMagneticPostFireYawScale", aimbotMagneticPostFireYawScale);
-            WriteFixedFloatValue(path, section, "aimbotMagneticPostFirePitchScale", aimbotMagneticPostFirePitchScale);
-            WriteFixedFloatValue(path, section, "aimbotMagneticPreFireBoostWindowMs", aimbotMagneticPreFireBoostWindowMs);
-            WriteFixedFloatValue(path, section, "aimbotMagneticPreFireBoostScale", aimbotMagneticPreFireBoostScale);
-            WriteBoolValue(path, section, "aimbotFlickTrajectoryWait", aimbotFlickTrajectoryWait);
-            WriteFixedFloatValue(path, section, "aimbotFlickTrajectoryWaitMs", aimbotFlickTrajectoryWaitMs);
-            WriteFixedFloatValue(path, section, "aimbotFlickTrajectoryApexWindowMs", aimbotFlickTrajectoryApexWindowMs);
-            WriteBoolValue(path, section, "aimbotFlick2ndTriggerGate", aimbotFlick2ndTriggerGate);
-            WriteFixedFloatValue(path, section, "aimbotFlick2ndBoxPadding", aimbotFlick2ndBoxPadding);
-            WriteFixedFloatValue(path, section, "aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius);
-            WriteFixedFloatValue(path, section, "aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale);
             WriteIntValue(path, section, "aimbotFlick2ndInnerMethod", ClampAimMethodOverride(aimbotFlick2ndInnerMethod));
-            WriteBoolValue(path, section, "aimOvershootCurve", aimOvershootCurve);
-            WriteFixedFloatValue(path, section, "aimOvershootGain", aimOvershootGain);
-            WriteFixedFloatValue(path, section, "aimOvershootResetPixels", aimOvershootResetPixels);
-            WriteBoolValue(path, section, "aimDryRun", aimDryRun);
             WriteBoolValue(path, section, "aimVerboseLog",
                 aimVerboseLogSessionOverride ? aimVerboseLogPersistedPreference : aimVerboseLog);
-            WriteIntValue(path, section, "aimDryRunLogIntervalMs", aimDryRunLogIntervalMs);
-
-            WriteIntValue(path, section, "triggerbotMode", triggerbotMode);
-            WriteIntValue(path, section, "triggerbotKey", triggerbotKey);
-            WriteFixedFloatValue(path, section, "triggerbotShotInterval", triggerbotShotInterval);
-            WriteBoolValue(path, section, "triggerbotChargeAware", triggerbotChargeAware);
-            WriteFixedFloatValue(path, section, "triggerbotMinCharge", triggerbotMinCharge);
-            WriteFixedFloatValue(path, section, "triggerbotMaxCharge", triggerbotMaxCharge);
-            WriteBoolValue(path, section, "triggerbotDisableWhileReloading", triggerbotDisableWhileReloading);
             WriteIntValue(path, section, "triggerVisibilityMode",
                 static_cast<int>(TargetVisibilityFromLegacyIgnoreInvisible(triggerbotIgnoreInvisible)));
             WriteIntValue(path, section, "triggerbotBoneMask", static_cast<int>(triggerbotBoneMask));
-        }
-
-        void WriteAimMethodPresetSection(const std::string& path,
-                                         const char* section,
-                                         const AimMethodPreset& rawPreset,
-                                         int fallbackIndex)
-        {
-            const AimMethodPreset preset = ValidateAimMethodPresetValue(rawPreset, fallbackIndex);
-            AimPlan::Plan motionPlan; motionPlan.motion=preset;
-            WriteStringValue(path,section,"motionJson",AimPlan::Json::Encode(motionPlan).c_str());
-            WriteIntValue(path, section, "id", preset.id);
-            WriteStringValue(path, section, "name", preset.name.c_str());
-            WriteIntValue(path, section, "method", preset.method);
-            WriteFixedFloatValue(path, section, "angularSpeedScale", preset.angularSpeedScale);
-            WriteFixedFloatValue(path, section, "pidP", preset.pidP);
-            WriteFixedFloatValue(path, section, "pidI", preset.pidI);
-            WriteFixedFloatValue(path, section, "pidD", preset.pidD);
-            WriteFixedFloatValue(path, section, "pidMaxIntegral", preset.pidMaxIntegral);
-            WriteFixedFloatValue(path, section, "pidDeadzone", preset.pidDeadzone);
-            WriteIntValue(path, section, "bezierControlPoints", preset.bezierControlPoints);
-            WriteFixedFloatValue(path, section, "bezierCurvature", preset.bezierCurvature);
-            WriteFixedFloatValue(path, section, "bezierSpeed", preset.bezierSpeed);
-            WriteFixedFloatValue(path, section, "piecewiseNearDegrees", preset.piecewiseNearDegrees);
-            WriteFixedFloatValue(path, section, "piecewiseMidDegrees", preset.piecewiseMidDegrees);
-            WriteFixedFloatValue(path, section, "piecewiseFarDegrees", preset.piecewiseFarDegrees);
-            WriteFixedFloatValue(path, section, "piecewiseNearScale", preset.piecewiseNearScale);
-            WriteFixedFloatValue(path, section, "piecewiseMidScale", preset.piecewiseMidScale);
-            WriteFixedFloatValue(path, section, "piecewiseFarScale", preset.piecewiseFarScale);
-            WriteFixedFloatValue(path, section, "accelLimitedAcceleration", preset.accelLimitedAcceleration);
-            WriteFixedFloatValue(path, section, "constantAngularSpeedDeg", preset.constantAngularSpeedDeg);
-            WriteFixedFloatValue(path, section, "hybridConstantSpeedDeg", preset.hybridConstantSpeedDeg);
-            WriteFixedFloatValue(path, section, "hybridMaxSpeedDeg", preset.hybridMaxSpeedDeg);
-            WriteFixedFloatValue(path, section, "hybridAccelerationDeg", preset.hybridAccelerationDeg);
-            WriteFixedFloatValue(path, section, "hybridDecelerationDeg", preset.hybridDecelerationDeg);
-            WriteFixedFloatValue(path, section, "hybridNearRadiusDeg", preset.hybridNearRadiusDeg);
-            WriteFixedFloatValue(path, section, "hybridTargetMotionGain", preset.hybridTargetMotionGain);
-            WriteFixedFloatValue(path, section, "hybridSuddenMotionBoost", preset.hybridSuddenMotionBoost);
-            WriteFixedFloatValue(path, section, "hybridDeadzoneDeg", preset.hybridDeadzoneDeg);
-        }
-
-        void WriteAimBehaviorPresetSection(const std::string& path,
-                                           const char* section,
-                                           const AimBehaviorPreset& rawPreset,
-                                           int fallbackIndex)
-        {
-            const AimBehaviorPreset preset = ValidateAimBehaviorPresetValue(rawPreset, fallbackIndex);
-            rapidjson::Document mode(rapidjson::kObjectType);auto& allocator=mode.GetAllocator();
-            mode.AddMember("tuning",ModeJson::TuningJson(preset,allocator),allocator);
-            mode.AddMember("motion",AimPlan::Json::MotionJson(preset.motion,allocator),allocator);
-            WriteStringValue(path,section,"modeDefaultsJson",ModeJson::Encode(mode).c_str());
-            WriteIntValue(path, section, "id", preset.id);
-            WriteStringValue(path, section, "name", preset.name.c_str());
-            WriteIntValue(path, section, "behavior", preset.behavior);
-            WriteIntValue(path, section, "defaultBehavior", preset.defaultBehavior);
-            WriteIntValue(path, section, "method", preset.method);
-            WriteIntValue(path, section, "methodPresetId", preset.methodPresetId);
-            WriteFixedFloatValue(path, section, "baseSpeed", preset.baseSpeed);
-            WriteBoolValue(path, section, "startLimiterEnabled", preset.startLimiter.enabled);
-            WriteFixedFloatValue(path, section, "startLimiterInitialCapDegPerSec", preset.startLimiter.initialCapDegPerSec);
-            WriteFixedFloatValue(path, section, "startLimiterCapRiseDegPerSec2", preset.startLimiter.capRiseDegPerSec2);
-            WriteBoolValue(path, section, "startLimiterRestartOnTargetChange", preset.startLimiter.restartOnTargetChange);
-            WriteBoolValue(path, section, "moveSplitEnabled", preset.moveSplitEnabled);
-            WriteIntValue(path, section, "moveSplitMaxPixels", preset.moveSplitMaxPixels);
-            WriteIntValue(path, section, "moveSplitDelayUs", preset.moveSplitDelayUs);
         }
 
         void WriteDynamicFovPresetSection(const std::string& path,
@@ -6480,233 +5379,92 @@ namespace OW { namespace Config {
         void SaveAimCustomPresetsUnlocked(const std::string& path)
         {
             ValidateAimCustomPresetsUnlocked();
-            constexpr const char* section = kAimMethodSection;
-            WriteIntValue(path, section, "methodPresetCount", static_cast<int>(aimMethodPresets.size()));
-            for (size_t index = 0; index < aimMethodPresets.size(); ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "AimMethodPreset.%zu", index);
-                WriteAimMethodPresetSection(path, presetSection, aimMethodPresets[index], static_cast<int>(index));
-            }
-
-            WriteIntValue(path,section,"nextBehaviorPresetId",nextAimBehaviorPresetId);
-            WriteIntValue(path, section, "behaviorPresetCount", static_cast<int>(aimBehaviorPresets.size()));
-            for (size_t index = 0; index < aimBehaviorPresets.size(); ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "AimBehaviorPreset.%zu", index);
-                WriteAimBehaviorPresetSection(path, presetSection, aimBehaviorPresets[index], static_cast<int>(index));
-            }
-
-            WriteIntValue(path, section, "dynamicFovPresetCount", static_cast<int>(dynamicFovPresets.size()));
-            for (size_t index = 0; index < dynamicFovPresets.size(); ++index) {
-                char presetSection[64] = {};
-                std::snprintf(presetSection, sizeof(presetSection), "DynamicFovPreset.%zu", index);
-                WriteDynamicFovPresetSection(path, presetSection, dynamicFovPresets[index], static_cast<int>(index));
+            WriteIntValue(path, kAimMethodSection, "dynamicFovPresetCount", static_cast<int>(dynamicFovPresets.size()));
+            for (size_t i = 0; i < dynamicFovPresets.size(); ++i) {
+                char sec[64] = {}; std::snprintf(sec, sizeof(sec), "DynamicFovPreset.%zu", i);
+                WriteDynamicFovPresetSection(path, sec, dynamicFovPresets[i], static_cast<int>(i));
             }
         }
 
         void SaveAimMethodSettingsUnlocked(const std::string& path)
         {
             constexpr const char* section = kAimMethodSection;
-            constexpr std::array<const char*, kAimBehaviorCount> methodKeys = {
-                "trackingMethod",
-                "flickMethod",
-                "flick2ndMethod",
-                "reacquireMethod",
-                "magneticTriggerMethod"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> speedKeys = {
-                "trackingBaseSpeed",
-                "flickBaseSpeed",
-                "flick2ndBaseSpeed",
-                "reacquireBaseSpeed",
-                "magneticTriggerBaseSpeed"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterEnabledKeys = {
-                "trackingStartLimiterEnabled",
-                "flickStartLimiterEnabled",
-                "flick2ndStartLimiterEnabled",
-                "reacquireStartLimiterEnabled",
-                "magneticTriggerStartLimiterEnabled"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterInitialCapKeys = {
-                "trackingStartLimiterInitialCapDegPerSec",
-                "flickStartLimiterInitialCapDegPerSec",
-                "flick2ndStartLimiterInitialCapDegPerSec",
-                "reacquireStartLimiterInitialCapDegPerSec",
-                "magneticTriggerStartLimiterInitialCapDegPerSec"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterCapRiseKeys = {
-                "trackingStartLimiterCapRiseDegPerSec2",
-                "flickStartLimiterCapRiseDegPerSec2",
-                "flick2ndStartLimiterCapRiseDegPerSec2",
-                "reacquireStartLimiterCapRiseDegPerSec2",
-                "magneticTriggerStartLimiterCapRiseDegPerSec2"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> startLimiterRestartKeys = {
-                "trackingStartLimiterRestartOnTargetChange",
-                "flickStartLimiterRestartOnTargetChange",
-                "flick2ndStartLimiterRestartOnTargetChange",
-                "reacquireStartLimiterRestartOnTargetChange",
-                "magneticTriggerStartLimiterRestartOnTargetChange"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> methodPresetKeys = {
-                "trackingMethodPresetId",
-                "flickMethodPresetId",
-                "flick2ndMethodPresetId",
-                "reacquireMethodPresetId",
-                "magneticTriggerMethodPresetId"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitEnabledKeys = {
-                "trackingMoveSplitEnabled",
-                "flickMoveSplitEnabled",
-                "flick2ndMoveSplitEnabled",
-                "reacquireMoveSplitEnabled",
-                "magneticTriggerMoveSplitEnabled"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitMaxPixelsKeys = {
-                "trackingMoveSplitMaxPixels",
-                "flickMoveSplitMaxPixels",
-                "flick2ndMoveSplitMaxPixels",
-                "reacquireMoveSplitMaxPixels",
-                "magneticTriggerMoveSplitMaxPixels"
-            };
-            constexpr std::array<const char*, kAimBehaviorCount> splitDelayUsKeys = {
-                "trackingMoveSplitDelayUs",
-                "flickMoveSplitDelayUs",
-                "flick2ndMoveSplitDelayUs",
-                "reacquireMoveSplitDelayUs",
-                "magneticTriggerMoveSplitDelayUs"
-            };
-            constexpr std::array angularSpeedKeys = {
-                "linearAngularSpeedScale",
-                "pidAngularSpeedScale",
-                "bezierAngularSpeedScale",
-                "piecewiseAngularSpeedScale",
-                "accelLimitedAngularSpeedScale",
-                "constantAngularSpeedScale",
-                "hybridPidAngularSpeedScale",
-                "shuwuAngularSpeedScale",
-                "errorResponseCurveAngularSpeedScale",
-                "koiProportionalAngularSpeedScale"
-            };
-            static_assert(angularSpeedKeys.size() == kAimMethodCount);
-
-            WriteIntValue(path, section, "aimMethod", aimMethod);
-            WriteFixedFloatValue(path, section, "aimPidP", aimPidP);
-            WriteFixedFloatValue(path, section, "aimPidI", aimPidI);
-            WriteFixedFloatValue(path, section, "aimPidD", aimPidD);
-            WriteFixedFloatValue(path, section, "aimPidMaxIntegral", aimPidMaxIntegral);
-            WriteFixedFloatValue(path, section, "aimPidDeadzone", aimPidDeadzone);
-            WriteIntValue(path, section, "aimBezierControlPoints", aimBezierControlPoints);
-            WriteFixedFloatValue(path, section, "aimBezierCurvature", aimBezierCurvature);
-            WriteFixedFloatValue(path, section, "aimBezierSpeed", aimBezierSpeed);
-            WriteFixedFloatValue(path, section, "aimPiecewiseNearDegrees", AimPiecewiseNearDegrees());
-            WriteFixedFloatValue(path, section, "aimPiecewiseMidDegrees", AimPiecewiseMidDegrees());
-            WriteFixedFloatValue(path, section, "aimPiecewiseFarDegrees", AimPiecewiseFarDegrees());
-            WriteFixedFloatValue(path, section, "aimPiecewiseNearScale", AimPiecewiseNearScale());
-            WriteFixedFloatValue(path, section, "aimPiecewiseMidScale", AimPiecewiseMidScale());
-            WriteFixedFloatValue(path, section, "aimPiecewiseFarScale", AimPiecewiseFarScale());
-            WriteFixedFloatValue(path, section, "aimAccelLimitedAcceleration", AimMethodAcceleration(4));
-            WriteFixedFloatValue(path, section, "aimConstantAngularSpeedDeg", AimConstantAngularSpeedDeg());
+            WriteIntValue(path, section, "aimMethod", ClampAimMethodIndex(aimMethod));
             WriteFixedFloatValue(path, section, "flickRepeatWindowMs", OW::FlickRepeat::WindowMs(flickRepeatWindowMs));
             WriteFixedFloatValue(path, section, "flickRepeatMaxSpeedDegPerSec", OW::FlickRepeat::MaxSpeedDegPerSec(flickRepeatMaxSpeedDegPerSec));
-            WriteFixedFloatValue(path, section, "aimHybridConstantSpeedDeg", aimHybridConstantSpeedDeg);
-            WriteFixedFloatValue(path, section, "aimHybridMaxSpeedDeg", aimHybridMaxSpeedDeg);
-            WriteFixedFloatValue(path, section, "aimHybridAccelerationDeg", aimHybridAccelerationDeg);
-            WriteFixedFloatValue(path, section, "aimHybridDecelerationDeg", aimHybridDecelerationDeg);
-            WriteFixedFloatValue(path, section, "aimHybridNearRadiusDeg", aimHybridNearRadiusDeg);
-            WriteFixedFloatValue(path, section, "aimHybridTargetMotionGain", aimHybridTargetMotionGain);
-            WriteFixedFloatValue(path, section, "aimHybridSuddenMotionBoost", aimHybridSuddenMotionBoost);
-            WriteFixedFloatValue(path, section, "aimHybridDeadzoneDeg", aimHybridDeadzoneDeg);
-            WriteIntValue(path, section, "aimBehaviorPresetId", ClampAimBehaviorPresetId(aimBehaviorPresetId));
-
-            for (size_t index = 0; index < aimBehaviorMethod.size(); ++index) {
-                WriteIntValue(path, section, methodKeys[index], ClampAimMethodIndex(aimBehaviorMethod[index]));
-                WriteIntValue(path, section, methodPresetKeys[index], ClampAimMethodPresetId(aimBehaviorMethodPreset[index]));
-                const float baseSpeed = std::isfinite(aimBehaviorBaseSpeed[index])
-                    ? std::clamp(aimBehaviorBaseSpeed[index], 0.0f, 100.0f)
-                    : 100.0f;
-                WriteFixedFloatValue(path, section, speedKeys[index], baseSpeed);
-                const AimStartLimiterProfile startLimiter =
-                    ValidateAimStartLimiterProfile(aimBehaviorStartLimiterProfiles[index]);
-                WriteBoolValue(path, section, startLimiterEnabledKeys[index], startLimiter.enabled);
-                WriteFixedFloatValue(path, section, startLimiterInitialCapKeys[index], startLimiter.initialCapDegPerSec);
-                WriteFixedFloatValue(path, section, startLimiterCapRiseKeys[index], startLimiter.capRiseDegPerSec2);
-                WriteBoolValue(path, section, startLimiterRestartKeys[index], startLimiter.restartOnTargetChange);
-                WriteBoolValue(path, section, splitEnabledKeys[index], aimBehaviorMoveSplitEnabled[index]);
-                WriteIntValue(path, section, splitMaxPixelsKeys[index], ClampMoveSplitMaxPixels(aimBehaviorMoveSplitMaxPixels[index]));
-                WriteIntValue(path, section, splitDelayUsKeys[index], ClampMoveSplitDelayUs(aimBehaviorMoveSplitDelayUs[index]));
-            }
-            for (size_t index = 0; index < aimMethodAngularSpeedScale.size(); ++index)
-                WriteFixedFloatValue(path, section, angularSpeedKeys[index],
-                    AimMethodAngularSpeedScale(static_cast<int>(index)) * 100.0f);
             SaveAimCustomPresetsUnlocked(path);
+        }
+
+        template <typename VisitBool, typename VisitInt, typename VisitFloat>
+        void VisitGlobalDirectSettings(VisitBool&& onBool, VisitInt&& onInt, VisitFloat&& onFloat)
+        {
+            onBool("draw_hp_pack", draw_hp_pack);
+            onBool("crosscircle", crosscircle);
+            onBool("eyeray", eyeray);
+            onBool("draw_info", draw_info);
+            onBool("drawbattletag", drawbattletag);
+            onBool("drawhealth", drawhealth);
+            onBool("healthbar", healthbar);
+            onBool("healthbar2", healthbar2);
+            onBool("dist", dist);
+            onFloat("visualMaxDist", visualMaxDist);
+            onBool("name", name);
+            onBool("ult", ult);
+            onBool("draw_skel", draw_skel);
+            onBool("draw_avatar", draw_avatar);
+            onBool("draw_hitbox", draw_hitbox);
+            onBool("skillinfo", skillinfo);
+            onInt("ultimateRosterFilter", ultimateRosterFilter);
+            onBool("showOverlayInfo", showOverlayInfo);
+            onBool("showSlotStatus", showSlotStatus);
+            onInt("heroStatusStyle", heroStatusStyle);
+            onFloat("radarPosX", radarPosX);
+            onFloat("radarPosY", radarPosY);
+            onFloat("radarScale", radarScale);
+            onFloat("slotPosX", slotPosX);
+            onFloat("slotPosY", slotPosY);
+            onFloat("heroStatusPosX", heroStatusPosX);
+            onFloat("heroStatusPosY", heroStatusPosY);
+            onFloat("heroStatusScale", heroStatusScale);
+            onBool("radar", radar);
+            onBool("radarline", radarline);
+            onBool("drawline", drawline);
+            onBool("draw_fov", draw_fov);
+            onBool("drawTrackingDeadzones", drawTrackingDeadzones);
+            onBool("boxPerfMode", boxPerfMode);
+            onBool("boxPerfFastRect", boxPerfFastRect);
+            onInt("MenuToggleKey", MenuToggleKey);
+            onInt("CacheRefreshKey", CacheRefreshKey);
+            onInt("ReconnectKey", ReconnectKey);
+            onInt("remoteCursorKey", remoteCursorKey);
+            onInt("remoteCursorHostWidth", remoteCursorHostWidth);
+            onInt("remoteCursorHostHeight", remoteCursorHostHeight);
+            onBool("overlayTransparentBackground", overlayTransparentBackground);
+            onInt("manualScreenWidth", manualScreenWidth);
+            onInt("manualScreenHeight", manualScreenHeight);
         }
 
         void LoadGlobalSettingsUnlocked(const IniFile& ini)
         {
             constexpr const char* section = "Global";
-
-            draw_hp_pack = ReadBool(ini, section, "draw_hp_pack", draw_hp_pack);
-            crosscircle = ReadBool(ini, section, "crosscircle", crosscircle);
-            eyeray = ReadBool(ini, section, "eyeray", eyeray);
-            draw_info = ReadBool(ini, section, "draw_info", draw_info);
-            drawbattletag = ReadBool(ini, section, "drawbattletag", drawbattletag);
-            drawhealth = ReadBool(ini, section, "drawhealth", drawhealth);
-            healthbar = ReadBool(ini, section, "healthbar", healthbar);
-            healthbar2 = ReadBool(ini, section, "healthbar2", healthbar2);
-            dist = ReadBool(ini, section, "dist", dist);
-            visualMaxDist = ReadFixedFloat(ini, section, "visualMaxDist", visualMaxDist);
-            name = ReadBool(ini, section, "name", name);
-            ult = ReadBool(ini, section, "ult", ult);
+            VisitGlobalDirectSettings(
+                [&](const char* key, bool& v) { v = ReadBool(ini, section, key, v); },
+                [&](const char* key, int& v) { v = ReadInt(ini, section, key, v); },
+                [&](const char* key, float& v) { v = ReadFixedFloat(ini, section, key, v); });
             gameOutlines = ReadBool(ini, section, "gameOutlines", false);
             gameOutlineVisibleOnly = ReadBool(ini, section, "gameOutlineVisibleOnly", false);
             gameOutlineRainbow = ReadBool(ini, section, "gameOutlineRainbow", false);
             gameOutlineTargetColor = ReadBool(ini, section, "gameOutlineTargetColor", true);
-            draw_skel = ReadBool(ini, section, "draw_skel", draw_skel);
-            draw_avatar = ReadBool(ini, section, "draw_avatar", draw_avatar);
-            draw_hitbox = ReadBool(ini, section, "draw_hitbox", draw_hitbox);
-            skillinfo = ReadBool(ini, section, "skillinfo", skillinfo);
-            ultimateRosterFilter = ReadInt(ini, section, "ultimateRosterFilter", ultimateRosterFilter);
-            showOverlayInfo = ReadBool(ini, section, "showOverlayInfo", showOverlayInfo);
-            showSlotStatus = ReadBool(ini, section, "showSlotStatus", showSlotStatus);
-            heroStatusStyle = ReadInt(ini, section, "heroStatusStyle", heroStatusStyle);
-            radarPosX = ReadFixedFloat(ini, section, "radarPosX", radarPosX);
-            radarPosY = ReadFixedFloat(ini, section, "radarPosY", radarPosY);
-            radarScale = ReadFixedFloat(ini, section, "radarScale", radarScale);
-            slotPosX = ReadFixedFloat(ini, section, "slotPosX", slotPosX);
-            slotPosY = ReadFixedFloat(ini, section, "slotPosY", slotPosY);
-            heroStatusPosX = ReadFixedFloat(ini, section, "heroStatusPosX", heroStatusPosX);
-            heroStatusPosY = ReadFixedFloat(ini, section, "heroStatusPosY", heroStatusPosY);
-            heroStatusScale = ReadFixedFloat(ini, section, "heroStatusScale", heroStatusScale);
-
-            radar = ReadBool(ini, section, "radar", radar);
-            radarline = ReadBool(ini, section, "radarline", radarline);
-            drawline = ReadBool(ini, section, "drawline", drawline);
-            draw_fov = ReadBool(ini, section, "draw_fov", draw_fov);
-            drawTrackingDeadzones = ReadBool(ini, section, "drawTrackingDeadzones", drawTrackingDeadzones);
-            boxPerfMode = ReadBool(ini, section, "boxPerfMode", boxPerfMode);
-            boxPerfFastRect = ReadBool(ini, section, "boxPerfFastRect", boxPerfFastRect);
-            MenuToggleKey = ReadInt(ini, section, "MenuToggleKey", MenuToggleKey);
-            CacheRefreshKey = ReadInt(ini, section, "CacheRefreshKey", CacheRefreshKey);
-            ReconnectKey = ReadInt(ini, section, "ReconnectKey", ReconnectKey);
             remoteCursorMode = ReadInt(ini, section, "remoteCursorMode", remoteCursorMode);
-            remoteCursorKey = ReadInt(ini, section, "remoteCursorKey", remoteCursorKey);
             remoteCursorDelta = std::strtoll(ReadString(ini, section, "remoteCursorDelta", "0").c_str(), nullptr, 10);
-            remoteCursorHostWidth = ReadInt(ini, section, "remoteCursorHostWidth", remoteCursorHostWidth);
-            remoteCursorHostHeight = ReadInt(ini, section, "remoteCursorHostHeight", remoteCursorHostHeight);
             uiLanguage = ReadInt(ini, section, "uiLanguage", uiLanguage);
             overlayFrameLimit = ReadInt(ini, section, "overlayFrameLimit", overlayFrameLimit);
             entityHotRateHz.store(
                 NormalizeEntityHotRateHz(
                     ReadInt(ini, section, "entityHotRateHz", entityHotRateHz.load(std::memory_order_acquire))),
                 std::memory_order_release);
-            overlayTransparentBackground = ReadBool(ini, section, "overlayTransparentBackground", overlayTransparentBackground);
             LoadColor(ini, section, "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
             overlaySolidBackgroundColor.w = 1.0f;
-            manualScreenWidth = ReadInt(ini, section, "manualScreenWidth", manualScreenWidth);
-            manualScreenHeight = ReadInt(ini, section, "manualScreenHeight", manualScreenHeight);
-
             LoadColor(ini, section, "EnemyCol", EnemyCol);
             LoadColor(ini, section, "fovcol", fovcol);
             LoadColor(ini, section, "invisenargb", invisnenargb);
@@ -6751,6 +5509,16 @@ namespace OW { namespace Config {
                 section,
                 KeyExists(ini, section, "autoScaleByGameSensitivity") ? "autoScaleByGameSensitivity" : "autoSyncSensitivity",
                 autoScaleByGameSensitivity);
+            autoScopedZoomCompensation = ReadBool(
+                ini,
+                KeyExists(ini, "Output", "autoScopedZoomCompensation") ? "Output" : section,
+                "autoScopedZoomCompensation",
+                autoScopedZoomCompensation);
+            scopedRelativeSensitivityPercent = ReadFixedFloat(
+                ini,
+                KeyExists(ini, "Output", "scopedRelativeSensitivityPercent") ? "Output" : section,
+                "scopedRelativeSensitivityPercent",
+                scopedRelativeSensitivityPercent);
             calibratedCountsPerRadian = ReadFixedFloat(
                 ini,
                 section,
@@ -6802,6 +5570,8 @@ namespace OW { namespace Config {
             WriteFixedFloatValue(path, "KMBox", "sensReference", referenceGameSensitivity);
             WriteBoolValue(path, "KMBox", "autoScaleByGameSensitivity", autoScaleByGameSensitivity);
             WriteBoolValue(path, "KMBox", "autoSyncSensitivity", autoScaleByGameSensitivity);
+            WriteBoolValue(path, "Output", "autoScopedZoomCompensation", autoScopedZoomCompensation);
+            WriteFixedFloatValue(path, "Output", "scopedRelativeSensitivityPercent", scopedRelativeSensitivityPercent);
             WriteFixedFloatValue(path, "KMBox", "calibratedCountsPerRadian", calibratedCountsPerRadian);
             WriteFixedFloatValue(path, "KMBox", "calibratedPitchCountsPerRadian", calibratedPitchCountsPerRadian);
             WriteFixedFloatValue(path, "KMBox", "hostMouseDpi", hostMouseDpi);
@@ -6915,47 +5685,42 @@ namespace OW { namespace Config {
             ClampSetting("aimDryRunLogIntervalMs", aimDryRunLogIntervalMs, 50, 1000, 100);
             ClampSetting("ultimateRosterFilter", ultimateRosterFilter, 0, 2, 1);
             ClampSetting("heroStatusStyle", heroStatusStyle, 0, 1, 1);
-            ClampFloatSetting("radarPosX", radarPosX, 0.0f, 1.0f, 1.0f);
-            ClampFloatSetting("radarPosY", radarPosY, 0.0f, 1.0f, 1.0f);
-            ClampFloatSetting("radarScale", radarScale, 0.35f, 2.5f, 1.3f);
-            ClampFloatSetting("slotPosX", slotPosX, 0.0f, 1.0f, 0.0f);
-            ClampFloatSetting("slotPosY", slotPosY, 0.0f, 1.0f, 0.5f);
-            ClampFloatSetting("heroStatusPosX", heroStatusPosX, 0.0f, 1.0f, 0.12f);
-            ClampFloatSetting("heroStatusPosY", heroStatusPosY, 0.0f, 1.0f, 0.0f);
-            ClampFloatSetting("heroStatusScale", heroStatusScale, 0.35f, 2.5f, 0.7f);
-
-            ClampFloatSetting("Fov", Fov, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
-            ClampFloatSetting("Fov2", Fov2, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg);
-            ClampFloatSetting("Smooth", Smooth, 0.0f, 100.0f, 20.0f);
-            ClampFloatSetting("hitbox", hitbox, kMinHitboxScalePercent, kMaxHitboxScalePercent, kDefaultHitboxScalePercent);
-            ClampFloatSetting("Tracking_smooth", Tracking_smooth, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("Flick_smooth", Flick_smooth, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("comarea", comarea, 0.0f, 20.0f, 0.01f);
-            ClampFloatSetting("comspeed", comspeed, 0.0f, 20.0f, 0.5f);
-            ClampFloatSetting("aimbotMaxHead", aimbotMaxHead, 0.0f, 100.0f, 100.0f);
-            ClampFloatSetting("aimPidP", aimPidP, 0.0f, 2.0f, 0.5f);
-            ClampFloatSetting("aimPidI", aimPidI, 0.0f, 0.5f, 0.01f);
-            ClampFloatSetting("aimPidD", aimPidD, 0.0f, 1.0f, 0.1f);
-            ClampFloatSetting("aimPidMaxIntegral", aimPidMaxIntegral, 1.0f, 50.0f, 10.0f);
-            ClampFloatSetting("aimPidDeadzone", aimPidDeadzone, 0.0f, 10.0f, 1.0f);
-            ClampFloatSetting("aimBezierCurvature", aimBezierCurvature, 0.0f, 1.0f, 0.5f);
-            ClampFloatSetting("aimBezierSpeed", aimBezierSpeed, 1.0f, 200.0f, 50.0f);
-            ClampFloatSetting("aimPiecewiseNearDegrees", aimPiecewiseNearDegrees, 0.0f, 30.0f, 2.0f);
-            ClampFloatSetting("aimPiecewiseMidDegrees", aimPiecewiseMidDegrees, aimPiecewiseNearDegrees, 45.0f, 6.0f);
-            ClampFloatSetting("aimPiecewiseFarDegrees", aimPiecewiseFarDegrees, aimPiecewiseMidDegrees, 60.0f, 12.0f);
-            ClampFloatSetting("aimPiecewiseNearScale", aimPiecewiseNearScale, 0.0f, 1.0f, 0.20f);
-            ClampFloatSetting("aimPiecewiseMidScale", aimPiecewiseMidScale, 0.0f, 1.0f, 0.45f);
-            ClampFloatSetting("aimPiecewiseFarScale", aimPiecewiseFarScale, 0.0f, 1.0f, 0.75f);
-            ClampFloatSetting("aimAccelLimitedAcceleration", aimAccelLimitedAcceleration, 0.0f, 20.0f, 0.1f);
-            ClampFloatSetting("aimConstantAngularSpeedDeg", aimConstantAngularSpeedDeg, 0.0f, kAimConstantAngularSpeedMaxDeg, 30.0f);
-            ClampFloatSetting("aimbotStickiness", aimbotStickiness, 0.0f, 100.0f, 100.0f);
-            ClampFloatSetting("aimbotPitchScale", aimbotPitchScale, 0.1f, 3.0f, 1.0f);
-            ClampFloatSetting("aimbotMaxAim", aimbotMaxAim, 0.0f, 100.0f, 100.0f);
-            ClampFloatSetting("aimbotMinCharge", aimbotMinCharge, 0.0f, 100.0f, 5.0f);
-            ClampFloatSetting("aimbotMaxCharge", aimbotMaxCharge, 0.0f, 100.0f, 100.0f);
-            ClampFloatSetting("aimbotLockTime", aimbotLockTime, 0.0f, 5000.0f, 20.0f);
-            ClampFloatSetting("aimbotMaxDist", aimbotMaxDist, 0.0f, 500.0f, 100.0f);
-            ClampFloatSetting("aimbotMinDist", aimbotMinDist, 0.0f, 500.0f, 0.0f);
+            struct FloatSpec { const char* name; float* ptr; float lo; float hi; float def; };
+            for (const FloatSpec& s : {
+                FloatSpec{"radarPosX", &radarPosX, 0.0f, 1.0f, 1.0f},
+                FloatSpec{"radarPosY", &radarPosY, 0.0f, 1.0f, 1.0f},
+                FloatSpec{"radarScale", &radarScale, 0.35f, 2.5f, 1.3f},
+                FloatSpec{"slotPosX", &slotPosX, 0.0f, 1.0f, 0.0f},
+                FloatSpec{"slotPosY", &slotPosY, 0.0f, 1.0f, 0.5f},
+                FloatSpec{"heroStatusPosX", &heroStatusPosX, 0.0f, 1.0f, 0.12f},
+                FloatSpec{"heroStatusPosY", &heroStatusPosY, 0.0f, 1.0f, 0.0f},
+                FloatSpec{"heroStatusScale", &heroStatusScale, 0.35f, 2.5f, 0.7f},
+                FloatSpec{"Fov", &Fov, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg},
+                FloatSpec{"Fov2", &Fov2, kMinFovDeg, kMaxFovDeg, kDefaultFovDeg},
+                FloatSpec{"Smooth", &Smooth, 0.0f, 300.0f, 100.0f},
+                FloatSpec{"hitbox", &hitbox, kMinHitboxScalePercent, kMaxHitboxScalePercent, kDefaultHitboxScalePercent},
+                FloatSpec{"Tracking_smooth", &Tracking_smooth, 0.0f, 300.0f, 100.0f},
+                FloatSpec{"Flick_smooth", &Flick_smooth, 0.0f, 300.0f, 100.0f},
+                FloatSpec{"comarea", &comarea, 0.0f, 20.0f, 0.01f},
+                FloatSpec{"comspeed", &comspeed, 0.0f, 20.0f, 0.5f},
+                FloatSpec{"aimbotMaxHead", &aimbotMaxHead, 0.0f, 100.0f, 100.0f},
+                FloatSpec{"aimbotStickiness", &aimbotStickiness, 0.0f, 100.0f, 100.0f},
+                FloatSpec{"aimbotPitchScale", &aimbotPitchScale, 0.1f, 3.0f, 1.0f},
+                FloatSpec{"aimbotMaxAim", &aimbotMaxAim, 0.0f, 100.0f, 100.0f},
+                FloatSpec{"aimbotMinCharge", &aimbotMinCharge, 0.0f, 100.0f, 5.0f},
+                FloatSpec{"aimbotMaxCharge", &aimbotMaxCharge, 0.0f, 100.0f, 100.0f},
+                FloatSpec{"aimbotTrackingMinCharge", &aimbotTrackingMinCharge, 0.0f, 150.0f, 0.0f},
+                FloatSpec{"aimbotTrackingChargeFallbackMs", &aimbotTrackingChargeFallbackMs, 0.0f, 10000.0f, 0.0f},
+                FloatSpec{"aimbotLockTime", &aimbotLockTime, 0.0f, 5000.0f, 20.0f},
+                FloatSpec{"aimbotMaxDist", &aimbotMaxDist, 0.0f, 500.0f, 100.0f},
+                FloatSpec{"aimbotMinDist", &aimbotMinDist, 0.0f, 500.0f, 0.0f},
+                FloatSpec{"aimbotFlick2ndBoxPadding", &aimbotFlick2ndBoxPadding, 0.0f, 80.0f, 8.0f},
+                FloatSpec{"aimbotFlick2ndInnerRadius", &aimbotFlick2ndInnerRadius, 0.0f, 250.0f, 34.0f},
+                FloatSpec{"aimbotFlick2ndInnerSmoothScale", &aimbotFlick2ndInnerSmoothScale, 0.1f, 1.0f, 0.55f},
+                FloatSpec{"visualMaxDist", &visualMaxDist, 0.0f, 1000.0f, 100.0f},
+                FloatSpec{"lasthealth", &lasthealth, 0.0f, 1000.0f, 0.0f},
+                FloatSpec{"health", &health, 0.0f, 1000.0f, 0.0f},
+            }) ClampFloatSetting(s.name, *s.ptr, s.lo, s.hi, s.def);
             aimbotTrackingDeadzone = ClampTrackingDeadzonePixels(aimbotTrackingDeadzone);
             aimbotFlickShotClampMs = ClampFlickShotClampMs(aimbotFlickShotClampMs);
             aimbotFlickPostFireDelayMs = ClampFlickPostFireDelayMs(aimbotFlickPostFireDelayMs);
@@ -6966,17 +5731,7 @@ namespace OW { namespace Config {
             aimbotMagneticPostFirePitchScale = ClampMagneticAxisScale(aimbotMagneticPostFirePitchScale, 0.0f);
             aimbotMagneticPreFireBoostWindowMs = ClampMagneticTimingMs(aimbotMagneticPreFireBoostWindowMs, 45.0f);
             aimbotMagneticPreFireBoostScale = ClampMagneticBoostScale(aimbotMagneticPreFireBoostScale);
-            aimbotFlickTrajectoryWaitMs = ClampTrajectoryWaitMs(aimbotFlickTrajectoryWaitMs);
-            aimbotFlickTrajectoryApexWindowMs = ClampTrajectoryApexWindowMs(aimbotFlickTrajectoryApexWindowMs);
-            ClampFloatSetting("aimbotFlick2ndBoxPadding", aimbotFlick2ndBoxPadding, 0.0f, 80.0f, 8.0f);
-            ClampFloatSetting("aimbotFlick2ndInnerRadius", aimbotFlick2ndInnerRadius, 0.0f, 250.0f, 34.0f);
-            ClampFloatSetting("aimbotFlick2ndInnerSmoothScale", aimbotFlick2ndInnerSmoothScale, 0.1f, 1.0f, 0.55f);
             aimbotFlick2ndInnerMethod = ClampAimMethodOverride(aimbotFlick2ndInnerMethod);
-            ClampFloatSetting("aimOvershootGain", aimOvershootGain, 0.0f, 1.0f, 0.25f);
-            ClampFloatSetting("aimOvershootResetPixels", aimOvershootResetPixels, 1.0f, 250.0f, 56.0f);
-            ClampFloatSetting("visualMaxDist", visualMaxDist, 0.0f, 1000.0f, 100.0f);
-            ClampFloatSetting("lasthealth", lasthealth, 0.0f, 1000.0f, 0.0f);
-            ClampFloatSetting("health", health, 0.0f, 1000.0f, 0.0f);
 
             ClampSetting("triggerbotMode", triggerbotMode, 0, 2, 0);
             ClampSetting("triggerbotKey", triggerbotKey, 0, MaxActivationKeyIndex(), 1);
@@ -6987,6 +5742,12 @@ namespace OW { namespace Config {
             ClampFloatSetting("triggerbotShotInterval", triggerbotShotInterval, 0.0f, 100.0f, 0.0f);
             ClampFloatSetting("triggerbotMinCharge", triggerbotMinCharge, 0.0f, 150.0f, 30.0f);
             ClampFloatSetting("triggerbotMaxCharge", triggerbotMaxCharge, triggerbotMinCharge, 150.0f, 100.0f);
+            ClampFloatSetting("triggerbotDelayMinMs", triggerbotDelayMinMs, 0.0f, 200.0f, 0.0f);
+            ClampFloatSetting("triggerbotDelayMaxMs", triggerbotDelayMaxMs, triggerbotDelayMinMs, 200.0f, 0.0f);
+            ClampFloatSetting("triggerbotClickHoldMaxMs", triggerbotClickHoldMaxMs, 16.0f, 80.0f, 36.0f);
+            ClampFloatSetting("triggerbotHeadIntentMaxWaitMs", triggerbotHeadIntentMaxWaitMs, 15.0f, 70.0f, 40.0f);
+            ClampFloatSetting("triggerbotMaxSweepSpeedDegPerSec", triggerbotMaxSweepSpeedDegPerSec, 100.0f, 1000.0f, 450.0f);
+            ValidateHeroGhostPresetsUnlocked();
             triggerbotBoneMask = NormalizeTriggerBoneMask(triggerbotBoneMask);
             aimbotBoneMask = NormalizeSkeletonBoneMask(aimbotBoneMask);
 
@@ -7002,50 +5763,19 @@ namespace OW { namespace Config {
             ClampSetting("Targetenemyifov", Targetenemyifov, -1, 100000, -1);
             ClampSetting("lastheroid", lastheroid, -2, (std::numeric_limits<int>::max)(), -2);
             ClampSetting("aimMethod", aimMethod, 0, kAimMethodCount - 1, 0);
-            for (size_t index = 0; index < aimBehaviorMethod.size(); ++index) {
-                aimBehaviorMethod[index] = ClampAimMethodIndex(aimBehaviorMethod[index]);
-                aimBehaviorMethodPreset[index] = ClampAimMethodPresetId(aimBehaviorMethodPreset[index]);
-                if (!std::isfinite(aimBehaviorBaseSpeed[index]))
-                    aimBehaviorBaseSpeed[index] = 100.0f;
-                aimBehaviorBaseSpeed[index] = std::clamp(aimBehaviorBaseSpeed[index], 0.0f, 100.0f);
-                aimBehaviorStartLimiterProfiles[index] =
-                    ValidateAimStartLimiterProfile(aimBehaviorStartLimiterProfiles[index]);
-                aimBehaviorMoveSplitMaxPixels[index] = ClampMoveSplitMaxPixels(aimBehaviorMoveSplitMaxPixels[index]);
-                aimBehaviorMoveSplitDelayUs[index] = ClampMoveSplitDelayUs(aimBehaviorMoveSplitDelayUs[index]);
-            }
-            for (float& speedScale : aimMethodAngularSpeedScale) {
-                if (!std::isfinite(speedScale))
-                    speedScale = 100.0f;
-                speedScale = std::clamp(speedScale, 0.0f, 200.0f);
-            }
             ValidateAimCustomPresetsUnlocked();
             ClampSetting("aimbotPredictionMode", aimbotPredictionMode, 0, 2, 0);
-            // Force On/Force Off belonged to the pre-V2 override model. Keep
-            // accepting the persisted field, then publish one normalized
-            // runtime value for all consumers.
             aimbotPredictionMode = 0;
             Prediction = true;
             aimbotFovEntryPredictionMs = ClampFovEntryPredictionMs(aimbotFovEntryPredictionMs);
             aimbotFovEntryMaxOutsideDeg = ClampFovEntryMaxOutsideDeg(aimbotFovEntryMaxOutsideDeg);
             aimBehavior = ClampAimBehaviorIndex(aimBehavior);
-            aimBehaviorPresetId = ClampAimBehaviorPresetId(aimBehaviorPresetId);
-            if (const AimBehaviorPreset* behaviorPreset = FindAimBehaviorPreset(aimBehaviorPresetId))
-                aimBehavior = ClampAimBehaviorIndex(behaviorPreset->behavior);
             ClampSetting("aimbotFirePolicy", aimbotFirePolicy, 0, 6, 0);
             DeriveLegacyFireFlagsFromPolicy(
                 aimbotFirePolicy,
                 aimbotKeepFiring,
                 aimbotAutoshot);
             ApplyAimMode(IsTrackingBehavior(aimBehavior) ? 0 : 1);
-            ClampSetting("aimBezierControlPoints", aimBezierControlPoints, 2, 6, 2);
-            ClampFloatSetting("aimHybridConstantSpeedDeg", aimHybridConstantSpeedDeg, 0.0f, kAimConstantAngularSpeedMaxDeg, 45.0f);
-            ClampFloatSetting("aimHybridMaxSpeedDeg", aimHybridMaxSpeedDeg, 1.0f, kAimConstantAngularSpeedMaxDeg, 720.0f);
-            ClampFloatSetting("aimHybridAccelerationDeg", aimHybridAccelerationDeg, 1.0f, 100000.0f, 1800.0f);
-            ClampFloatSetting("aimHybridDecelerationDeg", aimHybridDecelerationDeg, 1.0f, 100000.0f, 2600.0f);
-            ClampFloatSetting("aimHybridNearRadiusDeg", aimHybridNearRadiusDeg, 0.05f, 30.0f, 3.0f);
-            ClampFloatSetting("aimHybridTargetMotionGain", aimHybridTargetMotionGain, 0.0f, 2.0f, 0.35f);
-            ClampFloatSetting("aimHybridSuddenMotionBoost", aimHybridSuddenMotionBoost, 1.0f, 8.0f, 2.5f);
-            ClampFloatSetting("aimHybridDeadzoneDeg", aimHybridDeadzoneDeg, 0.0f, 2.0f, 0.10f);
             ClampSetting("aimbotTrace", aimbotTrace, 0, 2, 0);
             ClampSetting("aimbotUnlock", aimbotUnlock, 0, 2, 0);
             ClampSetting("aimbotAttack", aimbotAttack, 0, 7, 0);
@@ -7088,6 +5818,7 @@ namespace OW { namespace Config {
                 ClampFloatSetting("kmboxCountsPerRadian", outputCountsPerRadian, 0.1f, 20000.0f, 100.0f);
                 ClampFloatSetting("gameMouseSensitivity", gameMouseSensitivity, 0.01f, 100.0f, 15.0f);
                 ClampFloatSetting("referenceGameSensitivity", referenceGameSensitivity, 0.01f, 100.0f, 15.0f);
+                ClampFloatSetting("scopedRelativeSensitivityPercent", scopedRelativeSensitivityPercent, 10.0f, 100.0f, 37.89f);
                 if (!autoReadGameMouseSensitivity) {
                     detectedGameMouseSensitivity = 0.0f;
                     gameMouseSensitivityAutoDetected = false;
@@ -7104,7 +5835,7 @@ namespace OW { namespace Config {
             const float baseCountsPerRadian = OutputBaseCountsPerRadian();
             const float yawCountsPerRadian = OutputYawCountsPerRadian();
             const float pitchCountsPerRadian = OutputPitchCountsPerRadian();
-            Diagnostics::Aim("config.validated outputEnabled=%d deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f calibratedPitchCountsPerRadian=%.6f baseCountsPerRadian=%.6f gameMouseSensitivity=%.6f effectiveGameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d autoReadGameMouseSensitivity=%d autoDetected=%d hostMouseDpi=%.6f yawCountsPerRadian=%.6f pitchCountsPerRadian=%.6f inputDelayMs=%d suppressWhileMenuOpen=%d aimKey=%d trackingSmooth=%.6f flickSmooth=%.6f aimMethod=%d pidDeadzone=%.6f bezierSpeed=%.6f",
+            Diagnostics::Aim("config.validated outputEnabled=%d deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%d countsPerRadian=%.6f calibratedCountsPerRadian=%.6f calibratedPitchCountsPerRadian=%.6f baseCountsPerRadian=%.6f gameMouseSensitivity=%.6f effectiveGameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d autoReadGameMouseSensitivity=%d autoDetected=%d hostMouseDpi=%.6f yawCountsPerRadian=%.6f pitchCountsPerRadian=%.6f inputDelayMs=%d suppressWhileMenuOpen=%d aimKey=%d trackingSmooth=%.6f flickSmooth=%.6f aimMethod=%d behaviorPresetId=%d",
                 outputEnabled ? 1 : 0,
                 outputDeviceType,
                 outputIp,
@@ -7131,8 +5862,7 @@ namespace OW { namespace Config {
                 Tracking_smooth,
                 Flick_smooth,
                 aimMethod,
-                aimPidDeadzone,
-                aimBezierSpeed);
+                activeBehaviorRef.presetId);
             if (yawCountsPerRadian <= 1.0f) {
                 Diagnostics::Aim("config.warning yawCountsPerRadian=%.6f is very low; small angle deltas may remain sub-count for many frames",
                     yawCountsPerRadian);
@@ -7198,10 +5928,9 @@ namespace OW { namespace Config {
                 aimbotMinCharge, aimbotMaxCharge, ToText(aimbotIgnoreInvisible).c_str(), aimbotTrace,
                 aimbotUnlock, aimbotLockTime, aimbotMaxDist, aimbotMinDist, aimbotAttack, aimbotTeam,
                 aimbotPriority);
-            LogConfig(level, "Dump: aim flick2nd triggerGate=%s boxPadding=%.3f innerRadius=%.3f innerSmoothScale=%.3f overshoot=%s overshootGain=%.3f overshootResetPx=%.3f",
+            LogConfig(level, "Dump: aim flick2nd triggerGate=%s boxPadding=%.3f innerRadius=%.3f innerSmoothScale=%.3f",
                 ToText(aimbotFlick2ndTriggerGate).c_str(),
-                aimbotFlick2ndBoxPadding, aimbotFlick2ndInnerRadius, aimbotFlick2ndInnerSmoothScale,
-                 ToText(aimOvershootCurve).c_str(), aimOvershootGain, aimOvershootResetPixels);
+                aimbotFlick2ndBoxPadding, aimbotFlick2ndInnerRadius, aimbotFlick2ndInnerSmoothScale);
             LogConfig(level, "Dump: magnetic phase intervalMs=%.3f postPauseMs=%.3f recoveryMs=%.3f pauseScale=(yaw=%.3f,pitch=%.3f) preFire=(windowMs=%.3f,scale=%.3f)",
                 aimbotMagneticShotIntervalMs,
                 aimbotMagneticPostFirePauseMs,
@@ -7210,51 +5939,20 @@ namespace OW { namespace Config {
                 aimbotMagneticPostFirePitchScale,
                 aimbotMagneticPreFireBoostWindowMs,
                 aimbotMagneticPreFireBoostScale);
-            LogConfig(level, "Dump: aim method method=%d pidP=%.3f pidI=%.3f pidD=%.3f pidMaxIntegral=%.3f pidDeadzone=%.3f bezierControlPoints=%d bezierCurvature=%.3f bezierSpeed=%.3f piecewiseDeg=(%.3f,%.3f,%.3f) piecewiseScale=(%.3f,%.3f,%.3f) accelLimited=%.3f constantDegPerSec=%.3f hybrid=(constant=%.3f max=%.3f accel=%.3f decel=%.3f near=%.3f motion=%.3f boost=%.3f deadzone=%.3f) speedScale=(%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f)",
-                aimMethod, aimPidP, aimPidI, aimPidD, aimPidMaxIntegral, aimPidDeadzone,
-                aimBezierControlPoints, aimBezierCurvature, aimBezierSpeed,
-                AimPiecewiseNearDegrees(), AimPiecewiseMidDegrees(), AimPiecewiseFarDegrees(),
-                AimPiecewiseNearScale(), AimPiecewiseMidScale(), AimPiecewiseFarScale(),
-                AimMethodAcceleration(4),
-                AimConstantAngularSpeedDeg(),
-                aimHybridConstantSpeedDeg, aimHybridMaxSpeedDeg,
-                aimHybridAccelerationDeg, aimHybridDecelerationDeg,
-                aimHybridNearRadiusDeg, aimHybridTargetMotionGain,
-                aimHybridSuddenMotionBoost,
-                aimHybridDeadzoneDeg,
-                aimMethodAngularSpeedScale[0], aimMethodAngularSpeedScale[1],
-                aimMethodAngularSpeedScale[2], aimMethodAngularSpeedScale[3],
-                aimMethodAngularSpeedScale[4], aimMethodAngularSpeedScale[5],
-                aimMethodAngularSpeedScale[6]);
-            LogConfig(level, "Dump: aim behavior moveSplit enabled=(%s,%s,%s,%s) maxPixels=(%d,%d,%d,%d) delayUs=(%d,%d,%d,%d)",
-                ToText(AimBehaviorMoveSplitEnabled(0)).c_str(),
-                ToText(AimBehaviorMoveSplitEnabled(1)).c_str(),
-                ToText(AimBehaviorMoveSplitEnabled(2)).c_str(),
-                ToText(AimBehaviorMoveSplitEnabled(3)).c_str(),
-                AimBehaviorMoveSplitMaxPixels(0),
-                AimBehaviorMoveSplitMaxPixels(1),
-                AimBehaviorMoveSplitMaxPixels(2),
-                AimBehaviorMoveSplitMaxPixels(3),
-                AimBehaviorMoveSplitDelayUs(0),
-                AimBehaviorMoveSplitDelayUs(1),
-                AimBehaviorMoveSplitDelayUs(2),
-                AimBehaviorMoveSplitDelayUs(3));
-            const AimStartLimiterProfile trackingStartLimiter =
-                ResolveAimStartLimiterProfile(kAimBehaviorTracking);
-            const AimBehaviorPreset* trackingBehaviorPreset =
-                ActiveAimBehaviorPreset(kAimBehaviorTracking);
-            LogConfig(level, "Dump: tracking startLimiter source=%s presetId=%d enabled=%s initialCapDegPerSec=%.3f capRiseDegPerSec2=%.3f restartOnTargetChange=%s",
-                trackingBehaviorPreset ? "behavior_preset" : "class_default",
-                trackingBehaviorPreset ? trackingBehaviorPreset->id : -1,
-                ToText(trackingStartLimiter.enabled).c_str(),
-                trackingStartLimiter.initialCapDegPerSec,
-                trackingStartLimiter.capRiseDegPerSec2,
-                ToText(trackingStartLimiter.restartOnTargetChange).c_str());
+            LogConfig(level, "Dump: remake behaviorPreset id=%d name=%s gate=%s planner=%s renderer=%s countModel=%s q16=%s speedScale=%.1f",
+                activeResolvedBehaviorPreset.id,
+                activeResolvedBehaviorPreset.name.c_str(),
+                OW::Remake::EngagementGateName(activeResolvedBehaviorPreset.engagementGate),
+                OW::Remake::TrajectoryPlannerName(activeResolvedBehaviorPreset.planner),
+                OW::Remake::OutputRendererName(activeResolvedBehaviorPreset.renderer),
+                OW::Remake::CountConversionKindName(activeResolvedBehaviorPreset.countModel),
+                ToText(activeResolvedBehaviorPreset.useQ16Convergence).c_str(),
+                activeResolvedBehaviorPreset.speedScale);
             LogConfig(level, "Dump: hero GenjiBlade=%s AutoShiftGenji=%s",
                 ToText(GenjiBlade).c_str(), ToText(AutoShiftGenji).c_str());
             LogConfig(level, "Dump: shoot shooted=%s lasttime=%d reloading=%s",
                 ToText(shooted).c_str(), lasttime, ToText(reloading).c_str());
-            LogConfig(level, "Dump: output enabled=%s deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%s mac=%s comPort=%s countsPerRadian=%.3f calibratedCountsPerRadian=%.3f calibratedPitchCountsPerRadian=%.3f gameMouseSensitivity=%.3f effectiveGameMouseSensitivity=%.3f referenceGameSensitivity=%.3f autoScaleByGameSensitivity=%s autoReadGameMouseSensitivity=%s autoDetectedGameSensitivity=%s hostMouseDpi=%.3f detectedHostMouseDpi=%.3f hostMouseDpiAutoDetected=%s inputDelayMs=%d debugLog=%s suppressWhileMenuOpen=%s",
+            LogConfig(level, "Dump: output enabled=%s deviceType=%d ip=%s commandPort=%d monitorPortSetting=%d effectiveMonitorPort=%d manualOverride=%s mac=%s comPort=%s countsPerRadian=%.3f calibratedCountsPerRadian=%.3f calibratedPitchCountsPerRadian=%.3f gameMouseSensitivity=%.3f effectiveGameMouseSensitivity=%.3f referenceGameSensitivity=%.3f autoScaleByGameSensitivity=%s autoReadGameMouseSensitivity=%s autoDetectedGameSensitivity=%s autoScopedZoomCompensation=%s scopedRelativeSensitivityPercent=%.2f hostMouseDpi=%.3f detectedHostMouseDpi=%.3f hostMouseDpiAutoDetected=%s inputDelayMs=%d debugLog=%s suppressWhileMenuOpen=%s",
                 ToText(outputEnabled).c_str(), outputDeviceType, outputIp, outputPort, outputMonitorPort,
                 EffectiveOutputMonitorPort(), ToText(outputMonitorPortManualOverride).c_str(), outputMac,
                 outputComPort, outputCountsPerRadian, calibratedCountsPerRadian, calibratedPitchCountsPerRadian,
@@ -7262,6 +5960,8 @@ namespace OW { namespace Config {
                 ToText(autoScaleByGameSensitivity).c_str(),
                 ToText(autoReadGameMouseSensitivity).c_str(),
                 ToText(gameMouseSensitivityAutoDetected).c_str(),
+                ToText(autoScopedZoomCompensation).c_str(),
+                scopedRelativeSensitivityPercent,
                 hostMouseDpi, detectedHostMouseDpi,
                 ToText(hostMouseDpiAutoDetected).c_str(), outputInputDelayMs,
                 ToText(outputDebugLog).c_str(),
@@ -7295,6 +5995,8 @@ namespace OW { namespace Config {
         std::lock_guard<std::mutex> lock(mutex);
         ScopedConfigAuthority authority;
         ResetHeroDefaultsUnlocked();
+        gSystemHeroFallbackReady = false;
+        SyncSystemHeroFallbackPresetIdUnlocked();
         LogConfig(Diagnostics::LogLevel::Info, "Current per-hero config reset to defaults.");
     }
 
@@ -7354,6 +6056,7 @@ namespace OW { namespace Config {
         gSystemHeroFallback.trigger.action = preset.trigger.action;
         ApplyHeroAimPresetUnlocked(preset);
         gSystemHeroFallbackReady = true;
+        SyncSystemHeroFallbackPresetIdUnlocked();
     }
 
     void SetSystemTriggerPreset(const HeroPreset& rawPreset)
@@ -7370,6 +6073,84 @@ namespace OW { namespace Config {
         gSystemHeroFallback.targetTeam = preset.targetTeam;
         ApplyHeroTriggerPresetUnlocked(preset);
         gSystemHeroFallbackReady = true;
+        SyncSystemHeroFallbackPresetIdUnlocked();
+    }
+
+    GhostPreset ValidateGhostPreset(GhostPreset preset)
+    {
+        return ValidateGhostPresetValue(std::move(preset));
+    }
+
+    GhostPreset GetSystemGhostPreset()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority(false);
+        return ValidateGhostPresetValue(systemGhostPreset);
+    }
+
+    void SetSystemGhostPreset(const GhostPreset& preset)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
+        systemGhostPreset = ValidateGhostPresetValue(preset);
+        if (systemGhostPreset.mode == 2)
+            ghostToggleActive = false;
+    }
+
+    bool HasHeroGhostPreset(uint64_t heroId)
+    {
+        if (heroId == 0)
+            return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority(false);
+        return heroGhostPresets.find(heroId) != heroGhostPresets.end();
+    }
+
+    GhostPreset GetHeroGhostPresetOrDefault(uint64_t heroId)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority(false);
+        if (heroId != 0) {
+            const auto it = heroGhostPresets.find(heroId);
+            if (it != heroGhostPresets.end())
+                return ValidateGhostPresetValue(it->second);
+        }
+        return ValidateGhostPresetValue(systemGhostPreset);
+    }
+
+    void SetHeroGhostPreset(uint64_t heroId, const GhostPreset& preset)
+    {
+        if (heroId == 0) {
+            SetSystemGhostPreset(preset);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
+        const GhostPreset validated = ValidateGhostPresetValue(preset);
+        heroGhostPresets[heroId] = validated;
+        if (validated.mode == 2)
+            ghostToggleActive = false;
+    }
+
+    void ClearHeroGhostPreset(uint64_t heroId)
+    {
+        if (heroId == 0)
+            return;
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
+        heroGhostPresets.erase(heroId);
+    }
+
+    GhostPreset ResolveEffectiveGhostPreset(uint64_t heroId)
+    {
+        ScopedConfigRead readScope;
+        if (heroId != 0) {
+            const auto& store = Read_heroGhostPresets();
+            const auto it = store.find(heroId);
+            if (it != store.end())
+                return ValidateGhostPresetValue(it->second);
+        }
+        return ValidateGhostPresetValue(Read_systemGhostPreset());
     }
 
     void NormalizeHeroPresets()
@@ -7418,6 +6199,7 @@ namespace OW { namespace Config {
         {
             WriteStringValue(path, "Alert", "settingsJson", V2::Alerts::EncodeSettings(V2::Alerts::GetSettings()).c_str());
             WriteIntValue(path, kMetaSection, kVersionKey, kCurrentConfigVersion);
+            WriteIntValue(path, kMetaSection, kRemakeSchemaVersionKey, OW::Remake::kRemakeSchemaVersion);
             SaveAimbotSettingsUnlocked(path);
             SaveAimMethodSettingsUnlocked(path);
             SaveOutputSettingsUnlocked(path);
@@ -7433,65 +6215,27 @@ namespace OW { namespace Config {
                     ? gSystemHeroFallback
                     : MakeHeroPresetFromCurrentUnlocked()),
                 defaults.GetAllocator());
-            WriteStringValue(path, kAimbotSection, "globalDefaultsJson", ModeJson::Encode(value).c_str());
+            rapidjson::StringBuffer globalBuf;
+            rapidjson::Writer<rapidjson::StringBuffer> globalWriter(globalBuf);
+            value.Accept(globalWriter);
+            WriteStringValue(path, kAimbotSection, "globalDefaultsJson", globalBuf.GetString());
 
-            WriteBoolValue(path, "Global", "draw_hp_pack", draw_hp_pack);
-            WriteBoolValue(path, "Global", "crosscircle", crosscircle);
-            WriteBoolValue(path, "Global", "eyeray", eyeray);
-            WriteBoolValue(path, "Global", "draw_info", draw_info);
-            WriteBoolValue(path, "Global", "drawbattletag", drawbattletag);
-            WriteBoolValue(path, "Global", "drawhealth", drawhealth);
-            WriteBoolValue(path, "Global", "healthbar", healthbar);
-            WriteBoolValue(path, "Global", "healthbar2", healthbar2);
-            WriteBoolValue(path, "Global", "dist", dist);
-            WriteFixedFloatValue(path, "Global", "visualMaxDist", visualMaxDist);
-            WriteBoolValue(path, "Global", "name", name);
-            WriteBoolValue(path, "Global", "ult", ult);
+            VisitGlobalDirectSettings(
+                [&](const char* key, bool v) { WriteBoolValue(path, "Global", key, v); },
+                [&](const char* key, int v) { WriteIntValue(path, "Global", key, v); },
+                [&](const char* key, float v) { WriteFixedFloatValue(path, "Global", key, v); });
             WriteBoolValue(path, "Global", "gameOutlines", gameOutlines);
             WriteBoolValue(path, "Global", "gameOutlineVisibleOnly", gameOutlineVisibleOnly);
             WriteBoolValue(path, "Global", "gameOutlineRainbow", gameOutlineRainbow);
             WriteBoolValue(path, "Global", "gameOutlineTargetColor", gameOutlineTargetColor);
-            WriteBoolValue(path, "Global", "draw_skel", draw_skel);
-            WriteBoolValue(path, "Global", "draw_avatar", draw_avatar);
-            WriteBoolValue(path, "Global", "draw_hitbox", draw_hitbox);
-            WriteBoolValue(path, "Global", "skillinfo", skillinfo);
-            WriteIntValue(path, "Global", "ultimateRosterFilter", ultimateRosterFilter);
-            WriteBoolValue(path, "Global", "showOverlayInfo", showOverlayInfo);
-            WriteBoolValue(path, "Global", "showSlotStatus", showSlotStatus);
-            WriteIntValue(path, "Global", "heroStatusStyle", heroStatusStyle);
-            WriteFixedFloatValue(path, "Global", "radarPosX", radarPosX);
-            WriteFixedFloatValue(path, "Global", "radarPosY", radarPosY);
-            WriteFixedFloatValue(path, "Global", "radarScale", radarScale);
-            WriteFixedFloatValue(path, "Global", "slotPosX", slotPosX);
-            WriteFixedFloatValue(path, "Global", "slotPosY", slotPosY);
-            WriteFixedFloatValue(path, "Global", "heroStatusPosX", heroStatusPosX);
-            WriteFixedFloatValue(path, "Global", "heroStatusPosY", heroStatusPosY);
-            WriteFixedFloatValue(path, "Global", "heroStatusScale", heroStatusScale);
-
-            WriteBoolValue(path, "Global", "radar", radar);
-            WriteBoolValue(path, "Global", "radarline", radarline);
-            WriteBoolValue(path, "Global", "drawline", drawline);
-            WriteBoolValue(path, "Global", "draw_fov", draw_fov);
-            WriteBoolValue(path, "Global", "boxPerfMode", boxPerfMode);
-            WriteBoolValue(path, "Global", "boxPerfFastRect", boxPerfFastRect);
-            WriteBoolValue(path, "Global", "drawTrackingDeadzones", drawTrackingDeadzones);
-            WriteIntValue(path, "Global", "MenuToggleKey", MenuToggleKey);
-            WriteIntValue(path, "Global", "CacheRefreshKey", CacheRefreshKey);
-            WriteIntValue(path, "Global", "ReconnectKey", ReconnectKey);
             WriteIntValue(path, "Global", "remoteCursorMode", std::clamp(remoteCursorMode, 0, 2));
-            WriteIntValue(path, "Global", "remoteCursorKey", remoteCursorKey);
             WriteStringValue(path, "Global", "remoteCursorDelta", std::to_string(remoteCursorDelta).c_str());
-            WriteIntValue(path, "Global", "remoteCursorHostWidth", remoteCursorHostWidth);
-            WriteIntValue(path, "Global", "remoteCursorHostHeight", remoteCursorHostHeight);
             DeleteValue(path, "Global", "lastConfigProfile");
             WriteIntValue(path, "Global", "uiLanguage", ClampUiLanguage(uiLanguage));
             WriteIntValue(path, "Global", "overlayFrameLimit", std::clamp(overlayFrameLimit, 0, 2000));
             WriteIntValue(path, "Global", "entityHotRateHz",
                 NormalizeEntityHotRateHz(entityHotRateHz.load(std::memory_order_acquire)));
-            WriteBoolValue(path, "Global", "overlayTransparentBackground", overlayTransparentBackground);
             WriteColor(path, "Global", "overlaySolidBackgroundColor", overlaySolidBackgroundColor);
-            WriteIntValue(path, "Global", "manualScreenWidth", manualScreenWidth);
-            WriteIntValue(path, "Global", "manualScreenHeight", manualScreenHeight);
             WriteColor(path, "Global", "EnemyCol", EnemyCol);
             WriteColor(path, "Global", "fovcol", fovcol);
             WriteColor(path, "Global", "invisenargb", invisnenargb);
@@ -7510,9 +6254,13 @@ namespace OW { namespace Config {
         struct PersistedConfigContents {
             std::string system;
             std::shared_ptr<const std::string> heroes;
+            std::shared_ptr<const std::string> behaviorPresets;
             bool operator==(const PersistedConfigContents& other) const {
-                return system == other.system && (heroes == other.heroes ||
-                    (heroes && other.heroes && *heroes == *other.heroes));
+                const bool sameHeroes = heroes == other.heroes ||
+                    (heroes && other.heroes && *heroes == *other.heroes);
+                const bool samePresets = behaviorPresets == other.behaviorPresets ||
+                    (behaviorPresets && other.behaviorPresets && *behaviorPresets == *other.behaviorPresets);
+                return system == other.system && sameHeroes && samePresets;
             }
         };
         struct HeroDocumentCache {
@@ -7522,6 +6270,11 @@ namespace OW { namespace Config {
             std::shared_ptr<const V2::HeroSettings::Store> settings;
             std::shared_ptr<const std::string> contents;
         } heroDocumentCache;
+        struct BehaviorPresetsCache {
+            std::string path;
+            uint64_t configVersion = 0;
+            std::shared_ptr<const std::string> contents;
+        } behaviorPresetsCache;
         struct AutoSaveState {
             std::string path;
             PersistedConfigContents observed, saved;
@@ -7572,6 +6325,16 @@ namespace OW { namespace Config {
 #endif
             }
             contents.heroes = heroDocumentCache.contents;
+            if (!reuseHeroDocument || !behaviorPresetsCache.contents ||
+                behaviorPresetsCache.path != path ||
+                behaviorPresetsCache.configVersion != configValuesVersion) {
+                auto nextPresets = std::make_shared<const std::string>(
+                    BehaviorPresetJson::EncodeLibrary(behaviorPresets, false));
+                if (behaviorPresetsCache.contents && *behaviorPresetsCache.contents == *nextPresets)
+                    nextPresets = behaviorPresetsCache.contents;
+                behaviorPresetsCache = { path, configValuesVersion, std::move(nextPresets) };
+            }
+            contents.behaviorPresets = behaviorPresetsCache.contents;
             return contents;
         }
 
@@ -7711,43 +6474,17 @@ namespace OW { namespace Config {
             rapidjson::Document defaults;
             defaults.Parse(ReadString(ini, kAimbotSection, "globalDefaultsJson", "{}").c_str());
             if (!defaults.HasParseError() && defaults.IsObject() && !defaults.ObjectEmpty())
-                ApplyHeroPresetUnlocked(ReadHeroPresetJson(defaults, MakeHeroPresetFromCurrentUnlocked(), false, false));
+                ApplyHeroPresetUnlocked(ReadHeroPresetJson(defaults, MakeHeroPresetFromCurrentUnlocked(), false, false), /*syncHumanizer=*/false);
         }
 
-        void ApplySystemConfigMigrationDefaultsUnlocked(int fileVersion)
-        {
-            if (fileVersion < kVisualOverlayCleanupVersion)
-                draw_skel = false;
-            if (fileVersion >= kDefaultAimPolicyVersion)
-                return;
-
-            const bool stillExactV13AimDefaults =
-                SameFloatForDefaultMigration(Fov, 100.0f) &&
-                SameFloatForDefaultMigration(Fov2, 100.0f) &&
-                SameFloatForDefaultMigration(Smooth, 5.0f) &&
-                IsTrackingBehavior(aimBehavior) &&
-                aimbotFirePolicy == static_cast<int>(OW::FirePolicyType::HoldWhileTracking) &&
-                aimbotKeepFiring &&
-                !aimbotAutoshot &&
-                !aimbotRequireActionHeld;
-            if (stillExactV13AimDefaults) {
-                Fov = kDefaultFovDeg;
-                Fov2 = kDefaultFovDeg;
-                Smooth = 20.0f;
-                aimbotFirePolicy = static_cast<int>(OW::FirePolicyType::ManualOnly);
-                aimbotKeepFiring = false;
-                aimbotAutoshot = false;
-            }
-        }
-
-        void ApplyLoadedHeroPresetsUnlocked(uint64_t heroId)
+        void ApplyLoadedHeroPresetsUnlocked(uint64_t heroId, bool syncHumanizer = true)
         {
             if (heroId == 0)
                 return;
 
             HeroPreset preset{};
             if (TryGetHeroPresetFromStore(HeroPresetSlotKind::Aim, heroId, preset))
-                ApplyHeroAimPresetUnlocked(preset);
+                ApplyHeroAimPresetUnlocked(preset, syncHumanizer);
             if (TryGetHeroPresetFromStore(HeroPresetSlotKind::Trigger, heroId, preset))
                 ApplyHeroTriggerPresetUnlocked(preset);
         }
@@ -8013,6 +6750,9 @@ namespace OW { namespace Config {
 
         rapidjson::Document heroDocument;
         if (!ReadHeroConfigForLoad(HeroConfigPath(path), heroDocument)) return ConfigLoadResult::Failed;
+        std::vector<OW::Remake::BehaviorPreset> loadedBehaviorPresets;
+        if (!ReadBehaviorPresetsForLoad(BehaviorPresetsPath(path), loadedBehaviorPresets))
+            return ConfigLoadResult::Failed;
         if(!heroDocument.IsNull() && !heroDocument.HasMember("heroSettings")) {
             for(const auto& source:{path,HeroConfigPath(path)})if(PathIsRegularFile(source)) {
                 const auto backup=source+".before-ui-20261109.bak";
@@ -8053,17 +6793,23 @@ namespace OW { namespace Config {
         ResetAimMethodDefaultsUnlocked();
         ResetGlobalDefaultsUnlocked();
         gSystemHeroFallbackReady = false;
+        SyncSystemHeroFallbackPresetIdUnlocked();
 
         IniFile ini;
         if (!LoadIniFile(path, ini)) {
             config_version = kCurrentConfigVersion;
+            behaviorPresets = std::move(loadedBehaviorPresets);
+            nextBehaviorPresetId = (std::max)(
+                OW::Remake::kBuiltInPresetCount,
+                NextCustomPresetId(behaviorPresets));
             migrationSaved = LoadHeroConfigOrMigrateUnlocked(HeroConfigPath(path), nullptr, &heroDocument);
             LogConfig(Diagnostics::LogLevel::Warn,
                 "%s is missing or unreadable; using all documented defaults.",
                 path.c_str());
             gSystemHeroFallback = MakeHeroPresetFromCurrentUnlocked();
             gSystemHeroFallbackReady = true;
-            ApplyLoadedHeroPresetsUnlocked(heroId);
+            SyncSystemHeroFallbackPresetIdUnlocked();
+            ApplyLoadedHeroPresetsUnlocked(heroId, /*syncHumanizer=*/false);
             ValidateUnlocked();
             DumpUnlocked(Diagnostics::LogLevel::Debug);
             return migrationSaved ? ConfigLoadResult::Loaded : ConfigLoadResult::MigrationSaveFailed;
@@ -8072,13 +6818,18 @@ namespace OW { namespace Config {
         const int fileVersion = ReadInt(ini, kMetaSection, kVersionKey, 0);
         if (fileVersion > kCurrentConfigVersion) {
             config_version = kCurrentConfigVersion;
+            behaviorPresets = std::move(loadedBehaviorPresets);
+            nextBehaviorPresetId = (std::max)(
+                OW::Remake::kBuiltInPresetCount,
+                NextCustomPresetId(behaviorPresets));
             LogConfig(Diagnostics::LogLevel::Warn,
                 "Config version %d is newer than supported version %d; resetting to defaults.",
                 fileVersion, kCurrentConfigVersion);
             migrationSaved = LoadHeroConfigOrMigrateUnlocked(HeroConfigPath(path), nullptr, &heroDocument);
             gSystemHeroFallback = MakeHeroPresetFromCurrentUnlocked();
             gSystemHeroFallbackReady = true;
-            ApplyLoadedHeroPresetsUnlocked(heroId);
+            SyncSystemHeroFallbackPresetIdUnlocked();
+            ApplyLoadedHeroPresetsUnlocked(heroId, /*syncHumanizer=*/false);
             ValidateUnlocked();
             DumpUnlocked(Diagnostics::LogLevel::Debug);
             return migrationSaved ? ConfigLoadResult::Loaded : ConfigLoadResult::MigrationSaveFailed;
@@ -8092,6 +6843,10 @@ namespace OW { namespace Config {
         }
         config_version = kCurrentConfigVersion;
 
+        behaviorPresets = std::move(loadedBehaviorPresets);
+        nextBehaviorPresetId = (std::max)(
+            OW::Remake::kBuiltInPresetCount,
+            NextCustomPresetId(behaviorPresets));
         LoadSystemConfigUnlocked(ini);
         if (hadOutputProfiles && KeyExists(ini, "KMBox", "OutputProfiles")) {
             V2::Output::ProfileConfig::Store decodedProfiles;
@@ -8107,15 +6862,14 @@ namespace OW { namespace Config {
                     "Invalid OutputProfiles reload; preserved all previously valid device profiles.");
             }
         }
-        if (needsMigration)
-            ApplySystemConfigMigrationDefaultsUnlocked(fileVersion);
         migrationSaved = LoadHeroConfigOrMigrateUnlocked(HeroConfigPath(path), &ini, &heroDocument, true);
         gSystemHeroFallback = MakeHeroPresetFromCurrentUnlocked();
         gSystemHeroFallbackReady = true;
-        ApplyLoadedHeroPresetsUnlocked(heroId);
+        SyncSystemHeroFallbackPresetIdUnlocked();
+        ApplyLoadedHeroPresetsUnlocked(heroId, /*syncHumanizer=*/false);
         ValidateUnlocked();
         const bool migratedModes = heroDocument.IsNull() || ReadJsonInt(heroDocument, "version", 1) < 19;
-        if ((needsMigration || migratedModes || gDefaultBehaviorModesChanged) && !SaveSystemConfigUnlocked(path)) migrationSaved = false;
+        if ((needsMigration || migratedModes) && !SaveSystemConfigUnlocked(path)) migrationSaved = false;
         // Persist definitions first so a failed INI write cannot leave dangling Slot IDs.
         if (migrationSaved && gLastHeroConfigNeedsSave) {
             migrationSaved = SaveHeroPresetsUnlocked(HeroConfigPath(path));
@@ -8167,11 +6921,13 @@ namespace OW { namespace Config {
         struct AllConfigSaveSnapshot {
             std::string path;
             std::string heroPath;
+            std::string behaviorPresetsPath;
             std::string fallbackProfileName;
             std::string systemComparable;
             std::vector<IniWriteOp> iniOps;
             std::shared_ptr<const ConfigValues> configSnapshot;
             std::shared_ptr<const V2::HeroSettings::Store> heroSettings;
+            std::shared_ptr<const std::string> compactBehaviorPresets;
             uint64_t configVersion = 0;
             uint64_t profilesVersion = 0;
         };
@@ -8179,9 +6935,11 @@ namespace OW { namespace Config {
         bool PrepareAllConfigSaveSnapshotLocked(const std::string& path, AllConfigSaveSnapshot& out)
         {
             const std::string heroPath = HeroConfigPath(path);
+            const std::string presetsPath = BehaviorPresetsPath(path);
             {
                 ScopedConfigAuthority authority(true);
                 if (!HeroSaveAllowed(heroPath)) return false;
+                if (!BehaviorPresetsSaveAllowed(presetsPath)) return false;
                 ValidateUnlocked();
                 CaptureSystemOpsUnlocked(path, out.systemComparable, out.iniOps);
                 out.fallbackProfileName = configFileName;
@@ -8190,14 +6948,30 @@ namespace OW { namespace Config {
             }
             out.path = path;
             out.heroPath = heroPath;
+            out.behaviorPresetsPath = presetsPath;
             out.configSnapshot = EnsurePublishedSnapshotUnlocked();
             out.configVersion = configValuesVersion;
             return true;
         }
 
         bool WriteAllConfigSnapshotUnlockedIo(const AllConfigSaveSnapshot& snap,
-                                              std::shared_ptr<const std::string>& outCompactHero)
+                                              std::shared_ptr<const std::string>& outCompactHero,
+                                              std::shared_ptr<const std::string>* outCompactPresets = nullptr)
         {
+            // Persist BehaviorPreset definitions FIRST so a failed write can never leave
+            // config.ini or config.heroes.json referencing dangling preset IDs on disk.
+            if (snap.configSnapshot) {
+                const auto& presets = snap.configSnapshot->behaviorPresets.Read();
+                std::string presetErr;
+                if (!BehaviorPresetJson::SaveLibraryAtomic(snap.behaviorPresetsPath, presets, &presetErr)) {
+                    PersistenceError() = "Behavior presets were not saved; system/hero unchanged. " + presetErr;
+                    return false;
+                }
+                if (outCompactPresets) {
+                    *outCompactPresets = std::make_shared<const std::string>(
+                        BehaviorPresetJson::EncodeLibrary(presets, false));
+                }
+            }
             if (!WriteSystemConfigFromOps(snap.path, snap.iniOps))
                 return false;
             if (!SaveHeroPresetsFromSnapshot(
@@ -8213,26 +6987,34 @@ namespace OW { namespace Config {
         }
 
         void CommitSavedAllConfigAutoSaveLocked(const AllConfigSaveSnapshot& snap,
-                                                std::shared_ptr<const std::string> savedCompactHero)
+                                                std::shared_ptr<const std::string> savedCompactHero,
+                                                std::shared_ptr<const std::string> savedCompactPresets = nullptr)
         {
             if (heroDocumentCache.contents && savedCompactHero && *heroDocumentCache.contents == *savedCompactHero)
                 savedCompactHero = heroDocumentCache.contents;
-            if (configValuesVersion == snap.configVersion &&
-                predictionProfilesVersion.load(std::memory_order_acquire) == snap.profilesVersion &&
-                V2::HeroSettings::Snapshot() == snap.heroSettings) {
-                heroDocumentCache = {
-                    snap.path,
-                    snap.configVersion,
-                    snap.profilesVersion,
-                    snap.heroSettings,
-                    savedCompactHero
-                };
+            if (behaviorPresetsCache.contents && savedCompactPresets && *behaviorPresetsCache.contents == *savedCompactPresets)
+                savedCompactPresets = behaviorPresetsCache.contents;
+            if (configValuesVersion == snap.configVersion) {
+                if (savedCompactPresets) {
+                    behaviorPresetsCache = {
+                        snap.path,
+                        snap.configVersion,
+                        savedCompactPresets
+                    };
+                }
+                if (predictionProfilesVersion.load(std::memory_order_acquire) == snap.profilesVersion &&
+                    V2::HeroSettings::Snapshot() == snap.heroSettings) {
+                    heroDocumentCache = {
+                        snap.path,
+                        snap.configVersion,
+                        snap.profilesVersion,
+                        snap.heroSettings,
+                        savedCompactHero
+                    };
+                }
             }
             if (autoSave.path == snap.path) {
-                autoSave.saved = PersistedConfigContents{ snap.systemComparable, savedCompactHero };
-                // Record the exact persisted snapshot as last observed so any concurrent INI or hero edit
-                // made during disk I/O is detected on the next PollAutoSave with a fresh debounce window
-                // (or flushed immediately when flush=true) without firing on a stale changedMs timestamp.
+                autoSave.saved = PersistedConfigContents{ snap.systemComparable, savedCompactHero, savedCompactPresets };
                 autoSave.observed = autoSave.saved;
                 autoSave.pending = false;
                 autoSave.retryMs = 0;
@@ -8258,11 +7040,12 @@ namespace OW { namespace Config {
                     return AsyncSaveAttempt::Failed;
             }
             std::shared_ptr<const std::string> savedCompactHero;
-            if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero))
+            std::shared_ptr<const std::string> savedCompactPresets;
+            if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero, &savedCompactPresets))
                 return AsyncSaveAttempt::Failed;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero));
+                CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero), std::move(savedCompactPresets));
             }
             return AsyncSaveAttempt::Saved;
         }
@@ -8278,14 +7061,16 @@ namespace OW { namespace Config {
                 return AutoSaveResult::Idle;
             }
             const std::string heroPath = HeroConfigPath(path);
+            const std::string presetsPath = BehaviorPresetsPath(path);
 
             AllConfigSaveSnapshot saveSnap;
             bool shouldSave = false;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 // Phase 1: briefly hold Config::mutex to capture comparable system text and decide
-                // whether the hero JSON comparison cache must be rebuilt outside Config::mutex.
+                // whether hero JSON or behavior presets JSON comparison caches must be rebuilt outside Config::mutex.
                 std::string currentSystem;
                 std::shared_ptr<const std::string> cachedHeroContents;
+                std::shared_ptr<const std::string> cachedPresetsContents;
                 std::shared_ptr<const ConfigValues> heroBuildSnapshot;
                 std::shared_ptr<const V2::HeroSettings::Store> heroBuildSettings;
                 std::string heroBuildFallbackName;
@@ -8293,11 +7078,13 @@ namespace OW { namespace Config {
                 uint64_t heroBuildProfilesVersion = 0;
                 bool needsReset = false;
                 bool needsHeroBuild = false;
+                bool needsPresetsBuild = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     {
                         ScopedConfigAuthority authority(false);
-                        if (!HeroSaveAllowed(heroPath)) return AutoSaveResult::Failed;
+                        if (!HeroSaveAllowed(heroPath) || !BehaviorPresetsSaveAllowed(presetsPath))
+                            return AutoSaveResult::Failed;
                         needsReset = (autoSave.path != path);
                         std::vector<IniWriteOp> unusedOps;
                         CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
@@ -8309,28 +7096,40 @@ namespace OW { namespace Config {
                             heroDocumentCache.configVersion != heroBuildConfigVersion ||
                             heroDocumentCache.predictionProfilesVersion != heroBuildProfilesVersion ||
                             heroDocumentCache.settings != heroBuildSettings;
+                        needsPresetsBuild = needsReset || !behaviorPresetsCache.contents ||
+                            behaviorPresetsCache.path != path ||
+                            behaviorPresetsCache.configVersion != heroBuildConfigVersion;
                         if (needsHeroBuild) {
                             heroBuildFallbackName = configFileName;
                         } else {
                             cachedHeroContents = heroDocumentCache.contents;
                         }
+                        if (!needsPresetsBuild) {
+                            cachedPresetsContents = behaviorPresetsCache.contents;
+                        }
                     }
-                    if (needsHeroBuild)
+                    if (needsHeroBuild || needsPresetsBuild)
                         heroBuildSnapshot = EnsurePublishedSnapshotUnlocked();
                 }
 
-                // Phase 2: build compact hero JSON outside Config::mutex so readers/UI never block.
+                // Phase 2: build compact hero & behavior-presets JSON outside Config::mutex so readers/UI never block.
                 std::shared_ptr<const std::string> builtHeroContents;
+                std::shared_ptr<const std::string> builtPresetsContents;
                 if (needsHeroBuild) {
                     rapidjson::Document doc = HeroPresetsDocumentFromSnapshot(
                         heroPath, heroBuildFallbackName, heroBuildSnapshot, heroBuildSettings);
                     builtHeroContents = SerializeCompactJsonDocument(doc);
+                }
+                if (needsPresetsBuild && heroBuildSnapshot) {
+                    builtPresetsContents = std::make_shared<const std::string>(
+                        BehaviorPresetJson::EncodeLibrary(heroBuildSnapshot->behaviorPresets.Read(), false));
                 }
 
                 // Phase 3: briefly hold Config::mutex to update observation state and capture save snapshot if due.
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     std::shared_ptr<const std::string> currentHeroContents;
+                    std::shared_ptr<const std::string> currentPresetsContents;
                     if (needsHeroBuild) {
                         auto next = std::move(builtHeroContents);
                         if (heroDocumentCache.contents && *heroDocumentCache.contents == *next)
@@ -8346,16 +7145,35 @@ namespace OW { namespace Config {
                         ++autoSaveHeroDocumentBuilds;
 #endif
                         currentHeroContents = heroDocumentCache.contents;
+                    } else {
+                        currentHeroContents = std::move(cachedHeroContents);
+                    }
+                    if (needsPresetsBuild && builtPresetsContents) {
+                        auto nextPresets = std::move(builtPresetsContents);
+                        if (behaviorPresetsCache.contents && *behaviorPresetsCache.contents == *nextPresets)
+                            nextPresets = behaviorPresetsCache.contents;
+                        behaviorPresetsCache = {
+                            path,
+                            heroBuildConfigVersion,
+                            std::move(nextPresets)
+                        };
+                        currentPresetsContents = behaviorPresetsCache.contents;
+                    } else {
+                        currentPresetsContents = std::move(cachedPresetsContents);
+                    }
+                    if (needsHeroBuild || needsPresetsBuild) {
                         // Refresh system comparable state so INI edits made while Phase 2 serialized JSON
                         // are observed immediately (especially important when flush=true at shutdown).
                         std::vector<IniWriteOp> unusedOps;
                         ScopedConfigAuthority authority(false);
                         CaptureSystemOpsUnlocked(path, currentSystem, unusedOps);
-                    } else {
-                        currentHeroContents = std::move(cachedHeroContents);
                     }
 
-                    PersistedConfigContents current{ std::move(currentSystem), std::move(currentHeroContents) };
+                    PersistedConfigContents current{
+                        std::move(currentSystem),
+                        std::move(currentHeroContents),
+                        std::move(currentPresetsContents)
+                    };
                     if (autoSave.path != path) {
                         autoSave = {};
                         autoSave.path = path;
@@ -8367,7 +7185,7 @@ namespace OW { namespace Config {
                         autoSave.changedMs = nowMs;
                         autoSave.retryMs = 0;
                     }
-                    if (flush && needsHeroBuild && !autoSave.pending && attempt == 0 &&
+                    if (flush && (needsHeroBuild || needsPresetsBuild) && !autoSave.pending && attempt == 0 &&
                         (configValuesVersion != heroBuildConfigVersion ||
                          predictionProfilesVersion.load(std::memory_order_acquire) != heroBuildProfilesVersion ||
                          V2::HeroSettings::Snapshot() != heroBuildSettings)) {
@@ -8393,13 +7211,14 @@ namespace OW { namespace Config {
 
             // Phase 4: perform disk I/O completely outside Config::mutex.
             std::shared_ptr<const std::string> savedCompactHero;
-            const bool saved = WriteAllConfigSnapshotUnlockedIo(saveSnap, savedCompactHero);
+            std::shared_ptr<const std::string> savedCompactPresets;
+            const bool saved = WriteAllConfigSnapshotUnlockedIo(saveSnap, savedCompactHero, &savedCompactPresets);
 
             // Phase 5: commit auto-save state under Config::mutex.
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (saved) {
-                    CommitSavedAllConfigAutoSaveLocked(saveSnap, std::move(savedCompactHero));
+                    CommitSavedAllConfigAutoSaveLocked(saveSnap, std::move(savedCompactHero), std::move(savedCompactPresets));
                     return AutoSaveResult::Saved;
                 }
                 autoSave.retryMs = nowMs + kAutoSaveDelayMs;
@@ -8420,11 +7239,12 @@ namespace OW { namespace Config {
                 return false;
         }
         std::shared_ptr<const std::string> savedCompactHero;
-        if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero))
+        std::shared_ptr<const std::string> savedCompactPresets;
+        if (!WriteAllConfigSnapshotUnlockedIo(snap, savedCompactHero, &savedCompactPresets))
             return false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero));
+            CommitSavedAllConfigAutoSaveLocked(snap, std::move(savedCompactHero), std::move(savedCompactPresets));
         }
         return true;
     }
@@ -8669,8 +7489,19 @@ namespace OW { namespace Config {
             }
             snap.path = path;
             snap.heroPath = heroPath;
+            snap.behaviorPresetsPath = BehaviorPresetsPath(path);
             snap.configSnapshot = EnsurePublishedSnapshotUnlocked();
             snap.configVersion = configValuesVersion;
+        }
+        if (snap.configSnapshot) {
+            std::string presetErr;
+            if (!BehaviorPresetJson::SaveLibraryAtomic(
+                    snap.behaviorPresetsPath,
+                    snap.configSnapshot->behaviorPresets.Read(),
+                    &presetErr)) {
+                PersistenceError() = "Create profile: behavior presets save failed. " + presetErr;
+                return false;
+            }
         }
         if (!WriteSystemConfigFromOps(path, snap.iniOps))
             return false;
@@ -8738,21 +7569,102 @@ namespace OW { namespace Config {
         return true;
     }
 
-    bool AimBehaviorPresetInUse(int id) {
-        std::lock_guard<std::mutex> lock(mutex);ScopedConfigAuthority authority(false);
-        if (const auto* mode = FindAimBehaviorPreset(id); mode && mode->defaultBehavior >= 0) return true;
-        if(aimBehaviorPresetId==id || gSystemHeroFallback.aimBehaviorPresetId==id) return true;
-        for(const auto& [hero,slots]:heroAimPresets) for(const auto& slot:slots)
-            if(slot.present && slot.preset.aimBehaviorPresetId==id) return true;
-        for(const auto& [hero,skills]:heroSkillPresets) for(const auto& [key,skill]:skills)
-            if(skill.tracking.aimBehaviorPresetId==id) return true;
-        return false;
+    int CountBehaviorPresetReferences(int presetId)
+    {
+        if (presetId < 0)
+            return 0;
+        auto countFromStores = [presetId](const auto& aimStore, const auto& skillStore) {
+            int count = (gSystemHeroFallbackPresetId.load(std::memory_order_acquire) == presetId) ? 1 : 0;
+            for (const auto& [hero, slots] : aimStore) {
+                (void)hero;
+                for (const auto& slot : slots) {
+                    if (slot.present && slot.preset.behaviorRef.presetId == presetId)
+                        ++count;
+                }
+            }
+            for (const auto& [hero, skills] : skillStore) {
+                (void)hero;
+                for (const auto& [skillId, skill] : skills) {
+                    (void)skillId;
+                    if (skill.tracking.behaviorRef.presetId == presetId)
+                        ++count;
+                }
+            }
+            return count;
+        };
+
+        if (configAuthority)
+            return countFromStores(heroAimPresets, heroSkillPresets);
+        if (configView)
+            return countFromStores(configView->heroAimPresets.Read(), configView->heroSkillPresets.Read());
+
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority(false);
+        return countFromStores(heroAimPresets, heroSkillPresets);
     }
-    void RefreshBehaviorModeSlots() {
-        std::lock_guard<std::mutex> lock(mutex);ScopedConfigAuthority authority;
-        for(auto& [hero,slots]:heroAimPresets) for(auto& slot:slots)
-            if(slot.present) slot.preset=ValidateHeroPresetValueForHero(hero,slot.preset);
-        ResolveHeroBehaviorMode(gSystemHeroFallback);
+
+    bool CanDeleteBehaviorPreset(int presetId)
+    {
+        if (presetId < 0)
+            return false;
+        ScopedConfigRead configRead;
+        const auto* preset = FindBehaviorPreset(presetId);
+        if (!preset || preset->builtIn)
+            return false;
+        return CountBehaviorPresetReferences(presetId) == 0;
+    }
+
+    bool DeleteBehaviorPreset(int presetId)
+    {
+        if (presetId < 0)
+            return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
+        const auto* preset = FindBehaviorPreset(presetId);
+        if (!preset || preset->builtIn)
+            return false;
+        if (CountBehaviorPresetReferences(presetId) > 0)
+            return false;
+        const size_t removed = std::erase_if(behaviorPresets,
+            [presetId](const OW::Remake::BehaviorPreset& p) { return p.id == presetId && !p.builtIn; });
+        if (removed == 0)
+            return false;
+        if (activeBehaviorRef.presetId == presetId) {
+            activeBehaviorRef.presetId = OW::Remake::kBuiltInPresetHitscanTrack;
+            SyncActiveGlobalsFromResolvedPresetUnlocked();
+        }
+        return true;
+    }
+
+    int UpsertBehaviorPreset(OW::Remake::BehaviorPreset preset)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ScopedConfigAuthority authority;
+        OW::Remake::NormalizeBehaviorPreset(preset);
+        if (preset.id >= 0) {
+            for (auto& existing : behaviorPresets) {
+                if (existing.id == preset.id) {
+                    preset.builtIn = existing.builtIn;
+                    existing = preset;
+                    ReprojectHeroStoresForPresetUnlocked(preset.id);
+                    if (activeBehaviorRef.presetId == preset.id) {
+                        SyncActiveGlobalsFromResolvedPresetUnlocked();
+                    }
+                    return preset.id;
+                }
+            }
+        }
+        if (behaviorPresets.size() >= static_cast<size_t>(OW::Remake::kMaxBehaviorPresets))
+            return -1;
+        int assignedId = preset.id >= OW::Remake::kBuiltInPresetCount
+            ? preset.id
+            : (std::max)(OW::Remake::kBuiltInPresetCount,
+                         (std::max)(nextBehaviorPresetId, NextCustomPresetId(behaviorPresets)));
+        preset.id = assignedId;
+        preset.builtIn = false;
+        nextBehaviorPresetId = (std::max)(nextBehaviorPresetId, assignedId + 1);
+        behaviorPresets.push_back(std::move(preset));
+        return assignedId;
     }
 
     void NormalizeOutputPorts()
@@ -8781,14 +7693,18 @@ namespace OW { namespace Config {
         void ApplyLocalHeroAimPreset(const HeroPreset& rawPreset)
         {
             const HeroPreset preset = ValidateHeroPresetValue(rawPreset);
+            const OW::Remake::BehaviorPreset resolved = ResolveBehaviorPreset(preset.behaviorRef);
+            const AimBehaviorTuning tuning = BehaviorTuningFromPreset(resolved);
             PopulateSlotTargetRulesFromPreset(slotTargetRules, preset, preset.ignoreInvisible);
-            View_aimModeState()={true,static_cast<const AimBehaviorTuning&>(preset),preset.aimPlan.motion,preset.behaviorConfigs};
+            View_activeBehaviorRef() = preset.behaviorRef;
+            View_activeResolvedBehaviorPreset() = resolved;
+            View_activeBehaviorTuning() = tuning;
             View_Fov() = preset.fov;
             View_aimbotFovMode() = preset.fovMode;
             View_aimbotDynamicFovPresetId() = preset.dynamicFovPresetId;
-            View_Smooth() = preset.smooth;
-            View_Tracking_smooth() = preset.smooth;
-            View_Flick_smooth() = preset.smooth;
+            View_Smooth() = tuning.smooth;
+            View_Tracking_smooth() = tuning.smooth;
+            View_Flick_smooth() = tuning.smooth;
             View_Bone() = NormalizeAimBone(preset.bone);
             View_autobone() = preset.autoBone;
             View_aimbotBoneMask() = preset.aimBoneMask;
@@ -8802,19 +7718,22 @@ namespace OW { namespace Config {
             View_aimPlan() = preset.aimPlan;
             View_aimbotTeam() = preset.targetTeam;
             View_aimbotAttack() = preset.trigger.action;
-            View_aimBehavior() = preset.aimBehavior;
-            View_aimBehaviorPresetId() = preset.aimBehaviorPresetId;
+            const int resolvedBehavior = OW::Remake::LegacyBehaviorIndexFromKind(resolved.behavior);
+            View_aimBehavior() = resolvedBehavior;
+            View_aimMethod() = ActiveRuleMotionMethod();
             View_aim_key() = preset.key;
-            View_aimbotAutoshot() = preset.autoshot;
-            View_aimbotKeepFiring() = preset.keepFiring;
+            View_aimbotAutoshot() = tuning.autoshot;
+            View_aimbotKeepFiring() = tuning.keepFiring;
             View_aimbotRequireActionHeld() = preset.requireActionHeld;
-            View_aimbotFirePolicy() = preset.firePolicy;
+            View_aimbotFirePolicy() = tuning.firePolicy;
             View_aimbotMaxHead() = preset.maxHeadDistance;
             View_aimbotStickiness() = preset.stickiness;
-            View_aimbotPitchScale() = preset.pitchScale;
-            View_aimbotMaxAim() = preset.maxAimTime;
-            View_aimbotMinCharge() = preset.minCharge;
-            View_aimbotMaxCharge() = preset.maxCharge;
+            View_aimbotPitchScale() = tuning.pitchScale;
+            View_aimbotMaxAim() = tuning.maxAimTime;
+            View_aimbotMinCharge() = tuning.minCharge;
+            View_aimbotMaxCharge() = tuning.maxCharge;
+            View_aimbotTrackingMinCharge() = preset.trackingMinCharge;
+            View_aimbotTrackingChargeFallbackMs() = preset.trackingChargeFallbackMs;
             View_aimbotIgnoreInvisible() = preset.ignoreInvisible;
             View_aimbotContourEnabled() = preset.contourEnabled;
             View_aimbotTrace() = preset.traceCondition;
@@ -8822,25 +7741,23 @@ namespace OW { namespace Config {
             View_aimbotLockTime() = preset.lockTime;
             View_aimbotMaxDist() = preset.maxDistance;
             View_aimbotMinDist() = preset.minDistance;
-            View_aimbotTrackingDeadzone() = preset.trackingDeadzone;
-            View_aimbotFlickShotClampMs() = preset.flickShotClampMs;
-            View_aimbotFlickPostFireDelayMs() = preset.flickPostFireDelayMs;
-            View_aimbotMagneticShotIntervalMs() = preset.magneticShotIntervalMs;
-            View_aimbotMagneticPostFirePauseMs() = preset.magneticPostFirePauseMs;
-            View_aimbotMagneticRecoveryMs() = preset.magneticRecoveryMs;
-            View_aimbotMagneticPostFireYawScale() = preset.magneticPostFireYawScale;
-            View_aimbotMagneticPostFirePitchScale() = preset.magneticPostFirePitchScale;
-            View_aimbotMagneticPreFireBoostWindowMs() = preset.magneticPreFireBoostWindowMs;
-            View_aimbotMagneticPreFireBoostScale() = preset.magneticPreFireBoostScale;
-            View_aimbotFlickTrajectoryWait() = preset.flickTrajectoryWait;
-            View_aimbotFlickTrajectoryWaitMs() = preset.flickTrajectoryWaitMs;
-            View_aimbotFlickTrajectoryApexWindowMs() = preset.flickTrajectoryApexWindowMs;
-            View_aimbotFlick2ndTriggerGate() = preset.flick2ndTriggerGate;
-            View_aimbotFlick2ndBoxPadding() = preset.flick2ndBoxPadding;
-            View_aimbotFlick2ndInnerRadius() = preset.flick2ndInnerRadius;
-            View_aimbotFlick2ndInnerSmoothScale() = preset.flick2ndInnerSmoothScale;
-            View_aimbotFlick2ndInnerMethod() = preset.flick2ndInnerMethod;
-            View_Tracking() = IsTrackingBehavior(preset.aimBehavior); View_Flick() = !View_Tracking();
+            View_aimbotTrackingDeadzone() = tuning.trackingDeadzone;
+            View_aimbotFlickShotClampMs() = tuning.flickShotClampMs;
+            View_aimbotFlickPostFireDelayMs() = tuning.flickPostFireDelayMs;
+            View_aimbotMagneticShotIntervalMs() = tuning.magneticShotIntervalMs;
+            View_aimbotMagneticPostFirePauseMs() = tuning.magneticPostFirePauseMs;
+            View_aimbotMagneticRecoveryMs() = tuning.magneticRecoveryMs;
+            View_aimbotMagneticPostFireYawScale() = tuning.magneticPostFireYawScale;
+            View_aimbotMagneticPostFirePitchScale() = tuning.magneticPostFirePitchScale;
+            View_aimbotMagneticPreFireBoostWindowMs() = tuning.magneticPreFireBoostWindowMs;
+            View_aimbotMagneticPreFireBoostScale() = tuning.magneticPreFireBoostScale;
+            View_aimbotFlick2ndTriggerGate() = tuning.flick2ndTriggerGate;
+            View_aimbotFlick2ndBoxPadding() = tuning.flick2ndBoxPadding;
+            View_aimbotFlick2ndInnerRadius() = tuning.flick2ndInnerRadius;
+            View_aimbotFlick2ndInnerSmoothScale() = tuning.flick2ndInnerSmoothScale;
+            View_aimbotFlick2ndInnerMethod() = tuning.flick2ndInnerMethod;
+            View_Tracking() = IsTrackingBehavior(resolvedBehavior);
+            View_Flick() = !View_Tracking();
         }
 
         void ApplyLocalHeroTriggerPreset(const HeroPreset& rawPreset)
@@ -8861,6 +7778,14 @@ namespace OW { namespace Config {
             View_triggerbotDisableWhileReloading() = preset.trigger.disableWhileReloading;
             View_triggerbotIgnoreInvisible() = preset.trigger.ignoreInvisible;
             View_triggerbotBoneMask() = preset.trigger.boneMask;
+            View_triggerbotDelayMinMs() = preset.trigger.delayMinMs;
+            View_triggerbotDelayMaxMs() = preset.trigger.delayMaxMs;
+            View_triggerbotClickHoldMaxMs() = preset.trigger.clickHoldMaxMs;
+            View_triggerbotReleaseOnShotConfirmed() = preset.trigger.releaseOnShotConfirmed;
+            View_triggerbotHeadIntentDeferEnabled() = preset.trigger.headIntentDeferEnabled;
+            View_triggerbotHeadIntentMaxWaitMs() = preset.trigger.headIntentMaxWaitMs;
+            View_triggerbotMaxSweepSpeedGateEnabled() = preset.trigger.maxSweepSpeedGateEnabled;
+            View_triggerbotMaxSweepSpeedDegPerSec() = preset.trigger.maxSweepSpeedDegPerSec;
             View_triggerbot2() = false;
 
             View_hitbox() = preset.hitbox;

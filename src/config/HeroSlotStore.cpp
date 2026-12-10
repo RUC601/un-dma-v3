@@ -234,11 +234,9 @@ using namespace Detail;
         outSlot.preset = ValidateHeroPresetValueForHero(heroId, outSlot.preset);
         if (kind == HeroPresetSlotKind::Trigger)
             outSlot.preset.trigger.enabled = outSlot.enabled;
-        outSlot.scopeRequirement = kind == HeroPresetSlotKind::Aim
-            ? DefaultAimScopeRequirementForHeroAction(
-                heroId,
-                outSlot.preset.trigger.action)
-            : AimScopeRequirement::All;
+        outSlot.scopeRequirement = DefaultAimScopeRequirementForHeroAction(
+            heroId,
+            outSlot.preset.trigger.action);
         outSlot.present = true;
         return true;
     }
@@ -300,7 +298,9 @@ using namespace Detail;
             outSlot.name = NormalizeHeroSlotName(outSlot.name, ClampHeroPresetSlotIndex(slotIndex));
             outSlot.preset = ValidateHeroPresetValueForHero(heroId, outSlot.preset);
             outSlot.preset.trigger.enabled = outSlot.enabled;
-            outSlot.scopeRequirement = AimScopeRequirement::All;
+            outSlot.scopeRequirement = DefaultAimScopeRequirementForHeroAction(
+                heroId,
+                outSlot.preset.trigger.action);
             return true;
         }
 

@@ -13,10 +13,10 @@ namespace UI {
 
     struct State {
         Tab   activeTab      = TAB_AIMING;
-        int   aimingSubTab   = 0;   // 0 = Aimbot, 1 = Trigger, 2 = Skills, 3 = Combo
+        int   aimingSubTab   = 0;   // 0 = Aimbot, 1 = Trigger, 2 = Ghost, 3 = Skills, 4 = Combo
         int   visualsSubTab  = 0;   // 0 = Players
         int   themeSubTab    = 0;   // 0 = General, 1 = Aim FOV
-        int   miscSubTab     = 0;   // General, Diagnostics, Behavior, Method, Dynamic FOV, Device, Screen, Capture and contours
+        int   miscSubTab     = 0;   // General, Diagnostics, Dynamic FOV, Device, Screen, Capture and contours
         int   aimHeroSegActive = 0;     // Current hero Aim config slot (0-11)
         int   triggerHeroSegActive = 0; // Current hero Trigger config slot (0-11)
         int   selectedTypeIndex = 0; // 0 edits current runtime settings
@@ -48,6 +48,7 @@ namespace UI {
     // Per-page render functions
     void AimbotPage();
     void TriggerPage();
+    void GhostPage();
     void SkillsPage();
     void SequencesPage();
     void AlertPage();

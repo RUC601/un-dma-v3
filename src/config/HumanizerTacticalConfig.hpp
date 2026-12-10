@@ -19,18 +19,9 @@ inline void LoadUnlocked(ReadIntFn&& readInt,
                          ReadFloatFn&& readFloat,
                          ReadStringFn&& readString)
 {
-    // [Humanizer]
-    const int mode = readInt(kHumanizerSection, "motionMode", OW::Config::humanizerMotionMode);
-    OW::Config::SetHumanizerMotionMode(mode);
-
-    const int commitMs = readInt(kHumanizerSection, "commitmentMs",
-        static_cast<int>(OW::Config::humanizerCommitmentMs));
-    OW::Config::humanizerCommitmentMs = (commitMs == 8 || commitMs == 16 || commitMs == 32)
-        ? static_cast<std::uint32_t>(commitMs)
-        : 16u;
-
-    OW::Config::humanizerUseGlobalRenderer = readBool(
-        kHumanizerSection, "useGlobalRenderer", OW::Config::humanizerUseGlobalRenderer);
+    // [Humanizer] — persist global engine/DLL/profile settings only.
+    // Per-preset motion gate, planner, renderer, commit window, and static A->B->C
+    // thresholds live strictly inside BehaviorPreset and are synced at runtime.
     OW::Config::humanizerTextureProfile = readString(
         kHumanizerSection, "textureProfile", OW::Config::humanizerTextureProfile.c_str());
     if (OW::Config::humanizerTextureProfile.empty()) {
@@ -54,33 +45,10 @@ inline void LoadUnlocked(ReadIntFn&& readInt,
         }
     }
 
-    // [Tactical] + Static Takeover knobs (normalized via ApplyTacticalPolicyConfig)
+    // [Tactical] — persist global session master switches only; per-preset tactical
+    // policy parameters live strictly inside BehaviorPreset::tactical.
     OW::Config::TacticalPolicyConfig tac = OW::Config::ReadTacticalPolicyConfig();
-    tac.staticMinSpeedDegPerSec = readFloat(kHumanizerSection, "staticMinSpeedDegPerSec", tac.staticMinSpeedDegPerSec);
-    tac.staticAlignmentThreshold = readFloat(kHumanizerSection, "staticAlignmentThreshold", tac.staticAlignmentThreshold);
-    tac.staticTakeoverFovDeg = readFloat(kHumanizerSection, "staticTakeoverFovDeg", tac.staticTakeoverFovDeg);
-    tac.staticMicroAdjustHandsOff = readBool(kHumanizerSection, "staticMicroAdjustHandsOff", tac.staticMicroAdjustHandsOff);
-    tac.staticMicroAdjustThresholdDeg = readFloat(kHumanizerSection, "staticMicroAdjustThresholdDeg", tac.staticMicroAdjustThresholdDeg);
-
     tac.tacticalEnabled = readBool(kTacticalSection, "enabled", tac.tacticalEnabled);
-    tac.tacticalInitiationTakeover = readBool(kTacticalSection, "initiationTakeover", tac.tacticalInitiationTakeover);
-    tac.tacticalEmbreePeekHold = readBool(kTacticalSection, "embreePeekHold", tac.tacticalEmbreePeekHold);
-    tac.tacticalShoulderPeekMaxExposure = readFloat(kTacticalSection, "shoulderPeekMaxExposure", tac.tacticalShoulderPeekMaxExposure);
-    tac.tacticalShoulderPeekMaxMs = readFloat(kTacticalSection, "shoulderPeekMaxMs", tac.tacticalShoulderPeekMaxMs);
-    tac.tacticalDynamicParkMarginM = readFloat(kTacticalSection, "dynamicParkMarginM", tac.tacticalDynamicParkMarginM);
-    tac.tacticalAirborneMixedPolicy = readBool(kTacticalSection, "airborneMixedPolicy", tac.tacticalAirborneMixedPolicy);
-    tac.tacticalAirborneHoldProb = readFloat(kTacticalSection, "airborneHoldProb", tac.tacticalAirborneHoldProb);
-    tac.tacticalPostKillInertia = readBool(kTacticalSection, "postKillInertia", tac.tacticalPostKillInertia);
-    tac.tacticalPostKillLagMinMs = readFloat(kTacticalSection, "postKillLagMinMs", tac.tacticalPostKillLagMinMs);
-    tac.tacticalPostKillLagMaxMs = readFloat(kTacticalSection, "postKillLagMaxMs", tac.tacticalPostKillLagMaxMs);
-    tac.tacticalPostKillDecayTauMs = readFloat(kTacticalSection, "postKillDecayTauMs", tac.tacticalPostKillDecayTauMs);
-    tac.tacticalRandomizedReaction = readBool(kTacticalSection, "randomizedReaction", tac.tacticalRandomizedReaction);
-    tac.tacticalReactionStdMeanMs = readFloat(kTacticalSection, "reactionStdMeanMs", tac.tacticalReactionStdMeanMs);
-    tac.tacticalReactionStdSigmaMs = readFloat(kTacticalSection, "reactionStdSigmaMs", tac.tacticalReactionStdSigmaMs);
-    tac.tacticalReactionHiMobMeanMs = readFloat(kTacticalSection, "reactionHiMobMeanMs", tac.tacticalReactionHiMobMeanMs);
-    tac.tacticalReactionHiMobSigmaMs = readFloat(kTacticalSection, "reactionHiMobSigmaMs", tac.tacticalReactionHiMobSigmaMs);
-    tac.tacticalReactionPreparedMeanMs = readFloat(kTacticalSection, "reactionPreparedMeanMs", tac.tacticalReactionPreparedMeanMs);
-    tac.tacticalTargetMicroOffset = readBool(kTacticalSection, "targetMicroOffset", tac.tacticalTargetMicroOffset);
     tac.tacticalTelemetryGuard = readBool(kTacticalSection, "telemetryGuard", tac.tacticalTelemetryGuard);
     OW::Config::ApplyTacticalPolicyConfig(tac);
 
@@ -108,47 +76,16 @@ inline void SaveUnlocked(WriteIntFn&& writeInt,
                          WriteFloatFn&& writeFloat,
                          WriteStringFn&& writeString)
 {
-    // [Humanizer]
-    writeInt(kHumanizerSection, "motionMode",
-        std::clamp(OW::Config::humanizerMotionMode,
-                   OW::Config::kHumanizerMotionOff,
-                   OW::Config::kHumanizerMotionAbCurvesStatic));
-    writeInt(kHumanizerSection, "commitmentMs",
-        static_cast<int>(OW::Config::humanizerCommitmentMs));
-    writeBool(kHumanizerSection, "useGlobalRenderer", OW::Config::humanizerUseGlobalRenderer);
+    // [Humanizer] — global engine/DLL/profile settings only
     writeString(kHumanizerSection, "textureProfile", OW::Config::humanizerTextureProfile.c_str());
     writeString(kHumanizerSection, "profilesDir", OW::Config::humanizerProfilesDir.c_str());
     writeString(kHumanizerSection, "dllPathOverride", OW::Config::humanizerDllPathOverride.c_str());
     const std::string seedStr = std::to_string(OW::Config::humanizerRngSeed);
     writeString(kHumanizerSection, "rngSeed", seedStr.c_str());
 
+    // [Tactical] — global session master switches only
     const OW::Config::TacticalPolicyConfig tac = OW::Config::ReadTacticalPolicyConfig();
-    writeFloat(kHumanizerSection, "staticMinSpeedDegPerSec", tac.staticMinSpeedDegPerSec);
-    writeFloat(kHumanizerSection, "staticAlignmentThreshold", tac.staticAlignmentThreshold);
-    writeFloat(kHumanizerSection, "staticTakeoverFovDeg", tac.staticTakeoverFovDeg);
-    writeBool(kHumanizerSection, "staticMicroAdjustHandsOff", tac.staticMicroAdjustHandsOff);
-    writeFloat(kHumanizerSection, "staticMicroAdjustThresholdDeg", tac.staticMicroAdjustThresholdDeg);
-
-    // [Tactical]
     writeBool(kTacticalSection, "enabled", tac.tacticalEnabled);
-    writeBool(kTacticalSection, "initiationTakeover", tac.tacticalInitiationTakeover);
-    writeBool(kTacticalSection, "embreePeekHold", tac.tacticalEmbreePeekHold);
-    writeFloat(kTacticalSection, "shoulderPeekMaxExposure", tac.tacticalShoulderPeekMaxExposure);
-    writeFloat(kTacticalSection, "shoulderPeekMaxMs", tac.tacticalShoulderPeekMaxMs);
-    writeFloat(kTacticalSection, "dynamicParkMarginM", tac.tacticalDynamicParkMarginM);
-    writeBool(kTacticalSection, "airborneMixedPolicy", tac.tacticalAirborneMixedPolicy);
-    writeFloat(kTacticalSection, "airborneHoldProb", tac.tacticalAirborneHoldProb);
-    writeBool(kTacticalSection, "postKillInertia", tac.tacticalPostKillInertia);
-    writeFloat(kTacticalSection, "postKillLagMinMs", tac.tacticalPostKillLagMinMs);
-    writeFloat(kTacticalSection, "postKillLagMaxMs", tac.tacticalPostKillLagMaxMs);
-    writeFloat(kTacticalSection, "postKillDecayTauMs", tac.tacticalPostKillDecayTauMs);
-    writeBool(kTacticalSection, "randomizedReaction", tac.tacticalRandomizedReaction);
-    writeFloat(kTacticalSection, "reactionStdMeanMs", tac.tacticalReactionStdMeanMs);
-    writeFloat(kTacticalSection, "reactionStdSigmaMs", tac.tacticalReactionStdSigmaMs);
-    writeFloat(kTacticalSection, "reactionHiMobMeanMs", tac.tacticalReactionHiMobMeanMs);
-    writeFloat(kTacticalSection, "reactionHiMobSigmaMs", tac.tacticalReactionHiMobSigmaMs);
-    writeFloat(kTacticalSection, "reactionPreparedMeanMs", tac.tacticalReactionPreparedMeanMs);
-    writeBool(kTacticalSection, "targetMicroOffset", tac.tacticalTargetMicroOffset);
     writeBool(kTacticalSection, "telemetryGuard", tac.tacticalTelemetryGuard);
 
     // [Extrapolation]
