@@ -1,119 +1,133 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>UNLEASHED</title></head><body><div id="un-login-final" class="viz-dotted-background">
-  <section class="unf-window" aria-label="UNLEASHED 登录定稿" lang="zh-CN">
-    <div id="drag" data-tauri-drag-region></div><button id="close" aria-label="关闭 / Close">×</button>
-<button id="update" type="button" hidden aria-label="发现新版本" title="发现新版本" aria-expanded="false" aria-controls="update-panel"><span class="unf-update-ring" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></span></button>
-<div id="update-panel" hidden role="region" aria-labelledby="update-title"><strong id="update-title"></strong><progress id="download" max="100"></progress><p id="update-status" aria-live="polite"></p><button id="update-action"></button></div>
-<p id="error" role="alert" hidden></p>
-<header class="unf-brand">
-      <img class="unf-logo" src="/unleashed-logo.png" alt="UN Logo">
-      <h2 data-wordmark="UNLEASHED" aria-label="UNLEASHED"><span>UN</span>LEASHED</h2>
-      <div class="unf-divider"><span></span><b id="unf-title">登录</b><span></span></div>
-    </header>
-    <form id="unf-form" novalidate autocomplete="off">
-      <label class="unf-field" for="unf-account"><span id="unf-account-label">账号</span><input id="unf-account" type="text" value="Linzer3000" maxlength="128" autocomplete="off" spellcheck="false"></label>
-      <div class="unf-field"><label for="unf-password" id="unf-password-label">密码</label><div class="unf-password"><input id="unf-password" type="text" value="unleashed" autocomplete="off" spellcheck="false"><button id="unf-eye" class="cursor-interaction" type="button" aria-label="隐藏密码" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button></div></div>
-      <button id="unf-authorize" type="submit" class="cursor-interaction" aria-live="polite">授权</button>
-    </form>
-    <div class="unf-language">
-      <button id="unf-language-trigger" class="cursor-interaction" type="button" aria-expanded="false" aria-controls="unf-language-popup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span id="unf-language-label">中文</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="m6 9 6 6 6-6"/></svg></button>
-      <div id="unf-language-popup" role="group" aria-label="语言 / Language" hidden>
-        <button type="button" data-language="zh-CN" class="cursor-interaction" aria-pressed="true"><span>中文</span><span class="unf-check" aria-hidden="true">✓</span></button>
-        <button type="button" data-language="en" class="cursor-interaction" aria-pressed="false"><span>English</span><span class="unf-check" aria-hidden="true">✓</span></button>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>UNLEASHED</title>
+  <style>html,body{margin:0;height:100%;background:transparent;overflow:hidden}</style>
+</head>
+<body>
+  <div id="un-login-final">
+    <section class="unf-window" aria-label="UNLEASHED 登录" lang="zh-CN">
+      <div id="drag" data-tauri-drag-region></div>
+
+      <div class="unf-chrome-actions">
+        <button id="update" type="button" hidden aria-label="发现新版本" title="发现新版本" aria-expanded="false" aria-controls="update-panel">
+          <span class="unf-update-ring" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 18V6m-5.5 5.5L12 6l5.5 5.5"/>
+            </svg>
+          </span>
+          <span class="unf-update-dot" aria-hidden="true"></span>
+        </button>
+        <button id="close" type="button" aria-label="关闭 / Close" title="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 7 7 17M7 7l10 10"/>
+          </svg>
+        </button>
       </div>
-    </div>
-  </section>
-</div>
-<style>
-  #un-login-final{display:flex;justify-content:center;align-items:center;min-height:590px;padding:32px 12px;box-sizing:border-box}
-  #un-login-final *{box-sizing:border-box}
-  #un-login-final .unf-window{--unf-bg:#15161c;--unf-input:#1d1f27;--unf-stroke:#2f303b;--unf-muted:#a3a6b7;--unf-text:#f2ecf1;--unf-red:#e41143;width:375px;max-width:100%;border:1px solid #2c2731;border-radius:12px;background:var(--unf-bg);color:var(--unf-text);padding:30px 34px 23px;font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 20px 65px #0003;color-scheme:dark;text-align:center}
-  #un-login-final .unf-logo{width:46px;height:46px;object-fit:contain}
-  #un-login-final h2{font-size:30px;line-height:1.4;letter-spacing:1.8px;font-weight:700;margin:14px 0 0;color:var(--unf-text);text-shadow:0 0 18px #e4114355}
-  #un-login-final h2>span{color:#ef2459}
-  #un-login-final .unf-divider{display:flex;gap:12px;align-items:center;justify-content:center;margin:17px 0 26px;color:var(--unf-muted)}
-  #un-login-final .unf-divider b{font-size:11px;font-weight:400;letter-spacing:1.4px;white-space:nowrap;min-width:47px}
-  #un-login-final .unf-divider>span{height:2px;flex:1;background:linear-gradient(to left,#e41143c0,#e4114315)}
-  #un-login-final .unf-divider>span:last-child{transform:rotate(180deg)}
-  #un-login-final .unf-field{display:flex;flex-direction:column;gap:7px;text-align:left;margin:0 0 17px;color:var(--unf-muted)}
-  #un-login-final input{width:100%;min-width:0;height:41px;background:var(--unf-input);border:1px solid var(--unf-stroke);border-radius:5px;color:#e2e4ed;padding:0 11px;font:12px "Segoe UI","Microsoft YaHei",sans-serif}
-  #un-login-final input:focus-visible{outline:2px solid #ef2459;outline-offset:2px}
-  #un-login-final button{font:inherit;color:inherit}
-  #un-login-final button:focus-visible{outline:2px solid #ef2459;outline-offset:3px}
-  #un-login-final .unf-password{position:relative}
-  #un-login-final .unf-password input{padding-right:44px}
-  #un-login-final #unf-eye{position:absolute;right:2px;top:2px;width:37px;height:37px;display:flex;align-items:center;justify-content:center;padding:0;background:transparent;border:0;border-radius:4px;color:var(--unf-muted)}
-  #un-login-final #unf-eye:hover{background:#ffffff06;color:var(--unf-text)}
-  #un-login-final svg{width:15px;height:15px;stroke-width:1.6}
-  #un-login-final #unf-authorize{width:100%;height:42px;margin:5px 0 0;background:#c70f3b;border:1px solid #e41b4d;border-radius:5px;letter-spacing:1.15px;font-size:11px;transition:background .15s}
-  #un-login-final #unf-authorize:hover{background:#dc1447}
-  #un-login-final #unf-authorize:active{background:#af1036}
-  #un-login-final .unf-language{position:relative;display:table;margin:19px auto 0}
-  #un-login-final #unf-language-trigger{border:0;border-radius:4px;background:transparent;color:var(--unf-muted);display:flex;gap:7px;align-items:center;justify-content:center;min-width:94px;height:32px;padding:5px 8px;font-size:11px}
-  #un-login-final #unf-language-trigger:hover,#un-login-final #unf-language-trigger[aria-expanded="true"]{color:var(--unf-text);background:#ffffff05}
-  #un-login-final #unf-language-trigger svg:last-child{width:12px;height:12px}
-  #un-login-final #unf-language-popup{position:absolute;z-index:5;bottom:calc(100% + 8px);right:0;width:168px;padding:5px;border:1px solid #34333f;border-radius:7px;background:#1b1d25;box-shadow:0 10px 30px #0006;transform-origin:bottom right;animation:unf-open .14s ease-out}
-  #un-login-final [hidden]{display:none!important}
-  #un-login-final #unf-language-popup>button{display:flex;width:100%;align-items:center;justify-content:space-between;text-align:left;min-height:33px;padding:7px 10px;border:0;border-radius:4px;background:transparent;color:var(--unf-muted);font-size:12px}
-  #un-login-final #unf-language-popup>button:hover{background:#ffffff08;color:var(--unf-text)}
-  #un-login-final #unf-language-popup>button[aria-pressed="true"]{background:#e411431c;color:#f2ecf1}
-  #un-login-final .unf-check{color:#ef2459;visibility:hidden}
-  #un-login-final [aria-pressed="true"]>.unf-check{visibility:visible}
-  @keyframes unf-open{from{opacity:0;transform:translateY(4px) scale(.98)}to{opacity:1;transform:none}}
-  @media(prefers-reduced-motion:reduce){#un-login-final *{animation:none!important;transition:none!important}}
-  @media(max-width:420px){#un-login-final .unf-window{padding-left:24px;padding-right:24px}#un-login-final h2{font-size:26px;letter-spacing:1.4px}}
-  @media(pointer:coarse){#un-login-final input{font-size:16px;height:44px}#un-login-final #unf-eye{top:0;right:0;width:44px;height:44px}#un-login-final #unf-authorize,#un-login-final #unf-language-trigger,#un-login-final #unf-language-popup>button{min-height:44px}}
-</style>
-<style>
-html,body{margin:0;min-width:320px;background:transparent;overflow:hidden}body{height:100vh}
-#un-login-final{min-height:0;height:100vh;padding:0;background:transparent}
-#un-login-final .unf-window{width:100%;height:100%;padding:30px 34px 23px;position:relative;isolation:isolate;border-radius:10px;border:1px solid rgba(255,255,255,.12);background:#14151c;box-shadow:none;overflow:hidden}
-#un-login-final .unf-window::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:-1;opacity:0;transition:opacity .2s ease}
-#un-login-final .unf-window::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:-1;opacity:0;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.45'/%3E%3C/svg%3E");background-size:120px 120px}
-body.glass #un-login-final .unf-window{
-  background:
-    radial-gradient(ellipse 88% 42% at 50% -6%,rgba(228,17,67,.20),transparent 66%),
-    radial-gradient(ellipse 70% 48% at 14% 0%,rgba(216,226,255,.14),transparent 62%),
-    linear-gradient(156deg,#262a3a 0%,#1a1c27 42%,#13141c 100%);
-  border-color:rgba(255,255,255,.14);
-  border-top-color:rgba(255,255,255,.32);
-  border-left-color:rgba(226,232,255,.22);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.24),inset 1px 0 0 rgba(255,255,255,.10),inset 0 -1px 0 rgba(0,0,0,.45);
-}
-body.glass #un-login-final .unf-window::before{
-  opacity:1;
-  background:linear-gradient(126deg,rgba(255,255,255,.11) 0%,rgba(255,255,255,.03) 26%,transparent 48%,rgba(228,17,67,.05) 100%);
-}
-body.glass #un-login-final .unf-window::after{opacity:.055}
-body.glass.native-acrylic #un-login-final .unf-window{
-  background:
-    radial-gradient(ellipse 90% 42% at 50% -8%,rgba(228,17,67,.24),transparent 66%),
-    radial-gradient(ellipse 72% 46% at 12% 0%,rgba(224,234,255,.18),transparent 60%),
-    linear-gradient(164deg,rgba(32,35,50,.42) 0%,rgba(20,21,31,.60) 44%,rgba(14,15,22,.76) 100%);
-  border-color:rgba(255,255,255,.16);
-  border-top-color:rgba(255,255,255,.38);
-  border-left-color:rgba(232,238,255,.26);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.30),inset 1px 0 0 rgba(255,255,255,.14),inset 0 -1px 0 rgba(0,0,0,.42);
-}
-#un-login-final h2{font-size:30px;letter-spacing:2.2px;position:relative;isolation:isolate;color:#fbf4f7;text-shadow:0 1px 2px rgba(0,0,0,.35),0 0 18px rgba(228,17,67,.38)}
-#un-login-final h2::before{content:attr(data-wordmark);position:absolute;inset:0;pointer-events:none;z-index:-1;color:#e41143;filter:blur(15px);opacity:.48;transform:scale(1.03,1.16)}
-#un-login-final h2>span{color:#ff2d62;text-shadow:0 0 10px rgba(255,45,98,.55),0 0 24px rgba(228,17,67,.48)}
-#un-login-final .unf-logo{filter:drop-shadow(0 0 14px rgba(228,17,67,.36))}
-#un-login-final .unf-divider>span{background:linear-gradient(to left,rgba(239,36,89,.92),rgba(228,17,67,.08));box-shadow:0 0 10px rgba(228,17,67,.28)}
-#un-login-final .unf-field,#un-login-final #unf-language-trigger{color:#d8d5e2}
-#un-login-final .unf-field>span,#un-login-final .unf-field>label{font-size:11px;letter-spacing:.35px;color:#c7c4d4}
-#un-login-final input{background:rgba(13,14,21,.76);border:1px solid rgba(255,255,255,.14);border-radius:6px;box-shadow:inset 0 1px 3px rgba(0,0,0,.45),0 1px 0 rgba(255,255,255,.04);color:#f5f2f8;transition:border-color .16s ease,background-color .16s ease,box-shadow .16s ease}
-#un-login-final input:focus{outline:none;background:rgba(15,16,24,.90);border-color:#ef2459;box-shadow:inset 0 1px 3px rgba(0,0,0,.45),0 0 0 3px rgba(228,17,67,.22)}
-#un-login-final #unf-authorize{background:linear-gradient(180deg,#ea1d50 0%,#be103a 100%);border:1px solid rgba(255,102,140,.46);border-radius:6px;box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 8px 22px -4px rgba(228,17,67,.46);color:#fff;font-size:12px;font-weight:600;letter-spacing:2.2px;transition:transform .14s ease,box-shadow .16s ease,filter .16s ease}
-#drag{position:absolute;inset:0 84px auto 0;height:28px}#close{position:absolute;top:10px;right:10px;width:26px;height:26px;border:0;background:transparent;color:#a9acbe;border-radius:6px;padding:4px;transition:background-color .14s,color .14s}
-#un-login-final #update{position:absolute;top:6px;right:38px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;padding:0;border:0;border-radius:50%;background:transparent;color:#e41143}
-#un-login-final .unf-update-ring{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border:1px solid #e4114359;border-radius:50%;background:#f8e8ed;transition:background-color .15s,color .15s}
-#un-login-final #update svg{width:11px;height:11px;stroke-width:2.7}
-#un-login-final #update[aria-expanded="true"] .unf-update-ring{background:#e41143;color:#fff5f8}
-@media(hover:hover){#close:hover{background:rgba(255,255,255,.10);color:#fff}#un-login-final #update:hover .unf-update-ring{background:#e41143;color:#fff5f8}#un-login-final input:hover{border-color:rgba(255,255,255,.26);background:rgba(15,17,25,.84)}#un-login-final #unf-authorize:hover{filter:brightness(1.07);box-shadow:inset 0 1px 0 rgba(255,255,255,.34),0 10px 26px -3px rgba(228,17,67,.58)}}
-@media(pointer:coarse){#un-login-final #update{top:1px;right:36px;width:44px;height:44px}}
-#update-panel{position:absolute;z-index:8;top:43px;right:12px;width:265px;padding:16px;text-align:left;background:#1b1d25;border:1px solid #353440;border-radius:8px;box-shadow:0 12px 32px #0007}
-#update-panel p{overflow-wrap:anywhere}#download{width:100%;accent-color:#ef2459;height:5px}#update-action{border:1px solid #ef2459;border-radius:4px;background:#b41138;padding:7px 12px;min-width:120px}
-#error{position:absolute;z-index:10;left:12px;right:12px;top:32px;padding:10px;background:#3e1725;border:1px solid #b6284d;border-radius:6px;font-size:11px;text-align:left;overflow-wrap:anywhere}
-#un-login-final button{cursor:pointer}#un-login-final button:disabled{opacity:.6;cursor:wait}
-@media(prefers-reduced-motion:no-preference){#unf-authorize:not(:disabled):active,#update:active .unf-update-ring{scale:.96;transition:scale .15s ease-out}}
-</style><script type="module" src="/src/main.js"></script></body></html>
+
+      <div id="update-panel" hidden role="region" aria-labelledby="update-title">
+        <div class="unf-update-head">
+          <div class="unf-update-title-group">
+            <span class="unf-phase-badge" aria-hidden="true"></span>
+            <strong id="update-title"></strong>
+          </div>
+          <span id="update-version-pill" class="unf-update-pill" hidden></span>
+        </div>
+        <p id="update-status" class="unf-scrollable" aria-live="polite"></p>
+        <div id="update-progress-block" class="unf-progress-block" hidden>
+          <div class="unf-progress-meta">
+            <span id="update-progress-label"></span>
+            <span id="update-progress-pct">0%</span>
+          </div>
+          <div id="update-progress-track" class="unf-progress-track" data-indeterminate="false">
+            <div id="update-progress-fill" class="unf-progress-fill"></div>
+          </div>
+          <progress id="download" max="100"></progress>
+        </div>
+        <button id="update-action" type="button"></button>
+      </div>
+
+      <div id="error" role="alert" hidden>
+        <svg class="unf-error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5"/>
+          <path d="M12 8v4.5M12 16h.01"/>
+        </svg>
+        <span id="error-text" class="unf-scrollable"></span>
+        <button id="error-dismiss" type="button" aria-label="关闭提示">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 7 7 17M7 7l10 10"/>
+          </svg>
+        </button>
+      </div>
+
+      <header class="unf-brand">
+        <div class="unf-logo-medallion">
+          <img class="unf-logo" src="/unleashed-logo.png" alt="UN Logo">
+        </div>
+        <h2 data-wordmark="UNLEASHED" aria-label="UNLEASHED"><span>UN</span>LEASHED</h2>
+        <div class="unf-divider"><span></span><b id="unf-title">登录</b><span></span></div>
+      </header>
+
+      <form id="unf-form" novalidate autocomplete="off">
+        <div class="unf-field unf-field--account">
+          <label class="unf-field-label" for="unf-account" id="unf-account-label">账号</label>
+          <input id="unf-account" class="unf-input" type="text" value="Linzer3000" maxlength="128" autocomplete="off" spellcheck="false" aria-describedby="unf-account-hint">
+          <div id="unf-account-hint" class="unf-inline-hint" role="status" aria-live="polite" data-visible="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9.5"/>
+              <path d="M12 8v4.5M12 16h.01"/>
+            </svg>
+            <span id="unf-account-hint-text"></span>
+          </div>
+        </div>
+
+        <div class="unf-field">
+          <label class="unf-field-label" for="unf-password" id="unf-password-label">密码</label>
+          <div class="unf-password">
+            <input id="unf-password" class="unf-input" type="text" value="unleashed" autocomplete="off" spellcheck="false">
+            <button id="unf-eye" type="button" aria-label="隐藏密码" aria-pressed="false">
+              <svg id="unf-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <button id="unf-authorize" type="submit" data-state="idle" aria-live="polite">
+          <span class="unf-auth-spinner" aria-hidden="true"></span>
+          <span id="unf-authorize-label">授权</span>
+        </button>
+      </form>
+
+      <div class="unf-language">
+        <button id="unf-language-trigger" type="button" aria-expanded="false" aria-controls="unf-language-popup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <ellipse cx="12" cy="12" rx="4" ry="9"/>
+            <path d="M3 12h18"/>
+          </svg>
+          <span id="unf-language-label">中文</span>
+          <svg class="unf-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </button>
+
+        <div id="unf-language-popup" role="group" aria-label="语言 / Language" hidden>
+          <button type="button" data-language="zh-CN" aria-pressed="true">
+            <span>中文</span>
+            <span class="unf-check" aria-hidden="true">✓</span>
+          </button>
+          <button type="button" data-language="en" aria-pressed="false">
+            <span>English</span>
+            <span class="unf-check" aria-hidden="true">✓</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

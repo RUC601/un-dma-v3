@@ -145,9 +145,16 @@ fn prefs_from_root(root: &Path) -> Result<Value, String> {
             .and_then(|v| v.parse::<u8>().ok())
             .filter(|v| *v <= 1)
             .unwrap_or(1);
-        return Ok(json!({"version":3,"language":language,"loginGlass":true}));
+        return Ok(json!({
+            "version": 4,
+            "language": language,
+            "loginGlass": true,
+            "reducedMotion": false,
+            "reducedTransparency": false,
+            "highContrast": false
+        }));
     }
-    if fs::metadata(&p).map_err(|e| e.to_string())?.len() > 65536 {
+    if fs::metadata(&p).map_err(|e| e.to_string())?.len() > 131072 {
         return Err("Invalid UI preferences file size".into());
     }
     let v: Value = serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?)
@@ -156,7 +163,7 @@ fn prefs_from_root(root: &Path) -> Result<Value, String> {
         return Err("Invalid UI preferences JSON".into());
     }
     if v.get("version")
-        .is_some_and(|version| !matches!(version.as_u64(), Some(1..=3)))
+        .is_some_and(|version| !matches!(version.as_u64(), Some(1..=5)))
     {
         return Err("Unsupported UI preferences version".into());
     }
@@ -228,12 +235,17 @@ fn set_dwm_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) -> 
 }
 
 fn appearance_preferences(_app: &tauri::AppHandle, mut value: Value) -> Value {
+    let reduced_motion = value["reducedMotion"].as_bool().unwrap_or(false);
+    let reduced_transparency = value["reducedTransparency"].as_bool().unwrap_or(false);
+    let high_contrast = value["highContrast"].as_bool().unwrap_or(false);
     #[cfg(windows)]
     let native_acrylic = _app
         .get_webview_window("main")
         .and_then(|window| window.hwnd().ok())
         .is_some_and(|hwnd| {
-            let enabled = value["loginGlass"].as_bool().unwrap_or(true);
+            let enabled = value["loginGlass"].as_bool().unwrap_or(true)
+                && !reduced_transparency
+                && !high_contrast;
             let backdrop = if enabled {
                 DWMSBT_TRANSIENTWINDOW
             } else {
@@ -246,6 +258,9 @@ fn appearance_preferences(_app: &tauri::AppHandle, mut value: Value) -> Value {
     let native_acrylic = false;
 
     value["nativeAcrylic"] = json!(native_acrylic);
+    value["reducedMotion"] = json!(reduced_motion);
+    value["reducedTransparency"] = json!(reduced_transparency);
+    value["highContrast"] = json!(high_contrast);
     value
 }
 #[tauri::command]
@@ -754,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn preferences_accept_v1_to_v3_and_preserve_native_fields() {
+    fn preferences_accept_v1_to_v5_and_preserve_native_fields() {
         use super::{prefs_from_root, save_preferences_to_root};
         use serde_json::json;
         let dir = test_log_dir();
@@ -762,11 +777,14 @@ mod tests {
         fs::create_dir_all(&cfg).unwrap();
         let path = cfg.join("ui-preferences.json");
 
-        // Native V3 schema (version 3) with extended theme and visibility fields.
-        let v3 = json!({
-            "version": 3,
+        // Native V4 schema (version 4) with extended theme, visibility, and accessibility fields.
+        let v4 = json!({
+            "version": 4,
             "language": 1,
             "loginGlass": false,
+            "reducedMotion": true,
+            "reducedTransparency": true,
+            "highContrast": false,
             "visibilityMode": 2,
             "rayBackend": 1,
             "activeThemeId": "custom-1",
@@ -776,31 +794,37 @@ mod tests {
                 {"id": "custom-1", "name": "Mint", "baseDark": [0.05, 0.06, 0.08, 1.0], "accent": [0.2, 0.8, 0.6, 1.0]}
             ]
         });
-        fs::write(&path, serde_json::to_vec_pretty(&v3).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec_pretty(&v4).unwrap()).unwrap();
 
-        let mut loaded = prefs_from_root(&dir).expect("v3 preferences must load");
-        assert_eq!(loaded["version"].as_u64(), Some(3));
+        let mut loaded = prefs_from_root(&dir).expect("v4 preferences must load");
+        assert_eq!(loaded["version"].as_u64(), Some(4));
         assert_eq!(loaded["loginGlass"].as_bool(), Some(false));
+        assert_eq!(loaded["reducedMotion"].as_bool(), Some(true));
+        assert_eq!(loaded["reducedTransparency"].as_bool(), Some(true));
+        assert_eq!(loaded["highContrast"].as_bool(), Some(false));
         assert_eq!(loaded["visibilityMode"].as_u64(), Some(2));
         loaded["language"] = json!(0);
-        save_preferences_to_root(&dir, &loaded).expect("v3 preferences must save");
+        save_preferences_to_root(&dir, &loaded).expect("v4 preferences must save");
 
-        let reloaded = prefs_from_root(&dir).expect("reloaded v3 preferences must load");
-        assert_eq!(reloaded["version"].as_u64(), Some(3));
+        let reloaded = prefs_from_root(&dir).expect("reloaded v4 preferences must load");
+        assert_eq!(reloaded["version"].as_u64(), Some(4));
         assert_eq!(reloaded["language"].as_u64(), Some(0));
+        assert_eq!(reloaded["reducedMotion"].as_bool(), Some(true));
+        assert_eq!(reloaded["reducedTransparency"].as_bool(), Some(true));
+        assert_eq!(reloaded["highContrast"].as_bool(), Some(false));
         assert_eq!(reloaded["visibilityMode"].as_u64(), Some(2));
         assert_eq!(reloaded["rayBackend"].as_u64(), Some(1));
         assert_eq!(reloaded["activeThemeId"].as_str(), Some("custom-1"));
         assert_eq!(reloaded["customThemes"].as_array().map(|a| a.len()), Some(1));
 
-        // Legacy v1 and v2 also remain accepted.
-        for ver in [1u64, 2u64] {
+        // Legacy v1..v3 and forward v5 remain accepted.
+        for ver in [1u64, 2u64, 3u64, 5u64] {
             fs::write(&path, serde_json::to_vec(&json!({"version": ver, "language": 1})).unwrap()).unwrap();
             assert_eq!(prefs_from_root(&dir).unwrap()["version"].as_u64(), Some(ver));
         }
 
-        // Future schema version > 3 must still be rejected.
-        fs::write(&path, serde_json::to_vec(&json!({"version": 4, "language": 1})).unwrap()).unwrap();
+        // Future schema version > 5 must still be rejected.
+        fs::write(&path, serde_json::to_vec(&json!({"version": 6, "language": 1})).unwrap()).unwrap();
         assert!(prefs_from_root(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);

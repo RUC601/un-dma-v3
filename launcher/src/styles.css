@@ -1,0 +1,1234 @@
+/* ==========================================================================
+   UNLEASHED V3 Launcher — Apple Design System
+   Translucent 3-tier glass hierarchy, optical typography, instant pointer-down
+   tactile response, and first-class reduced-motion/transparency/contrast support.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+  font-size: 100%;
+
+  /* Typography — Platform System Font with Optical Sizing (§15) */
+  --font-system: system-ui, "Segoe UI Variable Display", "Segoe UI Variable Text",
+    "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* 3-Tier Surface Material Hierarchy (§12) */
+  /* Tier 0: Structural Shell (heavier smoked glass) */
+  --surface-shell-bg:
+    radial-gradient(ellipse 92% 44% at 50% -10%, rgba(235, 32, 82, 0.16), transparent 64%),
+    radial-gradient(ellipse 76% 42% at 12% 0%, rgba(210, 224, 255, 0.09), transparent 58%),
+    linear-gradient(166deg, rgba(28, 31, 43, 0.92) 0%, rgba(19, 21, 30, 0.95) 48%, rgba(13, 15, 22, 0.97) 100%);
+  --surface-shell-acrylic:
+    radial-gradient(ellipse 92% 44% at 50% -10%, rgba(235, 32, 82, 0.20), transparent 64%),
+    radial-gradient(ellipse 74% 40% at 12% 0%, rgba(218, 230, 255, 0.14), transparent 58%),
+    linear-gradient(166deg, rgba(28, 31, 44, 0.56) 0%, rgba(18, 20, 30, 0.70) 50%, rgba(13, 14, 21, 0.80) 100%);
+  --surface-shell-solid: #14161e;
+
+  /* Tier 1: Recessed Input Controls (darker inset glass well) */
+  --surface-input-bg: rgba(9, 10, 16, 0.58);
+  --surface-input-hover: rgba(12, 14, 21, 0.72);
+  --surface-input-focus: rgba(14, 16, 24, 0.86);
+  --surface-input-border: rgba(255, 255, 255, 0.11);
+  --surface-input-border-hover: rgba(255, 255, 255, 0.20);
+
+  /* Tier 2: Floating Popovers & Interactive Chrome (elevated frosted glass) */
+  --surface-popover-bg: rgba(26, 29, 40, 0.86);
+  --surface-popover-border: rgba(255, 255, 255, 0.13);
+  --surface-popover-specular: rgba(255, 255, 255, 0.22);
+  --surface-pill-bg: rgba(255, 255, 255, 0.065);
+  --surface-pill-hover: rgba(255, 255, 255, 0.115);
+
+  /* Specular Catch-Light & Hairlines */
+  --specular-top: rgba(255, 255, 255, 0.22);
+  --hairline: rgba(255, 255, 255, 0.10);
+
+  /* Vibrant Text Tokens (§12 — high legibility over blurred glass) */
+  --text-primary: rgba(255, 255, 255, 0.95);
+  --text-secondary: rgba(235, 237, 248, 0.74);
+  --text-tertiary: rgba(220, 224, 242, 0.54);
+
+  /* Brand & Semantic Feedback Tokens (§16 Four Feedback Types) */
+  --accent: #ff2d5d;
+  --accent-deep: #d61243;
+  --accent-ring: rgba(255, 45, 93, 0.28);
+  --status-info: #64d2ff;
+  --status-complete: #30d158;
+  --status-warning: #ff9f0a;
+  --status-error: #ff453a;
+
+  /* Shadows */
+  --shadow-popover:
+    0 20px 44px rgba(0, 0, 0, 0.54),
+    0 4px 14px rgba(0, 0, 0, 0.30),
+    inset 0 1px 0 var(--surface-popover-specular);
+  --shadow-button:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 8px 22px -6px rgba(228, 17, 67, 0.52),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-button-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 12px 26px -5px rgba(235, 24, 78, 0.62),
+    0 2px 4px rgba(0, 0, 0, 0.35);
+
+  /* Radii (rem-scalable) */
+  --radius-window: 1rem;
+  --radius-popover: 0.875rem;
+  --radius-control: 0.6875rem;
+  --radius-chip: 0.5rem;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 20rem;
+  background: transparent;
+  overflow: hidden;
+  font-family: var(--font-system);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  letter-spacing: 0;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+}
+
+#un-login-final {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  background: transparent;
+}
+
+/* ---------- Tier 0: Window Glass Shell ---------- */
+
+.unf-window {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 2.375rem 2rem 1.375rem;
+  border-radius: var(--radius-window);
+  border: 1px solid var(--hairline);
+  border-top-color: var(--specular-top);
+  background: var(--surface-shell-solid);
+  color: var(--text-primary);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.38);
+  overflow: hidden;
+  text-align: center;
+  transition: background-color 220ms ease, border-color 220ms ease;
+}
+
+.unf-window::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+.unf-window::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+  background-size: 120px 120px;
+}
+
+body.glass .unf-window {
+  background: var(--surface-shell-bg);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border-color: rgba(255, 255, 255, 0.12);
+  border-top-color: var(--specular-top);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 1px 0 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+}
+
+body.glass .unf-window::before {
+  opacity: 1;
+  background: linear-gradient(
+    132deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(255, 255, 255, 0.02) 26%,
+    transparent 52%,
+    rgba(235, 32, 82, 0.04) 100%
+  );
+}
+
+body.glass .unf-window::after {
+  opacity: 0.032;
+}
+
+body.glass.native-acrylic .unf-window {
+  background: var(--surface-shell-acrylic);
+  border-color: rgba(255, 255, 255, 0.14);
+  border-top-color: rgba(255, 255, 255, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 1px 0 0 rgba(255, 255, 255, 0.11),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.36);
+}
+
+/* ---------- Top Window Drag & Controls Chrome ---------- */
+
+#drag {
+  position: absolute;
+  inset: 0 5.5rem auto 0;
+  height: 2.75rem;
+  z-index: 2;
+}
+
+.unf-chrome-actions {
+  position: absolute;
+  top: 0.75rem;
+  right: 0.75rem;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+#close,
+#update {
+  position: relative;
+  width: 1.875rem;
+  height: 1.875rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-top-color: rgba(255, 255, 255, 0.18);
+  background: var(--surface-pill-bg);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease,
+    transform 100ms ease-out;
+}
+
+#close svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  stroke-width: 2;
+}
+
+#update {
+  color: var(--text-primary);
+}
+
+.unf-update-ring {
+  width: 100%;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+}
+
+#update svg {
+  width: 0.8125rem;
+  height: 0.8125rem;
+  stroke-width: 2.3;
+}
+
+.unf-update-dot {
+  position: absolute;
+  top: 0.125rem;
+  right: 0.125rem;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 999px;
+  background: var(--status-warning);
+  box-shadow: 0 0 0 1.5px rgba(20, 22, 30, 0.9);
+  transition: background-color 180ms ease;
+}
+
+#update[data-phase="downloading"] .unf-update-dot {
+  background: var(--status-info);
+}
+
+#update[data-phase="ready"] .unf-update-dot {
+  background: var(--status-complete);
+}
+
+#update[data-phase="error"] .unf-update-dot {
+  background: var(--status-error);
+}
+
+#update[aria-expanded="true"] {
+  background: rgba(255, 45, 93, 0.24);
+  border-color: rgba(255, 86, 126, 0.48);
+  color: #ffffff;
+}
+
+@media (hover: hover) {
+  #close:hover {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+
+  #update:hover {
+    background: rgba(255, 45, 93, 0.22);
+    border-color: rgba(255, 86, 126, 0.44);
+    color: #ffffff;
+  }
+}
+
+/* ---------- Brand & Optical Header (§15) ---------- */
+
+.unf-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 0.125rem;
+}
+
+.unf-logo-medallion {
+  width: 3.375rem;
+  height: 3.375rem;
+  border-radius: 0.9375rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.10) 0%,
+    rgba(255, 255, 255, 0.03) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-top-color: rgba(255, 255, 255, 0.24);
+  box-shadow:
+    0 10px 24px -8px rgba(0, 0, 0, 0.56),
+    0 4px 14px -4px rgba(228, 17, 67, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.unf-logo {
+  width: 2.375rem;
+  height: 2.375rem;
+  object-fit: contain;
+  display: block;
+}
+
+.unf-brand h2 {
+  margin: 0.875rem 0 0;
+  font-size: 1.625rem;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  font-optical-sizing: auto;
+  color: var(--text-primary);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.unf-brand h2 > span {
+  color: var(--accent);
+}
+
+.unf-divider {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  margin: 0.6875rem 0 1.25rem;
+}
+
+.unf-divider > span {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(
+    to left,
+    rgba(255, 255, 255, 0.18),
+    rgba(255, 255, 255, 0)
+  );
+}
+
+.unf-divider > span:last-child {
+  transform: scaleX(-1);
+}
+
+.unf-divider b {
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* ---------- Form & Tier 1 Recessed Controls ---------- */
+
+#unf-form {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+}
+
+.unf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  margin-bottom: 0.9375rem;
+}
+
+.unf-field--account {
+  margin-bottom: 0.9375rem;
+}
+
+.unf-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  padding: 0 0.125rem;
+}
+
+.unf-input {
+  width: 100%;
+  min-width: 0;
+  height: 2.625rem;
+  padding: 0 0.8125rem;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--surface-input-border);
+  background: var(--surface-input-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.875rem;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.38),
+    0 1px 0 rgba(255, 255, 255, 0.04);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+  user-select: text;
+}
+
+.unf-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+@media (hover: hover) {
+  .unf-input:hover {
+    background: var(--surface-input-hover);
+    border-color: var(--surface-input-border-hover);
+  }
+}
+
+.unf-input:focus {
+  outline: none;
+  background: var(--surface-input-focus);
+  border-color: rgba(255, 45, 93, 0.85);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.34),
+    0 0 0 3.5px var(--accent-ring);
+}
+
+.unf-input[aria-invalid="true"] {
+  border-color: rgba(255, 159, 10, 0.85);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.34),
+    0 0 0 3px rgba(255, 159, 10, 0.20);
+}
+
+.unf-inline-hint {
+  max-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 0.3125rem;
+  padding: 0 0.125rem;
+  font-size: 0.71875rem;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+  color: var(--status-warning);
+  opacity: 0;
+  transform: translateY(-0.1875rem);
+  transition: max-height 180ms ease, opacity 160ms ease, transform 160ms ease;
+  pointer-events: none;
+}
+
+.unf-inline-hint[data-visible="true"] {
+  max-height: 1.375rem;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.unf-inline-hint svg {
+  width: 0.75rem;
+  height: 0.75rem;
+  flex-shrink: 0;
+  stroke-width: 2.2;
+}
+
+.unf-password {
+  position: relative;
+}
+
+.unf-password .unf-input {
+  padding-right: 2.75rem;
+}
+
+#unf-eye {
+  position: absolute;
+  right: 0.25rem;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.125rem;
+  height: 2.125rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 100ms ease-out;
+}
+
+#unf-eye svg {
+  width: 1rem;
+  height: 1rem;
+  stroke-width: 1.85;
+}
+
+@media (hover: hover) {
+  #unf-eye:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+  }
+}
+
+/* ---------- Primary Action Button (Solid Layer + Spring Morph) ---------- */
+
+#unf-authorize {
+  position: relative;
+  width: 100%;
+  height: 2.75rem;
+  margin-top: 0.375rem;
+  padding: 0 1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(255, 118, 150, 0.42);
+  border-top-color: rgba(255, 184, 202, 0.52);
+  background: linear-gradient(180deg, #ff3562 0%, #d41142 100%);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  box-shadow: var(--shadow-button);
+  cursor: pointer;
+  transform-origin: center center;
+  transition: filter 150ms ease, box-shadow 180ms ease, background 180ms ease,
+    transform 100ms ease-out;
+}
+
+@media (hover: hover) {
+  #unf-authorize:not(:disabled):hover {
+    filter: brightness(1.06);
+    box-shadow: var(--shadow-button-hover);
+  }
+}
+
+#unf-authorize:disabled {
+  cursor: wait;
+  opacity: 0.88;
+}
+
+#unf-authorize[data-state="authorizing"] {
+  background: linear-gradient(180deg, #e02855 0%, #b8113b 100%);
+}
+
+#unf-authorize[data-state="success"] {
+  background: linear-gradient(180deg, #34d862 0%, #24ad4b 100%);
+  border-color: rgba(132, 245, 162, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 8px 22px -6px rgba(48, 209, 88, 0.48);
+}
+
+.unf-auth-spinner {
+  width: 0;
+  height: 0.9375rem;
+  opacity: 0;
+  overflow: hidden;
+  border-radius: 999px;
+  border: 0 solid rgba(255, 255, 255, 0.32);
+  border-top-color: #ffffff;
+  margin-right: -0.5rem;
+  transition: width 160ms ease, opacity 160ms ease, margin-right 160ms ease, border-width 160ms ease;
+}
+
+#unf-authorize[data-state="authorizing"] .unf-auth-spinner {
+  width: 0.9375rem;
+  opacity: 1;
+  border-width: 2px;
+  margin-right: 0;
+  animation: unf-spin 720ms linear infinite;
+}
+
+@keyframes unf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Language Trigger & Tier 2 Spring Popover ---------- */
+
+.unf-language {
+  position: relative;
+  margin: auto auto 0;
+  padding-top: 1rem;
+  display: inline-flex;
+  justify-content: center;
+}
+
+#unf-language-trigger {
+  min-width: 6.25rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4375rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-top-color: rgba(255, 255, 255, 0.18);
+  background: var(--surface-pill-bg);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease,
+    transform 100ms ease-out;
+}
+
+#unf-language-trigger svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  stroke-width: 1.75;
+  flex-shrink: 0;
+}
+
+#unf-language-trigger .unf-chevron {
+  width: 0.75rem;
+  height: 0.75rem;
+  opacity: 0.75;
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  #unf-language-trigger:hover {
+    background: var(--surface-pill-hover);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: var(--text-primary);
+  }
+}
+
+#unf-language-trigger[aria-expanded="true"] {
+  background: var(--surface-pill-hover);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--text-primary);
+}
+
+#unf-language-popup {
+  position: absolute;
+  z-index: 12;
+  bottom: calc(100% - 0.5rem);
+  left: 50%;
+  width: 10.75rem;
+  margin-left: -5.375rem;
+  padding: 0.375rem;
+  border-radius: var(--radius-popover);
+  border: 1px solid var(--surface-popover-border);
+  border-top-color: var(--surface-popover-specular);
+  background: var(--surface-popover-bg);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  box-shadow: var(--shadow-popover);
+  transform-origin: bottom center;
+}
+
+#unf-language-popup > button {
+  width: 100%;
+  min-height: 2.125rem;
+  padding: 0.375rem 0.6875rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 0;
+  border-radius: 0.5625rem;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease-out;
+}
+
+@media (hover: hover) {
+  #unf-language-popup > button:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--text-primary);
+  }
+}
+
+#unf-language-popup > button[aria-pressed="true"] {
+  background: rgba(255, 45, 93, 0.18);
+  color: var(--text-primary);
+}
+
+.unf-check {
+  color: var(--accent);
+  font-size: 0.875rem;
+  font-weight: 700;
+  opacity: 0;
+  transform: scale(0.75);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+[aria-pressed="true"] > .unf-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* ---------- Tier 2: Update Glass Popover ---------- */
+
+#update-panel {
+  position: absolute;
+  z-index: 14;
+  top: 3rem;
+  right: 0.75rem;
+  width: 17.5rem;
+  padding: 1rem;
+  text-align: left;
+  border-radius: var(--radius-popover);
+  border: 1px solid var(--surface-popover-border);
+  border-top-color: var(--surface-popover-specular);
+  background: var(--surface-popover-bg);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  box-shadow: var(--shadow-popover);
+  transform-origin: top right;
+}
+
+.unf-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.375rem;
+}
+
+.unf-update-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.4375rem;
+  min-width: 0;
+}
+
+.unf-phase-badge {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--status-warning);
+}
+
+#update-panel[data-phase="downloading"] .unf-phase-badge,
+#update-panel[data-phase="stopping"] .unf-phase-badge {
+  background: var(--status-info);
+}
+
+#update-panel[data-phase="ready"] .unf-phase-badge {
+  background: var(--status-complete);
+}
+
+#update-panel[data-phase="error"] .unf-phase-badge {
+  background: var(--status-error);
+}
+
+#update-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.unf-update-pill {
+  padding: 0.125rem 0.4375rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#update-status {
+  margin: 0 0 0.75rem;
+  max-height: 4.5rem;
+  overflow-y: auto;
+  font-size: 0.78125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+
+/* Scroll-edge fade mask (§12 — never hard dividers) */
+.unf-scrollable[data-scrollable="true"] {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 0.5rem,
+    #000 calc(100% - 0.5rem),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 0.5rem,
+    #000 calc(100% - 0.5rem),
+    transparent 100%
+  );
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+.unf-progress-block {
+  margin-bottom: 0.8125rem;
+}
+
+.unf-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.375rem;
+  font-size: 0.71875rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.unf-progress-track {
+  position: relative;
+  width: 100%;
+  height: 0.375rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+}
+
+.unf-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ff2d5d 0%, #ff5c82 100%);
+  box-shadow: 0 0 10px rgba(255, 45, 93, 0.45);
+}
+
+.unf-progress-track[data-indeterminate="true"] .unf-progress-fill {
+  width: 36%;
+  animation: unf-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes unf-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* Keep native <progress id="download"> synchronized for semantics/AT */
+#download {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+#update-action {
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.4375rem 0.875rem;
+  border-radius: 0.625rem;
+  border: 1px solid rgba(255, 118, 150, 0.40);
+  border-top-color: rgba(255, 184, 202, 0.48);
+  background: linear-gradient(180deg, #ff3562 0%, #d11240 100%);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 12px rgba(228, 17, 67, 0.32);
+  transition: filter 140ms ease, opacity 140ms ease, transform 100ms ease-out;
+}
+
+#update-panel[data-phase="ready"] #update-action {
+  background: linear-gradient(180deg, #32d760 0%, #23ab49 100%);
+  border-color: rgba(132, 245, 162, 0.44);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px rgba(48, 209, 88, 0.30);
+}
+
+@media (hover: hover) {
+  #update-action:not(:disabled):hover {
+    filter: brightness(1.07);
+  }
+}
+
+#update-action:disabled {
+  opacity: 0.56;
+  cursor: wait;
+}
+
+/* ---------- Tier 2: Error / Status Floating Toast ---------- */
+
+#error {
+  position: absolute;
+  z-index: 16;
+  top: 0.75rem;
+  left: 0.75rem;
+  right: 0.75rem;
+  margin: 0;
+  padding: 0.6875rem 0.75rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5625rem;
+  text-align: left;
+  border-radius: 0.8125rem;
+  border: 1px solid rgba(255, 92, 108, 0.36);
+  border-top-color: rgba(255, 152, 164, 0.42);
+  background: rgba(48, 18, 26, 0.90);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow: var(--shadow-popover);
+  color: rgba(255, 242, 244, 0.96);
+  font-size: 0.78125rem;
+  line-height: 1.42;
+  transform-origin: top center;
+}
+
+.unf-error-icon {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.125rem;
+  flex-shrink: 0;
+  color: var(--status-error);
+}
+
+#error-text {
+  flex: 1;
+  min-width: 0;
+  max-height: 4.5rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+
+#error-dismiss {
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: -0.125rem -0.1875rem 0 0;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 232, 236, 0.80);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease-out;
+}
+
+#error-dismiss svg {
+  width: 0.75rem;
+  height: 0.75rem;
+  stroke-width: 2.2;
+}
+
+@media (hover: hover) {
+  #error-dismiss:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+  }
+}
+
+/* ---------- Instant Pointer-Down Response (§1, §10) ---------- */
+
+#un-login-final button:not(:disabled):active,
+#un-login-final button:not(:disabled)[data-pressed="true"] {
+  transform: scale(0.97);
+  transition: transform 100ms ease-out;
+}
+
+#un-login-final #unf-eye:not(:disabled):active,
+#un-login-final #unf-eye:not(:disabled)[data-pressed="true"] {
+  transform: translateY(-50%) scale(0.97);
+  transition: transform 100ms ease-out;
+}
+
+#un-login-final button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* ---------- Responsive / Touch Affordance ---------- */
+
+@media (max-width: 22.5rem) {
+  .unf-window {
+    padding-left: 1.375rem;
+    padding-right: 1.375rem;
+  }
+}
+
+@media (pointer: coarse) {
+  .unf-input {
+    height: 2.75rem;
+    font-size: 1rem;
+  }
+  #unf-authorize,
+  #unf-language-trigger,
+  #unf-language-popup > button,
+  #update-action {
+    min-height: 2.75rem;
+  }
+}
+
+/* ---------- Accessibility Built-In (§14) ---------- */
+
+/* 1. Reduced Motion: OS media query + ui-preferences.json mirror */
+@media (prefers-reduced-motion: reduce) {
+  #un-login-final *,
+  #un-login-final *::before,
+  #un-login-final *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+  #un-login-final button:not(:disabled):active,
+  #un-login-final button:not(:disabled)[data-pressed="true"] {
+    transform: none !important;
+    filter: brightness(0.94);
+  }
+  #un-login-final #unf-eye:not(:disabled):active,
+  #un-login-final #unf-eye:not(:disabled)[data-pressed="true"] {
+    transform: translateY(-50%) !important;
+  }
+}
+
+body.reduced-motion #un-login-final *,
+body.reduced-motion #un-login-final *::before,
+body.reduced-motion #un-login-final *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+}
+
+body.reduced-motion #un-login-final button:not(:disabled):active,
+body.reduced-motion #un-login-final button:not(:disabled)[data-pressed="true"] {
+  transform: none !important;
+  filter: brightness(0.94);
+}
+
+body.reduced-motion #un-login-final #unf-eye:not(:disabled):active,
+body.reduced-motion #un-login-final #unf-eye:not(:disabled)[data-pressed="true"] {
+  transform: translateY(-50%) !important;
+}
+
+/* 2. Reduced Transparency: OS media query + ui-preferences.json mirror */
+@media (prefers-reduced-transparency: reduce) {
+  body.glass .unf-window,
+  body.glass.native-acrylic .unf-window {
+    background: #14161e !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  body.glass .unf-window::before,
+  body.glass .unf-window::after {
+    opacity: 0 !important;
+  }
+  .unf-input {
+    background: #0d0f16 !important;
+  }
+  #unf-language-popup,
+  #update-panel {
+    background: #1c1f2b !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  #error {
+    background: #3b1622 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+body.reduced-transparency .unf-window,
+body.reduced-transparency.glass .unf-window,
+body.reduced-transparency.glass.native-acrylic .unf-window {
+  background: #14161e !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+body.reduced-transparency .unf-window::before,
+body.reduced-transparency .unf-window::after {
+  opacity: 0 !important;
+}
+
+body.reduced-transparency .unf-input {
+  background: #0d0f16 !important;
+}
+
+body.reduced-transparency #unf-language-popup,
+body.reduced-transparency #update-panel {
+  background: #1c1f2b !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+body.reduced-transparency #error {
+  background: #3b1622 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 3. High Contrast: OS media query + ui-preferences.json mirror */
+@media (prefers-contrast: more) {
+  .unf-window,
+  body.glass .unf-window,
+  body.glass.native-acrylic .unf-window {
+    background: #0c0d12 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: 1.5px solid rgba(255, 255, 255, 0.56) !important;
+  }
+  .unf-field-label,
+  .unf-divider b,
+  #unf-language-trigger,
+  #update-status {
+    color: #ffffff !important;
+  }
+  .unf-input {
+    background: #06070a !important;
+    border: 1.5px solid rgba(255, 255, 255, 0.62) !important;
+    color: #ffffff !important;
+  }
+  #close,
+  #update,
+  #unf-language-trigger,
+  #unf-language-popup,
+  #update-panel {
+    background: #14161f !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: 1.5px solid rgba(255, 255, 255, 0.64) !important;
+    color: #ffffff !important;
+  }
+  #error {
+    background: #471121 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: 1.5px solid #ff7a8a !important;
+    color: #ffffff !important;
+  }
+}
+
+body.high-contrast .unf-window,
+body.high-contrast.glass .unf-window,
+body.high-contrast.glass.native-acrylic .unf-window {
+  background: #0c0d12 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.56) !important;
+}
+
+body.high-contrast .unf-field-label,
+body.high-contrast .unf-divider b,
+body.high-contrast #unf-language-trigger,
+body.high-contrast #update-status {
+  color: #ffffff !important;
+}
+
+body.high-contrast .unf-input {
+  background: #06070a !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.62) !important;
+  color: #ffffff !important;
+}
+
+body.high-contrast #close,
+body.high-contrast #update,
+body.high-contrast #unf-language-trigger,
+body.high-contrast #unf-language-popup,
+body.high-contrast #update-panel {
+  background: #14161f !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.64) !important;
+  color: #ffffff !important;
+}
+
+body.high-contrast #error {
+  background: #471121 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1.5px solid #ff7a8a !important;
+  color: #ffffff !important;
+}
