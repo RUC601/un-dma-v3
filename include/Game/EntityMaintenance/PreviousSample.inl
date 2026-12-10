@@ -13,6 +13,9 @@
                     previousEntity = rosterPreviousIt->second;
             }
 
+            if (previousEntity && (!previousEntity->Alive || !entity.Alive ||
+                (previousEntity->HeroID != 0 && entity.HeroID != 0 && previousEntity->HeroID != entity.HeroID)))
+                previousEntity = nullptr;
             if (previousEntity && !OW::PresentationTiming::CanReuseHistory(
                 previousEntity->PresentationIdentity(),entity.PresentationIdentity())) previousEntity=nullptr;
             if (previousEntity && previousEntity->SkeletonIdentity() != entity.SkeletonIdentity())

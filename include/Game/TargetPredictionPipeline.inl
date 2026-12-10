@@ -74,8 +74,11 @@
                     predictionProfile.algorithm);
 
             if (weapon) {
+                const float liveCharge = ReadWeaponChargePercent(local, weapon->action);
+                const float effectiveSpeed = ResolveDynamicChargeProjectileSpeed(
+                    predictionProfile.projectile, liveCharge);
                 return ProjectileRuntimeSpec{
-                    predictionProfile.projectile.projectileSpeed,
+                    effectiveSpeed,
                     predictionProfile.projectile.gravity,
                     true,
                     predictionProfile.projectile.launchDirectionUpBias,
@@ -163,8 +166,9 @@
             input.targetAngle = AimAngleForWorldPoint(rawAimPoint);
             input.method = method;
             input.slotSpeedScale = ResolveLeadSmoothInput(secondary);
-            input.methodSpeedScale = Config::RuntimeAimMethodAngularSpeedScale(method);
-            input.constantAngularSpeedDeg = Config::RuntimeAimConstantAngularSpeedDeg();
+            input.methodSpeedScale = std::clamp(
+                Config::ActiveBehaviorMotion().angularSpeedScale / 100.0f, 0.25f, 3.0f);
+            input.constantAngularSpeedDeg = 0.0f;
             input.frameSeconds = kLeadDefaultFrameSeconds;
 
             return BuildLeadTiming(

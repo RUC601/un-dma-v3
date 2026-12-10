@@ -244,13 +244,19 @@ inline BallisticIntercept SolveBallisticIntercept(const Vector3& camera, const V
     }
     if (!std::isfinite(time))
         return result;
-    const Vector3 point(float(target.X + vx*time), float(target.Y + vy*time + 0.5*g*time*time),
-                        float(target.Z + vz*time));
-    const double requiredSpeed = (point - camera).Size() / time;
-    if (!finite(point) || std::abs(requiredSpeed - s) > s * 0.0001)
+    const double aimDx = x + vx * time;
+    const double aimDy = y + vy * time + 0.5 * g * time * time;
+    const double aimDz = z + vz * time;
+    const double requiredSpeed = std::sqrt(aimDx * aimDx + aimDy * aimDy + aimDz * aimDz) / time;
+    const Vector3 point(float(double(camera.X) + aimDx), float(double(camera.Y) + aimDy),
+                        float(double(camera.Z) + aimDz));
+    const float flightSec = static_cast<float>(time);
+    if (!finite(point) || !std::isfinite(requiredSpeed) ||
+        !std::isfinite(flightSec) || flightSec <= 0.0f ||
+        std::abs(requiredSpeed - s) > s * 0.0001)
         return result;
     result.aimPoint = point;
-    result.flightSeconds = static_cast<float>(time);
+    result.flightSeconds = flightSec;
     result.solved = true;
     return result;
 }

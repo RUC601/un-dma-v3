@@ -387,6 +387,19 @@ public:
                     EvaluateOnlineValidation(slot, slot.lastStateAdvanceUs, slot.lastObsPos, obsSampleUs, in.rootPos);
                 }
 
+                // Catch sub-4ms teleports/blinks/respawns before dt gating skips worldDeltaVel,
+                // and also catch 120ms..250ms stall-gap teleports between validDt and kStaleResetUs.
+                if (!std::isfinite(posDelta) ||
+                    (dtSec < 0.004f && posDelta > kTeleportResidualMeters) ||
+                    (dtSec > 0.120f && posDelta > kMaxPlausibleSpeedMps * dtSec)) {
+                    InitSlot(slot, in, obsSampleUs, safeReportedVel, useSimClock);
+                    slot.warmupTicksRemaining = 2;
+                    ++stats_.teleportResetCount;
+                    out.regime = Regime::TeleportReset;
+                    out.filteredVelocity = safeReportedVel;
+                    return out;
+                }
+
                 // Compute tick-to-tick world velocity when dt is meaningful.
                 Vector3 worldDeltaVel{};
                 bool hasWorldDelta = false;
@@ -782,6 +795,10 @@ public:
 
         out.displacement = disp;
         out.extrapolatedPoint = in.aimBonePos + disp;
+        if (!IsFiniteVec(out.extrapolatedPoint)) {
+            out.displacement = {};
+            out.extrapolatedPoint = in.aimBonePos;
+        }
         out.appliedHorizonMs = isBallisticAirborne ? (std::max)(appliedHorizMs, appliedVertMs) : appliedHorizMs;
         out.confidence = std::clamp(slot.velocityConfidence * (0.4f + 0.6f * horizScale), 0.0f, 1.0f);
         out.active = true;

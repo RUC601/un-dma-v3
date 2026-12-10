@@ -5,6 +5,7 @@
 
 #include "Utils/Types.hpp"
 #include "Game/AimArchitecture.hpp"
+#include "Game/AimSmoothingTiming.hpp"
 #include "Game/BallisticSolver.hpp"
 
 namespace OW {
@@ -174,45 +175,29 @@ inline float EstimateAimSettleTimeMs(const AimSettleEstimateInput& input)
     if (!std::isfinite(errorRad) || errorRad <= kLeadSettleEpsilonRad)
         return 0.0f;
 
-    // Keep the estimator aligned with all ten motion methods (0..9).
-    // Previously clamping to 0..5 folded methods 6..9 (Hybrid, Shuwu,
-    // Response Curve, Koi) into method 5 (Constant angular speed).
+    // Aligned with the 3 streamlined Remake rule planners (0..2):
+    // 0 = HybridPID, 1 = ResponseCurve (linear/proportional), 2 = Bezier.
     const int method = std::clamp(input.method, 0, AimPlan::kMotionMethodCount - 1);
     const float slotScale = std::isfinite(input.slotSpeedScale)
-        ? std::clamp(input.slotSpeedScale, 0.0f, 2.0f)
+        ? std::clamp(input.slotSpeedScale, 0.0f, 3.0f)
         : 0.0f;
     const float methodScale = std::isfinite(input.methodSpeedScale)
-        ? std::clamp(input.methodSpeedScale, 0.0f, 2.0f)
+        ? std::clamp(input.methodSpeedScale, 0.0f, 3.0f)
         : 0.0f;
-    const float frameMs = ClampLeadFrameSeconds(input.frameSeconds) * 1000.0f;
-
-    if (method == 5) {
-        constexpr float kLeadMaxConstantAngularSpeedDeg = 3600.0f;
-        const float baseDegPerSecond = std::isfinite(input.constantAngularSpeedDeg)
-            ? std::clamp(input.constantAngularSpeedDeg, 0.0f, kLeadMaxConstantAngularSpeedDeg)
-            : 30.0f;
-        const float effectiveDegPerSecond = baseDegPerSecond * slotScale * methodScale;
-        if (effectiveDegPerSecond <= 0.0001f)
-            return kLeadMaxSettleMs;
-
-        const float estimateMs = (errorRad * kLeadRadToDeg / effectiveDegPerSecond) * 1000.0f;
-        return ClampLeadDelayMs(estimateMs, kLeadMaxSettleMs);
-    }
+    const float frameSec = ClampLeadFrameSeconds(input.frameSeconds);
+    const float frameMs = frameSec * 1000.0f;
 
     const float configuredStep = std::clamp(slotScale * methodScale, 0.0f, 1.0f);
     float methodStep = configuredStep;
     switch (method) {
-    case 6: // Hybrid PID has velocity and braking state; use a bounded conservative step.
+    case 0: // Hybrid PID has velocity and braking state; use a bounded conservative step.
         methodStep *= 0.55f;
         break;
-    case 7: // Shuwu's virtual-unit controller converges through accepted feedback.
-        methodStep *= 0.25f;
-        break;
-    case 8: // Response curves can be shallow near zero depending on preset control points.
+    case 1: // ResponseCurve (linear or proportional Koi mode) can be shallow near zero.
         methodStep *= 0.20f;
         break;
-    case 9: // Koi removes roughly 10% of remaining error per reference step at 100%.
-        methodStep *= 0.10f;
+    case 2: // Bezier arc step.
+        methodStep *= 0.65f;
         break;
     default:
         break;
@@ -223,9 +208,18 @@ inline float EstimateAimSettleTimeMs(const AimSettleEstimateInput& input)
     if (effectiveStep >= 0.9999f)
         return ClampLeadDelayMs(frameMs, kLeadMaxSettleMs);
 
-    const float ratio = kLeadSettleEpsilonRad / errorRad;
-    const float ticks = std::ceil(std::log(ratio) / std::log(1.0f - effectiveStep));
-    const float estimateMs = (std::max)(1.0f, ticks) * frameMs;
+    // Smoothers normalize per-tick step factors against the 144Hz reference step via
+    // AimSmoothingTiming::NormalizePerTickFactor, so convert effectiveStep to the caller's
+    // frameSec before counting settle ticks; otherwise 300Hz underestimates settle time by ~2x.
+    const float frameStep = AimSmoothingTiming::NormalizePerTickFactor(effectiveStep, frameSec);
+    if (frameStep <= 0.0001f)
+        return kLeadMaxSettleMs;
+    if (frameStep >= 0.9999f)
+        return ClampLeadDelayMs(frameMs, kLeadMaxSettleMs);
+
+    const double ratio = static_cast<double>(kLeadSettleEpsilonRad) / static_cast<double>(errorRad);
+    const double ticks = std::ceil(std::log(ratio) / std::log1p(-static_cast<double>(frameStep)));
+    const float estimateMs = static_cast<float>((std::max)(1.0, ticks) * static_cast<double>(frameMs));
     return ClampLeadDelayMs(estimateMs, kLeadMaxSettleMs);
 }
 

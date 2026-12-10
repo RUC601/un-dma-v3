@@ -181,6 +181,20 @@ inline constexpr int kBarrierPolicyCount = 2;
 inline constexpr int kVisibilityPolicyCount = 6;
 inline constexpr int kRoleUtilityModeCount = 3;
 
+// Render-slot bitmasks matching Plexies20260609::kRenderSkeletonHitboxBones (16 active slots):
+// 0=Head, 1=Neck, 2=Chest, 3=Pelvis,
+// 4..7=L/R Shoulder & Elbow, 8..11=L/R Knee & Shank, 12..13=L/R Hand, 14..15=L/R Ankle/Foot.
+inline constexpr uint32_t kCoreRenderSlotMask =
+    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+inline constexpr uint32_t kUpperLimbRenderSlotMask =
+    (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 12) | (1u << 13);
+inline constexpr uint32_t kLowerLegRenderSlotMask =
+    (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 14) | (1u << 15);
+inline constexpr uint32_t kLimbRenderSlotMask =
+    kUpperLimbRenderSlotMask | kLowerLegRenderSlotMask;
+inline constexpr uint32_t kAllActiveRenderSlotMask =
+    kCoreRenderSlotMask | kLimbRenderSlotMask;
+
 inline constexpr AimPriority ClampAimPriority(int value) noexcept
 {
     return static_cast<AimPriority>(std::clamp(value, 0, kAimPriorityCount - 1));

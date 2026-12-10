@@ -8,8 +8,10 @@
 #include <limits>
 
 #include "Game/AimFirePhase.hpp"
+#include "Game/BehaviorPreset.hpp"
 #include "Game/BoneSlots.hpp"
 #include "Game/IntentEngine.hpp"
+#include "Game/Structs.hpp"
 #include "Game/TargetSolutionTypes.hpp"
 #include "Game/TriggerBoneSelection.hpp"
 #include "Utils/Types.hpp"
@@ -92,9 +94,9 @@ inline float ComputeReversalEaseScale(bool reversalActive,
     if (!reversalActive)
         return 1.0f;
     const float safeElapsed = std::isfinite(elapsedMs) ? (std::max)(0.0f, elapsedMs) : 0.0f;
-    const float safeDelay = (std::max)(0.0f, delayMs);
-    const float safeRamp = (std::max)(1.0f, rampMs);
-    const float safeFloor = std::clamp(floorScale, 0.0f, 1.0f);
+    const float safeDelay = std::isfinite(delayMs) ? (std::max)(0.0f, delayMs) : 35.0f;
+    const float safeRamp = std::isfinite(rampMs) ? (std::max)(1.0f, rampMs) : 125.0f;
+    const float safeFloor = std::isfinite(floorScale) ? std::clamp(floorScale, 0.0f, 1.0f) : 0.15f;
     if (safeElapsed <= safeDelay)
         return safeFloor;
     const float t = std::clamp((safeElapsed - safeDelay) / safeRamp, 0.0f, 1.0f);
@@ -392,13 +394,17 @@ inline bool DetectTargetVelocityReversal(const Vector3& previousVelocity,
     }
     const float prevSpeed = std::hypot(previousVelocity.X, previousVelocity.Z);
     const float currSpeed = std::hypot(currentVelocity.X, currentVelocity.Z);
-    if (prevSpeed < minPrevSpeedMps)
+    const float safeMinPrev = std::isfinite(minPrevSpeedMps) ? (std::max)(1e-4f, minPrevSpeedMps) : 1.8f;
+    if (!std::isfinite(prevSpeed) || !std::isfinite(currSpeed) || prevSpeed < safeMinPrev)
         return false;
     // Sudden stop: speed drops by > 65% in a sample window.
     if (currSpeed < prevSpeed * 0.35f)
         return true;
-    const float dot = (previousVelocity.X * currentVelocity.X +
-                       previousVelocity.Z * currentVelocity.Z) / (prevSpeed * currSpeed);
+    const float px = previousVelocity.X / prevSpeed;
+    const float pz = previousVelocity.Z / prevSpeed;
+    const float cx = currentVelocity.X / currSpeed;
+    const float cz = currentVelocity.Z / currSpeed;
+    const float dot = px * cx + pz * cz;
     return dot < -0.35f;
 }
 
@@ -438,6 +444,397 @@ struct AcquisitionContext {
     bool firePhaseActive = false;
     bool useIntentEngine = true;
     std::size_t stage1TopK = 3;
+    Remake::SwitchingFeelConfig switchingFeel{};
+    bool useSwitchingFeel = true;
+};
+
+// Conservative OW2 single-shot body damage lookup used to derive
+// TargetSolution::targetExecuteEligible (permitting limb execute shots when
+// enemy HP <= single-shot body damage).
+inline float EstimateWeaponSingleShotBodyDamage(uint64_t heroId,
+                                                int action,
+                                                float liveChargePercent = -1.0f) noexcept
+{
+    const float chargeFrac = (std::isfinite(liveChargePercent) && liveChargePercent >= 0.0f)
+        ? std::clamp(liveChargePercent / 100.0f, 0.0f, 1.0f)
+        : -1.0f;
+
+    switch (heroId) {
+    case eHero::HERO_WIDOWMAKER:
+        if (action == 2) {
+            return chargeFrac >= 0.0f ? (12.0f + 108.0f * chargeFrac) : 75.0f;
+        }
+        return 45.0f;
+    case eHero::HERO_HANJO:
+        if (action == 0) {
+            return chargeFrac >= 0.0f ? (27.0f + 98.0f * chargeFrac) : 75.0f;
+        }
+        return 45.0f;
+    case eHero::HERO_SOJOURN:
+        if (action == 1) {
+            return chargeFrac >= 0.0f ? (30.0f + 100.0f * chargeFrac) : 75.0f;
+        }
+        return 45.0f;
+    case eHero::HERO_ASHE:
+        return action == 2 ? 75.0f : 35.0f;
+    case eHero::HERO_CASSIDY:
+        return action == 0 ? 70.0f : 45.0f;
+    case eHero::HERO_ILLARI:
+        return action == 0 ? 75.0f : 45.0f;
+    case eHero::HERO_ANA:
+        return 75.0f;
+    case eHero::HERO_KIRIKO:
+        return 60.0f;
+    case eHero::HERO_MEI:
+        return action == 1 ? 75.0f : 45.0f;
+    case eHero::HERO_PHARAH:
+    case eHero::HERO_JUNKRAT:
+        return 120.0f;
+    case eHero::HERO_ZENYATTA:
+        return 50.0f;
+    case eHero::HERO_REAPER:
+    case eHero::HERO_ROADHOG:
+    case eHero::HERO_JUNKERQUEEN:
+        return 90.0f;
+    case eHero::HERO_TORBJORN:
+        return action == 0 ? 70.0f : 90.0f;
+    case eHero::HERO_DOOMFIST:
+        return action == 1 ? 80.0f : 55.0f;
+    case eHero::HERO_ORISA:
+        return action == 1 ? 60.0f : 45.0f;
+    default:
+        return 45.0f;
+    }
+}
+
+inline bool IsTargetExecuteEligible(bool isEnemy,
+                                    float health,
+                                    float singleShotBodyDamage) noexcept
+{
+    if (!isEnemy || !std::isfinite(health) || health <= 0.0f ||
+        !std::isfinite(singleShotBodyDamage) || singleShotBodyDamage <= 0.0f) {
+        return false;
+    }
+    return health <= singleShotBodyDamage + 0.01f;
+}
+
+// Stage 1 High-Speed Passerby Rejection (Cross-over Rejection):
+// Blocks a fast lateral passerby from stealing lock from an actively committed target
+// when dwell inside core FOV < crossoverMinDwellMs, angular crossing speed is high,
+// and human intent alignment < 0.4. Zero heap allocations.
+class CrossoverRejectionTracker {
+public:
+    static constexpr std::size_t kMaxTrackedEntries = 16;
+    static constexpr float kHighLateralSpeedDegPerSec = 22.0f;
+    static constexpr float kIntentOverrideAlignment = 0.40f;
+    static constexpr uint64_t kStaleEntryGapMs = 250ULL;
+    static constexpr uint64_t kBriefOcclusionGraceMs = 120ULL;
+
+    void Reset() noexcept
+    {
+        for (auto& e : entries_)
+            e = Entry{};
+        lastRejectedMs_ = 0;
+    }
+
+    // Returns true if this non-locked candidate MUST be rejected as a high-speed passerby.
+    bool ObserveAndShouldReject(uint64_t candidateKey,
+                                uint64_t actorGeneration,
+                                uint64_t nowMs,
+                                bool isCurrentLocked,
+                                bool hasCommittedLock,
+                                float lateralAngularSpeedDegPerSec,
+                                float intentAlignment,
+                                const Remake::SwitchingFeelConfig& cfg,
+                                float* outDwellMs = nullptr) noexcept
+    {
+        if (outDwellMs)
+            *outDwellMs = 0.0f;
+        if (!cfg.crossoverRejectionEnabled || !hasCommittedLock ||
+            isCurrentLocked || candidateKey == 0) {
+            return false;
+        }
+
+        Entry* slot = FindOrAllocate(candidateKey, actorGeneration, nowMs);
+        if (!slot)
+            return false;
+
+        if (!slot->active || slot->entityKey != candidateKey ||
+            slot->actorGeneration != actorGeneration ||
+            nowMs < slot->lastSeenMs ||
+            (nowMs - slot->lastSeenMs) > kStaleEntryGapMs) {
+            slot->active = true;
+            slot->entityKey = candidateKey;
+            slot->actorGeneration = actorGeneration;
+            slot->firstSeenMs = nowMs;
+        }
+        slot->lastSeenMs = nowMs;
+
+        const float dwellMs = (nowMs >= slot->firstSeenMs)
+            ? static_cast<float>(nowMs - slot->firstSeenMs)
+            : 0.0f;
+        if (outDwellMs)
+            *outDwellMs = dwellMs;
+
+        const float safeSpeed = std::isfinite(lateralAngularSpeedDegPerSec)
+            ? std::fabs(lateralAngularSpeedDegPerSec)
+            : 0.0f;
+        const float safeAlign = std::isfinite(intentAlignment) ? intentAlignment : 0.0f;
+        const float minDwell = std::isfinite(cfg.crossoverMinDwellMs)
+            ? std::clamp(cfg.crossoverMinDwellMs, 0.0f, 5000.0f)
+            : 90.0f;
+
+        if (minDwell <= 0.0f)
+            return false;
+
+        const bool reject = dwellMs < minDwell &&
+               safeSpeed >= kHighLateralSpeedDegPerSec &&
+               safeAlign < kIntentOverrideAlignment;
+        if (reject)
+            lastRejectedMs_ = nowMs;
+        return reject;
+    }
+
+    bool HasRecentRejection(uint64_t nowMs,
+                            const Remake::SwitchingFeelConfig& cfg) const noexcept
+    {
+        if (!cfg.crossoverRejectionEnabled || lastRejectedMs_ == 0 || nowMs < lastRejectedMs_)
+            return false;
+        const float safeDwell = std::isfinite(cfg.crossoverMinDwellMs)
+            ? std::clamp(cfg.crossoverMinDwellMs, 0.0f, 5000.0f)
+            : 90.0f;
+        const uint64_t graceMs = (std::max<uint64_t>)(
+            kBriefOcclusionGraceMs,
+            static_cast<uint64_t>(safeDwell));
+        return (nowMs - lastRejectedMs_) <= graceMs;
+    }
+
+    bool WithinBriefOcclusionGrace(uint64_t nowMs,
+                                   uint64_t lockedLastSeenMs,
+                                   const Remake::SwitchingFeelConfig& cfg) const noexcept
+    {
+        if (!cfg.crossoverRejectionEnabled || lockedLastSeenMs == 0 || nowMs < lockedLastSeenMs)
+            return false;
+        const float safeDwell = std::isfinite(cfg.crossoverMinDwellMs)
+            ? std::clamp(cfg.crossoverMinDwellMs, 0.0f, 5000.0f)
+            : 90.0f;
+        const uint64_t graceMs = (std::max<uint64_t>)(
+            kBriefOcclusionGraceMs,
+            static_cast<uint64_t>(safeDwell));
+        return (nowMs - lockedLastSeenMs) <= graceMs;
+    }
+
+private:
+    struct Entry {
+        bool active = false;
+        uint64_t entityKey = 0;
+        uint64_t actorGeneration = 0;
+        uint64_t firstSeenMs = 0;
+        uint64_t lastSeenMs = 0;
+    };
+
+    Entry* FindOrAllocate(uint64_t key, uint64_t gen, uint64_t nowMs) noexcept
+    {
+        Entry* freeSlot = nullptr;
+        Entry* oldestSlot = &entries_[0];
+        for (auto& e : entries_) {
+            if (e.active && e.entityKey == key && e.actorGeneration == gen)
+                return &e;
+            if (!e.active && !freeSlot)
+                freeSlot = &e;
+            if (!e.active || e.lastSeenMs < oldestSlot->lastSeenMs)
+                oldestSlot = &e;
+        }
+        Entry* chosen = freeSlot ? freeSlot : oldestSlot;
+        chosen->active = false;
+        chosen->lastSeenMs = nowMs;
+        return chosen;
+    }
+
+    std::array<Entry, kMaxTrackedEntries> entries_{};
+    uint64_t lastRejectedMs_ = 0;
+};
+
+// Stage 1 Post-Kill Human-Led Switch Window:
+// Prevents 0ms automatic magnet-snap to an unrelated target immediately after killing
+// the committed target. Unlocks immediately toward a candidate when IntentEngine
+// confirms a human pull toward it (>= 0.8 deg, alignment > 0.5).
+class PostKillSwitchWindow {
+public:
+    static constexpr float kMinHumanPullDeg = 0.80f;
+    static constexpr float kMinHumanPullAlignment = 0.50f;
+    static constexpr float kMinHumanPullConfidence = 0.25f;
+
+    enum class Verdict : uint8_t {
+        AllowNormal = 0,
+        HoldWindow,
+        AllowHumanLedSwitch,
+    };
+
+    void Reset() noexcept
+    {
+        active_ = false;
+        killedEntityKey_ = 0;
+        killedAtMs_ = 0;
+        killedAtUs_ = 0;
+        windowMs_ = 0.0f;
+    }
+
+    void NotifyTargetKilled(uint64_t entityKey,
+                            uint64_t nowMs,
+                            float postKillSwitchWindowMs,
+                            uint64_t nowUs = 0) noexcept
+    {
+        const float safeWindow = std::isfinite(postKillSwitchWindowMs)
+            ? std::clamp(postKillSwitchWindowMs, 0.0f, 5000.0f)
+            : 0.0f;
+        if (entityKey == 0 || safeWindow <= 0.0f) {
+            Reset();
+            return;
+        }
+        active_ = true;
+        killedEntityKey_ = entityKey;
+        killedAtMs_ = nowMs;
+        killedAtUs_ = nowUs;
+        windowMs_ = safeWindow;
+    }
+
+    bool IsActive(uint64_t nowMs) const noexcept
+    {
+        if (!active_)
+            return false;
+        // Backward clock jitter (nowMs < killedAtMs_) represents 0 forward elapsed ms,
+        // so preserve the human-led selection window rather than cancelling it prematurely.
+        if (nowMs < killedAtMs_)
+            return true;
+        return static_cast<float>(nowMs - killedAtMs_) < windowMs_;
+    }
+
+    static bool MatchesHumanPull(float humanPullDeg,
+                                 float candidateAlignment,
+                                 float intentConfidence) noexcept
+    {
+        const float safePull = std::isfinite(humanPullDeg) ? humanPullDeg : 0.0f;
+        const float safeAlign = std::isfinite(candidateAlignment) ? candidateAlignment : 0.0f;
+        const float safeConf = std::isfinite(intentConfidence) ? intentConfidence : 0.0f;
+        return safePull >= kMinHumanPullDeg &&
+               safeAlign > kMinHumanPullAlignment &&
+               safeConf >= kMinHumanPullConfidence;
+    }
+
+    Verdict EvaluateCandidate(uint64_t nowMs,
+                              float humanPullDeg,
+                              float candidateAlignment,
+                              float intentConfidence) noexcept
+    {
+        if (!IsActive(nowMs)) {
+            active_ = false;
+            return Verdict::AllowNormal;
+        }
+        if (MatchesHumanPull(humanPullDeg, candidateAlignment, intentConfidence)) {
+            active_ = false;
+            return Verdict::AllowHumanLedSwitch;
+        }
+        return Verdict::HoldWindow;
+    }
+
+    uint64_t KilledEntityKey() const noexcept { return killedEntityKey_; }
+    uint64_t KilledAtMs() const noexcept { return killedAtMs_; }
+    uint64_t KilledAtUs() const noexcept { return killedAtUs_; }
+
+private:
+    bool active_ = false;
+    uint64_t killedEntityKey_ = 0;
+    uint64_t killedAtMs_ = 0;
+    uint64_t killedAtUs_ = 0;
+    float windowMs_ = 0.0f;
+};
+
+// Stage 3 Target Acquire Ramp-in Controller (0 -> 1 smoothstep gain):
+// Resets to 0 on TransitionKind::TargetSwitch (fast rampInManualMs when human-led,
+// slower rampInAutoMs on automatic target switch) and also supports smooth entry
+// when Tracking crosses trackingMinCharge.
+class TargetAcquireRampController {
+public:
+    void Reset() noexcept
+    {
+        activeEntityKey_ = 0;
+        activeActorGen_ = 0;
+        gain_ = 1.0f;
+        elapsedMs_ = 0.0f;
+        durationMs_ = 0.0f;
+        ramping_ = false;
+        manualSwitch_ = false;
+    }
+
+    void TriggerRamp(uint64_t entityKey,
+                     uint64_t actorGen,
+                     bool manualSwitch,
+                     const Remake::SwitchingFeelConfig& cfg) noexcept
+    {
+        activeEntityKey_ = entityKey;
+        activeActorGen_ = actorGen;
+        manualSwitch_ = manualSwitch;
+        const float dur = manualSwitch ? cfg.rampInManualMs : cfg.rampInAutoMs;
+        durationMs_ = std::isfinite(dur) ? std::clamp(dur, 0.0f, 2000.0f) : 0.0f;
+        elapsedMs_ = 0.0f;
+        if (durationMs_ <= 1.0f) {
+            gain_ = 1.0f;
+            ramping_ = false;
+        } else {
+            gain_ = 0.0f;
+            ramping_ = true;
+        }
+    }
+
+    float Step(uint64_t entityKey,
+               uint64_t actorGen,
+               TransitionKind transition,
+               bool humanLedSwitch,
+               float dtSec,
+               const Remake::SwitchingFeelConfig& cfg) noexcept
+    {
+        const bool entityChanged = (activeEntityKey_ != 0 && entityKey != 0) &&
+            (entityKey != activeEntityKey_ || actorGen != activeActorGen_);
+        if (transition == TransitionKind::TargetSwitch || entityChanged) {
+            TriggerRamp(entityKey, actorGen, humanLedSwitch, cfg);
+        } else if (activeEntityKey_ == 0 && entityKey != 0) {
+            activeEntityKey_ = entityKey;
+            activeActorGen_ = actorGen;
+        }
+
+        if (!ramping_) {
+            gain_ = 1.0f;
+            return gain_;
+        }
+
+        const float safeDtMs = (std::isfinite(dtSec) && dtSec > 0.0f)
+            ? std::clamp(dtSec * 1000.0f, 0.0f, 100.0f)
+            : 0.0f;
+        elapsedMs_ += safeDtMs;
+        const float u = std::clamp(elapsedMs_ / (std::max)(1.0f, durationMs_), 0.0f, 1.0f);
+        // C1 smoothstep 0 -> 1
+        gain_ = u * u * (3.0f - 2.0f * u);
+        if (u >= 1.0f) {
+            gain_ = 1.0f;
+            ramping_ = false;
+        }
+        return gain_;
+    }
+
+    float CurrentGain() const noexcept { return gain_; }
+    bool IsRamping() const noexcept { return ramping_; }
+    bool IsManualSwitch() const noexcept { return manualSwitch_; }
+    float DurationMs() const noexcept { return durationMs_; }
+
+private:
+    uint64_t activeEntityKey_ = 0;
+    uint64_t activeActorGen_ = 0;
+    float gain_ = 1.0f;
+    float elapsedMs_ = 0.0f;
+    float durationMs_ = 0.0f;
+    bool ramping_ = false;
+    bool manualSwitch_ = false;
 };
 
 inline constexpr uint32_t kFastTargetRayMaxAgeMs = 60u;

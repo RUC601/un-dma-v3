@@ -43,7 +43,7 @@ public:
 
         if (linkBase != 0)
             candidateLinkBase_ = linkBase;
-        if (nowMs - candidateSinceMs_ < stableWindowMs_)
+        if (nowMs < candidateSinceMs_ || nowMs - candidateSinceMs_ < stableWindowMs_)
             return std::nullopt;
 
         HeroProfileSwitch result{};

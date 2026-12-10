@@ -7,6 +7,7 @@
 #include "output/FerrumLab.hpp"
 #include "output/MicroTickOutputPacer.hpp"
 #include "output/OutputRuntime.hpp"
+#include "Features/aim/BehaviorController.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Memory/Memory.h"
 #include "Memory/KeyState.hpp"
@@ -78,6 +79,8 @@ std::mutex g_ProcessConnectionMutex;
         auto& pacer = OW::RuntimeMicroTickPacer();
         pacer.SetIntentEngine(&OW::TargetingDetail::RuntimeIntentEngineStorage());
         pacer.SetStepCallback(&OW::Humanizer::StepActiveHumanizer1kHz);
+        pacer.SetEmitObserver(&OW::ObserveRuntimeMicroTickEmittedPacket);
+        pacer.SetAutoDisarmPredicate(&OW::Humanizer::ShouldAutoDisarmActiveHumanizer);
         // Starts disarmed/parked (0% CPU burn when Humanizer is disabled or idle).
         (void)pacer.Start();
         SyncMicroTickPacerSession();

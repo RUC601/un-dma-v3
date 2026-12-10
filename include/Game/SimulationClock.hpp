@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace OW::SimulationClock {
 
@@ -113,8 +114,15 @@ inline float ReadF32(const RawBlock& block, size_t offset) noexcept {
 }
 
 inline bool TryNormalizeDelayToMs(float rawFloat, uint32_t rawU32, float& outMs) noexcept {
-    // Handle either seconds (0.001..0.500), milliseconds (1.0..500.0), or uint32 ms (1..500).
-    if (std::isfinite(rawFloat)) {
+    // Handle uint32 ms (0..500), float seconds (0.0001..0.500), or float ms (0.500..500.0).
+    // Check rawU32 <= 500u FIRST: IEEE-754 bit patterns 1..500 are positive subnormal floats
+    // (~1.4e-45..7.0e-43) that would otherwise be swallowed as ~0.0f seconds. Every normal
+    // positive float32 has rawU32 >= 0x00800000 (8,388,608), so the domains are strictly disjoint.
+    if (rawU32 <= 500u) {
+        outMs = static_cast<float>(rawU32);
+        return true;
+    }
+    if (std::isfinite(rawFloat) && (rawU32 & 0x80000000u) == 0u) {
         if (rawFloat >= 0.0f && rawFloat <= 0.500f) {
             outMs = rawFloat * 1000.0f;
             return true;
@@ -123,10 +131,6 @@ inline bool TryNormalizeDelayToMs(float rawFloat, uint32_t rawU32, float& outMs)
             outMs = rawFloat;
             return true;
         }
-    }
-    if (rawU32 <= 500u) {
-        outMs = static_cast<float>(rawU32);
-        return true;
     }
     outMs = 0.0f;
     return false;
@@ -342,28 +346,44 @@ private:
     float tickPeriodEmaUs_ = static_cast<float>(kDefaultTickPeriodUs);
 };
 
-// Lock-free seqlock storage for cross-thread zero-contention snapshot reads
-// (written by entity_thread at 300 Hz; read by aimbot_thread, UI, and TestServer).
+// Lock-free, C++20 data-race-free atomic-word seqlock storage for cross-thread
+// zero-contention snapshot reads (written by entity_thread at 300 Hz; read by
+// aimbot_thread, UI, and TestServer). Storing payload bytes in relaxed atomic
+// 64-bit words eliminates strict C++20 abstract-machine UB (and TSan races)
+// while keeping zero heap allocations and wait-free single-writer publishing.
 class PublishedClock {
 public:
+    static_assert(std::is_trivially_copyable_v<Snapshot>,
+        "SimulationClock::Snapshot must be trivially copyable for atomic-word seqlock");
+
     void Publish(const Snapshot& snap) noexcept {
+        std::array<uint64_t, kWordCount> buf{};
+        std::memcpy(buf.data(), &snap, sizeof(Snapshot));
+
         const uint64_t seq = seq_.load(std::memory_order_relaxed);
         seq_.store(seq + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acq_rel);
+        for (size_t i = 0; i < kWordCount; ++i)
+            words_[i].store(buf[i], std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        snapshot_ = snap;
         seq_.store(seq + 2u, std::memory_order_release);
     }
 
     Snapshot Read() const noexcept {
-        for (int attempt = 0; attempt < 8; ++attempt) {
+        std::array<uint64_t, kWordCount> buf{};
+        for (int attempt = 0; attempt < 64; ++attempt) {
             const uint64_t s1 = seq_.load(std::memory_order_acquire);
             if ((s1 & 1u) != 0u)
                 continue;
-            const Snapshot copy = snapshot_;
+            for (size_t i = 0; i < kWordCount; ++i)
+                buf[i] = words_[i].load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
-            const uint64_t s2 = seq_.load(std::memory_order_relaxed);
-            if (s1 == s2)
+            const uint64_t s2 = seq_.load(std::memory_order_acquire);
+            if (s1 == s2) {
+                Snapshot copy{};
+                std::memcpy(&copy, buf.data(), sizeof(Snapshot));
                 return copy;
+            }
         }
         return Snapshot{};
     }
@@ -373,8 +393,9 @@ public:
     }
 
 private:
+    static constexpr size_t kWordCount = (sizeof(Snapshot) + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
     std::atomic<uint64_t> seq_{ 0u };
-    Snapshot snapshot_{};
+    std::array<std::atomic<uint64_t>, kWordCount> words_{};
 };
 
 inline PublishedClock& Global() noexcept {

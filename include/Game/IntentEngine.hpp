@@ -16,12 +16,12 @@ inline float WrapDegrees180(float degrees) noexcept
 {
     if (!std::isfinite(degrees))
         return 0.0f;
-    float wrapped = std::fmod(degrees + 180.0f, 360.0f);
-    if (wrapped < 0.0f)
-        wrapped += 360.0f;
-    wrapped -= 180.0f;
+    // Reduce mod 360 BEFORE shifting by 180 so finite values near +/-FLT_MAX never overflow to Inf/NaN.
+    float wrapped = std::fmod(degrees, 360.0f);
     if (wrapped <= -180.0f)
         wrapped += 360.0f;
+    else if (wrapped > 180.0f)
+        wrapped -= 360.0f;
     return wrapped;
 }
 
@@ -70,6 +70,11 @@ struct IntentFrameSnapshot {
     float activeTargetConfidence = 0.0f; // [0, 1]
     float activeTargetGain = 1.0f;       // [0, 1]
 
+    // Target-scoped reverse lock-break state: ONLY valid while hasActiveTarget == true.
+    // UpdateActiveTargetFeedback(..., /*hasActiveTarget=*/false) intentionally clears these
+    // fields on target loss/dropout. No-target consumers (e.g., KinematicTailController) MUST
+    // NOT read reverseBreakTriggered; they must evaluate raw residualYawDeg / residualPitchDeg
+    // (which ObserveCamera keeps fresh even with zero targets) via ResidualAlignmentWith().
     bool reverseBreakTriggered = false;
     bool reverseExemptByTargetReversal = false;
     float reverseAccumDeg = 0.0f;
@@ -79,6 +84,35 @@ struct IntentFrameSnapshot {
     uint64_t sampleTimeUs = 0;
     uint64_t cameraSequence = 0;
     bool sampleUpdated = false;
+
+    // Evaluates cos(r, d_hat) directly from raw camera-residual human motion
+    // (residualYawDeg, residualPitchDeg) against an arbitrary angular direction vector
+    // (dirYaw, dirPitch) using V3 Euler signs. Valid even when hasActiveTarget == false.
+    float ResidualAlignmentWith(float dirYaw,
+                                float dirPitch,
+                                float noiseFloorDeg = 0.05f,
+                                bool* outAboveNoise = nullptr) const noexcept
+    {
+        if (outAboveNoise)
+            *outAboveNoise = false;
+        if (!residualValid ||
+            !std::isfinite(residualYawDeg) || !std::isfinite(residualPitchDeg) ||
+            !std::isfinite(residualNormDeg) ||
+            !std::isfinite(dirYaw) || !std::isfinite(dirPitch)) {
+            return 1.0f;
+        }
+        const float eps = (std::isfinite(noiseFloorDeg) && noiseFloorDeg > 1e-4f)
+            ? noiseFloorDeg : 0.05f;
+        if (residualNormDeg <= eps)
+            return 1.0f;
+        const float dirNorm = std::hypot(dirYaw, dirPitch);
+        if (!std::isfinite(dirNorm) || dirNorm <= 1e-6f)
+            return 1.0f;
+        if (outAboveNoise)
+            *outAboveNoise = true;
+        const float dot = residualYawDeg * dirYaw + residualPitchDeg * dirPitch;
+        return std::clamp(dot / (residualNormDeg * dirNorm), -1.0f, 1.0f);
+    }
 };
 
 struct MicroTickSentPacket {
@@ -532,6 +566,10 @@ public:
         const float dtMs = dtSec * 1000.0f;
 
         if (!hasActiveTarget) {
+            // Preserve raw human residual fields (residualYawDeg, residualPitchDeg,
+            // residualNormDeg, residualValid) computed by ObserveCamera so no-target
+            // consumers (KinematicTailController zero-tug-of-war yield) see fresh raw
+            // hand motion even while target-scoped reverseBreakTriggered is cleared below.
             snapshot_.activeTargetAlignment = 0.0f;
             snapshot_.activeTargetConfidence = 0.0f;
             const float tauUp = (std::max)(0.005f, config_.gainRecoveryTauSec);

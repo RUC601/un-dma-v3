@@ -290,6 +290,28 @@ std::atomic<uint64_t> g_viewMatrixPublishLastIntervalUs{ 0 };
 std::atomic<uint64_t> g_viewMatrixPublishMaxIntervalUs{ 0 };
 std::atomic<uint64_t> g_viewMatrixPublishRateWindowStartUs{ 0 };
 std::atomic<uint64_t> g_viewMatrixPublishRateWindowStartCycles{ 0 };
+struct AtomicMetric {
+    std::atomic<uint64_t> total{ 0 };
+    std::atomic<uint64_t> last{ 0 };
+    std::atomic<uint64_t> max{ 0 };
+    void Record(uint64_t v) {
+        total.fetch_add(v, std::memory_order_relaxed);
+        last.store(v, std::memory_order_relaxed);
+        UpdateAtomicMax(max, v);
+    }
+    void Read(double samples, double& outAvg, uint64_t& outLast, uint64_t& outMax) const {
+        outLast = last.load(std::memory_order_relaxed);
+        outMax = max.load(std::memory_order_relaxed);
+        if (samples > 0.0) outAvg = static_cast<double>(total.load(std::memory_order_relaxed)) / samples;
+    }
+};
+
+struct PresentChannelAtomics {
+    std::atomic<uint64_t> cycles{ 0 }, hzMilli{ 0 }, lastTickMs{ 0 }, lastTickUs{ 0 }, lastIntervalMs{ 0 }, maxIntervalMs{ 0 }, lastCount{ 0 };
+    std::atomic<uint64_t> srcRaw{ 0 }, srcInterp{ 0 }, srcExtrap{ 0 }, srcHold{ 0 };
+    std::atomic<uint64_t> predSamples{ 0 }, predTotalUs{ 0 }, predMaxUs{ 0 };
+};
+
 std::atomic<bool> g_processTimerResolutionRequested{ false };
 std::atomic<bool> g_processTimerResolutionEnabled{ false };
 std::atomic<uint32_t> g_processTimerResolutionResult{ 0 };
@@ -299,21 +321,7 @@ std::atomic<bool> g_viewMatrixAboveNormalRequested{ false };
 std::atomic<bool> g_viewMatrixAboveNormalApplied{ false };
 std::atomic<uint64_t> g_viewMatrixTimingSamples{ 0 };
 std::atomic<uint64_t> g_viewMatrixMissedPeriods{ 0 };
-std::atomic<uint64_t> g_viewMatrixActualWaitTotalUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixActualWaitLastUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixActualWaitMaxUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSchedulerLatenessTotalUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSchedulerLatenessLastUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSchedulerLatenessMaxUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixDmaExecuteTotalUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixDmaExecuteLastUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixDmaExecuteMaxUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixCycleIntervalTotalUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixCycleIntervalLastUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixCycleIntervalMaxUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSampleExecuteTotalUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSampleExecuteLastUs{ 0 };
-std::atomic<uint64_t> g_viewMatrixSampleExecuteMaxUs{ 0 };
+AtomicMetric g_vmActualWaitUs, g_vmSchedulerLatenessUs, g_vmDmaExecuteUs, g_vmCycleIntervalUs, g_vmSampleExecuteUs;
 std::atomic<uint64_t> g_renderViewMatrixUseCount{ 0 };
 std::atomic<uint64_t> g_renderViewMatrixUseLastAgeMs{ 0 };
 std::atomic<uint64_t> g_renderViewMatrixUseMaxAgeMs{ 0 };
@@ -327,34 +335,8 @@ std::atomic<uint64_t> g_entityPublishLastTickMs{ 0 };
 std::atomic<uint64_t> g_entityPublishLastIntervalMs{ 0 };
 std::atomic<uint64_t> g_entityPublishMaxIntervalMs{ 0 };
 std::atomic<uint64_t> g_entityPublishLastCount{ 0 };
-std::atomic<uint64_t> g_entityPresentCycles{ 0 };
-std::atomic<uint64_t> g_entityPresentHzMilli{ 0 };
-std::atomic<uint64_t> g_entityPresentLastTickMs{ 0 };
-std::atomic<uint64_t> g_entityPresentLastTickUs{ 0 };
-std::atomic<uint64_t> g_entityPresentLastIntervalMs{ 0 };
-std::atomic<uint64_t> g_entityPresentMaxIntervalMs{ 0 };
-std::atomic<uint64_t> g_entityPresentLastCount{ 0 };
-std::atomic<uint64_t> g_entityPresentSourceRaw{ 0 };
-std::atomic<uint64_t> g_entityPresentSourceInterp{ 0 };
-std::atomic<uint64_t> g_entityPresentSourceExtrap{ 0 };
-std::atomic<uint64_t> g_entityPresentSourceHold{ 0 };
-std::atomic<uint64_t> g_entityPresentPredictionSamples{ 0 };
-std::atomic<uint64_t> g_entityPresentPredictionTotalUs{ 0 };
-std::atomic<uint64_t> g_entityPresentPredictionMaxUs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentCycles{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentHzMilli{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentLastTickMs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentLastTickUs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentLastIntervalMs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentMaxIntervalMs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentLastCount{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentSourceRaw{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentSourceInterp{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentSourceExtrap{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentSourceHold{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentPredictionSamples{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentPredictionTotalUs{ 0 };
-std::atomic<uint64_t> g_entityRenderPresentPredictionMaxUs{ 0 };
+PresentChannelAtomics g_entityPresentChannel{};
+PresentChannelAtomics g_entityRenderPresentChannel{};
 std::atomic<uint64_t> g_entitySnapshotCopyCount{ 0 };
 std::atomic<uint64_t> g_entitySnapshotCopyLastCount{ 0 };
 std::atomic<uint64_t> g_entitySnapshotCopyLastUs{ 0 };
@@ -363,11 +345,18 @@ std::atomic<uint64_t> g_dynamicSnapshotCopyCount{ 0 };
 std::atomic<uint64_t> g_dynamicSnapshotCopyLastCount{ 0 };
 std::atomic<uint64_t> g_dynamicSnapshotCopyLastUs{ 0 };
 std::atomic<uint64_t> g_dynamicSnapshotCopyMaxUs{ 0 };
-std::atomic<uint64_t> g_rosterFresh{ 0 };
-std::atomic<uint64_t> g_rosterDead{ 0 };
-std::atomic<uint64_t> g_rosterMissing{ 0 };
-std::atomic<uint64_t> g_rosterExpired{ 0 };
-std::atomic<uint64_t> g_rosterHeroChanged{ 0 };
+std::mutex g_snapshotStatsMutex;
+RosterStats g_rosterStats{};
+EntityProcessStats g_entityProcessStats{};
+PlayerInfoStats g_playerInfoStats{};
+LocalEntityStats g_localEntityStats{};
+ViewMatrixStabilityStats g_viewMatrixStabilityStats{};
+uint64_t g_viewMatrixLastRejectTickMs = 0;
+ProjectionStabilityStats g_projectionStabilityStats{};
+uint64_t g_projectionLastGlobalJumpTickMs = 0;
+OverlayCanvasStats g_overlayCanvasStats{};
+uint64_t g_overlayCanvasLastBoundsChangeTickMs = 0;
+uint64_t g_overlayCanvasLastSwapchainResizeTickMs = 0;
 std::atomic<uint64_t> g_sdkComponentKeyCacheHit{ 0 };
 std::atomic<uint64_t> g_sdkComponentKeyCacheMiss{ 0 };
 std::atomic<uint64_t> g_sdkBeginFrameScan{ 0 };
@@ -386,183 +375,10 @@ std::atomic<uint64_t> g_dmaProbeAddress{ 0 };
 std::atomic<uint32_t> g_dmaProbeMagic{ 0 };
 std::atomic<bool> g_viewMatrixResolved{ false };
 std::atomic<bool> g_viewMatrixValid{ false };
-std::atomic<uint64_t> g_viewMatrixRejected{ 0 };
-std::atomic<uint64_t> g_viewMatrixTransientRejected{ 0 };
-std::atomic<uint64_t> g_viewMatrixAcceptedLargeJump{ 0 };
-std::atomic<uint64_t> g_viewMatrixLastRejectTickMs{ 0 };
-std::atomic<uint64_t> g_viewMatrixLastRejectDeltaMilli{ 0 };
-std::atomic<uint64_t> g_viewMatrixMaxRejectDeltaMilli{ 0 };
-std::atomic<uint64_t> g_viewMatrixLastAcceptedJumpDeltaMilli{ 0 };
-std::atomic<uint64_t> g_projectionGlobalJumpFrames{ 0 };
-std::atomic<uint64_t> g_projectionLastGlobalJumpTickMs{ 0 };
-std::atomic<uint64_t> g_projectionLastGlobalJumpMatched{ 0 };
-std::atomic<int64_t> g_projectionLastGlobalJumpMedianDxPx{ 0 };
-std::atomic<int64_t> g_projectionLastGlobalJumpMedianDyPx{ 0 };
-std::atomic<uint64_t> g_projectionLastGlobalJumpDeltaPx{ 0 };
-std::atomic<uint64_t> g_projectionMaxGlobalJumpDeltaPx{ 0 };
-std::atomic<int> g_overlayCanvasX{ 0 };
-std::atomic<int> g_overlayCanvasY{ 0 };
-std::atomic<uint64_t> g_overlayCanvasWindowWidth{ 0 };
-std::atomic<uint64_t> g_overlayCanvasWindowHeight{ 0 };
-std::atomic<uint64_t> g_overlayCanvasClientWidth{ 0 };
-std::atomic<uint64_t> g_overlayCanvasClientHeight{ 0 };
-std::atomic<uint64_t> g_overlayCanvasSwapchainWidth{ 0 };
-std::atomic<uint64_t> g_overlayCanvasSwapchainHeight{ 0 };
-std::atomic<int> g_overlayCanvasDisplayWidth{ 0 };
-std::atomic<int> g_overlayCanvasDisplayHeight{ 0 };
-std::atomic<bool> g_overlayCanvasVisible{ false };
-std::atomic<uint64_t> g_overlayCanvasBoundsChanges{ 0 };
-std::atomic<uint64_t> g_overlayCanvasSwapchainResizes{ 0 };
-std::atomic<uint64_t> g_overlayCanvasLastBoundsChangeTickMs{ 0 };
-std::atomic<uint64_t> g_overlayCanvasLastSwapchainResizeTickMs{ 0 };
 std::atomic<bool> g_renderDrawRadarCalled{ false };
 std::atomic<bool> g_renderPlayerInfoCalled{ false };
 std::atomic<bool> g_renderSkillInfoCalled{ false };
 std::atomic<bool> g_renderEntityListEmpty{ true };
-std::atomic<uint64_t> g_entityProcessRaw{ 0 };
-std::atomic<uint64_t> g_entityProcessValidated{ 0 };
-std::atomic<uint64_t> g_entityProcessDynamic{ 0 };
-std::atomic<uint64_t> g_entityProcessNullPair{ 0 };
-std::atomic<uint64_t> g_entityProcessDuplicate{ 0 };
-std::atomic<uint64_t> g_entityProcessHealthBaseFail{ 0 };
-std::atomic<uint64_t> g_entityProcessHealthBaseMissing{ 0 };
-std::atomic<uint64_t> g_entityProcessHealthReadFail{ 0 };
-std::atomic<uint64_t> g_entityProcessLinkBaseFail{ 0 };
-std::atomic<uint64_t> g_entityProcessHeroBaseMissing{ 0 };
-std::atomic<uint64_t> g_entityProcessHeroFallbackFail{ 0 };
-std::atomic<uint64_t> g_entityProcessNameUnknown{ 0 };
-std::atomic<uint64_t> g_entityProcessBoneCandidates{ 0 };
-std::atomic<uint64_t> g_entityProcessBoneBaseNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessVelocityBoneDataNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessBoneDataPtrNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessBonesBaseNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessVelocityBoneIdTableNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessVelocityBoneCountValid{ 0 };
-std::atomic<uint64_t> g_entityProcessVelocityBoneIdTableReadable{ 0 };
-std::atomic<uint64_t> g_entityProcessVelocityBoneHeadIdFound{ 0 };
-std::atomic<uint64_t> g_entityProcessSkeletonAnyValid{ 0 };
-std::atomic<uint64_t> g_entityProcessSkeletonHeadValid{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeCandidates{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeResolved{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeIdFound{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeLocalFinite{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeLocalNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeWorldNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeExceptions{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeNearCandidates{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeNearWorldNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeFarCandidates{ 0 };
-std::atomic<uint64_t> g_entityProcessHeadProbeFarWorldNonZero{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleBoneAddress{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailComponentParent{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailLinkParent{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailHealthBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailLinkBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailVelocityBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailHeroBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailTeamBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleHealthFailBoneBase{ 0 };
-std::atomic<int> g_entityProcessSampleHealthFailReadOk{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownComponentParent{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownLinkParent{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownComponentMatchId{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownLinkMatchId{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownHeroBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownHeroId{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownHeroIdCandidate{ 0 };
-std::atomic<int> g_entityProcessSampleNameUnknownHeroIdCandidateOffset{ -1 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownComponentHeroBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownComponentHeroId{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownComponentHeroIdCandidate{ 0 };
-std::atomic<int> g_entityProcessSampleNameUnknownComponentHeroIdCandidateOffset{ -1 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownLinkBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownSkillBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownTeamBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleNameUnknownBoneBase{ 0 };
-std::atomic<int> g_entityProcessSampleNameUnknownKind{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleVelocityBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleBoneBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleVelocityBoneData{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleBoneDataPtr{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleBonesBase{ 0 };
-std::atomic<uint64_t> g_entityProcessSampleBoneIdTable{ 0 };
-std::atomic<int> g_entityProcessSampleBoneCount{ 0 };
-std::atomic<int> g_entityProcessSampleBoneIdTableReadable{ 0 };
-std::atomic<int> g_entityProcessSampleBoneHeadIndex{ -1 };
-std::atomic<bool> g_playerInfoBoxPerfMode{ false };
-std::atomic<bool> g_playerInfoFastBoxPath{ false };
-std::atomic<uint64_t> g_playerInfoElapsedUs{ 0 };
-std::atomic<uint64_t> g_playerInfoInput{ 0 };
-std::atomic<uint64_t> g_playerInfoProjected{ 0 };
-std::atomic<uint64_t> g_playerInfoDrawn{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedDead{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedLocalHealth{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedLocalEntity{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedDistance{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedOpacity{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedWorldToScreen{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedWorldToScreenLow{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedWorldToScreenHigh{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedBox{ 0 };
-std::atomic<uint64_t> g_playerInfoSkippedWindow{ 0 };
-std::atomic<bool> g_playerInfoSampleProjected{ false };
-std::atomic<bool> g_playerInfoSampleDrawn{ false };
-std::atomic<uint64_t> g_playerInfoSampleProjectedAddress{ 0 };
-std::atomic<uint64_t> g_playerInfoSampleProjectedHeroId{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedLeft{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedTop{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedWidth{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedHeight{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedCenterX{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedBottom{ 0 };
-std::atomic<int> g_playerInfoSampleProjectedDistanceM{ 0 };
-std::atomic<uint64_t> g_playerInfoSampleDrawnAddress{ 0 };
-std::atomic<uint64_t> g_playerInfoSampleDrawnHeroId{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnLeft{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnTop{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnWidth{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnHeight{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnCenterX{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnBottom{ 0 };
-std::atomic<int> g_playerInfoSampleDrawnDistanceM{ 0 };
-std::atomic<uint64_t> g_playerInfoRenderPredictionCandidates{ 0 };
-std::atomic<uint64_t> g_playerInfoRenderPredictionApplied{ 0 };
-std::atomic<uint64_t> g_playerInfoRenderPredictionWorldDeltaFallback{ 0 };
-std::atomic<int> g_playerInfoRenderPredictionMaxLeadMs{ 0 };
-std::atomic<int> g_playerInfoRenderPredictionMaxOffsetCm{ 0 };
-std::atomic<uint64_t> g_playerInfoTrainingBotPredictionCandidates{ 0 };
-std::atomic<uint64_t> g_playerInfoTrainingBotPredictionApplied{ 0 };
-std::atomic<uint64_t> g_playerInfoTrainingBotPredictionLeadDrops{ 0 };
-std::atomic<int> g_playerInfoTrainingBotPredictionMaxLeadMs{ 0 };
-std::atomic<int> g_playerInfoTrainingBotPredictionMaxOffsetCm{ 0 };
-std::atomic<uint64_t> g_playerInfoTrainingBotPredictionLastDropAddress{ 0 };
-std::atomic<int> g_playerInfoTrainingBotPredictionLastDropFromMs{ 0 };
-std::atomic<int> g_playerInfoTrainingBotPredictionLastDropToMs{ 0 };
-std::atomic<int> g_playerInfoTrainingBotPredictionLastDropOffsetCm{ 0 };
-std::atomic<uint64_t> g_localAngleCandidates{ 0 };
-std::atomic<uint64_t> g_localNearCameraCandidates{ 0 };
-std::atomic<uint64_t> g_localNamedCandidates{ 0 };
-std::atomic<uint64_t> g_localSelected{ 0 };
-std::atomic<uint64_t> g_localZeroHeadCandidates{ 0 };
-std::atomic<uint64_t> g_localNonZeroPositionCandidates{ 0 };
-std::atomic<uint64_t> g_localSelectedAddress{ 0 };
-std::atomic<uint64_t> g_localSelectedHeroId{ 0 };
-std::atomic<uint64_t> g_localSelectedAngleBase{ 0 };
-std::atomic<int> g_localSelectedHealth{ 0 };
-std::atomic<int> g_localBestDistanceCm{ -1 };
-std::atomic<uint64_t> g_localBestAddress{ 0 };
-std::atomic<uint64_t> g_localBestHeroId{ 0 };
-std::atomic<uint64_t> g_localBestAngleBase{ 0 };
-std::atomic<int> g_localBestHealth{ 0 };
-std::atomic<int> g_localBestHeadXCm{ 0 };
-std::atomic<int> g_localBestHeadYCm{ 0 };
-std::atomic<int> g_localBestHeadZCm{ 0 };
-std::atomic<int> g_localBestPosXCm{ 0 };
-std::atomic<int> g_localBestPosYCm{ 0 };
-std::atomic<int> g_localBestPosZCm{ 0 };
-std::atomic<int> g_localCameraXCm{ 0 };
-std::atomic<int> g_localCameraYCm{ 0 };
-std::atomic<int> g_localCameraZCm{ 0 };
 
 std::mutex g_entityScanDetailMutex;
 EntityScanDetailStats g_entityScanDetail{};
@@ -1320,26 +1136,11 @@ void RecordViewMatrixTiming(uint64_t actualWaitUs,
 {
     g_viewMatrixTimingSamples.fetch_add(1, std::memory_order_relaxed);
     g_viewMatrixMissedPeriods.fetch_add(missedPeriods, std::memory_order_relaxed);
-
-    g_viewMatrixActualWaitTotalUs.fetch_add(actualWaitUs, std::memory_order_relaxed);
-    g_viewMatrixActualWaitLastUs.store(actualWaitUs, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixActualWaitMaxUs, actualWaitUs);
-
-    g_viewMatrixSchedulerLatenessTotalUs.fetch_add(schedulerLatenessUs, std::memory_order_relaxed);
-    g_viewMatrixSchedulerLatenessLastUs.store(schedulerLatenessUs, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixSchedulerLatenessMaxUs, schedulerLatenessUs);
-
-    g_viewMatrixDmaExecuteTotalUs.fetch_add(dmaExecuteUs, std::memory_order_relaxed);
-    g_viewMatrixDmaExecuteLastUs.store(dmaExecuteUs, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixDmaExecuteMaxUs, dmaExecuteUs);
-
-    g_viewMatrixCycleIntervalTotalUs.fetch_add(cycleIntervalUs, std::memory_order_relaxed);
-    g_viewMatrixCycleIntervalLastUs.store(cycleIntervalUs, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixCycleIntervalMaxUs, cycleIntervalUs);
-
-    g_viewMatrixSampleExecuteTotalUs.fetch_add(sampleExecuteUs, std::memory_order_relaxed);
-    g_viewMatrixSampleExecuteLastUs.store(sampleExecuteUs, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixSampleExecuteMaxUs, sampleExecuteUs);
+    g_vmActualWaitUs.Record(actualWaitUs);
+    g_vmSchedulerLatenessUs.Record(schedulerLatenessUs);
+    g_vmDmaExecuteUs.Record(dmaExecuteUs);
+    g_vmCycleIntervalUs.Record(cycleIntervalUs);
+    g_vmSampleExecuteUs.Record(sampleExecuteUs);
 }
 
 void RecordRenderViewMatrixUse()
@@ -1379,68 +1180,45 @@ void RecordEntityPublish(size_t count)
         &g_entityPublishLastCount);
 }
 
-void RecordEntityPresent(size_t count,
-                         const PresentSourceCounts& sourceCounts,
-                         double predictionSumMs,
-                         double predictionMaxMs,
-                         uint64_t predictionSamples)
+namespace {
+void RecordPresentChannel(PresentChannelAtomics& ch, size_t count, const PresentSourceCounts& src,
+                          double predictionSumMs, double predictionMaxMs, uint64_t predictionSamples)
 {
-    RecordHighResPublishCadence(
-        g_entityPresentCycles,
-        g_entityPresentHzMilli,
-        g_entityPresentLastTickMs,
-        g_entityPresentLastTickUs,
-        g_entityPresentLastIntervalMs,
-        g_entityPresentMaxIntervalMs,
-        count,
-        &g_entityPresentLastCount);
-
-    g_entityPresentSourceRaw.fetch_add(sourceCounts.raw, std::memory_order_relaxed);
-    g_entityPresentSourceInterp.fetch_add(sourceCounts.interp, std::memory_order_relaxed);
-    g_entityPresentSourceExtrap.fetch_add(sourceCounts.extrap, std::memory_order_relaxed);
-    g_entityPresentSourceHold.fetch_add(sourceCounts.hold, std::memory_order_relaxed);
-
+    RecordHighResPublishCadence(ch.cycles, ch.hzMilli, ch.lastTickMs, ch.lastTickUs, ch.lastIntervalMs, ch.maxIntervalMs, count, &ch.lastCount);
+    ch.srcRaw.fetch_add(src.raw, std::memory_order_relaxed);
+    ch.srcInterp.fetch_add(src.interp, std::memory_order_relaxed);
+    ch.srcExtrap.fetch_add(src.extrap, std::memory_order_relaxed);
+    ch.srcHold.fetch_add(src.hold, std::memory_order_relaxed);
     if (predictionSamples > 0) {
-        const uint64_t predictionSumUs =
-            static_cast<uint64_t>((std::max)(0.0, predictionSumMs) * 1000.0 + 0.5);
-        const uint64_t predictionMaxUs =
-            static_cast<uint64_t>((std::max)(0.0, predictionMaxMs) * 1000.0 + 0.5);
-        g_entityPresentPredictionSamples.fetch_add(predictionSamples, std::memory_order_relaxed);
-        g_entityPresentPredictionTotalUs.fetch_add(predictionSumUs, std::memory_order_relaxed);
-        UpdateAtomicMax(g_entityPresentPredictionMaxUs, predictionMaxUs);
+        const uint64_t sumUs = static_cast<uint64_t>((std::max)(0.0, predictionSumMs) * 1000.0 + 0.5);
+        const uint64_t maxUs = static_cast<uint64_t>((std::max)(0.0, predictionMaxMs) * 1000.0 + 0.5);
+        ch.predSamples.fetch_add(predictionSamples, std::memory_order_relaxed);
+        ch.predTotalUs.fetch_add(sumUs, std::memory_order_relaxed);
+        UpdateAtomicMax(ch.predMaxUs, maxUs);
     }
 }
-
-void RecordEntityRenderPresent(size_t count,
-                               const PresentSourceCounts& sourceCounts,
-                               double predictionSumMs,
-                               double predictionMaxMs,
-                               uint64_t predictionSamples)
+void SnapshotPresentChannel(const PresentChannelAtomics& ch, PublishCadenceStats& outPub,
+                            PresentSourceCounts& outSrc, PresentPredictionStats& outPred)
 {
-    RecordHighResPublishCadence(
-        g_entityRenderPresentCycles,
-        g_entityRenderPresentHzMilli,
-        g_entityRenderPresentLastTickMs,
-        g_entityRenderPresentLastTickUs,
-        g_entityRenderPresentLastIntervalMs,
-        g_entityRenderPresentMaxIntervalMs,
-        count,
-        &g_entityRenderPresentLastCount);
+    outPub = BuildPublishStats(ch.cycles, ch.hzMilli, ch.lastTickMs, ch.lastIntervalMs, ch.maxIntervalMs, &ch.lastCount);
+    outSrc.raw = ch.srcRaw.load(std::memory_order_relaxed);
+    outSrc.interp = ch.srcInterp.load(std::memory_order_relaxed);
+    outSrc.extrap = ch.srcExtrap.load(std::memory_order_relaxed);
+    outSrc.hold = ch.srcHold.load(std::memory_order_relaxed);
+    outPred = BuildPresentPredictionStats(ch.predSamples, ch.predTotalUs, ch.predMaxUs);
+}
+} // namespace
 
-    g_entityRenderPresentSourceRaw.fetch_add(sourceCounts.raw, std::memory_order_relaxed);
-    g_entityRenderPresentSourceInterp.fetch_add(sourceCounts.interp, std::memory_order_relaxed);
-    g_entityRenderPresentSourceExtrap.fetch_add(sourceCounts.extrap, std::memory_order_relaxed);
-    g_entityRenderPresentSourceHold.fetch_add(sourceCounts.hold, std::memory_order_relaxed);
+void RecordEntityPresent(size_t count, const PresentSourceCounts& sourceCounts,
+                         double predictionSumMs, double predictionMaxMs, uint64_t predictionSamples)
+{
+    RecordPresentChannel(g_entityPresentChannel, count, sourceCounts, predictionSumMs, predictionMaxMs, predictionSamples);
+}
 
-    if (predictionSamples > 0) {
-        const uint64_t predictionSumUs =
-            static_cast<uint64_t>((std::max)(0.0, predictionSumMs) * 1000.0 + 0.5);
-        const uint64_t predictionMaxUs =
-            static_cast<uint64_t>((std::max)(0.0, predictionMaxMs) * 1000.0 + 0.5);
-        g_entityRenderPresentPredictionSamples.fetch_add(predictionSamples, std::memory_order_relaxed);
-        g_entityRenderPresentPredictionTotalUs.fetch_add(predictionSumUs, std::memory_order_relaxed);
-        UpdateAtomicMax(g_entityRenderPresentPredictionMaxUs, predictionMaxUs);
-    }
+void RecordEntityRenderPresent(size_t count, const PresentSourceCounts& sourceCounts,
+                               double predictionSumMs, double predictionMaxMs, uint64_t predictionSamples)
+{
+    RecordPresentChannel(g_entityRenderPresentChannel, count, sourceCounts, predictionSumMs, predictionMaxMs, predictionSamples);
 }
 
 void RecordEntitySnapshotCopy(size_t count, std::chrono::steady_clock::duration elapsed)
@@ -1505,18 +1283,18 @@ void RecordViewMatrixStability(bool acceptedLargeJump, bool transientRejected, f
 {
     const float safeDelta = std::isfinite(elementDelta) ? std::fabs(elementDelta) : 0.0f;
     const uint64_t deltaMilli = static_cast<uint64_t>(safeDelta * 1000.0f + 0.5f);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
     if (acceptedLargeJump) {
-        g_viewMatrixAcceptedLargeJump.fetch_add(1, std::memory_order_relaxed);
-        g_viewMatrixLastAcceptedJumpDeltaMilli.store(deltaMilli, std::memory_order_relaxed);
+        ++g_viewMatrixStabilityStats.acceptedLargeJump;
+        g_viewMatrixStabilityStats.lastAcceptedJumpDeltaMilli = deltaMilli;
         return;
     }
-
-    g_viewMatrixRejected.fetch_add(1, std::memory_order_relaxed);
-    if (transientRejected)
-        g_viewMatrixTransientRejected.fetch_add(1, std::memory_order_relaxed);
-    g_viewMatrixLastRejectTickMs.store(GetTickCount64(), std::memory_order_relaxed);
-    g_viewMatrixLastRejectDeltaMilli.store(deltaMilli, std::memory_order_relaxed);
-    UpdateAtomicMax(g_viewMatrixMaxRejectDeltaMilli, deltaMilli);
+    ++g_viewMatrixStabilityStats.rejected;
+    if (transientRejected) ++g_viewMatrixStabilityStats.transientRejected;
+    g_viewMatrixLastRejectTickMs = GetTickCount64();
+    g_viewMatrixStabilityStats.lastRejectDeltaMilli = deltaMilli;
+    if (deltaMilli > g_viewMatrixStabilityStats.maxRejectDeltaMilli)
+        g_viewMatrixStabilityStats.maxRejectDeltaMilli = deltaMilli;
 }
 
 void RecordProjectionGlobalJump(size_t matchedCount, float medianDxPx, float medianDyPx, float medianDeltaPx)
@@ -1525,31 +1303,29 @@ void RecordProjectionGlobalJump(size_t matchedCount, float medianDxPx, float med
     const float safeDy = std::isfinite(medianDyPx) ? medianDyPx : 0.0f;
     const float safeDelta = std::isfinite(medianDeltaPx) ? std::fabs(medianDeltaPx) : 0.0f;
     const uint64_t deltaPx = static_cast<uint64_t>(safeDelta + 0.5f);
-
-    g_projectionGlobalJumpFrames.fetch_add(1, std::memory_order_relaxed);
-    g_projectionLastGlobalJumpTickMs.store(GetTickCount64(), std::memory_order_relaxed);
-    g_projectionLastGlobalJumpMatched.store(static_cast<uint64_t>(matchedCount), std::memory_order_relaxed);
-    g_projectionLastGlobalJumpMedianDxPx.store(static_cast<int64_t>(safeDx + (safeDx >= 0.0f ? 0.5f : -0.5f)), std::memory_order_relaxed);
-    g_projectionLastGlobalJumpMedianDyPx.store(static_cast<int64_t>(safeDy + (safeDy >= 0.0f ? 0.5f : -0.5f)), std::memory_order_relaxed);
-    g_projectionLastGlobalJumpDeltaPx.store(deltaPx, std::memory_order_relaxed);
-    UpdateAtomicMax(g_projectionMaxGlobalJumpDeltaPx, deltaPx);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    ++g_projectionStabilityStats.globalJumpFrames;
+    g_projectionLastGlobalJumpTickMs = GetTickCount64();
+    g_projectionStabilityStats.lastGlobalJumpMatched = static_cast<uint64_t>(matchedCount);
+    g_projectionStabilityStats.lastGlobalJumpMedianDxPx = static_cast<int64_t>(safeDx + (safeDx >= 0.0f ? 0.5f : -0.5f));
+    g_projectionStabilityStats.lastGlobalJumpMedianDyPx = static_cast<int64_t>(safeDy + (safeDy >= 0.0f ? 0.5f : -0.5f));
+    g_projectionStabilityStats.lastGlobalJumpDeltaPx = deltaPx;
+    if (deltaPx > g_projectionStabilityStats.maxGlobalJumpDeltaPx)
+        g_projectionStabilityStats.maxGlobalJumpDeltaPx = deltaPx;
 }
 
 void RecordOverlayCanvasBounds(int x, int y, uint32_t windowWidth, uint32_t windowHeight,
                                uint32_t clientWidth, uint32_t clientHeight,
                                bool visible, bool boundsChanged)
 {
-    g_overlayCanvasX.store(x, std::memory_order_relaxed);
-    g_overlayCanvasY.store(y, std::memory_order_relaxed);
-    g_overlayCanvasWindowWidth.store(windowWidth, std::memory_order_relaxed);
-    g_overlayCanvasWindowHeight.store(windowHeight, std::memory_order_relaxed);
-    g_overlayCanvasClientWidth.store(clientWidth, std::memory_order_relaxed);
-    g_overlayCanvasClientHeight.store(clientHeight, std::memory_order_relaxed);
-    g_overlayCanvasVisible.store(visible, std::memory_order_relaxed);
-
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_overlayCanvasStats.x = x; g_overlayCanvasStats.y = y;
+    g_overlayCanvasStats.windowWidth = windowWidth; g_overlayCanvasStats.windowHeight = windowHeight;
+    g_overlayCanvasStats.clientWidth = clientWidth; g_overlayCanvasStats.clientHeight = clientHeight;
+    g_overlayCanvasStats.visible = visible;
     if (boundsChanged) {
-        g_overlayCanvasBoundsChanges.fetch_add(1, std::memory_order_relaxed);
-        g_overlayCanvasLastBoundsChangeTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+        ++g_overlayCanvasStats.boundsChanges;
+        g_overlayCanvasLastBoundsChangeTickMs = GetTickCount64();
     }
 }
 
@@ -1559,15 +1335,12 @@ void RecordOverlayCanvasFrame(uint32_t swapchainWidth, uint32_t swapchainHeight,
 {
     const int displayW = std::isfinite(displayWidth) ? static_cast<int>(displayWidth + 0.5f) : 0;
     const int displayH = std::isfinite(displayHeight) ? static_cast<int>(displayHeight + 0.5f) : 0;
-
-    g_overlayCanvasSwapchainWidth.store(swapchainWidth, std::memory_order_relaxed);
-    g_overlayCanvasSwapchainHeight.store(swapchainHeight, std::memory_order_relaxed);
-    g_overlayCanvasDisplayWidth.store(displayW, std::memory_order_relaxed);
-    g_overlayCanvasDisplayHeight.store(displayH, std::memory_order_relaxed);
-
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_overlayCanvasStats.swapchainWidth = swapchainWidth; g_overlayCanvasStats.swapchainHeight = swapchainHeight;
+    g_overlayCanvasStats.displayWidth = displayW; g_overlayCanvasStats.displayHeight = displayH;
     if (swapchainResized) {
-        g_overlayCanvasSwapchainResizes.fetch_add(1, std::memory_order_relaxed);
-        g_overlayCanvasLastSwapchainResizeTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+        ++g_overlayCanvasStats.swapchainResizes;
+        g_overlayCanvasLastSwapchainResizeTickMs = GetTickCount64();
     }
 }
 
@@ -1581,85 +1354,14 @@ void SetRenderPipelineStatus(bool drawRadarCalled, bool playerInfoCalled, bool s
 
 void SetEntityProcessStats(const EntityProcessStats& stats)
 {
-    g_entityProcessRaw.store(static_cast<uint64_t>(stats.raw), std::memory_order_relaxed);
-    g_entityProcessValidated.store(static_cast<uint64_t>(stats.validated), std::memory_order_relaxed);
-    g_entityProcessDynamic.store(static_cast<uint64_t>(stats.dynamic), std::memory_order_relaxed);
-    g_entityProcessNullPair.store(static_cast<uint64_t>(stats.nullPair), std::memory_order_relaxed);
-    g_entityProcessDuplicate.store(static_cast<uint64_t>(stats.duplicate), std::memory_order_relaxed);
-    g_entityProcessHealthBaseFail.store(static_cast<uint64_t>(stats.healthBaseFail), std::memory_order_relaxed);
-    g_entityProcessHealthBaseMissing.store(static_cast<uint64_t>(stats.healthBaseMissing), std::memory_order_relaxed);
-    g_entityProcessHealthReadFail.store(static_cast<uint64_t>(stats.healthReadFail), std::memory_order_relaxed);
-    g_entityProcessLinkBaseFail.store(static_cast<uint64_t>(stats.linkBaseFail), std::memory_order_relaxed);
-    g_entityProcessHeroBaseMissing.store(static_cast<uint64_t>(stats.heroBaseMissing), std::memory_order_relaxed);
-    g_entityProcessHeroFallbackFail.store(static_cast<uint64_t>(stats.heroFallbackFail), std::memory_order_relaxed);
-    g_entityProcessNameUnknown.store(static_cast<uint64_t>(stats.nameUnknown), std::memory_order_relaxed);
-    g_entityProcessBoneCandidates.store(static_cast<uint64_t>(stats.boneCandidates), std::memory_order_relaxed);
-    g_entityProcessBoneBaseNonZero.store(static_cast<uint64_t>(stats.boneBaseNonZero), std::memory_order_relaxed);
-    g_entityProcessVelocityBoneDataNonZero.store(static_cast<uint64_t>(stats.velocityBoneDataNonZero), std::memory_order_relaxed);
-    g_entityProcessBoneDataPtrNonZero.store(static_cast<uint64_t>(stats.boneDataPtrNonZero), std::memory_order_relaxed);
-    g_entityProcessBonesBaseNonZero.store(static_cast<uint64_t>(stats.bonesBaseNonZero), std::memory_order_relaxed);
-    g_entityProcessVelocityBoneIdTableNonZero.store(static_cast<uint64_t>(stats.velocityBoneIdTableNonZero), std::memory_order_relaxed);
-    g_entityProcessVelocityBoneCountValid.store(static_cast<uint64_t>(stats.velocityBoneCountValid), std::memory_order_relaxed);
-    g_entityProcessVelocityBoneIdTableReadable.store(static_cast<uint64_t>(stats.velocityBoneIdTableReadable), std::memory_order_relaxed);
-    g_entityProcessVelocityBoneHeadIdFound.store(static_cast<uint64_t>(stats.velocityBoneHeadIdFound), std::memory_order_relaxed);
-    g_entityProcessSkeletonAnyValid.store(static_cast<uint64_t>(stats.skeletonAnyValid), std::memory_order_relaxed);
-    g_entityProcessSkeletonHeadValid.store(static_cast<uint64_t>(stats.skeletonHeadValid), std::memory_order_relaxed);
-    g_entityProcessHeadProbeCandidates.store(static_cast<uint64_t>(stats.headProbeCandidates), std::memory_order_relaxed);
-    g_entityProcessHeadProbeResolved.store(static_cast<uint64_t>(stats.headProbeResolved), std::memory_order_relaxed);
-    g_entityProcessHeadProbeIdFound.store(static_cast<uint64_t>(stats.headProbeIdFound), std::memory_order_relaxed);
-    g_entityProcessHeadProbeLocalFinite.store(static_cast<uint64_t>(stats.headProbeLocalFinite), std::memory_order_relaxed);
-    g_entityProcessHeadProbeLocalNonZero.store(static_cast<uint64_t>(stats.headProbeLocalNonZero), std::memory_order_relaxed);
-    g_entityProcessHeadProbeWorldNonZero.store(static_cast<uint64_t>(stats.headProbeWorldNonZero), std::memory_order_relaxed);
-    g_entityProcessHeadProbeExceptions.store(static_cast<uint64_t>(stats.headProbeExceptions), std::memory_order_relaxed);
-    g_entityProcessHeadProbeNearCandidates.store(static_cast<uint64_t>(stats.headProbeNearCandidates), std::memory_order_relaxed);
-    g_entityProcessHeadProbeNearWorldNonZero.store(static_cast<uint64_t>(stats.headProbeNearWorldNonZero), std::memory_order_relaxed);
-    g_entityProcessHeadProbeFarCandidates.store(static_cast<uint64_t>(stats.headProbeFarCandidates), std::memory_order_relaxed);
-    g_entityProcessHeadProbeFarWorldNonZero.store(static_cast<uint64_t>(stats.headProbeFarWorldNonZero), std::memory_order_relaxed);
-    g_entityProcessSampleBoneAddress.store(stats.sampleBoneAddress, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailComponentParent.store(stats.sampleHealthFailComponentParent, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailLinkParent.store(stats.sampleHealthFailLinkParent, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailHealthBase.store(stats.sampleHealthFailHealthBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailLinkBase.store(stats.sampleHealthFailLinkBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailVelocityBase.store(stats.sampleHealthFailVelocityBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailHeroBase.store(stats.sampleHealthFailHeroBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailTeamBase.store(stats.sampleHealthFailTeamBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailBoneBase.store(stats.sampleHealthFailBoneBase, std::memory_order_relaxed);
-    g_entityProcessSampleHealthFailReadOk.store(stats.sampleHealthFailReadOk, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentParent.store(stats.sampleNameUnknownComponentParent, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownLinkParent.store(stats.sampleNameUnknownLinkParent, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentMatchId.store(stats.sampleNameUnknownComponentMatchId, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownLinkMatchId.store(stats.sampleNameUnknownLinkMatchId, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownHeroBase.store(stats.sampleNameUnknownHeroBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownHeroId.store(stats.sampleNameUnknownHeroId, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownHeroIdCandidate.store(stats.sampleNameUnknownHeroIdCandidate, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownHeroIdCandidateOffset.store(stats.sampleNameUnknownHeroIdCandidateOffset, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentHeroBase.store(stats.sampleNameUnknownComponentHeroBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentHeroId.store(stats.sampleNameUnknownComponentHeroId, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentHeroIdCandidate.store(stats.sampleNameUnknownComponentHeroIdCandidate, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownComponentHeroIdCandidateOffset.store(stats.sampleNameUnknownComponentHeroIdCandidateOffset, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownLinkBase.store(stats.sampleNameUnknownLinkBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownSkillBase.store(stats.sampleNameUnknownSkillBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownTeamBase.store(stats.sampleNameUnknownTeamBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownBoneBase.store(stats.sampleNameUnknownBoneBase, std::memory_order_relaxed);
-    g_entityProcessSampleNameUnknownKind.store(stats.sampleNameUnknownKind, std::memory_order_relaxed);
-    g_entityProcessSampleVelocityBase.store(stats.sampleVelocityBase, std::memory_order_relaxed);
-    g_entityProcessSampleBoneBase.store(stats.sampleBoneBase, std::memory_order_relaxed);
-    g_entityProcessSampleVelocityBoneData.store(stats.sampleVelocityBoneData, std::memory_order_relaxed);
-    g_entityProcessSampleBoneDataPtr.store(stats.sampleBoneDataPtr, std::memory_order_relaxed);
-    g_entityProcessSampleBonesBase.store(stats.sampleBonesBase, std::memory_order_relaxed);
-    g_entityProcessSampleBoneIdTable.store(stats.sampleBoneIdTable, std::memory_order_relaxed);
-    g_entityProcessSampleBoneCount.store(stats.sampleBoneCount, std::memory_order_relaxed);
-    g_entityProcessSampleBoneIdTableReadable.store(stats.sampleBoneIdTableReadable, std::memory_order_relaxed);
-    g_entityProcessSampleBoneHeadIndex.store(stats.sampleBoneHeadIndex, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_entityProcessStats = stats;
 }
 
 void SetRosterStats(const RosterStats& stats)
 {
-    g_rosterFresh.store(static_cast<uint64_t>(stats.fresh), std::memory_order_relaxed);
-    g_rosterDead.store(static_cast<uint64_t>(stats.dead), std::memory_order_relaxed);
-    g_rosterMissing.store(static_cast<uint64_t>(stats.missing), std::memory_order_relaxed);
-    g_rosterExpired.store(static_cast<uint64_t>(stats.expired), std::memory_order_relaxed);
-    g_rosterHeroChanged.store(static_cast<uint64_t>(stats.heroChanged), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_rosterStats = stats;
 }
 
 void SetEntityScanDetailStats(const EntityScanDetailStats& stats)
@@ -1688,98 +1390,14 @@ void SetEntityPipelineProcessStats(const EntityPipelineProcessStats& stats)
 
 void SetPlayerInfoStats(const PlayerInfoStats& stats)
 {
-    g_playerInfoBoxPerfMode.store(stats.boxPerfMode, std::memory_order_relaxed);
-    g_playerInfoFastBoxPath.store(stats.fastBoxPath, std::memory_order_relaxed);
-    g_playerInfoElapsedUs.store(static_cast<uint64_t>(stats.elapsedMs * 1000.0 + 0.5), std::memory_order_relaxed);
-    g_playerInfoInput.store(static_cast<uint64_t>(stats.input), std::memory_order_relaxed);
-    g_playerInfoProjected.store(static_cast<uint64_t>(stats.projected), std::memory_order_relaxed);
-    g_playerInfoDrawn.store(static_cast<uint64_t>(stats.drawn), std::memory_order_relaxed);
-    g_playerInfoSkippedDead.store(static_cast<uint64_t>(stats.skippedDead), std::memory_order_relaxed);
-    g_playerInfoSkippedLocalHealth.store(static_cast<uint64_t>(stats.skippedLocalHealth), std::memory_order_relaxed);
-    g_playerInfoSkippedLocalEntity.store(static_cast<uint64_t>(stats.skippedLocalEntity), std::memory_order_relaxed);
-    g_playerInfoSkippedDistance.store(static_cast<uint64_t>(stats.skippedDistance), std::memory_order_relaxed);
-    g_playerInfoSkippedOpacity.store(static_cast<uint64_t>(stats.skippedOpacity), std::memory_order_relaxed);
-    g_playerInfoSkippedWorldToScreen.store(static_cast<uint64_t>(stats.skippedWorldToScreen), std::memory_order_relaxed);
-    g_playerInfoSkippedWorldToScreenLow.store(static_cast<uint64_t>(stats.skippedWorldToScreenLow), std::memory_order_relaxed);
-    g_playerInfoSkippedWorldToScreenHigh.store(static_cast<uint64_t>(stats.skippedWorldToScreenHigh), std::memory_order_relaxed);
-    g_playerInfoSkippedBox.store(static_cast<uint64_t>(stats.skippedBox), std::memory_order_relaxed);
-    g_playerInfoSkippedWindow.store(static_cast<uint64_t>(stats.skippedWindow), std::memory_order_relaxed);
-    g_playerInfoSampleProjected.store(stats.sampleProjected, std::memory_order_relaxed);
-    g_playerInfoSampleDrawn.store(stats.sampleDrawn, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedAddress.store(stats.sampleProjectedAddress, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedHeroId.store(stats.sampleProjectedHeroId, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedLeft.store(stats.sampleProjectedLeft, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedTop.store(stats.sampleProjectedTop, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedWidth.store(stats.sampleProjectedWidth, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedHeight.store(stats.sampleProjectedHeight, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedCenterX.store(stats.sampleProjectedCenterX, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedBottom.store(stats.sampleProjectedBottom, std::memory_order_relaxed);
-    g_playerInfoSampleProjectedDistanceM.store(stats.sampleProjectedDistanceM, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnAddress.store(stats.sampleDrawnAddress, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnHeroId.store(stats.sampleDrawnHeroId, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnLeft.store(stats.sampleDrawnLeft, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnTop.store(stats.sampleDrawnTop, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnWidth.store(stats.sampleDrawnWidth, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnHeight.store(stats.sampleDrawnHeight, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnCenterX.store(stats.sampleDrawnCenterX, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnBottom.store(stats.sampleDrawnBottom, std::memory_order_relaxed);
-    g_playerInfoSampleDrawnDistanceM.store(stats.sampleDrawnDistanceM, std::memory_order_relaxed);
-    g_playerInfoRenderPredictionCandidates.store(
-        static_cast<uint64_t>(stats.renderPredictionCandidates), std::memory_order_relaxed);
-    g_playerInfoRenderPredictionApplied.store(
-        static_cast<uint64_t>(stats.renderPredictionApplied), std::memory_order_relaxed);
-    g_playerInfoRenderPredictionWorldDeltaFallback.store(
-        static_cast<uint64_t>(stats.renderPredictionWorldDeltaFallback), std::memory_order_relaxed);
-    g_playerInfoRenderPredictionMaxLeadMs.store(
-        stats.renderPredictionMaxLeadMs, std::memory_order_relaxed);
-    g_playerInfoRenderPredictionMaxOffsetCm.store(
-        stats.renderPredictionMaxOffsetCm, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionCandidates.store(
-        static_cast<uint64_t>(stats.trainingBotPredictionCandidates), std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionApplied.store(
-        static_cast<uint64_t>(stats.trainingBotPredictionApplied), std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionLeadDrops.store(
-        static_cast<uint64_t>(stats.trainingBotPredictionLeadDrops), std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionMaxLeadMs.store(
-        stats.trainingBotPredictionMaxLeadMs, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionMaxOffsetCm.store(
-        stats.trainingBotPredictionMaxOffsetCm, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionLastDropAddress.store(
-        stats.trainingBotPredictionLastDropAddress, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionLastDropFromMs.store(
-        stats.trainingBotPredictionLastDropFromMs, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionLastDropToMs.store(
-        stats.trainingBotPredictionLastDropToMs, std::memory_order_relaxed);
-    g_playerInfoTrainingBotPredictionLastDropOffsetCm.store(
-        stats.trainingBotPredictionLastDropOffsetCm, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_playerInfoStats = stats;
 }
 
 void SetLocalEntityStats(const LocalEntityStats& stats)
 {
-    g_localAngleCandidates.store(static_cast<uint64_t>(stats.angleCandidates), std::memory_order_relaxed);
-    g_localNearCameraCandidates.store(static_cast<uint64_t>(stats.nearCameraCandidates), std::memory_order_relaxed);
-    g_localNamedCandidates.store(static_cast<uint64_t>(stats.namedCandidates), std::memory_order_relaxed);
-    g_localSelected.store(static_cast<uint64_t>(stats.selected), std::memory_order_relaxed);
-    g_localZeroHeadCandidates.store(static_cast<uint64_t>(stats.zeroHeadCandidates), std::memory_order_relaxed);
-    g_localNonZeroPositionCandidates.store(static_cast<uint64_t>(stats.nonZeroPositionCandidates), std::memory_order_relaxed);
-    g_localSelectedAddress.store(stats.selectedAddress, std::memory_order_relaxed);
-    g_localSelectedHeroId.store(stats.selectedHeroId, std::memory_order_relaxed);
-    g_localSelectedAngleBase.store(stats.selectedAngleBase, std::memory_order_relaxed);
-    g_localSelectedHealth.store(stats.selectedHealth, std::memory_order_relaxed);
-    g_localBestDistanceCm.store(stats.bestDistanceCm, std::memory_order_relaxed);
-    g_localBestAddress.store(stats.bestAddress, std::memory_order_relaxed);
-    g_localBestHeroId.store(stats.bestHeroId, std::memory_order_relaxed);
-    g_localBestAngleBase.store(stats.bestAngleBase, std::memory_order_relaxed);
-    g_localBestHealth.store(stats.bestHealth, std::memory_order_relaxed);
-    g_localBestHeadXCm.store(stats.bestHeadXCm, std::memory_order_relaxed);
-    g_localBestHeadYCm.store(stats.bestHeadYCm, std::memory_order_relaxed);
-    g_localBestHeadZCm.store(stats.bestHeadZCm, std::memory_order_relaxed);
-    g_localBestPosXCm.store(stats.bestPosXCm, std::memory_order_relaxed);
-    g_localBestPosYCm.store(stats.bestPosYCm, std::memory_order_relaxed);
-    g_localBestPosZCm.store(stats.bestPosZCm, std::memory_order_relaxed);
-    g_localCameraXCm.store(stats.cameraXCm, std::memory_order_relaxed);
-    g_localCameraYCm.store(stats.cameraYCm, std::memory_order_relaxed);
-    g_localCameraZCm.store(stats.cameraZCm, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+    g_localEntityStats = stats;
 }
 
 double RenderFps() { return UpdateFps(); }
@@ -1796,11 +1414,6 @@ StatusSnapshot Snapshot()
         static_cast<double>(g_entityScanHzMilli.load(std::memory_order_relaxed)) / 1000.0;
     snapshot.entityProcessHz =
         static_cast<double>(g_entityProcessHzMilli.load(std::memory_order_relaxed)) / 1000.0;
-    snapshot.roster.fresh = static_cast<size_t>(g_rosterFresh.load(std::memory_order_relaxed));
-    snapshot.roster.dead = static_cast<size_t>(g_rosterDead.load(std::memory_order_relaxed));
-    snapshot.roster.missing = static_cast<size_t>(g_rosterMissing.load(std::memory_order_relaxed));
-    snapshot.roster.expired = static_cast<size_t>(g_rosterExpired.load(std::memory_order_relaxed));
-    snapshot.roster.heroChanged = static_cast<size_t>(g_rosterHeroChanged.load(std::memory_order_relaxed));
     snapshot.sdkCache.componentKeyCacheHitCount =
         g_sdkComponentKeyCacheHit.load(std::memory_order_relaxed);
     snapshot.sdkCache.componentKeyCacheMissCount =
@@ -1842,88 +1455,16 @@ StatusSnapshot Snapshot()
     snapshot.viewMatrixTiming.missedPeriods =
         g_viewMatrixMissedPeriods.load(std::memory_order_relaxed);
     const double timingSamples = static_cast<double>(snapshot.viewMatrixTiming.samples);
-    snapshot.viewMatrixTiming.actualWaitLastUs =
-        g_viewMatrixActualWaitLastUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.actualWaitMaxUs =
-        g_viewMatrixActualWaitMaxUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.schedulerLatenessLastUs =
-        g_viewMatrixSchedulerLatenessLastUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.schedulerLatenessMaxUs =
-        g_viewMatrixSchedulerLatenessMaxUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.dmaExecuteLastUs =
-        g_viewMatrixDmaExecuteLastUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.dmaExecuteMaxUs =
-        g_viewMatrixDmaExecuteMaxUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.cycleIntervalLastUs =
-        g_viewMatrixCycleIntervalLastUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.cycleIntervalMaxUs =
-        g_viewMatrixCycleIntervalMaxUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.sampleExecuteLastUs =
-        g_viewMatrixSampleExecuteLastUs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixTiming.sampleExecuteMaxUs =
-        g_viewMatrixSampleExecuteMaxUs.load(std::memory_order_relaxed);
-    if (timingSamples > 0.0) {
-        snapshot.viewMatrixTiming.actualWaitAvgUs =
-            static_cast<double>(g_viewMatrixActualWaitTotalUs.load(std::memory_order_relaxed)) /
-            timingSamples;
-        snapshot.viewMatrixTiming.schedulerLatenessAvgUs =
-            static_cast<double>(g_viewMatrixSchedulerLatenessTotalUs.load(std::memory_order_relaxed)) /
-            timingSamples;
-        snapshot.viewMatrixTiming.dmaExecuteAvgUs =
-            static_cast<double>(g_viewMatrixDmaExecuteTotalUs.load(std::memory_order_relaxed)) /
-            timingSamples;
-        snapshot.viewMatrixTiming.cycleIntervalAvgUs =
-            static_cast<double>(g_viewMatrixCycleIntervalTotalUs.load(std::memory_order_relaxed)) /
-            timingSamples;
-        snapshot.viewMatrixTiming.sampleExecuteAvgUs =
-            static_cast<double>(g_viewMatrixSampleExecuteTotalUs.load(std::memory_order_relaxed)) /
-            timingSamples;
-    }
+    g_vmActualWaitUs.Read(timingSamples, snapshot.viewMatrixTiming.actualWaitAvgUs, snapshot.viewMatrixTiming.actualWaitLastUs, snapshot.viewMatrixTiming.actualWaitMaxUs);
+    g_vmSchedulerLatenessUs.Read(timingSamples, snapshot.viewMatrixTiming.schedulerLatenessAvgUs, snapshot.viewMatrixTiming.schedulerLatenessLastUs, snapshot.viewMatrixTiming.schedulerLatenessMaxUs);
+    g_vmDmaExecuteUs.Read(timingSamples, snapshot.viewMatrixTiming.dmaExecuteAvgUs, snapshot.viewMatrixTiming.dmaExecuteLastUs, snapshot.viewMatrixTiming.dmaExecuteMaxUs);
+    g_vmCycleIntervalUs.Read(timingSamples, snapshot.viewMatrixTiming.cycleIntervalAvgUs, snapshot.viewMatrixTiming.cycleIntervalLastUs, snapshot.viewMatrixTiming.cycleIntervalMaxUs);
+    g_vmSampleExecuteUs.Read(timingSamples, snapshot.viewMatrixTiming.sampleExecuteAvgUs, snapshot.viewMatrixTiming.sampleExecuteLastUs, snapshot.viewMatrixTiming.sampleExecuteMaxUs);
     snapshot.entityPublish = BuildPublishStats(
-        g_entityPublishCycles,
-        g_entityPublishHzMilli,
-        g_entityPublishLastTickMs,
-        g_entityPublishLastIntervalMs,
-        g_entityPublishMaxIntervalMs,
-        &g_entityPublishLastCount);
-    snapshot.entityPresent = BuildPublishStats(
-        g_entityPresentCycles,
-        g_entityPresentHzMilli,
-        g_entityPresentLastTickMs,
-        g_entityPresentLastIntervalMs,
-        g_entityPresentMaxIntervalMs,
-        &g_entityPresentLastCount);
-    snapshot.entityRenderPresent = BuildPublishStats(
-        g_entityRenderPresentCycles,
-        g_entityRenderPresentHzMilli,
-        g_entityRenderPresentLastTickMs,
-        g_entityRenderPresentLastIntervalMs,
-        g_entityRenderPresentMaxIntervalMs,
-        &g_entityRenderPresentLastCount);
-    snapshot.entityPresentSources.raw =
-        g_entityPresentSourceRaw.load(std::memory_order_relaxed);
-    snapshot.entityPresentSources.interp =
-        g_entityPresentSourceInterp.load(std::memory_order_relaxed);
-    snapshot.entityPresentSources.extrap =
-        g_entityPresentSourceExtrap.load(std::memory_order_relaxed);
-    snapshot.entityPresentSources.hold =
-        g_entityPresentSourceHold.load(std::memory_order_relaxed);
-    snapshot.entityRenderPresentSources.raw =
-        g_entityRenderPresentSourceRaw.load(std::memory_order_relaxed);
-    snapshot.entityRenderPresentSources.interp =
-        g_entityRenderPresentSourceInterp.load(std::memory_order_relaxed);
-    snapshot.entityRenderPresentSources.extrap =
-        g_entityRenderPresentSourceExtrap.load(std::memory_order_relaxed);
-    snapshot.entityRenderPresentSources.hold =
-        g_entityRenderPresentSourceHold.load(std::memory_order_relaxed);
-    snapshot.entityPresentPrediction = BuildPresentPredictionStats(
-        g_entityPresentPredictionSamples,
-        g_entityPresentPredictionTotalUs,
-        g_entityPresentPredictionMaxUs);
-    snapshot.entityRenderPresentPrediction = BuildPresentPredictionStats(
-        g_entityRenderPresentPredictionSamples,
-        g_entityRenderPresentPredictionTotalUs,
-        g_entityRenderPresentPredictionMaxUs);
+        g_entityPublishCycles, g_entityPublishHzMilli, g_entityPublishLastTickMs,
+        g_entityPublishLastIntervalMs, g_entityPublishMaxIntervalMs, &g_entityPublishLastCount);
+    SnapshotPresentChannel(g_entityPresentChannel, snapshot.entityPresent, snapshot.entityPresentSources, snapshot.entityPresentPrediction);
+    SnapshotPresentChannel(g_entityRenderPresentChannel, snapshot.entityRenderPresent, snapshot.entityRenderPresentSources, snapshot.entityRenderPresentPrediction);
     snapshot.entitySnapshotCopy = BuildSnapshotCopyStats(
         g_entitySnapshotCopyCount,
         g_entitySnapshotCopyLastCount,
@@ -1954,66 +1495,6 @@ StatusSnapshot Snapshot()
     snapshot.dmaProbeMagic = static_cast<uint16_t>(g_dmaProbeMagic.load(std::memory_order_relaxed));
     snapshot.viewMatrixResolved = g_viewMatrixResolved.load(std::memory_order_relaxed);
     snapshot.viewMatrixValid = g_viewMatrixValid.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.rejected = g_viewMatrixRejected.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.transientRejected = g_viewMatrixTransientRejected.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.acceptedLargeJump = g_viewMatrixAcceptedLargeJump.load(std::memory_order_relaxed);
-    const uint64_t lastRejectTick = g_viewMatrixLastRejectTickMs.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.lastRejectAgeMs =
-        lastRejectTick == 0 ? 0 : GetTickCount64() - lastRejectTick;
-    snapshot.viewMatrixStability.lastRejectDeltaMilli =
-        g_viewMatrixLastRejectDeltaMilli.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.maxRejectDeltaMilli =
-        g_viewMatrixMaxRejectDeltaMilli.load(std::memory_order_relaxed);
-    snapshot.viewMatrixStability.lastAcceptedJumpDeltaMilli =
-        g_viewMatrixLastAcceptedJumpDeltaMilli.load(std::memory_order_relaxed);
-
-    snapshot.projectionStability.globalJumpFrames =
-        g_projectionGlobalJumpFrames.load(std::memory_order_relaxed);
-    const uint64_t lastProjectionJumpTick =
-        g_projectionLastGlobalJumpTickMs.load(std::memory_order_relaxed);
-    snapshot.projectionStability.lastGlobalJumpAgeMs =
-        lastProjectionJumpTick == 0 ? 0 : GetTickCount64() - lastProjectionJumpTick;
-    snapshot.projectionStability.lastGlobalJumpMatched =
-        g_projectionLastGlobalJumpMatched.load(std::memory_order_relaxed);
-    snapshot.projectionStability.lastGlobalJumpMedianDxPx =
-        g_projectionLastGlobalJumpMedianDxPx.load(std::memory_order_relaxed);
-    snapshot.projectionStability.lastGlobalJumpMedianDyPx =
-        g_projectionLastGlobalJumpMedianDyPx.load(std::memory_order_relaxed);
-    snapshot.projectionStability.lastGlobalJumpDeltaPx =
-        g_projectionLastGlobalJumpDeltaPx.load(std::memory_order_relaxed);
-    snapshot.projectionStability.maxGlobalJumpDeltaPx =
-        g_projectionMaxGlobalJumpDeltaPx.load(std::memory_order_relaxed);
-
-    snapshot.overlayCanvas.x = g_overlayCanvasX.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.y = g_overlayCanvasY.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.windowWidth =
-        static_cast<uint32_t>(g_overlayCanvasWindowWidth.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.windowHeight =
-        static_cast<uint32_t>(g_overlayCanvasWindowHeight.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.clientWidth =
-        static_cast<uint32_t>(g_overlayCanvasClientWidth.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.clientHeight =
-        static_cast<uint32_t>(g_overlayCanvasClientHeight.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.swapchainWidth =
-        static_cast<uint32_t>(g_overlayCanvasSwapchainWidth.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.swapchainHeight =
-        static_cast<uint32_t>(g_overlayCanvasSwapchainHeight.load(std::memory_order_relaxed));
-    snapshot.overlayCanvas.displayWidth = g_overlayCanvasDisplayWidth.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.displayHeight = g_overlayCanvasDisplayHeight.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.visible = g_overlayCanvasVisible.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.boundsChanges =
-        g_overlayCanvasBoundsChanges.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.swapchainResizes =
-        g_overlayCanvasSwapchainResizes.load(std::memory_order_relaxed);
-    const uint64_t lastBoundsChangeTick =
-        g_overlayCanvasLastBoundsChangeTickMs.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.lastBoundsChangeAgeMs =
-        lastBoundsChangeTick == 0 ? 0 : GetTickCount64() - lastBoundsChangeTick;
-    const uint64_t lastSwapchainResizeTick =
-        g_overlayCanvasLastSwapchainResizeTickMs.load(std::memory_order_relaxed);
-    snapshot.overlayCanvas.lastSwapchainResizeAgeMs =
-        lastSwapchainResizeTick == 0 ? 0 : GetTickCount64() - lastSwapchainResizeTick;
-
     snapshot.renderDrawRadarCalled = g_renderDrawRadarCalled.load(std::memory_order_relaxed);
     snapshot.renderPlayerInfoCalled = g_renderPlayerInfoCalled.load(std::memory_order_relaxed);
     snapshot.renderSkillInfoCalled = g_renderSkillInfoCalled.load(std::memory_order_relaxed);
@@ -2022,165 +1503,24 @@ StatusSnapshot Snapshot()
         std::lock_guard<std::mutex> lock(g_renderWorkloadMutex);
         snapshot.renderWorkload = g_lastRenderWorkload;
     }
-    snapshot.entityProcess.raw = static_cast<size_t>(g_entityProcessRaw.load(std::memory_order_relaxed));
-    snapshot.entityProcess.validated = static_cast<size_t>(g_entityProcessValidated.load(std::memory_order_relaxed));
-    snapshot.entityProcess.dynamic = static_cast<size_t>(g_entityProcessDynamic.load(std::memory_order_relaxed));
-    snapshot.entityProcess.nullPair = static_cast<size_t>(g_entityProcessNullPair.load(std::memory_order_relaxed));
-    snapshot.entityProcess.duplicate = static_cast<size_t>(g_entityProcessDuplicate.load(std::memory_order_relaxed));
-    snapshot.entityProcess.healthBaseFail = static_cast<size_t>(g_entityProcessHealthBaseFail.load(std::memory_order_relaxed));
-    snapshot.entityProcess.healthBaseMissing = static_cast<size_t>(g_entityProcessHealthBaseMissing.load(std::memory_order_relaxed));
-    snapshot.entityProcess.healthReadFail = static_cast<size_t>(g_entityProcessHealthReadFail.load(std::memory_order_relaxed));
-    snapshot.entityProcess.linkBaseFail = static_cast<size_t>(g_entityProcessLinkBaseFail.load(std::memory_order_relaxed));
-    snapshot.entityProcess.heroBaseMissing = static_cast<size_t>(g_entityProcessHeroBaseMissing.load(std::memory_order_relaxed));
-    snapshot.entityProcess.heroFallbackFail = static_cast<size_t>(g_entityProcessHeroFallbackFail.load(std::memory_order_relaxed));
-    snapshot.entityProcess.nameUnknown = static_cast<size_t>(g_entityProcessNameUnknown.load(std::memory_order_relaxed));
-    snapshot.entityProcess.boneCandidates = static_cast<size_t>(g_entityProcessBoneCandidates.load(std::memory_order_relaxed));
-    snapshot.entityProcess.boneBaseNonZero = static_cast<size_t>(g_entityProcessBoneBaseNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.velocityBoneDataNonZero = static_cast<size_t>(g_entityProcessVelocityBoneDataNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.boneDataPtrNonZero = static_cast<size_t>(g_entityProcessBoneDataPtrNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.bonesBaseNonZero = static_cast<size_t>(g_entityProcessBonesBaseNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.velocityBoneIdTableNonZero = static_cast<size_t>(g_entityProcessVelocityBoneIdTableNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.velocityBoneCountValid = static_cast<size_t>(g_entityProcessVelocityBoneCountValid.load(std::memory_order_relaxed));
-    snapshot.entityProcess.velocityBoneIdTableReadable = static_cast<size_t>(g_entityProcessVelocityBoneIdTableReadable.load(std::memory_order_relaxed));
-    snapshot.entityProcess.velocityBoneHeadIdFound = static_cast<size_t>(g_entityProcessVelocityBoneHeadIdFound.load(std::memory_order_relaxed));
-    snapshot.entityProcess.skeletonAnyValid = static_cast<size_t>(g_entityProcessSkeletonAnyValid.load(std::memory_order_relaxed));
-    snapshot.entityProcess.skeletonHeadValid = static_cast<size_t>(g_entityProcessSkeletonHeadValid.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeCandidates = static_cast<size_t>(g_entityProcessHeadProbeCandidates.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeResolved = static_cast<size_t>(g_entityProcessHeadProbeResolved.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeIdFound = static_cast<size_t>(g_entityProcessHeadProbeIdFound.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeLocalFinite = static_cast<size_t>(g_entityProcessHeadProbeLocalFinite.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeLocalNonZero = static_cast<size_t>(g_entityProcessHeadProbeLocalNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeWorldNonZero = static_cast<size_t>(g_entityProcessHeadProbeWorldNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeExceptions = static_cast<size_t>(g_entityProcessHeadProbeExceptions.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeNearCandidates = static_cast<size_t>(g_entityProcessHeadProbeNearCandidates.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeNearWorldNonZero = static_cast<size_t>(g_entityProcessHeadProbeNearWorldNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeFarCandidates = static_cast<size_t>(g_entityProcessHeadProbeFarCandidates.load(std::memory_order_relaxed));
-    snapshot.entityProcess.headProbeFarWorldNonZero = static_cast<size_t>(g_entityProcessHeadProbeFarWorldNonZero.load(std::memory_order_relaxed));
-    snapshot.entityProcess.sampleBoneAddress = g_entityProcessSampleBoneAddress.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailComponentParent = g_entityProcessSampleHealthFailComponentParent.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailLinkParent = g_entityProcessSampleHealthFailLinkParent.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailHealthBase = g_entityProcessSampleHealthFailHealthBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailLinkBase = g_entityProcessSampleHealthFailLinkBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailVelocityBase = g_entityProcessSampleHealthFailVelocityBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailHeroBase = g_entityProcessSampleHealthFailHeroBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailTeamBase = g_entityProcessSampleHealthFailTeamBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailBoneBase = g_entityProcessSampleHealthFailBoneBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleHealthFailReadOk = g_entityProcessSampleHealthFailReadOk.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentParent = g_entityProcessSampleNameUnknownComponentParent.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownLinkParent = g_entityProcessSampleNameUnknownLinkParent.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentMatchId = g_entityProcessSampleNameUnknownComponentMatchId.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownLinkMatchId = g_entityProcessSampleNameUnknownLinkMatchId.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownHeroBase = g_entityProcessSampleNameUnknownHeroBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownHeroId = g_entityProcessSampleNameUnknownHeroId.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownHeroIdCandidate = g_entityProcessSampleNameUnknownHeroIdCandidate.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownHeroIdCandidateOffset = g_entityProcessSampleNameUnknownHeroIdCandidateOffset.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentHeroBase = g_entityProcessSampleNameUnknownComponentHeroBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentHeroId = g_entityProcessSampleNameUnknownComponentHeroId.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentHeroIdCandidate = g_entityProcessSampleNameUnknownComponentHeroIdCandidate.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownComponentHeroIdCandidateOffset = g_entityProcessSampleNameUnknownComponentHeroIdCandidateOffset.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownLinkBase = g_entityProcessSampleNameUnknownLinkBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownSkillBase = g_entityProcessSampleNameUnknownSkillBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownTeamBase = g_entityProcessSampleNameUnknownTeamBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownBoneBase = g_entityProcessSampleNameUnknownBoneBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleNameUnknownKind = g_entityProcessSampleNameUnknownKind.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleVelocityBase = g_entityProcessSampleVelocityBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneBase = g_entityProcessSampleBoneBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleVelocityBoneData = g_entityProcessSampleVelocityBoneData.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneDataPtr = g_entityProcessSampleBoneDataPtr.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBonesBase = g_entityProcessSampleBonesBase.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneIdTable = g_entityProcessSampleBoneIdTable.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneCount = g_entityProcessSampleBoneCount.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneIdTableReadable = g_entityProcessSampleBoneIdTableReadable.load(std::memory_order_relaxed);
-    snapshot.entityProcess.sampleBoneHeadIndex = g_entityProcessSampleBoneHeadIndex.load(std::memory_order_relaxed);
-    snapshot.playerInfo.boxPerfMode = g_playerInfoBoxPerfMode.load(std::memory_order_relaxed);
-    snapshot.playerInfo.fastBoxPath = g_playerInfoFastBoxPath.load(std::memory_order_relaxed);
-    snapshot.playerInfo.elapsedMs =
-        static_cast<double>(g_playerInfoElapsedUs.load(std::memory_order_relaxed)) / 1000.0;
-    snapshot.playerInfo.input = static_cast<size_t>(g_playerInfoInput.load(std::memory_order_relaxed));
-    snapshot.playerInfo.projected = static_cast<size_t>(g_playerInfoProjected.load(std::memory_order_relaxed));
-    snapshot.playerInfo.drawn = static_cast<size_t>(g_playerInfoDrawn.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedDead = static_cast<size_t>(g_playerInfoSkippedDead.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedLocalHealth = static_cast<size_t>(g_playerInfoSkippedLocalHealth.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedLocalEntity = static_cast<size_t>(g_playerInfoSkippedLocalEntity.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedDistance = static_cast<size_t>(g_playerInfoSkippedDistance.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedOpacity = static_cast<size_t>(g_playerInfoSkippedOpacity.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedWorldToScreen = static_cast<size_t>(g_playerInfoSkippedWorldToScreen.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedWorldToScreenLow = static_cast<size_t>(g_playerInfoSkippedWorldToScreenLow.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedWorldToScreenHigh = static_cast<size_t>(g_playerInfoSkippedWorldToScreenHigh.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedBox = static_cast<size_t>(g_playerInfoSkippedBox.load(std::memory_order_relaxed));
-    snapshot.playerInfo.skippedWindow = static_cast<size_t>(g_playerInfoSkippedWindow.load(std::memory_order_relaxed));
-    snapshot.playerInfo.sampleProjected = g_playerInfoSampleProjected.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawn = g_playerInfoSampleDrawn.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedAddress = g_playerInfoSampleProjectedAddress.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedHeroId = g_playerInfoSampleProjectedHeroId.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedLeft = g_playerInfoSampleProjectedLeft.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedTop = g_playerInfoSampleProjectedTop.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedWidth = g_playerInfoSampleProjectedWidth.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedHeight = g_playerInfoSampleProjectedHeight.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedCenterX = g_playerInfoSampleProjectedCenterX.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedBottom = g_playerInfoSampleProjectedBottom.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleProjectedDistanceM = g_playerInfoSampleProjectedDistanceM.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnAddress = g_playerInfoSampleDrawnAddress.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnHeroId = g_playerInfoSampleDrawnHeroId.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnLeft = g_playerInfoSampleDrawnLeft.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnTop = g_playerInfoSampleDrawnTop.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnWidth = g_playerInfoSampleDrawnWidth.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnHeight = g_playerInfoSampleDrawnHeight.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnCenterX = g_playerInfoSampleDrawnCenterX.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnBottom = g_playerInfoSampleDrawnBottom.load(std::memory_order_relaxed);
-    snapshot.playerInfo.sampleDrawnDistanceM = g_playerInfoSampleDrawnDistanceM.load(std::memory_order_relaxed);
-    snapshot.playerInfo.renderPredictionCandidates =
-        static_cast<size_t>(g_playerInfoRenderPredictionCandidates.load(std::memory_order_relaxed));
-    snapshot.playerInfo.renderPredictionApplied =
-        static_cast<size_t>(g_playerInfoRenderPredictionApplied.load(std::memory_order_relaxed));
-    snapshot.playerInfo.renderPredictionWorldDeltaFallback =
-        static_cast<size_t>(g_playerInfoRenderPredictionWorldDeltaFallback.load(std::memory_order_relaxed));
-    snapshot.playerInfo.renderPredictionMaxLeadMs =
-        g_playerInfoRenderPredictionMaxLeadMs.load(std::memory_order_relaxed);
-    snapshot.playerInfo.renderPredictionMaxOffsetCm =
-        g_playerInfoRenderPredictionMaxOffsetCm.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionCandidates =
-        static_cast<size_t>(g_playerInfoTrainingBotPredictionCandidates.load(std::memory_order_relaxed));
-    snapshot.playerInfo.trainingBotPredictionApplied =
-        static_cast<size_t>(g_playerInfoTrainingBotPredictionApplied.load(std::memory_order_relaxed));
-    snapshot.playerInfo.trainingBotPredictionLeadDrops =
-        static_cast<size_t>(g_playerInfoTrainingBotPredictionLeadDrops.load(std::memory_order_relaxed));
-    snapshot.playerInfo.trainingBotPredictionMaxLeadMs =
-        g_playerInfoTrainingBotPredictionMaxLeadMs.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionMaxOffsetCm =
-        g_playerInfoTrainingBotPredictionMaxOffsetCm.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionLastDropAddress =
-        g_playerInfoTrainingBotPredictionLastDropAddress.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionLastDropFromMs =
-        g_playerInfoTrainingBotPredictionLastDropFromMs.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionLastDropToMs =
-        g_playerInfoTrainingBotPredictionLastDropToMs.load(std::memory_order_relaxed);
-    snapshot.playerInfo.trainingBotPredictionLastDropOffsetCm =
-        g_playerInfoTrainingBotPredictionLastDropOffsetCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.angleCandidates = static_cast<size_t>(g_localAngleCandidates.load(std::memory_order_relaxed));
-    snapshot.localEntity.nearCameraCandidates = static_cast<size_t>(g_localNearCameraCandidates.load(std::memory_order_relaxed));
-    snapshot.localEntity.namedCandidates = static_cast<size_t>(g_localNamedCandidates.load(std::memory_order_relaxed));
-    snapshot.localEntity.selected = static_cast<size_t>(g_localSelected.load(std::memory_order_relaxed));
-    snapshot.localEntity.zeroHeadCandidates = static_cast<size_t>(g_localZeroHeadCandidates.load(std::memory_order_relaxed));
-    snapshot.localEntity.nonZeroPositionCandidates = static_cast<size_t>(g_localNonZeroPositionCandidates.load(std::memory_order_relaxed));
-    snapshot.localEntity.selectedAddress = g_localSelectedAddress.load(std::memory_order_relaxed);
-    snapshot.localEntity.selectedHeroId = g_localSelectedHeroId.load(std::memory_order_relaxed);
-    snapshot.localEntity.selectedAngleBase = g_localSelectedAngleBase.load(std::memory_order_relaxed);
-    snapshot.localEntity.selectedHealth = g_localSelectedHealth.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestDistanceCm = g_localBestDistanceCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestAddress = g_localBestAddress.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestHeroId = g_localBestHeroId.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestAngleBase = g_localBestAngleBase.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestHealth = g_localBestHealth.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestHeadXCm = g_localBestHeadXCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestHeadYCm = g_localBestHeadYCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestHeadZCm = g_localBestHeadZCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestPosXCm = g_localBestPosXCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestPosYCm = g_localBestPosYCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.bestPosZCm = g_localBestPosZCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.cameraXCm = g_localCameraXCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.cameraYCm = g_localCameraYCm.load(std::memory_order_relaxed);
-    snapshot.localEntity.cameraZCm = g_localCameraZCm.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_snapshotStatsMutex);
+        const uint64_t nowMs = GetTickCount64();
+        auto safeAgeMs = [nowMs](uint64_t tickMs) noexcept -> uint64_t {
+            return (tickMs != 0 && nowMs >= tickMs) ? (nowMs - tickMs) : 0;
+        };
+        snapshot.roster = g_rosterStats;
+        snapshot.entityProcess = g_entityProcessStats;
+        snapshot.playerInfo = g_playerInfoStats;
+        snapshot.localEntity = g_localEntityStats;
+        snapshot.viewMatrixStability = g_viewMatrixStabilityStats;
+        snapshot.viewMatrixStability.lastRejectAgeMs = safeAgeMs(g_viewMatrixLastRejectTickMs);
+        snapshot.projectionStability = g_projectionStabilityStats;
+        snapshot.projectionStability.lastGlobalJumpAgeMs = safeAgeMs(g_projectionLastGlobalJumpTickMs);
+        snapshot.overlayCanvas = g_overlayCanvasStats;
+        snapshot.overlayCanvas.lastBoundsChangeAgeMs = safeAgeMs(g_overlayCanvasLastBoundsChangeTickMs);
+        snapshot.overlayCanvas.lastSwapchainResizeAgeMs = safeAgeMs(g_overlayCanvasLastSwapchainResizeTickMs);
+    }
     {
         std::lock_guard<std::mutex> lock(g_entityScanDetailMutex);
         snapshot.entityScanDetail = g_entityScanDetail;

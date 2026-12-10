@@ -32,6 +32,114 @@
 #include "vision/ContourService.hpp"
 
 namespace {
+inline OW::Vector3 SanitizeDmaVelocity(float vx, float vy, float vz) noexcept {
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz))
+        return {};
+    const double magSq = static_cast<double>(vx) * vx +
+                         static_cast<double>(vy) * vy +
+                         static_cast<double>(vz) * vz;
+    if (!std::isfinite(magSq) || magSq > 250.0 * 250.0)
+        return {};
+    return OW::Vector3(vx, vy, vz);
+}
+
+inline bool HeroHasChargeWeapon(uint64_t heroId) noexcept {
+    return heroId == OW::eHero::HERO_HANJO ||
+           heroId == OW::eHero::HERO_WIDOWMAKER ||
+           heroId == OW::eHero::HERO_SOJOURN;
+}
+
+inline bool HeroHasFiniteAmmo(uint64_t heroId) noexcept {
+    return heroId != OW::eHero::HERO_HANJO &&
+           heroId != OW::eHero::HERO_REINHARDT &&
+           heroId != OW::eHero::HERO_DVA &&
+           heroId != OW::eHero::HERO_SIGMA &&
+           heroId != OW::eHero::HERO_BRIGITTE &&
+           heroId != OW::eHero::HERO_MOIRA;
+}
+
+template <typename ReadRangeFn>
+void ProbeLocalWeaponCharge(
+    uint64_t heroId, uint64_t skillBase, uint32_t nowTick,
+    OW::HeroSkillSignals::WeaponChargeCache& chargeCache,
+    uint32_t& chargeCapAttemptTick,
+    OW::HeroSkillSignals::Sample& signals,
+    ReadRangeFn&& readLocalRange) {
+    float fraction = -1.0f;
+    bool ok = OW::HeroSkillSignals::ReadLocalWeaponCharge(
+        heroId, skillBase, nowTick, chargeCache, fraction, readLocalRange);
+    if (!ok && (heroId == OW::eHero::HERO_WIDOWMAKER || heroId == OW::eHero::HERO_HANJO)) {
+        const uint16_t legacyId = heroId == OW::eHero::HERO_WIDOWMAKER ? 0x2567 : 0x2A5;
+        float legacy = -1.0f;
+        if ((OW::TryReadSkillTypedValue(skillBase + 0x40, 0xB, legacyId, legacy) ||
+             OW::TryReadUlt(skillBase + 0x40, 0xB, legacyId, legacy)) &&
+            std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
+            fraction = legacy;
+            ok = true;
+        }
+    }
+    if (heroId == OW::eHero::HERO_SOJOURN &&
+        (!chargeCapAttemptTick || static_cast<uint32_t>(nowTick - chargeCapAttemptTick) >= 200u)) {
+        chargeCapAttemptTick = nowTick;
+        float maxCap = 100.0f;
+        if (OW::TryReadSkillTypedValue(skillBase + 0x40, 0xD, 0x3CB, maxCap) &&
+            std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
+            signals.weaponChargeMax = maxCap;
+            signals.sojournRailMaxCharge = maxCap;
+        }
+    } else if (heroId != OW::eHero::HERO_SOJOURN) {
+        signals.weaponChargeMax = 100.0f;
+    }
+    if (ok) {
+        signals.weaponCharge = fraction;
+        signals.weaponChargeKnown = true;
+        signals.weaponChargeTick = nowTick;
+        signals.sampledTick = nowTick;
+        if (heroId == OW::eHero::HERO_SOJOURN) {
+            signals.sojournRailCharge = fraction;
+            signals.sojournRailChargeKnown = true;
+            signals.sojournRailChargeTick = nowTick;
+        }
+    } else if (signals.weaponChargeTick &&
+               static_cast<uint32_t>(nowTick - signals.weaponChargeTick) > 250u) {
+        signals.weaponCharge = -1.0f;
+        signals.weaponChargeKnown = false;
+        if (heroId == OW::eHero::HERO_SOJOURN) {
+            signals.sojournRailCharge = -1.0f;
+            signals.sojournRailChargeKnown = false;
+        }
+    }
+}
+
+inline void ProbeLocalAmmo(uint64_t skillBase, DWORD nowTick, OW::HeroSkillSignals::Sample& signals) {
+    int ammo = -1;
+    if (OW::TryReadAutoIndexedAmmo(skillBase, ammo)) {
+        signals.localAmmo = ammo;
+        signals.localAmmoKnown = true;
+        signals.localAmmoTick = nowTick;
+    } else if (signals.localAmmoTick &&
+               static_cast<uint32_t>(nowTick - signals.localAmmoTick) > 300u) {
+        signals.localAmmo = -1;
+        signals.localAmmoKnown = false;
+    }
+}
+
+inline void ProbeLocalReload(uint64_t skillBase, DWORD nowTick, bool& reloadingOut, OW::HeroSkillSignals::Sample& signals) {
+    bool reloadReadable = false;
+    const bool reloadingNow = OW::IsSkillActivate1(skillBase + 0x40, 0, 0x4BF, &reloadReadable);
+    if (reloadReadable) {
+        reloadingOut = reloadingNow;
+        signals.reloading = reloadingNow;
+        signals.reloadingKnown = true;
+        signals.reloadingTick = nowTick;
+    } else if (signals.reloadingTick &&
+               static_cast<uint32_t>(nowTick - signals.reloadingTick) > 300u) {
+        reloadingOut = false;
+        signals.reloading = false;
+        signals.reloadingKnown = false;
+    }
+}
+
 // Native shapes are a runtime geometry source for Aim, Trigger and Hero
 // Skills.  Display toggles only control rendering and must not decide whether
 // the target-selection pipeline receives the native sample.
@@ -663,94 +771,24 @@ void entity_cold_thread() {
                     // Probe C: Local fast signals (16ms weapon charge, 30ms ammo, 40ms reload, 50ms Lucio/Mercy/D.Va).
                     if (desc.isLocal && desc.skillBase != 0) {
                         bool localSigUpdated = false;
-                        const bool isChargeHero =
-                            desc.heroId == OW::eHero::HERO_HANJO ||
-                            desc.heroId == OW::eHero::HERO_WIDOWMAKER ||
-                            desc.heroId == OW::eHero::HERO_SOJOURN;
-                        if (desc.alive && isChargeHero &&
+                        if (desc.alive && HeroHasChargeWeapon(desc.heroId) &&
                             (!st.localChargeAttemptTick ||
                              static_cast<uint32_t>(probeNow - st.localChargeAttemptTick) >= 16u)) {
                             st.localChargeAttemptTick = probeNow;
                             V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
-                            float fraction = -1.0f;
-                            bool ok = OW::HeroSkillSignals::ReadLocalWeaponCharge(
-                                desc.heroId, desc.skillBase, probeNow,
-                                st.localChargeCache, fraction, readLocalRange);
-                            if (!ok && desc.heroId == OW::eHero::HERO_WIDOWMAKER) {
-                                float legacy = -1.0f;
-                                if ((OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xB, 0x2567, legacy) ||
-                                     OW::TryReadUlt(desc.skillBase + 0x40, 0xB, 0x2567, legacy)) &&
-                                    std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
-                                    fraction = legacy;
-                                    ok = true;
-                                }
-                            } else if (!ok && desc.heroId == OW::eHero::HERO_HANJO) {
-                                float legacy = -1.0f;
-                                if ((OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xB, 0x2A5, legacy) ||
-                                     OW::TryReadUlt(desc.skillBase + 0x40, 0xB, 0x2A5, legacy)) &&
-                                    std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
-                                    fraction = legacy;
-                                    ok = true;
-                                }
-                            }
-                            if (desc.heroId == OW::eHero::HERO_SOJOURN &&
-                                (!st.localChargeCapAttemptTick ||
-                                 static_cast<uint32_t>(probeNow - st.localChargeCapAttemptTick) >= 200u)) {
-                                st.localChargeCapAttemptTick = probeNow;
-                                float maxCap = 100.0f;
-                                if (OW::TryReadSkillTypedValue(desc.skillBase + 0x40, 0xD, 0x3CB, maxCap) &&
-                                    std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
-                                    st.cumulative.heroSkillSignals.weaponChargeMax = maxCap;
-                                    st.cumulative.heroSkillSignals.sojournRailMaxCharge = maxCap;
-                                }
-                            } else if (desc.heroId != OW::eHero::HERO_SOJOURN) {
-                                st.cumulative.heroSkillSignals.weaponChargeMax = 100.0f;
-                            }
-                            if (ok) {
-                                st.cumulative.heroSkillSignals.weaponCharge = fraction;
-                                st.cumulative.heroSkillSignals.weaponChargeKnown = true;
-                                st.cumulative.heroSkillSignals.weaponChargeTick = probeNow;
-                                st.cumulative.heroSkillSignals.sampledTick = probeNow;
-                                if (desc.heroId == OW::eHero::HERO_SOJOURN) {
-                                    st.cumulative.heroSkillSignals.sojournRailCharge = fraction;
-                                    st.cumulative.heroSkillSignals.sojournRailChargeKnown = true;
-                                    st.cumulative.heroSkillSignals.sojournRailChargeTick = probeNow;
-                                }
-                            } else if (st.cumulative.heroSkillSignals.weaponChargeTick &&
-                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.weaponChargeTick) > 250u) {
-                                st.cumulative.heroSkillSignals.weaponCharge = -1.0f;
-                                st.cumulative.heroSkillSignals.weaponChargeKnown = false;
-                                if (desc.heroId == OW::eHero::HERO_SOJOURN) {
-                                    st.cumulative.heroSkillSignals.sojournRailCharge = -1.0f;
-                                    st.cumulative.heroSkillSignals.sojournRailChargeKnown = false;
-                                }
-                            }
+                            ProbeLocalWeaponCharge(desc.heroId, desc.skillBase, probeNow,
+                                st.localChargeCache, st.localChargeCapAttemptTick,
+                                st.cumulative.heroSkillSignals, readLocalRange);
                             localSigUpdated = true;
                             ++probesExecuted;
                         }
 
-                        const bool hasFiniteAmmo =
-                            desc.heroId != OW::eHero::HERO_HANJO &&
-                            desc.heroId != OW::eHero::HERO_REINHARDT &&
-                            desc.heroId != OW::eHero::HERO_DVA &&
-                            desc.heroId != OW::eHero::HERO_SIGMA &&
-                            desc.heroId != OW::eHero::HERO_BRIGITTE &&
-                            desc.heroId != OW::eHero::HERO_MOIRA;
-                        if (desc.alive && hasFiniteAmmo &&
+                        if (desc.alive && HeroHasFiniteAmmo(desc.heroId) &&
                             (!st.localAmmoAttemptTick ||
                              static_cast<uint32_t>(probeNow - st.localAmmoAttemptTick) >= 30u)) {
                             st.localAmmoAttemptTick = probeNow;
                             V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
-                            int ammo = -1;
-                            if (OW::TryReadAutoIndexedAmmo(desc.skillBase, ammo)) {
-                                st.cumulative.heroSkillSignals.localAmmo = ammo;
-                                st.cumulative.heroSkillSignals.localAmmoKnown = true;
-                                st.cumulative.heroSkillSignals.localAmmoTick = probeNow;
-                            } else if (st.cumulative.heroSkillSignals.localAmmoTick &&
-                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.localAmmoTick) > 300u) {
-                                st.cumulative.heroSkillSignals.localAmmo = -1;
-                                st.cumulative.heroSkillSignals.localAmmoKnown = false;
-                            }
+                            ProbeLocalAmmo(desc.skillBase, probeNow, st.cumulative.heroSkillSignals);
                             localSigUpdated = true;
                             ++probesExecuted;
                         }
@@ -760,20 +798,7 @@ void entity_cold_thread() {
                              static_cast<uint32_t>(probeNow - st.localReloadAttemptTick) >= 40u)) {
                             st.localReloadAttemptTick = probeNow;
                             V2::Memory::DmaAdmissionController::ScopedContext coldScope(V2::Memory::DmaReadClass::Cold);
-                            bool reloadReadable = false;
-                            const bool reloadingNow = OW::IsSkillActivate1(
-                                desc.skillBase + 0x40, 0, 0x4BF, &reloadReadable);
-                            if (reloadReadable) {
-                                st.cumulative.reloading = reloadingNow;
-                                st.cumulative.heroSkillSignals.reloading = reloadingNow;
-                                st.cumulative.heroSkillSignals.reloadingKnown = true;
-                                st.cumulative.heroSkillSignals.reloadingTick = probeNow;
-                            } else if (st.cumulative.heroSkillSignals.reloadingTick &&
-                                       static_cast<uint32_t>(probeNow - st.cumulative.heroSkillSignals.reloadingTick) > 300u) {
-                                st.cumulative.reloading = false;
-                                st.cumulative.heroSkillSignals.reloading = false;
-                                st.cumulative.heroSkillSignals.reloadingKnown = false;
-                            }
+                            ProbeLocalReload(desc.skillBase, probeNow, st.cumulative.reloading, st.cumulative.heroSkillSignals);
                             localSigUpdated = true;
                             ++probesExecuted;
                         } else if (!desc.alive && st.cumulative.reloading) {
@@ -2391,7 +2416,7 @@ void entity_thread() {
             const auto& velocity=item.reads.velocity;
             const OW::Vector3 position(velocity.location.x,velocity.location.y-1.f,velocity.location.z);
             if(!OW::c_entity::IsPlausibleSpatialAnchor(position)){rejectHot(12);continue;}
-            next.pos=position;next.velocity={velocity.velocity.x,velocity.velocity.y,velocity.velocity.z};
+            next.pos=position;next.velocity=SanitizeDmaVelocity(velocity.velocity.x,velocity.velocity.y,velocity.velocity.z);
             next.rotation_valid = item.RotationRead() && item.RotationGuarded();
             if (next.rotation_valid) next.Rot = item.rotation;
             auto previousNativeHitboxes = std::move(next.native_hitboxes);
@@ -2420,8 +2445,10 @@ void entity_thread() {
                 const OW::Vector3 prevRelHead = cached.cachedSkeletonBones[0] - cached.cachedSkeletonPos;
                 const OW::Vector3 nextRelHead = next.skeleton_bones[0] - next.pos;
                 const float relHeadJump = nextRelHead.DistTo(prevRelHead);
-                if (std::isfinite(relHeadJump) && relHeadJump > 2.5f && cached.skeletonJumpRejectCount < 2) {
-                    ++cached.skeletonJumpRejectCount;
+                if (!std::isfinite(relHeadJump) ||
+                    (relHeadJump > 2.5f && cached.skeletonJumpRejectCount < 2)) {
+                    if (std::isfinite(relHeadJump))
+                        ++cached.skeletonJumpRejectCount;
                     next.ClearSkeletonObservation(true);
                     next.skeleton_status = OW::Skeleton::ReadStatus::PoseReadFailed;
                     skeletonConfirmed = false;
@@ -3602,7 +3629,7 @@ void entity_thread() {
             }
             if (velocityRead) {
                 entity.pos      = Vector3(velo_compo.location.x, velo_compo.location.y - 1.f, velo_compo.location.z);
-                entity.velocity = Vector3(velo_compo.velocity.x, velo_compo.velocity.y, velo_compo.velocity.z);
+                entity.velocity = SanitizeDmaVelocity(velo_compo.velocity.x, velo_compo.velocity.y, velo_compo.velocity.z);
                 if(offset::UsesProtectedEntityLayout() && !OW::c_entity::IsPlausibleSpatialAnchor(entity.pos)) {
                     requestTopologyRescan(processLoopTick);
                     Diagnostics::RecordInvalidEntity();
@@ -3702,6 +3729,9 @@ void entity_thread() {
                                 componentCache.skillcd1 = 0.0f;
                                 componentCache.skillcd2 = 0.0f;
                                 componentCache.skeletonCache = OW::c_entity::SkeletonBoneCache{};
+                                componentCache.cachedSkeletonValid = false;
+                                componentCache.skeletonJumpRejectCount = 0;
+                                componentCache.cachedModelShapes = {};
                                 ++heroChangedThisCycle;
                                 // Reconcile the complete component set before using the new hero's body.
                                 componentCache.baseUpdateTick = 0;
@@ -4568,111 +4598,25 @@ void entity_thread() {
                     // Dedicated fast 16ms local weapon charge / 30ms ammo / 40ms reload paths.
                     // In Phase 3 dual-thread mode these execute on entity_cold_thread via RCU handoff.
                     if (!dualThreadActive) {
-                    const bool isChargeHero =
-                        entity.HeroID == OW::eHero::HERO_HANJO ||
-                        entity.HeroID == OW::eHero::HERO_WIDOWMAKER ||
-                        entity.HeroID == OW::eHero::HERO_SOJOURN;
-                    if (isChargeHero && entity.Alive && entity.SkillBase != 0 &&
+                    if (HeroHasChargeWeapon(entity.HeroID) && entity.Alive && entity.SkillBase != 0 &&
                         (!slowCache.localChargeAttemptTick ||
                          static_cast<uint32_t>(slowNow - slowCache.localChargeAttemptTick) >= 16u)) {
                         slowCache.localChargeAttemptTick = slowNow;
-                        float fraction = -1.0f;
-                        bool ok = OW::HeroSkillSignals::ReadLocalWeaponCharge(
-                            entity.HeroID, entity.SkillBase, slowNow,
-                            slowCache.localChargeCache, fraction, readLocalRange);
-                        if (!ok && entity.HeroID == OW::eHero::HERO_WIDOWMAKER) {
-                            float legacy = -1.0f;
-                            if ((OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xB, 0x2567, legacy) ||
-                                 OW::TryReadUlt(entity.SkillBase + 0x40, 0xB, 0x2567, legacy)) &&
-                                std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
-                                fraction = legacy;
-                                ok = true;
-                            }
-                        } else if (!ok && entity.HeroID == OW::eHero::HERO_HANJO) {
-                            float legacy = -1.0f;
-                            if ((OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xB, 0x2A5, legacy) ||
-                                 OW::TryReadUlt(entity.SkillBase + 0x40, 0xB, 0x2A5, legacy)) &&
-                                std::isfinite(legacy) && legacy >= 0.0f && legacy <= 1.05f) {
-                                fraction = legacy;
-                                ok = true;
-                            }
-                        }
-                        if (entity.HeroID == OW::eHero::HERO_SOJOURN &&
-                            (!slowCache.localChargeCapAttemptTick ||
-                             static_cast<uint32_t>(slowNow - slowCache.localChargeCapAttemptTick) >= 200u)) {
-                            slowCache.localChargeCapAttemptTick = slowNow;
-                            float maxCap = 100.0f;
-                            if (OW::TryReadSkillTypedValue(entity.SkillBase + 0x40, 0xD, 0x3CB, maxCap) &&
-                                std::isfinite(maxCap) && maxCap >= 100.0f && maxCap <= 200.0f) {
-                                slowCache.heroSkillSignals.weaponChargeMax = maxCap;
-                                slowCache.heroSkillSignals.sojournRailMaxCharge = maxCap;
-                            }
-                        } else if (entity.HeroID != OW::eHero::HERO_SOJOURN) {
-                            slowCache.heroSkillSignals.weaponChargeMax = 100.0f;
-                        }
-                        if (ok) {
-                            slowCache.heroSkillSignals.weaponCharge = fraction;
-                            slowCache.heroSkillSignals.weaponChargeKnown = true;
-                            slowCache.heroSkillSignals.weaponChargeTick = slowNow;
-                            slowCache.heroSkillSignals.sampledTick = slowNow;
-                            if (entity.HeroID == OW::eHero::HERO_SOJOURN) {
-                                slowCache.heroSkillSignals.sojournRailCharge = fraction;
-                                slowCache.heroSkillSignals.sojournRailChargeKnown = true;
-                                slowCache.heroSkillSignals.sojournRailChargeTick = slowNow;
-                            }
-                        } else if (slowCache.heroSkillSignals.weaponChargeTick &&
-                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.weaponChargeTick) > 250u) {
-                            slowCache.heroSkillSignals.weaponCharge = -1.0f;
-                            slowCache.heroSkillSignals.weaponChargeKnown = false;
-                            if (entity.HeroID == OW::eHero::HERO_SOJOURN) {
-                                slowCache.heroSkillSignals.sojournRailCharge = -1.0f;
-                                slowCache.heroSkillSignals.sojournRailChargeKnown = false;
-                            }
-                        }
+                        ProbeLocalWeaponCharge(entity.HeroID, entity.SkillBase, slowNow,
+                            slowCache.localChargeCache, slowCache.localChargeCapAttemptTick,
+                            slowCache.heroSkillSignals, readLocalRange);
                     }
-
-                    // Cached 30ms local ammo telemetry (skip infinite-ammo heroes like Hanzo/Rein/D.Va/Sigma/Brig/Moira).
-                    const bool hasFiniteAmmo =
-                        entity.HeroID != OW::eHero::HERO_HANJO &&
-                        entity.HeroID != OW::eHero::HERO_REINHARDT &&
-                        entity.HeroID != OW::eHero::HERO_DVA &&
-                        entity.HeroID != OW::eHero::HERO_SIGMA &&
-                        entity.HeroID != OW::eHero::HERO_BRIGITTE &&
-                        entity.HeroID != OW::eHero::HERO_MOIRA;
-                    if (hasFiniteAmmo && entity.Alive && entity.SkillBase != 0 &&
+                    if (HeroHasFiniteAmmo(entity.HeroID) && entity.Alive && entity.SkillBase != 0 &&
                         (!slowCache.localAmmoAttemptTick ||
                          static_cast<uint32_t>(slowNow - slowCache.localAmmoAttemptTick) >= 30u)) {
                         slowCache.localAmmoAttemptTick = slowNow;
-                        int ammo = -1;
-                        if (OW::TryReadAutoIndexedAmmo(entity.SkillBase, ammo)) {
-                            slowCache.heroSkillSignals.localAmmo = ammo;
-                            slowCache.heroSkillSignals.localAmmoKnown = true;
-                            slowCache.heroSkillSignals.localAmmoTick = slowNow;
-                        } else if (slowCache.heroSkillSignals.localAmmoTick &&
-                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.localAmmoTick) > 300u) {
-                            slowCache.heroSkillSignals.localAmmo = -1;
-                            slowCache.heroSkillSignals.localAmmoKnown = false;
-                        }
+                        ProbeLocalAmmo(entity.SkillBase, slowNow, slowCache.heroSkillSignals);
                     }
-                    // Dedicated <=40ms cached local reloading telemetry (eliminates direct DMA from Aimbot/HeroSkills).
                     if (entity.Alive && entity.SkillBase != 0 &&
                         (!slowCache.localReloadAttemptTick ||
                          static_cast<uint32_t>(slowNow - slowCache.localReloadAttemptTick) >= 40u)) {
                         slowCache.localReloadAttemptTick = slowNow;
-                        bool reloadReadable = false;
-                        const bool reloadingNow = OW::IsSkillActivate1(
-                            entity.SkillBase + 0x40, 0, 0x4BF, &reloadReadable);
-                        if (reloadReadable) {
-                            slowCache.reloading = reloadingNow;
-                            slowCache.heroSkillSignals.reloading = reloadingNow;
-                            slowCache.heroSkillSignals.reloadingKnown = true;
-                            slowCache.heroSkillSignals.reloadingTick = slowNow;
-                        } else if (slowCache.heroSkillSignals.reloadingTick &&
-                                   static_cast<uint32_t>(slowNow - slowCache.heroSkillSignals.reloadingTick) > 300u) {
-                            slowCache.reloading = false;
-                            slowCache.heroSkillSignals.reloading = false;
-                            slowCache.heroSkillSignals.reloadingKnown = false;
-                        }
+                        ProbeLocalReload(entity.SkillBase, slowNow, slowCache.reloading, slowCache.heroSkillSignals);
                     } else if (!entity.Alive) {
                         slowCache.reloading = false;
                         slowCache.heroSkillSignals.reloading = false;

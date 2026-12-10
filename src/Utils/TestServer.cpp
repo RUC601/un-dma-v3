@@ -404,511 +404,282 @@ void AppendDmaSlowReadSamples(
     out << ']';
 }
 
+struct JsonObj {
+    std::ostringstream& out;
+    bool first = true;
+    explicit JsonObj(std::ostringstream& s, bool openBrace = true) : out(s) { if (openBrace) out << '{'; }
+    void Key(const char* k) { if (!first) out << ','; first = false; out << '"' << k << "\":"; }
+    template <typename T> JsonObj& F(const char* k, const T& v) {
+        using D = std::decay_t<T>;
+        static_assert(std::is_integral_v<D> && !std::is_same_v<D, bool>,
+                      "JsonObj::F accepts non-bool integral types only; use B()/N()/S()");
+        Key(k);
+        if constexpr (sizeof(D) == 1)
+            out << static_cast<int>(v);
+        else
+            out << v;
+        return *this;
+    }
+    JsonObj& B(const char* k, bool v) { Key(k); out << (v ? "true" : "false"); return *this; }
+    JsonObj& N(const char* k, double v) { Key(k); AppendNumberOrNull(out, static_cast<float>(v)); return *this; }
+    JsonObj& S(const char* k, const std::string& v) { Key(k); AppendJsonString(out, v); return *this; }
+    JsonObj& H(const char* k, uint64_t v) { Key(k); AppendHexOrNull(out, v); return *this; }
+    JsonObj& HS(const char* k, uint64_t v) { Key(k); AppendHexString(out, v); return *this; }
+    JsonObj& HL(const char* k, uint64_t v) { Key(k); out << "\"0x" << std::hex << v << std::dec << '"'; return *this; }
+    JsonObj& V(const char* k, const OW::Vector3& v) { Key(k); AppendVectorOrNull(out, v); return *this; }
+    JsonObj& Null(const char* k) { Key(k); out << "null"; return *this; }
+    JsonObj& OptB(const char* k, bool has, bool v) { return has ? B(k, v) : Null(k); }
+    JsonObj& OptS(const char* k, const char* v) { return (v && v[0] != '\0') ? S(k, v) : Null(k); }
+    JsonObj& OptN(const char* k, bool has, double v) { return has ? N(k, v) : Null(k); }
+    JsonObj& OptV(const char* k, bool has, const OW::Vector3& v) { return has ? V(k, v) : Null(k); }
+    JsonObj& OptHS(const char* k, bool has, uint64_t v) { return has ? HS(k, v) : Null(k); }
+    JsonObj& CS(const char* k, uint8_t c) { return S(k, Diagnostics::ToString(static_cast<Diagnostics::DmaCallsite>(c))); }
+    template <typename Fn> JsonObj& Raw(const char* k, Fn&& fn) { Key(k); fn(); return *this; }
+    template <typename Fn> JsonObj& Obj(const char* k, Fn&& fn) { Key(k); JsonObj sub(out); fn(sub); out << '}'; return *this; }
+    template <typename Fn> JsonObj& Arr(const char* k, Fn&& fn) { Key(k); out << '['; fn(); out << ']'; return *this; }
+    void Close() { out << '}'; }
+};
+
 void AppendEntityPipelineJson(std::ostringstream& out, const Diagnostics::StatusSnapshot& snapshot)
 {
     const auto& scan = snapshot.entityPipelineScan;
-    const auto& process = snapshot.entityPipelineProcess;
-    const auto& phase = process.phase;
-    const auto& lifecycle = process.lifecycle;
-
-    out << "{\"scan\":{\"scan_loop_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.loopHz));
-    out << ",\"scan_due_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.dueHz));
-    out << ",\"scan_started_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.startedHz));
-    out << ",\"scan_completed_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.completedHz));
-    out << ",\"scan_loop_count\":" << scan.loopCount
-        << ",\"scan_due_count\":" << scan.dueCount
-        << ",\"scan_skip_pending_count\":" << scan.skipPendingCount
-        << ",\"scan_skip_not_due_count\":" << scan.skipNotDueCount
-        << ",\"scan_skip_stable_topology_count\":" << scan.skipStableTopologyCount
-        << ",\"scan_started_count\":" << scan.startedCount
-        << ",\"scan_completed_count\":" << scan.completedCount
-        << ",\"scan_failed_count\":" << scan.failedCount
-        << ",\"scan_get_ow_entities_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.getOwEntitiesMs));
-    out << ",\"scan_result_raw_count\":" << scan.resultRawCount
-        << ",\"scan_max_get_ow_entities_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.maxGetOwEntitiesMs));
-    out << ",\"scan_max_get_ow_entities_generation\":"
-        << scan.maxGetOwEntitiesGeneration
-        << ",\"scan_max_get_ow_entities_records\":"
-        << scan.maxGetOwEntitiesRecords
-        << ",\"scan_max_get_ow_entities_pairs\":"
-        << scan.maxGetOwEntitiesPairs
-        << ",\"scan_max_record_build_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.maxGetOwEntitiesRecordBuildMs));
-    out << ",\"scan_max_match_link_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.maxGetOwEntitiesMatchLinkMs));
-    out << ",\"scan_max_cn_ne_target_map_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.maxGetOwEntitiesTargetMapMs));
-    out << ",\"scan_max_component_only_validation_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(scan.maxGetOwEntitiesComponentValidationMs));
-    out << ",\"scan_max_dma_reads_delta\":"
-        << scan.maxGetOwEntitiesDmaReadsDelta
-        << ",\"scan_max_dma_fail_delta\":"
-        << scan.maxGetOwEntitiesDmaFailDelta
-        << ",\"scan_max_dma_range_diag_enabled\":"
-        << (scan.maxGetOwEntitiesDmaRangeDiagEnabled ? "true" : "false")
-        << ",\"scan_max_dma_range_reads\":"
-        << scan.maxGetOwEntitiesDmaRangeReads
-        << ",\"scan_max_dma_range_failed\":"
-        << scan.maxGetOwEntitiesDmaRangeFailed
-        << ",\"scan_max_dma_range_max_latency_us\":"
-        << scan.maxGetOwEntitiesDmaRangeMaxLatencyUs
-        << ",\"scan_max_dma_range_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            scan.maxGetOwEntitiesDmaRangeMaxCallsite)));
-    out << ",\"scan_max_dma_range_scanner_reads\":"
-        << scan.maxGetOwEntitiesDmaRangeScannerReads
-        << ",\"scan_max_dma_range_scanner_max_latency_us\":"
-        << scan.maxGetOwEntitiesDmaRangeScannerMaxLatencyUs
-        << ",\"scan_max_dma_range_scanner_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            scan.maxGetOwEntitiesDmaRangeScannerMaxCallsite)));
-    out << ",\"scan_max_dma_range_foreign_reads\":"
-        << scan.maxGetOwEntitiesDmaRangeForeignReads
-        << ",\"scan_max_dma_range_foreign_max_latency_us\":"
-        << scan.maxGetOwEntitiesDmaRangeForeignMaxLatencyUs
-        << ",\"scan_max_dma_range_foreign_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            scan.maxGetOwEntitiesDmaRangeForeignMaxCallsite)));
-    out << ",\"scan_max_dma_range_root_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeRootMaxUs
-        << ",\"scan_max_dma_range_list_read_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeListReadMaxUs
-        << ",\"scan_max_dma_range_record_header_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeRecordHeaderMaxUs
-        << ",\"scan_max_dma_range_record_pool_id_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeRecordPoolIdMaxUs
-        << ",\"scan_max_dma_range_target_map_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeTargetMapMaxUs
-        << ",\"scan_max_dma_range_component_validation_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeComponentValidationMaxUs
-        << ",\"scan_max_dma_range_viewmatrix_max_us\":"
-        << scan.maxGetOwEntitiesDmaRangeViewMatrixMaxUs
-        << ",\"scan_max_cn_ne_entity_list_root_cache_hit_count\":"
-        << scan.maxGetOwEntitiesRootCacheHitCount
-        << ",\"scan_max_cn_ne_entity_list_root_cache_read_count\":"
-        << scan.maxGetOwEntitiesRootCacheReadCount
-        << ",\"scan_max_cn_ne_entity_list_root_cache_store_count\":"
-        << scan.maxGetOwEntitiesRootCacheStoreCount
-        << ",\"scan_max_cn_ne_entity_list_root_cache_expired_count\":"
-        << scan.maxGetOwEntitiesRootCacheExpiredCount
-        << ",\"scan_max_cn_ne_entity_list_root_cache_stale_hit_count\":"
-        << scan.maxGetOwEntitiesRootCacheStaleHitCount
-        << ",\"scan_max_list_read_skipped_count\":"
-        << scan.maxGetOwEntitiesListReadSkippedCount
-        << ",\"scan_max_cn_ne_entity_list_read_negative_cache_hit_count\":"
-        << scan.maxGetOwEntitiesListReadNegativeCacheHitCount
-        << ",\"scan_max_cn_ne_entity_list_read_negative_cache_store_count\":"
-        << scan.maxGetOwEntitiesListReadNegativeCacheStoreCount
-        << ",\"scan_max_cn_ne_entity_list_read_negative_cache_expired_count\":"
-        << scan.maxGetOwEntitiesListReadNegativeCacheExpiredCount
-        << ",\"scan_max_cn_ne_entity_list_read_negative_cache_stale_hit_count\":"
-        << scan.maxGetOwEntitiesListReadNegativeCacheStaleHitCount
-        << ",\"scan_max_cn_ne_entity_list_read_cache_hit_count\":"
-        << scan.maxGetOwEntitiesListReadCacheHitCount
-        << ",\"scan_max_cn_ne_entity_list_read_cache_store_count\":"
-        << scan.maxGetOwEntitiesListReadCacheStoreCount
-        << ",\"scan_max_cn_ne_entity_list_read_cache_expired_count\":"
-        << scan.maxGetOwEntitiesListReadCacheExpiredCount
-        << ",\"scan_max_cn_ne_entity_list_read_cache_stale_hit_count\":"
-        << scan.maxGetOwEntitiesListReadCacheStaleHitCount
-        << ",\"scan_max_record_match_id_direct_read_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdDirectReadCount
-        << ",\"scan_max_record_match_id_direct_zero_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdDirectZeroCount
-        << ",\"scan_max_record_match_id_header_hit_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdHeaderHitCount
-        << ",\"scan_max_record_match_id_header_miss_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdHeaderMissCount
-        << ",\"scan_max_record_match_id_header_match_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdHeaderMatchCount
-        << ",\"scan_max_record_match_id_header_mismatch_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdHeaderMismatchCount
-        << ",\"scan_max_record_match_id_header_use_count\":"
-        << scan.maxGetOwEntitiesRecordMatchIdHeaderUseCount
-        << ",\"scan_max_persistent_refresh_count\":"
-        << scan.maxGetOwEntitiesPersistentRefreshCount
-        << ",\"scan_max_persistent_stale_hit_count\":"
-        << scan.maxGetOwEntitiesPersistentStaleHitCount
-        << ",\"scan_publish_attempt_count\":" << scan.publishAttemptCount
-        << ",\"scan_publish_success_count\":" << scan.publishSuccessCount
-        << ",\"scan_overwritten_count\":" << scan.overwrittenCount
-        << ",\"scan_pending_age_ms\":" << scan.pendingAgeMs
-        << ",\"scan_generation\":" << scan.generation
-        << ",\"scan_last_success_age_ms\":" << scan.lastSuccessAgeMs
-        << ",\"scan_cold_topology_enabled\":"
-        << (scan.coldTopologyScanEnabled ? "true" : "false")
-        << ",\"scan_topology_rescan_request_count\":"
-        << scan.topologyRescanRequestCount
-        << ",\"scan_topology_count_probe_count\":"
-        << scan.topologyCountProbeCount
-        << ",\"scan_topology_count_probe_change_count\":"
-        << scan.topologyCountProbeChangeCount
-        << ",\"scan_topology_candidate_count\":"
-        << scan.topologyCandidateCount
-        << "},\"process\":{\"entity_cycle_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(process.entityCycleMs));
-    out << ",\"entity_cycle_raw_count\":" << process.rawCount
-        << ",\"entity_cycle_validated_count\":" << process.validatedCount
-        << ",\"entity_cycle_published_count\":" << process.publishedCount
-        << ",\"entity_cycle_dma_reads_delta\":" << process.dmaReadsDelta
-        << ",\"entity_cycle_dma_fail_delta\":" << process.dmaFailDelta
-        << ",\"phases\":{\"phase_begin_frame_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.beginFrameMs));
-    out << ",\"phase_consume_scan_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.consumeScanMs));
-    out << ",\"phase_previous_snapshot_copy_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.previousSnapshotCopyMs));
-    out << ",\"phase_prefetch_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.prefetchMs));
-    out << ",\"phase_previous_index_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.previousIndexMs));
-    out << ",\"phase_hot_scatter_prepare_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.hotScatterPrepareMs));
-    out << ",\"phase_hot_scatter_execute_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.hotScatterExecuteMs));
-    out << ",\"phase_base_cache_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.baseCacheMs));
-    out << ",\"phase_base_decrypt_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.baseDecryptMs));
-    out << ",\"phase_health_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.healthMs));
-    out << ",\"phase_hero_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.heroMs));
-    out << ",\"phase_visibility_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.visibilityMs));
-    out << ",\"phase_skeleton_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.skeletonMs));
-    out << ",\"phase_skeleton_velocity_read_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.skeletonVelocityReadMs));
-    out << ",\"phase_skeleton_cache_call_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.skeletonCacheCallMs));
-    out << ",\"phase_skill_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.skillMs));
-    out << ",\"phase_team_name_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.teamNameMs));
-    out << ",\"phase_team_name_hero_lookup_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.teamNameHeroLookupMs));
-    out << ",\"phase_team_name_bot_adjust_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.teamNameBotAdjustMs));
-    out << ",\"phase_team_name_battle_tag_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.teamNameBattleTagMs));
-    out << ",\"phase_team_name_team_read_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.teamNameTeamReadMs));
-    out << ",\"phase_local_select_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.localSelectMs));
-    out << ",\"phase_publish_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.publishMs));
-    out << ",\"phase_record_sync_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.recordSyncMs));
-    out << ",\"phase_entity_loop_wall_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityLoopWallMs));
-    out << ",\"phase_entity_loop_setup_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityLoopSetupMs));
-    out << ",\"phase_entity_header_special_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityHeaderSpecialMs));
-    out << ",\"phase_entity_header_component_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityHeaderComponentMs));
-    out << ",\"phase_entity_header_link_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityHeaderLinkMs));
-    out << ",\"phase_entity_special_probe_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entitySpecialProbeMs));
-    out << ",\"phase_entity_cache_apply_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityCacheApplyMs));
-    out << ",\"phase_entity_cache_match_id_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityCacheMatchIdMs));
-    out << ",\"phase_entity_cache_record_update_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityCacheRecordUpdateMs));
-    out << ",\"phase_entity_hot_fields_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityHotFieldsMs));
-    out << ",\"phase_entity_rotation_position_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityRotationPositionMs));
-    out << ",\"phase_entity_loop_gap_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.entityLoopGapMs));
-    out << ",\"phase_cycle_gap_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase.cycleGapMs));
-    out << "}},\"hot\":{\"hot_scatter_requested_count\":" << process.hotScatterRequestedCount
-        << ",\"hot_scatter_prepare_requested_count\":" << process.hotScatterPrepareRequestedCount
-        << ",\"hot_scatter_prepare_success_count\":" << process.hotScatterPrepareSuccessCount
-        << ",\"hot_scatter_prepare_fail_count\":" << process.hotScatterPrepareFailCount
-        << ",\"hot_scatter_execute_count\":" << process.hotScatterExecuteCount
-        << ",\"hot_scatter_execute_fail_count\":" << process.hotScatterExecuteFailCount
-        << ",\"hot_scatter_bytes_requested\":" << process.hotScatterBytesRequested
-        << ",\"hot_scatter_bytes_read\":" << process.hotScatterBytesRead
-        << ",\"hot_scatter_short_read_count\":" << process.hotScatterShortReadCount
-        << ",\"hot_scatter_batch_items\":" << process.hotScatterBatchItems
-        << ",\"hot_scatter_batch_requests\":" << process.hotScatterBatchRequests
-        << ",\"hot_scatter_estimated_unique_pages\":" << process.hotScatterEstimatedUniquePages
-        << ",\"geometry_layout_loads\":" << process.hotGeometryLayoutLoads
-        << ",\"geometry_layout_reads\":" << process.hotGeometryLayoutReads
-        << ",\"geometry_layout_bytes\":" << process.hotGeometryLayoutBytes
-        << ",\"geometry_layout_failures\":" << process.hotGeometryLayoutFailures
-        << ",\"geometry_pose_bytes\":" << process.hotGeometryPoseBytes
-        << ",\"geometry_full_pose_reference_bytes\":" << process.hotGeometryFullPoseBytes
-        << ",\"geometry_pose_ranges\":" << process.hotGeometryPoseRanges
-        << ",\"geometry_shape_bytes\":" << process.hotGeometryShapeBytes
-        << ",\"geometry_binding_changes\":" << process.hotGeometryBindingChanges
-        << ",\"geometry_rejected_samples\":" << process.hotGeometryRejectedSamples
-        << ",\"wire_cache_hits_total\":" << OW::ModelShapes::WireCacheHits.load(std::memory_order_relaxed)
-        << ",\"wire_cache_misses_total\":" << OW::ModelShapes::WireCacheMisses.load(std::memory_order_relaxed)
-        << ",\"wire_projected_vertices_total\":" << OW::ModelShapes::WireProjectedVertices.load(std::memory_order_relaxed)
-        << ",\"wire_candidate_segments_total\":" << OW::ModelShapes::WireCandidateSegments.load(std::memory_order_relaxed)
-        << ",\"hot_scatter_success_count\":" << process.hotScatterSuccessCount
-        << ",\"hot_scatter_partial_count\":" << process.hotScatterPartialCount
-        << ",\"visibility_scatter_hit_count\":" << process.visibilityScatterHitCount
-        << ",\"skeleton_cache_hit_count\":" << process.skeletonCacheHitCount
-        << ",\"skeleton_cache_miss_count\":" << process.skeletonCacheMissCount
-        << ",\"skeleton_exact_bone_read_count\":" << process.skeletonExactBoneReadCount
-        << ",\"skeleton_block_read_bytes\":" << process.skeletonBlockReadBytes
-        << ",\"skeleton_slow_call_count\":" << process.skeletonSlowCallCount
-        << ",\"skeleton_max_call_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(process.skeletonMaxCallMs));
-    out << ",\"skeleton_max_call_op\":" << process.skeletonMaxCallOp
-        << ",\"skeleton_max_call_hero_id\":\"0x" << std::hex
-        << process.skeletonMaxCallHeroId << std::dec << "\""
-        << ",\"skeleton_max_call_entity\":\"0x" << std::hex
-        << process.skeletonMaxCallEntity << std::dec << "\""
-        << ",\"skeleton_max_call_bone_base\":\"0x" << std::hex
-        << process.skeletonMaxCallBoneBase << std::dec << "\""
-        << ",\"skeleton_max_call_velocity_base\":\"0x" << std::hex
-        << process.skeletonMaxCallVelocityBase << std::dec << "\""
-        << ",\"skeleton_max_call_velocity_bone_data\":\"0x" << std::hex
-        << process.skeletonMaxCallVelocityBoneData << std::dec << "\""
-        << ",\"skeleton_max_call_cache_hit\":"
-        << (process.skeletonMaxCallCacheHit ? "true" : "false")
-        << ",\"skeleton_max_call_cache_valid\":"
-        << (process.skeletonMaxCallCacheValid ? "true" : "false")
-        << ",\"skeleton_max_call_fallback\":"
-        << (process.skeletonMaxCallFallback ? "true" : "false")
-        << ",\"skeleton_max_call_max_mapped_index\":"
-        << process.skeletonMaxCallMaxMappedIndex
-        << ",\"skeleton_max_call_success\":"
-        << (process.skeletonMaxCallSuccess ? "true" : "false")
-        << "},\"cold\":{\"base_cache_hit_count\":" << process.baseCacheHitCount
-        << ",\"base_cache_miss_count\":" << process.baseCacheMissCount
-        << ",\"base_decrypt_attempt_count\":" << process.baseDecryptAttemptCount
-        << ",\"base_decrypt_success_count\":" << process.baseDecryptSuccessCount
-        << ",\"base_decrypt_fail_count\":" << process.baseDecryptFailCount
-        << ",\"base_decrypt_slow_call_count\":" << process.baseDecryptSlowCallCount
-        << ",\"base_decrypt_fallback_attempt_count\":"
-        << process.baseDecryptFallbackAttemptCount
-        << ",\"base_decrypt_fallback_success_count\":"
-        << process.baseDecryptFallbackSuccessCount
-        << ",\"base_decrypt_fallback_fail_count\":"
-        << process.baseDecryptFallbackFailCount
-        << ",\"base_decrypt_unique_key_count\":"
-        << process.baseDecryptUniqueKeyCount
-        << ",\"base_decrypt_duplicate_key_count\":"
-        << process.baseDecryptDuplicateKeyCount
-        << ",\"base_decrypt_max_duplicate_key_count\":"
-        << process.baseDecryptMaxDuplicateKeyCount
-        << ",\"base_decrypt_max_duplicate_key_type\":"
-        << process.baseDecryptMaxDuplicateKeyType
-        << ",\"base_decrypt_max_duplicate_key_parent\":\"0x" << std::hex
-        << process.baseDecryptMaxDuplicateKeyParent << std::dec << "\""
-        << ",\"base_decrypt_max_call_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(process.baseDecryptMaxCallMs));
-    out << ",\"base_decrypt_max_call_type\":" << process.baseDecryptMaxCallType
-        << ",\"base_decrypt_max_call_parent\":\"0x" << std::hex
-        << process.baseDecryptMaxCallParent << std::dec << "\""
-        << ",\"base_decrypt_max_call_success\":"
-        << (process.baseDecryptMaxCallSuccess ? "true" : "false")
-        << ",\"team_name_slow_call_count\":" << process.teamNameSlowCallCount
-        << ",\"team_name_max_call_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(process.teamNameMaxCallMs));
-    out << ",\"team_name_max_call_op\":" << process.teamNameMaxCallOp
-        << ",\"team_name_max_call_hero_id\":\"0x" << std::hex
-        << process.teamNameMaxCallHeroId << std::dec << "\""
-        << ",\"team_name_max_call_link_base\":\"0x" << std::hex
-        << process.teamNameMaxCallLinkBase << std::dec << "\""
-        << ",\"team_name_max_call_team_base\":\"0x" << std::hex
-        << process.teamNameMaxCallTeamBase << std::dec << "\""
-        << ",\"team_name_max_call_success\":"
-        << (process.teamNameMaxCallSuccess ? "true" : "false")
-        << ",\"skill_due_count\":" << process.skillDueCount
-        << ",\"skill_read_count\":" << process.skillReadCount
-        << ",\"skill_skipped_not_due_count\":" << process.skillSkippedNotDueCount
-        << "},\"fallback\":{\"hot_scatter_fallback_read_count\":"
-        << process.hotScatterFallbackReadCount
-        << ",\"skeleton_fallback_get_bone_pos_count\":" << process.skeletonFallbackGetBonePosCount
-        << ",\"visibility_fallback_count\":" << process.visibilityFallbackCount
-        << "},\"lifecycle\":{\"entity_record_created_count\":"
-        << lifecycle.entityRecordCreatedCount
-        << ",\"entity_record_updated_actor_count\":"
-        << lifecycle.entityRecordUpdatedActorCount
-        << ",\"entity_record_link_changed_count\":"
-        << lifecycle.entityRecordLinkChangedCount
-        << ",\"entity_record_link_changed_same_component_count\":"
-        << lifecycle.entityRecordLinkChangedSameComponentCount
-        << ",\"entity_record_link_changed_component_changed_count\":"
-        << lifecycle.entityRecordLinkChangedComponentChangedCount
-        << ",\"entity_record_link_changed_same_hero_count\":"
-        << lifecycle.entityRecordLinkChangedSameHeroCount
-        << ",\"entity_record_link_changed_hero_changed_count\":"
-        << lifecycle.entityRecordLinkChangedHeroChangedCount
-        << ",\"entity_record_link_changed_hero_unknown_count\":"
-        << lifecycle.entityRecordLinkChangedHeroUnknownCount
-        << ",\"entity_record_link_changed_match_key_count\":"
-        << lifecycle.entityRecordLinkChangedMatchKeyCount
-        << ",\"entity_record_link_changed_link_key_count\":"
-        << lifecycle.entityRecordLinkChangedLinkKeyCount
-        << ",\"entity_record_link_changed_component_key_count\":"
-        << lifecycle.entityRecordLinkChangedComponentKeyCount
-        << ",\"entity_record_mark_missing_count\":"
-        << lifecycle.entityRecordMarkMissingCount
-        << ",\"entity_record_mark_dead_count\":"
-        << lifecycle.entityRecordMarkDeadCount
-        << ",\"entity_record_expired_count\":"
-        << lifecycle.entityRecordExpiredCount
-        << ",\"entity_scene_generation\":" << lifecycle.sceneGeneration
-        << ",\"entity_scene_clear_count\":" << lifecycle.sceneClearCount
-        << ",\"entity_seat_expired_count\":" << lifecycle.seatExpiredCount
-        << ",\"entity_stale_scene_rejected_count\":" << lifecycle.staleSceneRejectedCount
-        << ",\"entity_empty_scene_pending\":" << (lifecycle.emptyScenePending ? "true" : "false")
-        << ",\"entity_empty_scene_age_ms\":" << lifecycle.emptySceneAgeMs
-        << ",\"entity_record_scan_miss_soft_gap_count\":"
-        << lifecycle.entityRecordScanMissSoftGapCount
-        << ",\"entity_record_scan_miss_hard_gap_count\":"
-        << lifecycle.entityRecordScanMissHardGapCount
-        << ",\"entity_record_scan_miss_grace_append_count\":"
-        << lifecycle.entityRecordScanMissGraceAppendCount
-        << ",\"entity_record_scan_miss_grace_drop_count\":"
-        << lifecycle.entityRecordScanMissGraceDropCount
-        << ",\"entity_record_scan_miss_hot_read_success_count\":"
-        << lifecycle.entityRecordScanMissHotReadSuccessCount
-        << ",\"entity_record_scan_miss_hot_read_fail_count\":"
-        << lifecycle.entityRecordScanMissHotReadFailCount
-        << ",\"component_cache_hit_count\":"
-        << lifecycle.componentCacheHitCount
-        << ",\"component_cache_miss_count\":"
-        << lifecycle.componentCacheMissCount
-        << ",\"component_cache_invalidate_interval_count\":"
-        << lifecycle.componentCacheInvalidateIntervalCount
-        << ",\"component_cache_invalidate_interval_skipped_lifetime_count\":"
-        << lifecycle.componentCacheInvalidateIntervalSkippedLifetimeCount
-        << ",\"component_cache_invalidate_link_change_count\":"
-        << lifecycle.componentCacheInvalidateLinkChangeCount
-        << ",\"component_cache_invalidate_health_resurrect_count\":"
-        << lifecycle.componentCacheInvalidateHealthResurrectCount
-        << ",\"component_cache_invalidate_hero_change_count\":"
-        << lifecycle.componentCacheInvalidateHeroChangeCount
-        << ",\"component_cache_link_change_previous_match_id_known_count\":"
-        << lifecycle.componentCacheLinkChangePreviousMatchIdKnownCount
-        << ",\"component_cache_link_change_previous_match_id_zero_count\":"
-        << lifecycle.componentCacheLinkChangePreviousMatchIdZeroCount
-        << ",\"component_cache_link_change_previous_match_id_unknown_count\":"
-        << lifecycle.componentCacheLinkChangePreviousMatchIdUnknownCount
-        << ",\"component_cache_link_change_record_alias_hit_count\":"
-        << lifecycle.componentCacheLinkChangeRecordAliasHitCount
-        << ",\"component_cache_link_change_record_alias_miss_count\":"
-        << lifecycle.componentCacheLinkChangeRecordAliasMissCount
-        << ",\"component_cache_link_change_record_published_count\":"
-        << lifecycle.componentCacheLinkChangeRecordPublishedCount
-        << ",\"component_cache_link_change_record_bases_valid_count\":"
-        << lifecycle.componentCacheLinkChangeRecordBasesValidCount
-        << ",\"component_cache_link_change_record_match_key_count\":"
-        << lifecycle.componentCacheLinkChangeRecordMatchKeyCount
-        << ",\"component_cache_link_change_record_link_key_count\":"
-        << lifecycle.componentCacheLinkChangeRecordLinkKeyCount
-        << ",\"component_cache_link_change_record_component_key_count\":"
-        << lifecycle.componentCacheLinkChangeRecordComponentKeyCount
-        << ",\"component_cache_link_retain_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainAttemptCount
-        << ",\"component_cache_link_retain_success_count\":"
-        << lifecycle.componentCacheLinkRetainSuccessCount
-        << ",\"component_cache_link_retain_rejected_disabled_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedDisabledCount
-        << ",\"component_cache_link_retain_rejected_record_store_disabled_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedRecordStoreDisabledCount
-        << ",\"component_cache_link_retain_rejected_missing_record_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedMissingRecordCount
-        << ",\"component_cache_link_retain_rejected_missing_match_id_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedMissingMatchIdCount
-        << ",\"component_cache_link_retain_rejected_component_changed_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedComponentChangedCount
-        << ",\"component_cache_link_retain_rejected_interval_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedIntervalCount
-        << ",\"component_cache_link_retain_interval_bypassed_lifetime_count\":"
-        << lifecycle.componentCacheLinkRetainIntervalBypassedLifetimeCount
-        << ",\"component_cache_link_retain_rejected_hero_changed_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedHeroChangedCount
-        << ",\"component_cache_link_retain_rejected_hero_unknown_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedHeroUnknownCount
-        << ",\"component_cache_link_retain_rejected_decrypt_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRejectedDecryptFailCount
-        << ",\"component_cache_link_retain_cached_hero_validate_count\":"
-        << lifecycle.componentCacheLinkRetainCachedHeroValidateCount
-        << ",\"component_cache_link_retain_refresh_decrypt_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshDecryptAttemptCount
-        << ",\"component_cache_link_retain_refresh_decrypt_success_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshDecryptSuccessCount
-        << ",\"component_cache_link_retain_refresh_decrypt_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshDecryptFailCount
-        << ",\"component_cache_link_retain_refresh_link_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshLinkAttemptCount
-        << ",\"component_cache_link_retain_refresh_link_success_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshLinkSuccessCount
-        << ",\"component_cache_link_retain_refresh_link_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshLinkFailCount
-        << ",\"component_cache_link_retain_refresh_hero_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshHeroAttemptCount
-        << ",\"component_cache_link_retain_refresh_hero_success_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshHeroSuccessCount
-        << ",\"component_cache_link_retain_refresh_hero_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshHeroFailCount
-        << ",\"component_cache_link_retain_refresh_visibility_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshVisibilityAttemptCount
-        << ",\"component_cache_link_retain_refresh_visibility_success_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshVisibilitySuccessCount
-        << ",\"component_cache_link_retain_refresh_visibility_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshVisibilityFailCount
-        << ",\"component_cache_link_retain_refresh_angle_attempt_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAngleAttemptCount
-        << ",\"component_cache_link_retain_refresh_angle_success_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAngleSuccessCount
-        << ",\"component_cache_link_retain_refresh_angle_fail_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAngleFailCount
-        << ",\"component_cache_link_retain_refresh_angle_skipped_no_prior_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAngleSkippedNoPriorCount
-        << ",\"component_cache_link_retain_refresh_angle_prior_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAnglePriorCount
-        << ",\"component_cache_link_retain_refresh_angle_prior_fail_rejected_count\":"
-        << lifecycle.componentCacheLinkRetainRefreshAnglePriorFailRejectedCount
-        << ",\"dynamic_cache_created_count\":"
-        << lifecycle.dynamicCacheCreatedCount
-        << ",\"dynamic_cache_reused_count\":"
-        << lifecycle.dynamicCacheReusedCount
-        << ",\"dynamic_cache_replaced_count\":"
-        << lifecycle.dynamicCacheReplacedCount
-        << ",\"dynamic_cache_expired_count\":"
-        << lifecycle.dynamicCacheExpiredCount
-        << ",\"record_store_enabled\":"
-        << (lifecycle.recordStoreEnabled ? "true" : "false")
-        << ",\"record_store_size\":"
-        << lifecycle.recordStoreSize
-        << ",\"record_store_fresh_count\":"
-        << lifecycle.recordStoreFreshCount
-        << ",\"record_store_missing_count\":"
-        << lifecycle.recordStoreMissingCount
-        << ",\"record_store_dead_count\":"
-        << lifecycle.recordStoreDeadCount
-        << ",\"record_store_expired_count\":"
-        << lifecycle.recordStoreExpiredCount
-        << ",\"record_store_bases_valid_count\":"
-        << lifecycle.recordStoreBasesValidCount
-        << ",\"record_store_dynamic_valid_count\":"
-        << lifecycle.recordStoreDynamicValidCount
-        << ",\"record_store_published_valid_count\":"
-        << lifecycle.recordStorePublishedValidCount
-        << "}}";
+    const auto& proc = snapshot.entityPipelineProcess;
+    const auto& ph = proc.phase;
+    const auto& lc = proc.lifecycle;
+    JsonObj root(out);
+    root.Obj("scan", [&](JsonObj& j) {
+        j.N("scan_loop_hz", scan.loopHz).N("scan_due_hz", scan.dueHz)
+         .N("scan_started_hz", scan.startedHz).N("scan_completed_hz", scan.completedHz)
+         .F("scan_loop_count", scan.loopCount).F("scan_due_count", scan.dueCount)
+         .F("scan_skip_pending_count", scan.skipPendingCount).F("scan_skip_not_due_count", scan.skipNotDueCount)
+         .F("scan_skip_stable_topology_count", scan.skipStableTopologyCount)
+         .F("scan_started_count", scan.startedCount).F("scan_completed_count", scan.completedCount)
+         .F("scan_failed_count", scan.failedCount).N("scan_get_ow_entities_ms", scan.getOwEntitiesMs)
+         .F("scan_result_raw_count", scan.resultRawCount).N("scan_max_get_ow_entities_ms", scan.maxGetOwEntitiesMs)
+         .F("scan_max_get_ow_entities_generation", scan.maxGetOwEntitiesGeneration)
+         .F("scan_max_get_ow_entities_records", scan.maxGetOwEntitiesRecords)
+         .F("scan_max_get_ow_entities_pairs", scan.maxGetOwEntitiesPairs)
+         .N("scan_max_record_build_ms", scan.maxGetOwEntitiesRecordBuildMs)
+         .N("scan_max_match_link_ms", scan.maxGetOwEntitiesMatchLinkMs)
+         .N("scan_max_cn_ne_target_map_ms", scan.maxGetOwEntitiesTargetMapMs)
+         .N("scan_max_component_only_validation_ms", scan.maxGetOwEntitiesComponentValidationMs)
+         .F("scan_max_dma_reads_delta", scan.maxGetOwEntitiesDmaReadsDelta)
+         .F("scan_max_dma_fail_delta", scan.maxGetOwEntitiesDmaFailDelta)
+         .B("scan_max_dma_range_diag_enabled", scan.maxGetOwEntitiesDmaRangeDiagEnabled)
+         .F("scan_max_dma_range_reads", scan.maxGetOwEntitiesDmaRangeReads)
+         .F("scan_max_dma_range_failed", scan.maxGetOwEntitiesDmaRangeFailed)
+         .F("scan_max_dma_range_max_latency_us", scan.maxGetOwEntitiesDmaRangeMaxLatencyUs)
+         .CS("scan_max_dma_range_max_callsite", scan.maxGetOwEntitiesDmaRangeMaxCallsite)
+         .F("scan_max_dma_range_scanner_reads", scan.maxGetOwEntitiesDmaRangeScannerReads)
+         .F("scan_max_dma_range_scanner_max_latency_us", scan.maxGetOwEntitiesDmaRangeScannerMaxLatencyUs)
+         .CS("scan_max_dma_range_scanner_max_callsite", scan.maxGetOwEntitiesDmaRangeScannerMaxCallsite)
+         .F("scan_max_dma_range_foreign_reads", scan.maxGetOwEntitiesDmaRangeForeignReads)
+         .F("scan_max_dma_range_foreign_max_latency_us", scan.maxGetOwEntitiesDmaRangeForeignMaxLatencyUs)
+         .CS("scan_max_dma_range_foreign_max_callsite", scan.maxGetOwEntitiesDmaRangeForeignMaxCallsite)
+         .F("scan_max_dma_range_root_max_us", scan.maxGetOwEntitiesDmaRangeRootMaxUs)
+         .F("scan_max_dma_range_list_read_max_us", scan.maxGetOwEntitiesDmaRangeListReadMaxUs)
+         .F("scan_max_dma_range_record_header_max_us", scan.maxGetOwEntitiesDmaRangeRecordHeaderMaxUs)
+         .F("scan_max_dma_range_record_pool_id_max_us", scan.maxGetOwEntitiesDmaRangeRecordPoolIdMaxUs)
+         .F("scan_max_dma_range_target_map_max_us", scan.maxGetOwEntitiesDmaRangeTargetMapMaxUs)
+         .F("scan_max_dma_range_component_validation_max_us", scan.maxGetOwEntitiesDmaRangeComponentValidationMaxUs)
+         .F("scan_max_dma_range_viewmatrix_max_us", scan.maxGetOwEntitiesDmaRangeViewMatrixMaxUs)
+         .F("scan_max_cn_ne_entity_list_root_cache_hit_count", scan.maxGetOwEntitiesRootCacheHitCount)
+         .F("scan_max_cn_ne_entity_list_root_cache_read_count", scan.maxGetOwEntitiesRootCacheReadCount)
+         .F("scan_max_cn_ne_entity_list_root_cache_store_count", scan.maxGetOwEntitiesRootCacheStoreCount)
+         .F("scan_max_cn_ne_entity_list_root_cache_expired_count", scan.maxGetOwEntitiesRootCacheExpiredCount)
+         .F("scan_max_cn_ne_entity_list_root_cache_stale_hit_count", scan.maxGetOwEntitiesRootCacheStaleHitCount)
+         .F("scan_max_list_read_skipped_count", scan.maxGetOwEntitiesListReadSkippedCount)
+         .F("scan_max_cn_ne_entity_list_read_negative_cache_hit_count", scan.maxGetOwEntitiesListReadNegativeCacheHitCount)
+         .F("scan_max_cn_ne_entity_list_read_negative_cache_store_count", scan.maxGetOwEntitiesListReadNegativeCacheStoreCount)
+         .F("scan_max_cn_ne_entity_list_read_negative_cache_expired_count", scan.maxGetOwEntitiesListReadNegativeCacheExpiredCount)
+         .F("scan_max_cn_ne_entity_list_read_negative_cache_stale_hit_count", scan.maxGetOwEntitiesListReadNegativeCacheStaleHitCount)
+         .F("scan_max_cn_ne_entity_list_read_cache_hit_count", scan.maxGetOwEntitiesListReadCacheHitCount)
+         .F("scan_max_cn_ne_entity_list_read_cache_store_count", scan.maxGetOwEntitiesListReadCacheStoreCount)
+         .F("scan_max_cn_ne_entity_list_read_cache_expired_count", scan.maxGetOwEntitiesListReadCacheExpiredCount)
+         .F("scan_max_cn_ne_entity_list_read_cache_stale_hit_count", scan.maxGetOwEntitiesListReadCacheStaleHitCount)
+         .F("scan_max_record_match_id_direct_read_count", scan.maxGetOwEntitiesRecordMatchIdDirectReadCount)
+         .F("scan_max_record_match_id_direct_zero_count", scan.maxGetOwEntitiesRecordMatchIdDirectZeroCount)
+         .F("scan_max_record_match_id_header_hit_count", scan.maxGetOwEntitiesRecordMatchIdHeaderHitCount)
+         .F("scan_max_record_match_id_header_miss_count", scan.maxGetOwEntitiesRecordMatchIdHeaderMissCount)
+         .F("scan_max_record_match_id_header_match_count", scan.maxGetOwEntitiesRecordMatchIdHeaderMatchCount)
+         .F("scan_max_record_match_id_header_mismatch_count", scan.maxGetOwEntitiesRecordMatchIdHeaderMismatchCount)
+         .F("scan_max_record_match_id_header_use_count", scan.maxGetOwEntitiesRecordMatchIdHeaderUseCount)
+         .F("scan_max_persistent_refresh_count", scan.maxGetOwEntitiesPersistentRefreshCount)
+         .F("scan_max_persistent_stale_hit_count", scan.maxGetOwEntitiesPersistentStaleHitCount)
+         .F("scan_publish_attempt_count", scan.publishAttemptCount).F("scan_publish_success_count", scan.publishSuccessCount)
+         .F("scan_overwritten_count", scan.overwrittenCount).F("scan_pending_age_ms", scan.pendingAgeMs)
+         .F("scan_generation", scan.generation).F("scan_last_success_age_ms", scan.lastSuccessAgeMs)
+         .B("scan_cold_topology_enabled", scan.coldTopologyScanEnabled)
+         .F("scan_topology_rescan_request_count", scan.topologyRescanRequestCount)
+         .F("scan_topology_count_probe_count", scan.topologyCountProbeCount)
+         .F("scan_topology_count_probe_change_count", scan.topologyCountProbeChangeCount)
+         .F("scan_topology_candidate_count", scan.topologyCandidateCount);
+    }).Obj("process", [&](JsonObj& j) {
+        j.N("entity_cycle_ms", proc.entityCycleMs)
+         .F("entity_cycle_raw_count", proc.rawCount).F("entity_cycle_validated_count", proc.validatedCount)
+         .F("entity_cycle_published_count", proc.publishedCount)
+         .F("entity_cycle_dma_reads_delta", proc.dmaReadsDelta).F("entity_cycle_dma_fail_delta", proc.dmaFailDelta)
+         .Obj("phases", [&](JsonObj& p) {
+            const std::pair<const char*, double> kPhases[] = {
+                {"phase_begin_frame_ms", ph.beginFrameMs}, {"phase_consume_scan_ms", ph.consumeScanMs},
+                {"phase_previous_snapshot_copy_ms", ph.previousSnapshotCopyMs}, {"phase_prefetch_ms", ph.prefetchMs},
+                {"phase_previous_index_ms", ph.previousIndexMs}, {"phase_hot_scatter_prepare_ms", ph.hotScatterPrepareMs},
+                {"phase_hot_scatter_execute_ms", ph.hotScatterExecuteMs}, {"phase_base_cache_ms", ph.baseCacheMs},
+                {"phase_base_decrypt_ms", ph.baseDecryptMs}, {"phase_health_ms", ph.healthMs},
+                {"phase_hero_ms", ph.heroMs}, {"phase_visibility_ms", ph.visibilityMs},
+                {"phase_skeleton_ms", ph.skeletonMs}, {"phase_skeleton_velocity_read_ms", ph.skeletonVelocityReadMs},
+                {"phase_skeleton_cache_call_ms", ph.skeletonCacheCallMs}, {"phase_skill_ms", ph.skillMs},
+                {"phase_team_name_ms", ph.teamNameMs}, {"phase_team_name_hero_lookup_ms", ph.teamNameHeroLookupMs},
+                {"phase_team_name_bot_adjust_ms", ph.teamNameBotAdjustMs}, {"phase_team_name_battle_tag_ms", ph.teamNameBattleTagMs},
+                {"phase_team_name_team_read_ms", ph.teamNameTeamReadMs}, {"phase_local_select_ms", ph.localSelectMs},
+                {"phase_publish_ms", ph.publishMs}, {"phase_record_sync_ms", ph.recordSyncMs},
+                {"phase_entity_loop_wall_ms", ph.entityLoopWallMs}, {"phase_entity_loop_setup_ms", ph.entityLoopSetupMs},
+                {"phase_entity_header_special_ms", ph.entityHeaderSpecialMs}, {"phase_entity_header_component_ms", ph.entityHeaderComponentMs},
+                {"phase_entity_header_link_ms", ph.entityHeaderLinkMs}, {"phase_entity_special_probe_ms", ph.entitySpecialProbeMs},
+                {"phase_entity_cache_apply_ms", ph.entityCacheApplyMs}, {"phase_entity_cache_match_id_ms", ph.entityCacheMatchIdMs},
+                {"phase_entity_cache_record_update_ms", ph.entityCacheRecordUpdateMs}, {"phase_entity_hot_fields_ms", ph.entityHotFieldsMs},
+                {"phase_entity_rotation_position_ms", ph.entityRotationPositionMs}, {"phase_entity_loop_gap_ms", ph.entityLoopGapMs},
+                {"phase_cycle_gap_ms", ph.cycleGapMs},
+            };
+            for (const auto& [k, v] : kPhases) p.N(k, v);
+         });
+    }).Obj("hot", [&](JsonObj& j) {
+        j.F("hot_scatter_requested_count", proc.hotScatterRequestedCount)
+         .F("hot_scatter_prepare_requested_count", proc.hotScatterPrepareRequestedCount)
+         .F("hot_scatter_prepare_success_count", proc.hotScatterPrepareSuccessCount)
+         .F("hot_scatter_prepare_fail_count", proc.hotScatterPrepareFailCount)
+         .F("hot_scatter_execute_count", proc.hotScatterExecuteCount).F("hot_scatter_execute_fail_count", proc.hotScatterExecuteFailCount)
+         .F("hot_scatter_bytes_requested", proc.hotScatterBytesRequested).F("hot_scatter_bytes_read", proc.hotScatterBytesRead)
+         .F("hot_scatter_short_read_count", proc.hotScatterShortReadCount).F("hot_scatter_batch_items", proc.hotScatterBatchItems)
+         .F("hot_scatter_batch_requests", proc.hotScatterBatchRequests).F("hot_scatter_estimated_unique_pages", proc.hotScatterEstimatedUniquePages)
+         .F("geometry_layout_loads", proc.hotGeometryLayoutLoads).F("geometry_layout_reads", proc.hotGeometryLayoutReads)
+         .F("geometry_layout_bytes", proc.hotGeometryLayoutBytes).F("geometry_layout_failures", proc.hotGeometryLayoutFailures)
+         .F("geometry_pose_bytes", proc.hotGeometryPoseBytes).F("geometry_full_pose_reference_bytes", proc.hotGeometryFullPoseBytes)
+         .F("geometry_pose_ranges", proc.hotGeometryPoseRanges).F("geometry_shape_bytes", proc.hotGeometryShapeBytes)
+         .F("geometry_binding_changes", proc.hotGeometryBindingChanges).F("geometry_rejected_samples", proc.hotGeometryRejectedSamples)
+         .F("wire_cache_hits_total", OW::ModelShapes::WireCacheHits.load(std::memory_order_relaxed))
+         .F("wire_cache_misses_total", OW::ModelShapes::WireCacheMisses.load(std::memory_order_relaxed))
+         .F("wire_projected_vertices_total", OW::ModelShapes::WireProjectedVertices.load(std::memory_order_relaxed))
+         .F("wire_candidate_segments_total", OW::ModelShapes::WireCandidateSegments.load(std::memory_order_relaxed))
+         .F("hot_scatter_success_count", proc.hotScatterSuccessCount).F("hot_scatter_partial_count", proc.hotScatterPartialCount)
+         .F("visibility_scatter_hit_count", proc.visibilityScatterHitCount).F("skeleton_cache_hit_count", proc.skeletonCacheHitCount)
+         .F("skeleton_cache_miss_count", proc.skeletonCacheMissCount).F("skeleton_exact_bone_read_count", proc.skeletonExactBoneReadCount)
+         .F("skeleton_block_read_bytes", proc.skeletonBlockReadBytes).F("skeleton_slow_call_count", proc.skeletonSlowCallCount)
+         .N("skeleton_max_call_ms", proc.skeletonMaxCallMs).F("skeleton_max_call_op", proc.skeletonMaxCallOp)
+         .HL("skeleton_max_call_hero_id", proc.skeletonMaxCallHeroId).HL("skeleton_max_call_entity", proc.skeletonMaxCallEntity)
+         .HL("skeleton_max_call_bone_base", proc.skeletonMaxCallBoneBase).HL("skeleton_max_call_velocity_base", proc.skeletonMaxCallVelocityBase)
+         .HL("skeleton_max_call_velocity_bone_data", proc.skeletonMaxCallVelocityBoneData)
+         .B("skeleton_max_call_cache_hit", proc.skeletonMaxCallCacheHit).B("skeleton_max_call_cache_valid", proc.skeletonMaxCallCacheValid)
+         .B("skeleton_max_call_fallback", proc.skeletonMaxCallFallback).F("skeleton_max_call_max_mapped_index", proc.skeletonMaxCallMaxMappedIndex)
+         .B("skeleton_max_call_success", proc.skeletonMaxCallSuccess);
+    }).Obj("cold", [&](JsonObj& j) {
+        j.F("base_cache_hit_count", proc.baseCacheHitCount).F("base_cache_miss_count", proc.baseCacheMissCount)
+         .F("base_decrypt_attempt_count", proc.baseDecryptAttemptCount).F("base_decrypt_success_count", proc.baseDecryptSuccessCount)
+         .F("base_decrypt_fail_count", proc.baseDecryptFailCount).F("base_decrypt_slow_call_count", proc.baseDecryptSlowCallCount)
+         .F("base_decrypt_fallback_attempt_count", proc.baseDecryptFallbackAttemptCount)
+         .F("base_decrypt_fallback_success_count", proc.baseDecryptFallbackSuccessCount)
+         .F("base_decrypt_fallback_fail_count", proc.baseDecryptFallbackFailCount)
+         .F("base_decrypt_unique_key_count", proc.baseDecryptUniqueKeyCount).F("base_decrypt_duplicate_key_count", proc.baseDecryptDuplicateKeyCount)
+         .F("base_decrypt_max_duplicate_key_count", proc.baseDecryptMaxDuplicateKeyCount)
+         .F("base_decrypt_max_duplicate_key_type", proc.baseDecryptMaxDuplicateKeyType)
+         .HL("base_decrypt_max_duplicate_key_parent", proc.baseDecryptMaxDuplicateKeyParent)
+         .N("base_decrypt_max_call_ms", proc.baseDecryptMaxCallMs).F("base_decrypt_max_call_type", proc.baseDecryptMaxCallType)
+         .HL("base_decrypt_max_call_parent", proc.baseDecryptMaxCallParent).B("base_decrypt_max_call_success", proc.baseDecryptMaxCallSuccess)
+         .F("team_name_slow_call_count", proc.teamNameSlowCallCount).N("team_name_max_call_ms", proc.teamNameMaxCallMs)
+         .F("team_name_max_call_op", proc.teamNameMaxCallOp).HL("team_name_max_call_hero_id", proc.teamNameMaxCallHeroId)
+         .HL("team_name_max_call_link_base", proc.teamNameMaxCallLinkBase).HL("team_name_max_call_team_base", proc.teamNameMaxCallTeamBase)
+         .B("team_name_max_call_success", proc.teamNameMaxCallSuccess).F("skill_due_count", proc.skillDueCount)
+         .F("skill_read_count", proc.skillReadCount).F("skill_skipped_not_due_count", proc.skillSkippedNotDueCount);
+    }).Obj("fallback", [&](JsonObj& j) {
+        j.F("hot_scatter_fallback_read_count", proc.hotScatterFallbackReadCount)
+         .F("skeleton_fallback_get_bone_pos_count", proc.skeletonFallbackGetBonePosCount)
+         .F("visibility_fallback_count", proc.visibilityFallbackCount);
+    }).Obj("lifecycle", [&](JsonObj& j) {
+        const std::pair<const char*, uint64_t> kLifecycle[] = {
+            {"entity_record_created_count", lc.entityRecordCreatedCount},
+            {"entity_record_updated_actor_count", lc.entityRecordUpdatedActorCount},
+            {"entity_record_link_changed_count", lc.entityRecordLinkChangedCount},
+            {"entity_record_link_changed_same_component_count", lc.entityRecordLinkChangedSameComponentCount},
+            {"entity_record_link_changed_component_changed_count", lc.entityRecordLinkChangedComponentChangedCount},
+            {"entity_record_link_changed_same_hero_count", lc.entityRecordLinkChangedSameHeroCount},
+            {"entity_record_link_changed_hero_changed_count", lc.entityRecordLinkChangedHeroChangedCount},
+            {"entity_record_link_changed_hero_unknown_count", lc.entityRecordLinkChangedHeroUnknownCount},
+            {"entity_record_link_changed_match_key_count", lc.entityRecordLinkChangedMatchKeyCount},
+            {"entity_record_link_changed_link_key_count", lc.entityRecordLinkChangedLinkKeyCount},
+            {"entity_record_link_changed_component_key_count", lc.entityRecordLinkChangedComponentKeyCount},
+            {"entity_record_mark_missing_count", lc.entityRecordMarkMissingCount},
+            {"entity_record_mark_dead_count", lc.entityRecordMarkDeadCount},
+            {"entity_record_expired_count", lc.entityRecordExpiredCount},
+            {"entity_scene_generation", lc.sceneGeneration}, {"entity_scene_clear_count", lc.sceneClearCount},
+            {"entity_seat_expired_count", lc.seatExpiredCount}, {"entity_stale_scene_rejected_count", lc.staleSceneRejectedCount},
+        };
+        for (const auto& [k, v] : kLifecycle) j.F(k, v);
+        j.B("entity_empty_scene_pending", lc.emptyScenePending).F("entity_empty_scene_age_ms", lc.emptySceneAgeMs);
+        const std::pair<const char*, uint64_t> kLifecycle2[] = {
+            {"entity_record_scan_miss_soft_gap_count", lc.entityRecordScanMissSoftGapCount},
+            {"entity_record_scan_miss_hard_gap_count", lc.entityRecordScanMissHardGapCount},
+            {"entity_record_scan_miss_grace_append_count", lc.entityRecordScanMissGraceAppendCount},
+            {"entity_record_scan_miss_grace_drop_count", lc.entityRecordScanMissGraceDropCount},
+            {"entity_record_scan_miss_hot_read_success_count", lc.entityRecordScanMissHotReadSuccessCount},
+            {"entity_record_scan_miss_hot_read_fail_count", lc.entityRecordScanMissHotReadFailCount},
+            {"component_cache_hit_count", lc.componentCacheHitCount}, {"component_cache_miss_count", lc.componentCacheMissCount},
+            {"component_cache_invalidate_interval_count", lc.componentCacheInvalidateIntervalCount},
+            {"component_cache_invalidate_interval_skipped_lifetime_count", lc.componentCacheInvalidateIntervalSkippedLifetimeCount},
+            {"component_cache_invalidate_link_change_count", lc.componentCacheInvalidateLinkChangeCount},
+            {"component_cache_invalidate_health_resurrect_count", lc.componentCacheInvalidateHealthResurrectCount},
+            {"component_cache_invalidate_hero_change_count", lc.componentCacheInvalidateHeroChangeCount},
+            {"component_cache_link_change_previous_match_id_known_count", lc.componentCacheLinkChangePreviousMatchIdKnownCount},
+            {"component_cache_link_change_previous_match_id_zero_count", lc.componentCacheLinkChangePreviousMatchIdZeroCount},
+            {"component_cache_link_change_previous_match_id_unknown_count", lc.componentCacheLinkChangePreviousMatchIdUnknownCount},
+            {"component_cache_link_change_record_alias_hit_count", lc.componentCacheLinkChangeRecordAliasHitCount},
+            {"component_cache_link_change_record_alias_miss_count", lc.componentCacheLinkChangeRecordAliasMissCount},
+            {"component_cache_link_change_record_published_count", lc.componentCacheLinkChangeRecordPublishedCount},
+            {"component_cache_link_change_record_bases_valid_count", lc.componentCacheLinkChangeRecordBasesValidCount},
+            {"component_cache_link_change_record_match_key_count", lc.componentCacheLinkChangeRecordMatchKeyCount},
+            {"component_cache_link_change_record_link_key_count", lc.componentCacheLinkChangeRecordLinkKeyCount},
+            {"component_cache_link_change_record_component_key_count", lc.componentCacheLinkChangeRecordComponentKeyCount},
+            {"component_cache_link_retain_attempt_count", lc.componentCacheLinkRetainAttemptCount},
+            {"component_cache_link_retain_success_count", lc.componentCacheLinkRetainSuccessCount},
+            {"component_cache_link_retain_rejected_disabled_count", lc.componentCacheLinkRetainRejectedDisabledCount},
+            {"component_cache_link_retain_rejected_record_store_disabled_count", lc.componentCacheLinkRetainRejectedRecordStoreDisabledCount},
+            {"component_cache_link_retain_rejected_missing_record_count", lc.componentCacheLinkRetainRejectedMissingRecordCount},
+            {"component_cache_link_retain_rejected_missing_match_id_count", lc.componentCacheLinkRetainRejectedMissingMatchIdCount},
+            {"component_cache_link_retain_rejected_component_changed_count", lc.componentCacheLinkRetainRejectedComponentChangedCount},
+            {"component_cache_link_retain_rejected_interval_count", lc.componentCacheLinkRetainRejectedIntervalCount},
+            {"component_cache_link_retain_interval_bypassed_lifetime_count", lc.componentCacheLinkRetainIntervalBypassedLifetimeCount},
+            {"component_cache_link_retain_rejected_hero_changed_count", lc.componentCacheLinkRetainRejectedHeroChangedCount},
+            {"component_cache_link_retain_rejected_hero_unknown_count", lc.componentCacheLinkRetainRejectedHeroUnknownCount},
+            {"component_cache_link_retain_rejected_decrypt_fail_count", lc.componentCacheLinkRetainRejectedDecryptFailCount},
+            {"component_cache_link_retain_cached_hero_validate_count", lc.componentCacheLinkRetainCachedHeroValidateCount},
+            {"component_cache_link_retain_refresh_decrypt_attempt_count", lc.componentCacheLinkRetainRefreshDecryptAttemptCount},
+            {"component_cache_link_retain_refresh_decrypt_success_count", lc.componentCacheLinkRetainRefreshDecryptSuccessCount},
+            {"component_cache_link_retain_refresh_decrypt_fail_count", lc.componentCacheLinkRetainRefreshDecryptFailCount},
+            {"component_cache_link_retain_refresh_link_attempt_count", lc.componentCacheLinkRetainRefreshLinkAttemptCount},
+            {"component_cache_link_retain_refresh_link_success_count", lc.componentCacheLinkRetainRefreshLinkSuccessCount},
+            {"component_cache_link_retain_refresh_link_fail_count", lc.componentCacheLinkRetainRefreshLinkFailCount},
+            {"component_cache_link_retain_refresh_hero_attempt_count", lc.componentCacheLinkRetainRefreshHeroAttemptCount},
+            {"component_cache_link_retain_refresh_hero_success_count", lc.componentCacheLinkRetainRefreshHeroSuccessCount},
+            {"component_cache_link_retain_refresh_hero_fail_count", lc.componentCacheLinkRetainRefreshHeroFailCount},
+            {"component_cache_link_retain_refresh_visibility_attempt_count", lc.componentCacheLinkRetainRefreshVisibilityAttemptCount},
+            {"component_cache_link_retain_refresh_visibility_success_count", lc.componentCacheLinkRetainRefreshVisibilitySuccessCount},
+            {"component_cache_link_retain_refresh_visibility_fail_count", lc.componentCacheLinkRetainRefreshVisibilityFailCount},
+            {"component_cache_link_retain_refresh_angle_attempt_count", lc.componentCacheLinkRetainRefreshAngleAttemptCount},
+            {"component_cache_link_retain_refresh_angle_success_count", lc.componentCacheLinkRetainRefreshAngleSuccessCount},
+            {"component_cache_link_retain_refresh_angle_fail_count", lc.componentCacheLinkRetainRefreshAngleFailCount},
+            {"component_cache_link_retain_refresh_angle_skipped_no_prior_count", lc.componentCacheLinkRetainRefreshAngleSkippedNoPriorCount},
+            {"component_cache_link_retain_refresh_angle_prior_count", lc.componentCacheLinkRetainRefreshAnglePriorCount},
+            {"component_cache_link_retain_refresh_angle_prior_fail_rejected_count", lc.componentCacheLinkRetainRefreshAnglePriorFailRejectedCount},
+            {"dynamic_cache_created_count", lc.dynamicCacheCreatedCount}, {"dynamic_cache_reused_count", lc.dynamicCacheReusedCount},
+            {"dynamic_cache_replaced_count", lc.dynamicCacheReplacedCount}, {"dynamic_cache_expired_count", lc.dynamicCacheExpiredCount},
+        };
+        for (const auto& [k, v] : kLifecycle2) j.F(k, v);
+        j.B("record_store_enabled", lc.recordStoreEnabled)
+         .F("record_store_size", lc.recordStoreSize).F("record_store_fresh_count", lc.recordStoreFreshCount)
+         .F("record_store_missing_count", lc.recordStoreMissingCount).F("record_store_dead_count", lc.recordStoreDeadCount)
+         .F("record_store_expired_count", lc.recordStoreExpiredCount).F("record_store_bases_valid_count", lc.recordStoreBasesValidCount)
+         .F("record_store_dynamic_valid_count", lc.recordStoreDynamicValidCount).F("record_store_published_valid_count", lc.recordStorePublishedValidCount);
+    });
+    root.Close();
 }
 
 template <typename T>
@@ -1288,412 +1059,160 @@ constexpr uint64_t kWorldInputOptionsVtableRva = 0x2ED8D60;
 constexpr uint64_t kWorldModuleProbeSize = 0x5000000;
 constexpr float kWorldInputOptionsAngleScale = 0.011519159190356731f;
 
-void AppendCandidateSlotSelectedBooleanJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::CandidateSlotSelectedBoolean& selected)
+void AppendCandidateSlotSelectedBooleanJson(std::ostringstream& out, const OW::HeroPerks::CandidateSlotSelectedBoolean& s)
 {
-    out << "{\"evidence\":\"20260615_candidate_slot_family_fail_closed\","
-        << "\"supported_hero\":" << (selected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (selected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (selected.available)
-        out << (selected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"result\":";
-    AppendJsonString(out, selected.result ? selected.result : "");
-    out << ",\"family\":";
-    if (selected.family && selected.family[0] != '\0')
-        AppendJsonString(out, selected.family);
-    else
-        out << "null";
-    out << ",\"confidence\":";
-    AppendJsonString(out, selected.confidence ? selected.confidence : "none");
-    out << ",\"side\":";
-    if (selected.side && selected.side[0] != '\0')
-        AppendJsonString(out, selected.side);
-    else
-        out << "null";
-    out << ",\"matched_offsets\":[";
-    for (size_t index = 0; index < selected.matchedOffsetCount; ++index) {
-        if (index != 0)
-            out << ',';
-        AppendHexString(out, selected.matchedOffsets[index]);
-    }
-    out << "],\"used_signals\":{"
-        << "\"candidate_slots\":true,"
-        << "\"e78\":false,"
-        << "\"ultimate_charge\":false,"
-        << "\"legacy_keys\":false"
-        << "}}";
+    JsonObj j(out);
+    j.S("evidence", "20260615_candidate_slot_family_fail_closed").B("supported_hero", s.supportedHero).B("available", s.available)
+     .OptB("selected", s.available, s.selected).S("result", s.result ? s.result : "").OptS("family", s.family)
+     .S("confidence", s.confidence ? s.confidence : "none").OptS("side", s.side)
+     .Arr("matched_offsets", [&] { for (size_t i = 0; i < s.matchedOffsetCount; ++i) { if (i) out << ','; AppendHexString(out, s.matchedOffsets[i]); } })
+     .Obj("used_signals", [](JsonObj& u) { u.B("candidate_slots", true).B("e78", false).B("ultimate_charge", false).B("legacy_keys", false); });
+    j.Close();
 }
 
-void AppendRawSelectedBooleanJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::RawSelectedBoolean& selected)
+void AppendRawSelectedBooleanJson(std::ostringstream& out, const OW::HeroPerks::RawSelectedBoolean& s)
 {
-    out << "{\"evidence\":\"20260615_raw_per_hero_fail_closed\","
-        << "\"supported_hero\":" << (selected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (selected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (selected.available)
-        out << (selected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"rule\":";
-    if (selected.rule && selected.rule[0] != '\0')
-        AppendJsonString(out, selected.rule);
-    else
-        out << "null";
-    out << ",\"used_signals\":{"
-        << "\"skill_16c2\":true,"
-        << "\"symmetra_02e8\":true,"
-        << "\"zarya_component55_270\":true,"
-        << "\"e78\":false,"
-        << "\"ultimate_charge\":false,"
-        << "\"legacy_keys\":false"
-        << "}}";
+    JsonObj j(out);
+    j.S("evidence", "20260615_raw_per_hero_fail_closed").B("supported_hero", s.supportedHero).B("available", s.available)
+     .OptB("selected", s.available, s.selected).OptS("rule", s.rule)
+     .Obj("used_signals", [](JsonObj& u) {
+         u.B("skill_16c2", true).B("symmetra_02e8", true).B("zarya_component55_270", true)
+          .B("e78", false).B("ultimate_charge", false).B("legacy_keys", false);
+     });
+    j.Close();
 }
 
-void AppendAnaHeadshotSelectedBooleanJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::AnaHeadshotSelectedBoolean& selected)
+template <size_t N>
+void AppendAnaScanJson(JsonObj& sc, uint64_t begin, uint64_t end, uint64_t stride, uint64_t hash,
+                       size_t readCount, size_t nonzeroCount, const std::array<bool, N>& readFlags, const std::array<uint64_t, N>& qwords)
 {
-    out << "{\"evidence\":\"20260616_ana_e44_not_no_pri_component21_02e8_headshot_major_right\","
-        << "\"supported_hero\":" << (selected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (selected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (selected.available)
-        out << (selected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"result\":";
-    AppendJsonString(out, selected.result ? selected.result : "");
-    out << ",\"primary_gate_e44_read\":" << (selected.primaryGateRead ? "true" : "false")
-        << ",\"primary_gate_e44_u32\":";
-    AppendHexString(out, selected.primaryGateE44);
-    out << ",\"primary_gate_active\":" << (selected.primaryGateActive ? "true" : "false")
-        << ",\"major_selected_known\":" << (selected.majorSelectedKnown ? "true" : "false")
-        << ",\"major_selected\":" << (selected.majorSelected ? "true" : "false")
-        << ",\"skill_02e8_read\":" << (selected.skill02E8Read ? "true" : "false")
-        << ",\"skill_02e8_u64\":";
-    AppendHexString(out, selected.skill02E8);
-    out << ",\"skill_02e8_high32\":";
-    AppendHexString(out, selected.skill02E8High32);
-    out << ",\"skill_02e8_low32\":";
-    AppendHexString(out, selected.skill02E8Low32);
-    out << ",\"skill_02e8_gate_known\":"
-        << (selected.skill02E8GateKnown ? "true" : "false")
-        << ",\"skill_02e8_gate_active\":"
-        << (selected.skill02E8GateActive ? "true" : "false")
-        << ",\"skill_0348_target_read\":"
-        << (selected.skill0348TargetRead ? "true" : "false")
-        << ",\"skill_0348_target\":";
-    AppendHexOrNull(out, selected.skill0348Target);
-    out << ",\"skill_0348_target_plausible\":"
-        << (selected.skill0348TargetPlausible ? "true" : "false")
-        << ",\"skill_0348_target_01d4_read\":"
-        << (selected.skill0348Target1D4Read ? "true" : "false")
-        << ",\"skill_0348_target_01d4_u32\":";
-    AppendHexString(out, selected.skill0348Target1D4);
-    out << ",\"skill_0348_target_01d4_qword_read\":"
-        << (selected.skill0348Target1D4QwordRead ? "true" : "false")
-        << ",\"skill_0348_target_01d4_u64\":";
-    AppendHexString(out, selected.skill0348Target1D4Qword);
-    out << ",\"component21_base\":";
-    AppendHexOrNull(out, selected.component21Base);
-    out << ",\"component21_021c_read\":"
-        << (selected.component21_021CRead ? "true" : "false")
-        << ",\"component21_021c_u32\":";
-    AppendHexString(out, selected.component21_021C);
-    out << ",\"component21_0228_read\":"
-        << (selected.component21_0228Read ? "true" : "false")
-        << ",\"component21_0228_u32\":";
-    AppendHexString(out, selected.component21_0228);
-    out << ",\"component21_0228_qword_read\":"
-        << (selected.component21_0228QwordRead ? "true" : "false")
-        << ",\"component21_0228_u64\":";
-    AppendHexString(out, selected.component21_0228Qword);
-    out << ",\"component21_02e0_read\":"
-        << (selected.component21_02E0Read ? "true" : "false")
-        << ",\"component21_02e0_u32\":";
-    AppendHexString(out, selected.component21_02E0);
-    out << ",\"component21_02e8_read\":"
-        << (selected.component21_02E8Read ? "true" : "false")
-        << ",\"component21_02e8_u32\":";
-    AppendHexString(out, selected.component21_02E8);
-    out << ",\"component21_02e8_qword_read\":"
-        << (selected.component21_02E8QwordRead ? "true" : "false")
-        << ",\"component21_02e8_u64\":";
-    AppendHexString(out, selected.component21_02E8Qword);
-    out << ",\"component7f_base\":";
-    AppendHexOrNull(out, selected.component7fBase);
-    out << ",\"component7f_d4_read\":" << (selected.component7fD4Read ? "true" : "false")
-        << ",\"component7f_d4_u64\":";
-    AppendHexString(out, selected.component7fD4);
-    out << ",\"component7f_d8_read\":" << (selected.component7fD8Read ? "true" : "false")
-        << ",\"component7f_d8_u32\":";
-    AppendHexString(out, selected.component7fD8);
-    out << ",\"component7f_d8_qword_read\":"
-        << (selected.component7fD8QwordRead ? "true" : "false")
-        << ",\"component7f_d8_u64\":";
-    AppendHexString(out, selected.component7fD8Qword);
-    out << ",\"component7f_scan\":{\"range_begin\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fScanBegin);
-    out << ",\"range_end_exclusive\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fScanEnd);
-    out << ",\"stride\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fScanStride);
-    out << ",\"hash\":";
-    AppendHexString(out, selected.component7fScanHash);
-    out << ",\"read_count\":" << selected.component7fScanReadCount
-        << ",\"nonzero_count\":" << selected.component7fScanNonzeroCount
-        << ",\"nonzero_qwords\":[";
-    bool firstScanValue = true;
-    for (size_t index = 0; index < OW::HeroPerks::kAnaComponent7fScanQwordCount; ++index) {
-        if (!selected.component7fScanRead[index] || selected.component7fScanQword[index] == 0)
-            continue;
-        if (!firstScanValue)
-            out << ',';
-        firstScanValue = false;
-        out << "{\"offset\":";
-        AppendHexString(
-            out,
-            OW::HeroPerks::kAnaComponent7fScanBegin +
-                static_cast<uint64_t>(index) * OW::HeroPerks::kAnaComponent7fScanStride);
-        out << ",\"u64\":";
-        AppendHexString(out, selected.component7fScanQword[index]);
-        out << '}';
-    }
-    out << "]}";
-    out << ",\"component7f_raw_slot\":{";
-    out << "\"bitset_read\":" << (selected.component7fRawSlotBitsetRead ? "true" : "false")
-        << ",\"present\":" << (selected.component7fRawSlotPresent ? "true" : "false")
-        << ",\"index_read\":" << (selected.component7fRawSlotIndexRead ? "true" : "false")
-        << ",\"table_read\":" << (selected.component7fRawSlotTableRead ? "true" : "false")
-        << ",\"table_plausible\":" << (selected.component7fRawSlotTablePlausible ? "true" : "false")
-        << ",\"slot_read\":" << (selected.component7fRawSlotRead ? "true" : "false")
-        << ",\"slot_plausible\":" << (selected.component7fRawSlotPlausible ? "true" : "false")
-        << ",\"bitset\":";
-    AppendHexString(out, selected.component7fRawSlotBitset);
-    out << ",\"index_base\":";
-    AppendHexString(out, selected.component7fRawSlotIndexBase);
-    out << ",\"component_index\":";
-    AppendHexString(out, selected.component7fRawSlotComponentIndex);
-    out << ",\"table\":";
-    AppendHexOrNull(out, selected.component7fRawSlotTable);
-    out << ",\"base\":";
-    AppendHexOrNull(out, selected.component7fRawSlotBase);
-    out << ",\"d8_read\":" << (selected.component7fRawSlotD8Read ? "true" : "false")
-        << ",\"d8_u32\":";
-    AppendHexString(out, selected.component7fRawSlotD8);
-    out << ",\"d8_qword_read\":"
-        << (selected.component7fRawSlotD8QwordRead ? "true" : "false")
-        << ",\"d8_u64\":";
-    AppendHexString(out, selected.component7fRawSlotD8Qword);
-    out << ",\"scan\":{\"range_begin\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fRawSlotScanBegin);
-    out << ",\"range_end_exclusive\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fRawSlotScanEnd);
-    out << ",\"stride\":";
-    AppendHexString(out, OW::HeroPerks::kAnaComponent7fRawSlotScanStride);
-    out << ",\"hash\":";
-    AppendHexString(out, selected.component7fRawSlotScanHash);
-    out << ",\"read_count\":" << selected.component7fRawSlotScanReadCount
-        << ",\"nonzero_count\":" << selected.component7fRawSlotScanNonzeroCount
-        << ",\"nonzero_qwords\":[";
-    bool firstRawSlotScanValue = true;
-    for (size_t index = 0; index < OW::HeroPerks::kAnaComponent7fRawSlotScanQwordCount; ++index) {
-        if (!selected.component7fRawSlotScanRead[index] ||
-            selected.component7fRawSlotScanQword[index] == 0)
-            continue;
-        if (!firstRawSlotScanValue)
-            out << ',';
-        firstRawSlotScanValue = false;
-        out << "{\"offset\":";
-        AppendHexString(
-            out,
-            OW::HeroPerks::kAnaComponent7fRawSlotScanBegin +
-                static_cast<uint64_t>(index) * OW::HeroPerks::kAnaComponent7fRawSlotScanStride);
-        out << ",\"u64\":";
-        AppendHexString(out, selected.component7fRawSlotScanQword[index]);
-        out << '}';
-    }
-    out << "]}}";
-    out << ",\"candidate_diagnostics\":{";
-    out << "\"skill_09a_read\":" << (selected.skill09ARead ? "true" : "false")
-        << ",\"skill_09a_u16\":";
-    AppendHexString(out, selected.skill09A);
-    out << ",\"skill_592_read\":" << (selected.skill592Read ? "true" : "false")
-        << ",\"skill_592_u16\":";
-    AppendHexString(out, selected.skill592);
-    out << ",\"skill_0bd0_read\":" << (selected.skill0BD0Read ? "true" : "false")
-        << ",\"skill_0bd0_u64\":";
-    AppendHexString(out, selected.skill0BD0);
-    out << ",\"component22_base\":";
-    AppendHexOrNull(out, selected.component22Base);
-    out << ",\"component22_0140_read\":" << (selected.component22_0140Read ? "true" : "false")
-        << ",\"component22_0140_u16\":";
-    AppendHexString(out, selected.component22_0140);
-    out << ",\"component22_01f2_read\":" << (selected.component22_01F2Read ? "true" : "false")
-        << ",\"component22_01f2_u16\":";
-    AppendHexString(out, selected.component22_01F2);
-    out << ",\"component22_0200_read\":" << (selected.component22_0200Read ? "true" : "false")
-        << ",\"component22_0200_u32\":";
-    AppendHexString(out, selected.component22_0200);
-    out << ",\"component22_0202_read\":" << (selected.component22_0202Read ? "true" : "false")
-        << ",\"component22_0202_u16\":";
-    AppendHexString(out, selected.component22_0202);
-    out << ",\"component22_0203_read\":" << (selected.component22_0203Read ? "true" : "false")
-        << ",\"component22_0203_u8\":";
-    AppendHexString(out, selected.component22_0203);
-    out << ",\"component22_0350_read\":" << (selected.component22_0350Read ? "true" : "false")
-        << ",\"component22_0350_u16\":";
-    AppendHexString(out, selected.component22_0350);
-    out << '}';
-    out << ",\"used_signals\":{"
-        << "\"statescript_major_selected\":false,"
-        << "\"component21_02e8\":true,"
-        << "\"component21_0228\":false,"
-        << "\"e44_primary_gate\":true,"
-        << "\"skill_0348_target_01d4\":false,"
-        << "\"skill_02e8_gate\":false,"
-        << "\"component7f_d4_d8\":false,"
-        << "\"component7f_scan\":false,"
-        << "\"component7f_raw_slot\":false,"
-        << "\"ana_candidate_diagnostics\":false,"
-        << "\"e78\":false,"
-        << "\"ultimate_charge\":false,"
-        << "\"legacy_keys\":false"
-        << "}}";
+    sc.HS("range_begin", begin).HS("range_end_exclusive", end).HS("stride", stride).HS("hash", hash)
+      .F("read_count", readCount).F("nonzero_count", nonzeroCount)
+      .Arr("nonzero_qwords", [&] {
+          bool first = true;
+          for (size_t i = 0; i < N; ++i) {
+              if (!readFlags[i] || qwords[i] == 0) continue;
+              if (!first) sc.out << ',';
+              first = false;
+              JsonObj item(sc.out);
+              item.HS("offset", begin + static_cast<uint64_t>(i) * stride).HS("u64", qwords[i]);
+              item.Close();
+          }
+      });
 }
 
-void AppendMergedSelectedBooleanJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::MergedSelectedBoolean& selected)
+void AppendAnaHeadshotSelectedBooleanJson(std::ostringstream& out, const OW::HeroPerks::AnaHeadshotSelectedBoolean& s)
 {
-    out << "{\"evidence\":\"20260615_merged_fail_closed\","
-        << "\"supported_hero\":" << (selected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (selected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (selected.available)
-        out << (selected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"result\":";
-    AppendJsonString(out, selected.result ? selected.result : "");
-    out << ",\"source\":";
-    if (selected.source && selected.source[0] != '\0')
-        AppendJsonString(out, selected.source);
-    else
-        out << "null";
-    out << ",\"rule\":";
-    if (selected.rule && selected.rule[0] != '\0')
-        AppendJsonString(out, selected.rule);
-    else
-        out << "null";
-    out << ",\"used_signals\":{"
-        << "\"raw\":true,"
-        << "\"candidate_slots\":true,"
-        << "\"e78\":false,"
-        << "\"ultimate_charge\":false,"
-        << "\"legacy_keys\":false"
-        << "}}";
+    JsonObj j(out);
+    j.S("evidence", "20260616_ana_e44_not_no_pri_component21_02e8_headshot_major_right")
+     .B("supported_hero", s.supportedHero).B("available", s.available).OptB("selected", s.available, s.selected)
+     .S("result", s.result ? s.result : "")
+     .B("primary_gate_e44_read", s.primaryGateRead).HS("primary_gate_e44_u32", s.primaryGateE44).B("primary_gate_active", s.primaryGateActive)
+     .B("major_selected_known", s.majorSelectedKnown).B("major_selected", s.majorSelected)
+     .B("skill_02e8_read", s.skill02E8Read).HS("skill_02e8_u64", s.skill02E8).HS("skill_02e8_high32", s.skill02E8High32).HS("skill_02e8_low32", s.skill02E8Low32)
+     .B("skill_02e8_gate_known", s.skill02E8GateKnown).B("skill_02e8_gate_active", s.skill02E8GateActive)
+     .B("skill_0348_target_read", s.skill0348TargetRead).H("skill_0348_target", s.skill0348Target).B("skill_0348_target_plausible", s.skill0348TargetPlausible)
+     .B("skill_0348_target_01d4_read", s.skill0348Target1D4Read).HS("skill_0348_target_01d4_u32", s.skill0348Target1D4)
+     .B("skill_0348_target_01d4_qword_read", s.skill0348Target1D4QwordRead).HS("skill_0348_target_01d4_u64", s.skill0348Target1D4Qword)
+     .H("component21_base", s.component21Base)
+     .B("component21_021c_read", s.component21_021CRead).HS("component21_021c_u32", s.component21_021C)
+     .B("component21_0228_read", s.component21_0228Read).HS("component21_0228_u32", s.component21_0228)
+     .B("component21_0228_qword_read", s.component21_0228QwordRead).HS("component21_0228_u64", s.component21_0228Qword)
+     .B("component21_02e0_read", s.component21_02E0Read).HS("component21_02e0_u32", s.component21_02E0)
+     .B("component21_02e8_read", s.component21_02E8Read).HS("component21_02e8_u32", s.component21_02E8)
+     .B("component21_02e8_qword_read", s.component21_02E8QwordRead).HS("component21_02e8_u64", s.component21_02E8Qword)
+     .H("component7f_base", s.component7fBase)
+     .B("component7f_d4_read", s.component7fD4Read).HS("component7f_d4_u64", s.component7fD4)
+     .B("component7f_d8_read", s.component7fD8Read).HS("component7f_d8_u32", s.component7fD8)
+     .B("component7f_d8_qword_read", s.component7fD8QwordRead).HS("component7f_d8_u64", s.component7fD8Qword)
+     .Obj("component7f_scan", [&](JsonObj& sc) {
+         AppendAnaScanJson(sc, OW::HeroPerks::kAnaComponent7fScanBegin, OW::HeroPerks::kAnaComponent7fScanEnd, OW::HeroPerks::kAnaComponent7fScanStride,
+             s.component7fScanHash, s.component7fScanReadCount, s.component7fScanNonzeroCount, s.component7fScanRead, s.component7fScanQword);
+     })
+     .Obj("component7f_raw_slot", [&](JsonObj& rs) {
+         rs.B("bitset_read", s.component7fRawSlotBitsetRead).B("present", s.component7fRawSlotPresent)
+           .B("index_read", s.component7fRawSlotIndexRead).B("table_read", s.component7fRawSlotTableRead)
+           .B("table_plausible", s.component7fRawSlotTablePlausible).B("slot_read", s.component7fRawSlotRead).B("slot_plausible", s.component7fRawSlotPlausible)
+           .HS("bitset", s.component7fRawSlotBitset).HS("index_base", s.component7fRawSlotIndexBase).HS("component_index", s.component7fRawSlotComponentIndex)
+           .H("table", s.component7fRawSlotTable).H("base", s.component7fRawSlotBase)
+           .B("d8_read", s.component7fRawSlotD8Read).HS("d8_u32", s.component7fRawSlotD8)
+           .B("d8_qword_read", s.component7fRawSlotD8QwordRead).HS("d8_u64", s.component7fRawSlotD8Qword)
+           .Obj("scan", [&](JsonObj& sc) {
+               AppendAnaScanJson(sc, OW::HeroPerks::kAnaComponent7fRawSlotScanBegin, OW::HeroPerks::kAnaComponent7fRawSlotScanEnd, OW::HeroPerks::kAnaComponent7fRawSlotScanStride,
+                   s.component7fRawSlotScanHash, s.component7fRawSlotScanReadCount, s.component7fRawSlotScanNonzeroCount, s.component7fRawSlotScanRead, s.component7fRawSlotScanQword);
+           });
+     })
+     .Obj("candidate_diagnostics", [&](JsonObj& cd) {
+         cd.B("skill_09a_read", s.skill09ARead).HS("skill_09a_u16", s.skill09A)
+           .B("skill_592_read", s.skill592Read).HS("skill_592_u16", s.skill592)
+           .B("skill_0bd0_read", s.skill0BD0Read).HS("skill_0bd0_u64", s.skill0BD0)
+           .H("component22_base", s.component22Base)
+           .B("component22_0140_read", s.component22_0140Read).HS("component22_0140_u16", s.component22_0140)
+           .B("component22_01f2_read", s.component22_01F2Read).HS("component22_01f2_u16", s.component22_01F2)
+           .B("component22_0200_read", s.component22_0200Read).HS("component22_0200_u32", s.component22_0200)
+           .B("component22_0202_read", s.component22_0202Read).HS("component22_0202_u16", s.component22_0202)
+           .B("component22_0203_read", s.component22_0203Read).HS("component22_0203_u8", s.component22_0203)
+           .B("component22_0350_read", s.component22_0350Read).HS("component22_0350_u16", s.component22_0350);
+     })
+     .Obj("used_signals", [](JsonObj& u) {
+         u.B("statescript_major_selected", false).B("component21_02e8", true).B("component21_0228", false)
+          .B("e44_primary_gate", true).B("skill_0348_target_01d4", false).B("skill_02e8_gate", false)
+          .B("component7f_d4_d8", false).B("component7f_scan", false).B("component7f_raw_slot", false)
+          .B("ana_candidate_diagnostics", false).B("e78", false).B("ultimate_charge", false).B("legacy_keys", false);
+     });
+    j.Close();
 }
 
-void AppendStateScriptEa0cRecordSignalJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::StateScriptEa0cRecordSignal& signal)
+void AppendMergedSelectedBooleanJson(std::ostringstream& out, const OW::HeroPerks::MergedSelectedBoolean& s)
 {
-    out << "{\"found\":" << (signal.found ? "true" : "false")
-        << ",\"qword_0050_read\":" << (signal.qword50Read ? "true" : "false")
-        << ",\"qword_0050\":";
-    AppendHexString(out, signal.qword50);
-    out << ",\"qword_0058_read\":" << (signal.qword58Read ? "true" : "false")
-        << ",\"qword_0058\":";
-    AppendHexString(out, signal.qword58);
-    out << '}';
+    JsonObj j(out);
+    j.S("evidence", "20260615_merged_fail_closed").B("supported_hero", s.supportedHero).B("available", s.available)
+     .OptB("selected", s.available, s.selected).S("result", s.result ? s.result : "").OptS("source", s.source).OptS("rule", s.rule)
+     .Obj("used_signals", [](JsonObj& u) { u.B("raw", true).B("candidate_slots", true).B("e78", false).B("ultimate_charge", false).B("legacy_keys", false); });
+    j.Close();
 }
 
-void AppendStateScriptEa0cSelectedBooleanJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::StateScriptEa0cSelectedBoolean& selected)
+void AppendStateScriptEa0cRecordSignalJson(std::ostringstream& out, const OW::HeroPerks::StateScriptEa0cRecordSignal& sig)
 {
-    out << "{\"evidence\":\"20260615_ea0c_10127_unique_candidate_fail_closed\","
-        << "\"supported_hero\":" << (selected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (selected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (selected.selectedKnown)
-        out << (selected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"result\":";
-    AppendJsonString(out, selected.result ? selected.result : "");
-    out << ",\"resolution\":";
-    AppendJsonString(out, selected.resolution ? selected.resolution : "");
-    out << ",\"source_name\":\"skill_qword_c0_storage\""
-        << ",\"hero_map_known\":" << (selected.heroMapKnown ? "true" : "false")
-        << ",\"mapped_source_offset\":";
-    if (selected.heroMapKnown)
-        AppendHexString(out, selected.mappedSourceOffset);
-    else
-        out << "null";
-    out << ",\"map_consistent\":" << (selected.mapConsistent ? "true" : "false")
-        << ",\"known_candidate_count\":" << selected.knownCandidateCount
-        << ",\"source_found\":" << (selected.sourceFound ? "true" : "false")
-        << ",\"matched_source_offset\":";
-    if (selected.sourceFound)
-        AppendHexString(out, selected.matchedSourceOffset);
-    else
-        out << "null";
-    out << ",\"used_signals\":{"
-        << "\"statescript_record_qwords\":true,"
-        << "\"e78\":false,"
-        << "\"ultimate_charge\":false,"
-        << "\"legacy_keys\":false"
-        << "},\"records\":{\"0x0000EA0C\":";
-    AppendStateScriptEa0cRecordSignalJson(out, selected.recordEa0c);
-    out << ",\"0x00010127\":";
-    AppendStateScriptEa0cRecordSignalJson(out, selected.record10127);
-    out << "}}";
+    JsonObj j(out);
+    j.B("found", sig.found).B("qword_0050_read", sig.qword50Read).HS("qword_0050", sig.qword50)
+     .B("qword_0058_read", sig.qword58Read).HS("qword_0058", sig.qword58);
+    j.Close();
 }
 
-void AppendCandidateSlotRawJson(
-    std::ostringstream& out,
-    const OW::HeroPerks::CandidateSlot& slot)
+void AppendStateScriptEa0cSelectedBooleanJson(std::ostringstream& out, const OW::HeroPerks::StateScriptEa0cSelectedBoolean& s)
 {
-    const OW::HeroPerks::CompletionArraySignature& completion = slot.targetCompletion;
-    out << "{\"offset\":";
-    AppendHexString(out, slot.offset);
-    out << ",\"qword_read\":" << (slot.qwordRead ? "true" : "false")
-        << ",\"qword\":";
-    AppendHexString(out, slot.qword);
-    out << ",\"pointer_plausible\":" << (slot.pointerPlausible ? "true" : "false")
-        << ",\"target_semantic_signature\":";
-    AppendHexString(out, slot.targetSemanticSignature);
-    out << ",\"target_completion\":{"
-        << "\"count_u32_read\":" << (completion.countU32Read ? "true" : "false")
-        << ",\"count_u32\":";
-    AppendHexString(out, completion.countU32);
-    out << ",\"count_plausible\":" << (completion.countPlausible ? "true" : "false")
-        << ",\"values_read\":" << completion.valuesRead
-        << ",\"values_u32_hex\":[";
-    for (size_t index = 0; index < completion.valuesRead; ++index) {
-        if (index != 0)
-            out << ',';
-        AppendHexString(out, completion.values[index]);
-    }
-    out << "]}}";
+    JsonObj j(out);
+    j.S("evidence", "20260615_ea0c_10127_unique_candidate_fail_closed").B("supported_hero", s.supportedHero).B("available", s.available)
+     .OptB("selected", s.selectedKnown, s.selected).S("result", s.result ? s.result : "").S("resolution", s.resolution ? s.resolution : "")
+     .S("source_name", "skill_qword_c0_storage").B("hero_map_known", s.heroMapKnown).OptHS("mapped_source_offset", s.heroMapKnown, s.mappedSourceOffset)
+     .B("map_consistent", s.mapConsistent).F("known_candidate_count", s.knownCandidateCount)
+     .B("source_found", s.sourceFound).OptHS("matched_source_offset", s.sourceFound, s.matchedSourceOffset)
+     .Obj("used_signals", [](JsonObj& u) { u.B("statescript_record_qwords", true).B("e78", false).B("ultimate_charge", false).B("legacy_keys", false); })
+     .Obj("records", [&](JsonObj& r) {
+         r.Raw("0x0000EA0C", [&] { AppendStateScriptEa0cRecordSignalJson(out, s.recordEa0c); })
+          .Raw("0x00010127", [&] { AppendStateScriptEa0cRecordSignalJson(out, s.record10127); });
+     });
+    j.Close();
+}
+
+void AppendCandidateSlotRawJson(std::ostringstream& out, const OW::HeroPerks::CandidateSlot& slot)
+{
+    const auto& c = slot.targetCompletion;
+    JsonObj j(out);
+    j.HS("offset", slot.offset).B("qword_read", slot.qwordRead).HS("qword", slot.qword)
+     .B("pointer_plausible", slot.pointerPlausible).HS("target_semantic_signature", slot.targetSemanticSignature)
+     .Obj("target_completion", [&](JsonObj& tc) {
+         tc.B("count_u32_read", c.countU32Read).HS("count_u32", c.countU32).B("count_plausible", c.countPlausible).F("values_read", c.valuesRead)
+           .Arr("values_u32_hex", [&] { for (size_t i = 0; i < c.valuesRead; ++i) { if (i) out << ','; AppendHexString(out, c.values[i]); } });
+     });
+    j.Close();
 }
 
 void AppendCandidateSlotsJson(std::ostringstream& out, const OW::HeroPerks::State& perk)
 {
     out << '[';
-    for (size_t index = 0; index < perk.candidateSlots.size(); ++index) {
-        if (index != 0)
-            out << ',';
-        AppendCandidateSlotRawJson(out, perk.candidateSlots[index]);
-    }
+    for (size_t i = 0; i < perk.candidateSlots.size(); ++i) { if (i) out << ','; AppendCandidateSlotRawJson(out, perk.candidateSlots[i]); }
     out << ']';
 }
 
@@ -2158,264 +1677,132 @@ std::string BuildDiagnosticsJson()
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out);
-    out << ",\"diagnostics\":{"
-        << "\"dma_ready\":" << (snapshot.dmaReady ? "true" : "false")
-        << ",\"process_attached\":" << (snapshot.processAttached ? "true" : "false")
-        << ",\"entity_scan_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanHz));
-    out << ",\"entity_process_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityProcessHz));
-    out << ",\"entity_count\":" << snapshot.entityCount
-        << ",\"last_scan_entity_count\":" << snapshot.lastScanEntityCount
-        << ",\"entity_scan_cycles\":" << snapshot.entityScanCycles
-        << ",\"entity_process_cycles\":" << snapshot.entityProcessCycles
-        << ",\"render_fps\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.fps));
-    out << ",\"viewmatrix_publish_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixPublish.hz));
-    out << ",\"runtime_profile\":";
-    AppendJsonString(out, OW::offset::ActiveProfileName());
-    out << ",\"entity_pipeline_v2_enabled\":"
-        << "true"
-        << ",\"scan_latest_wins_enabled\":"
-        << (V2::Acquisition::kLatestWins ? "true" : "false")
-        << ",\"cold_topology_scan_enabled\":"
-        << (V2::Acquisition::kColdTopology ? "true" : "false")
-        << ",\"viewmatrix_poll_sleep_ms\":0"
-        << ",\"viewmatrix_effective_poll_sleep_ms\":";
-    AppendNumberOrNull(out, 1000.0f / V2::Acquisition::kTargetHz);
-    // Telemetry reflects V3's live fused hot-scatter camera read plan (CameraWorker),
-    // distinct from OW::CriticalBatchFusionActive() which retains historical LegacyLong/short-chain profile semantics.
     const bool fusedCameraScatterActive =
-        criticalMatrixPlan.valid &&
-        OW::ProcessConnection::IsConnected() &&
+        criticalMatrixPlan.valid && OW::ProcessConnection::IsConnected() &&
         criticalMatrixPlan.connectionEpoch == OW::ProcessConnection::ConnectionEpoch();
-    out << ",\"viewmatrix_effective_poll_period_us\":" << 1000000 / V2::Acquisition::kTargetHz
-        << ",\"acquisition_target_hz\":" << V2::Acquisition::kTargetHz
-        << ",\"steady_entity_scheduler_enabled\":"
-        << "true"
-        << ",\"critical_batch_fusion_enabled\":true"
-        << ",\"critical_batch_fusion_active\":"
-        << (fusedCameraScatterActive ? "true" : "false")
-        << ",\"critical_matrix_plan_valid\":"
-        << (criticalMatrixPlan.valid ? "true" : "false")
-        << ",\"critical_matrix_plan_generation\":"
-        << criticalMatrixPlan.generation
-        << ",\"connection_epoch\":"
-        << OW::ProcessConnection::ConnectionEpoch()
-        << ",\"critical_matrix_plan_connection_epoch\":"
-        << criticalMatrixPlan.connectionEpoch
-        << ",\"viewmatrix_scan_backoff_ms\":0"
-        << ",\"viewmatrix_scan_due_guard_ms\":0"
-        << ",\"viewmatrix_scan_backoff_count\":" << OW::ViewMatrixScanBackoffCount()
-        << ",\"viewmatrix_scan_due_guard_count\":" << OW::ViewMatrixScanDueGuardCount()
-        << ",\"viewmatrix_publish_age_ms\":" << snapshot.viewMatrixPublish.ageMs
-        << ",\"viewmatrix_publish_cycles\":" << snapshot.viewMatrixPublish.cycles
-        << ",\"viewmatrix_publish_last_interval_ms\":" << snapshot.viewMatrixPublish.lastIntervalMs
-        << ",\"viewmatrix_publish_max_interval_ms\":" << snapshot.viewMatrixPublish.maxIntervalMs
-        << ",\"viewmatrix_publish_last_interval_us\":" << snapshot.viewMatrixPublish.lastIntervalUs
-        << ",\"viewmatrix_publish_max_interval_us\":" << snapshot.viewMatrixPublish.maxIntervalUs
-        << ",\"viewmatrix_timing_requested_period_us\":" << snapshot.viewMatrixTiming.requestedPeriodUs
-        << ",\"viewmatrix_timing_spin_tail_us\":" << snapshot.viewMatrixTiming.configuredSpinTailUs
-        << ",\"process_timer_resolution_requested\":"
-        << (snapshot.viewMatrixTiming.processTimerResolutionRequested ? "true" : "false")
-        << ",\"process_timer_resolution_enabled\":"
-        << (snapshot.viewMatrixTiming.processTimerResolutionEnabled ? "true" : "false")
-        << ",\"process_timer_resolution_result\":"
-        << snapshot.viewMatrixTiming.processTimerResolutionResult
-        << ",\"viewmatrix_above_normal_requested\":"
-        << (snapshot.viewMatrixTiming.aboveNormalRequested ? "true" : "false")
-        << ",\"viewmatrix_above_normal_applied\":"
-        << (snapshot.viewMatrixTiming.aboveNormalApplied ? "true" : "false")
-        << ",\"viewmatrix_timing_samples\":" << snapshot.viewMatrixTiming.samples
-        << ",\"viewmatrix_missed_periods\":" << snapshot.viewMatrixTiming.missedPeriods
-        << ",\"viewmatrix_actual_wait_us_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixTiming.actualWaitAvgUs));
-    out << ",\"viewmatrix_actual_wait_us_last\":" << snapshot.viewMatrixTiming.actualWaitLastUs
-        << ",\"viewmatrix_actual_wait_us_max\":" << snapshot.viewMatrixTiming.actualWaitMaxUs
-        << ",\"viewmatrix_scheduler_lateness_us_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixTiming.schedulerLatenessAvgUs));
-    out << ",\"viewmatrix_scheduler_lateness_us_last\":"
-        << snapshot.viewMatrixTiming.schedulerLatenessLastUs
-        << ",\"viewmatrix_scheduler_lateness_us_max\":"
-        << snapshot.viewMatrixTiming.schedulerLatenessMaxUs
-        << ",\"viewmatrix_dma_execute_us_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixTiming.dmaExecuteAvgUs));
-    out << ",\"viewmatrix_dma_execute_us_last\":" << snapshot.viewMatrixTiming.dmaExecuteLastUs
-        << ",\"viewmatrix_dma_execute_us_max\":" << snapshot.viewMatrixTiming.dmaExecuteMaxUs
-        << ",\"viewmatrix_cycle_interval_us_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixTiming.cycleIntervalAvgUs));
-    out << ",\"viewmatrix_cycle_interval_us_last\":" << snapshot.viewMatrixTiming.cycleIntervalLastUs
-        << ",\"viewmatrix_cycle_interval_us_max\":" << snapshot.viewMatrixTiming.cycleIntervalMaxUs
-        << ",\"viewmatrix_sample_execute_us_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixTiming.sampleExecuteAvgUs));
-    out << ",\"viewmatrix_sample_execute_us_last\":" << snapshot.viewMatrixTiming.sampleExecuteLastUs
-        << ",\"viewmatrix_sample_execute_us_max\":" << snapshot.viewMatrixTiming.sampleExecuteMaxUs
-        << ",\"render_viewmatrix_age_ms\":" << snapshot.renderViewMatrixUse.lastAgeMs
-        << ",\"render_viewmatrix_max_age_ms\":" << snapshot.renderViewMatrixUse.maxAgeMs
-        << ",\"render_viewmatrix_uses\":" << snapshot.renderViewMatrixUse.uses
-        << ",\"render_viewmatrix_missing_publish_uses\":"
-        << snapshot.renderViewMatrixUse.missingPublishUses
-        << ",\"render_viewmatrix_over_16ms\":" << snapshot.renderViewMatrixUse.over16Ms
-        << ",\"render_viewmatrix_over_33ms\":" << snapshot.renderViewMatrixUse.over33Ms
-        << ",\"render_viewmatrix_over_50ms\":" << snapshot.renderViewMatrixUse.over50Ms
-        << ",\"entity_publish_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPublish.hz));
-    out << ",\"entity_raw_publish_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPublish.hz));
-    out << ",\"entity_present_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresent.hz));
-    out << ",\"entity_present_source_counts\":{\"raw\":" << snapshot.entityPresentSources.raw
-        << ",\"interp\":" << snapshot.entityPresentSources.interp
-        << ",\"extrap\":" << snapshot.entityPresentSources.extrap
-        << ",\"hold\":" << snapshot.entityPresentSources.hold
-        << "},\"entity_present_prediction_ms_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.avgMs));
-    out << ",\"entity_present_prediction_ms_max\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPresentPrediction.maxMs));
-    out << ",\"entity_present_delay_ms\":0"
-        << ",\"entity_render_present_hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresent.hz));
-    out << ",\"entity_render_present_source_counts\":{\"raw\":" << snapshot.entityRenderPresentSources.raw
-        << ",\"interp\":" << snapshot.entityRenderPresentSources.interp
-        << ",\"extrap\":" << snapshot.entityRenderPresentSources.extrap
-        << ",\"hold\":" << snapshot.entityRenderPresentSources.hold
-        << "},\"entity_render_present_prediction_ms_avg\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.avgMs));
-    out << ",\"entity_render_present_prediction_ms_max\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityRenderPresentPrediction.maxMs));
-    out << ",\"entity_render_present_delay_ms\":0"
-        << ",\"render_present_micro_extrap_ms\":0"
-        << ",\"present_interp_enabled\":false"
-        << ",\"present_for_aim_enabled\":false"
-        << ",\"present_for_render_enabled\":false"
-        << ",\"entity_publish_age_ms\":" << snapshot.entityPublish.ageMs
-        << ",\"entity_publish_cycles\":" << snapshot.entityPublish.cycles
-        << ",\"entity_publish_count\":" << snapshot.entityPublish.lastCount
-        << ",\"entity_publish_last_interval_ms\":" << snapshot.entityPublish.lastIntervalMs
-        << ",\"entity_publish_max_interval_ms\":" << snapshot.entityPublish.maxIntervalMs
-        << ",\"snapshot_entities_copy_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entitySnapshotCopy.lastMs));
-    out << ",\"snapshot_entities_copy_max_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entitySnapshotCopy.maxMs));
-    out << ",\"snapshot_entities_copy_count\":" << snapshot.entitySnapshotCopy.copies
-        << ",\"snapshot_entities_copy_last_count\":" << snapshot.entitySnapshotCopy.lastCount
-        << ",\"snapshot_dynamic_copy_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.dynamicSnapshotCopy.lastMs));
-    out << ",\"snapshot_dynamic_copy_max_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.dynamicSnapshotCopy.maxMs));
-    out << ",\"snapshot_dynamic_copy_count\":" << snapshot.dynamicSnapshotCopy.copies
-        << ",\"snapshot_dynamic_copy_last_count\":" << snapshot.dynamicSnapshotCopy.lastCount
-        << ",\"view_matrix_ok\":" << (snapshot.viewMatrixResolved && snapshot.viewMatrixValid ? "true" : "false")
-        << ",\"view_matrix_resolved\":" << (snapshot.viewMatrixResolved ? "true" : "false")
-        << ",\"view_matrix_valid\":" << (snapshot.viewMatrixValid ? "true" : "false")
-        << ",\"publish\":{\"viewmatrix\":{\"hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.viewMatrixPublish.hz));
-    out << ",\"age_ms\":" << snapshot.viewMatrixPublish.ageMs
-        << ",\"cycles\":" << snapshot.viewMatrixPublish.cycles
-        << ",\"last_interval_ms\":" << snapshot.viewMatrixPublish.lastIntervalMs
-        << ",\"max_interval_ms\":" << snapshot.viewMatrixPublish.maxIntervalMs
-        << "},\"entity\":{\"hz\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityPublish.hz));
-    out << ",\"age_ms\":" << snapshot.entityPublish.ageMs
-        << ",\"cycles\":" << snapshot.entityPublish.cycles
-        << ",\"count\":" << snapshot.entityPublish.lastCount
-        << ",\"last_interval_ms\":" << snapshot.entityPublish.lastIntervalMs
-        << ",\"max_interval_ms\":" << snapshot.entityPublish.maxIntervalMs
-        << "}},\"consume\":{\"viewmatrix\":{\"uses\":"
-        << snapshot.renderViewMatrixUse.uses
-        << ",\"age_ms\":" << snapshot.renderViewMatrixUse.lastAgeMs
-        << ",\"max_age_ms\":" << snapshot.renderViewMatrixUse.maxAgeMs
-        << ",\"missing_publish_uses\":"
-        << snapshot.renderViewMatrixUse.missingPublishUses
-        << ",\"over_16ms\":" << snapshot.renderViewMatrixUse.over16Ms
-        << ",\"over_33ms\":" << snapshot.renderViewMatrixUse.over33Ms
-        << ",\"over_50ms\":" << snapshot.renderViewMatrixUse.over50Ms
-        << "}},\"snapshot_copy\":{\"entities\":{\"copies\":" << snapshot.entitySnapshotCopy.copies
-        << ",\"last_count\":" << snapshot.entitySnapshotCopy.lastCount
-        << ",\"last_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entitySnapshotCopy.lastMs));
-    out << ",\"max_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entitySnapshotCopy.maxMs));
-    out << "},\"dynamic_entities\":{\"copies\":" << snapshot.dynamicSnapshotCopy.copies
-        << ",\"last_count\":" << snapshot.dynamicSnapshotCopy.lastCount
-        << ",\"last_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.dynamicSnapshotCopy.lastMs));
-    out << ",\"max_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.dynamicSnapshotCopy.maxMs));
-    out << "}}"
-        << ",\"view_matrix_stability\":{\"rejected\":" << snapshot.viewMatrixStability.rejected
-        << ",\"transient_rejected\":" << snapshot.viewMatrixStability.transientRejected
-        << ",\"accepted_large_jump\":" << snapshot.viewMatrixStability.acceptedLargeJump
-        << ",\"last_reject_age_ms\":" << snapshot.viewMatrixStability.lastRejectAgeMs
-        << ",\"last_reject_delta_milli\":" << snapshot.viewMatrixStability.lastRejectDeltaMilli
-        << ",\"max_reject_delta_milli\":" << snapshot.viewMatrixStability.maxRejectDeltaMilli
-        << ",\"last_accepted_jump_delta_milli\":" << snapshot.viewMatrixStability.lastAcceptedJumpDeltaMilli
-        << "}"
-        << ",\"projection_stability\":{\"global_jump_frames\":" << snapshot.projectionStability.globalJumpFrames
-        << ",\"last_global_jump_age_ms\":" << snapshot.projectionStability.lastGlobalJumpAgeMs
-        << ",\"last_global_jump_matched\":" << snapshot.projectionStability.lastGlobalJumpMatched
-        << ",\"last_global_jump_median_dx_px\":" << snapshot.projectionStability.lastGlobalJumpMedianDxPx
-        << ",\"last_global_jump_median_dy_px\":" << snapshot.projectionStability.lastGlobalJumpMedianDyPx
-        << ",\"last_global_jump_delta_px\":" << snapshot.projectionStability.lastGlobalJumpDeltaPx
-        << ",\"max_global_jump_delta_px\":" << snapshot.projectionStability.maxGlobalJumpDeltaPx
-        << "}"
-        << ",\"screen\":{\"manual_width\":" << OW::Config::manualScreenWidth
-        << ",\"manual_height\":" << OW::Config::manualScreenHeight
-        << ",\"detected_width\":" << OW::detectedScreenWidth
-        << ",\"detected_height\":" << OW::detectedScreenHeight
-        << ",\"resolved_wx\":";
-    AppendNumberOrNull(out, OW::ScreenWidth());
-    out << ",\"resolved_wy\":";
-    AppendNumberOrNull(out, OW::ScreenHeight());
-    out << "}"
-        << ",\"overlay_canvas\":{\"x\":" << snapshot.overlayCanvas.x
-        << ",\"y\":" << snapshot.overlayCanvas.y
-        << ",\"window_width\":" << snapshot.overlayCanvas.windowWidth
-        << ",\"window_height\":" << snapshot.overlayCanvas.windowHeight
-        << ",\"client_width\":" << snapshot.overlayCanvas.clientWidth
-        << ",\"client_height\":" << snapshot.overlayCanvas.clientHeight
-        << ",\"swapchain_width\":" << snapshot.overlayCanvas.swapchainWidth
-        << ",\"swapchain_height\":" << snapshot.overlayCanvas.swapchainHeight
-        << ",\"display_width\":" << snapshot.overlayCanvas.displayWidth
-        << ",\"display_height\":" << snapshot.overlayCanvas.displayHeight
-        << ",\"visible\":" << (snapshot.overlayCanvas.visible ? "true" : "false")
-        << ",\"bounds_changes\":" << snapshot.overlayCanvas.boundsChanges
-        << ",\"swapchain_resizes\":" << snapshot.overlayCanvas.swapchainResizes
-        << ",\"last_bounds_change_age_ms\":" << snapshot.overlayCanvas.lastBoundsChangeAgeMs
-        << ",\"last_swapchain_resize_age_ms\":" << snapshot.overlayCanvas.lastSwapchainResizeAgeMs
-        << "}"
-        << ",\"key_status\":";
-    AppendJsonString(out, Diagnostics::ToString(snapshot.keyStatus));
-    out << ",\"fps\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.fps));
-    out << ",\"dma_reads\":{\"total\":" << snapshot.dmaReads.total
-        << ",\"succeeded\":" << snapshot.dmaReads.succeeded
-        << ",\"failed\":" << snapshot.dmaReads.failed
-        << ",\"avg_latency_us\":" << snapshot.dmaReads.avgLatencyUs
-        << ",\"max_latency_us\":" << snapshot.dmaReads.maxLatencyUs;
-    AppendDmaWindowFields(out, snapshot.dmaWindow);
-    AppendDmaSlowReadSamples(
-        out,
-        snapshot.dmaWindow.windowMs,
-        snapshot.dmaWindow.slowThresholdUs,
-        16);
-    out << "},\"roster\":{\"fresh\":" << snapshot.roster.fresh
-        << ",\"dead\":" << snapshot.roster.dead
-        << ",\"missing\":" << snapshot.roster.missing
-        << ",\"expired\":" << snapshot.roster.expired
-        << ",\"hero_changed\":" << snapshot.roster.heroChanged
-        << "},\"sdk\":{\"component_key_cache_hit_count\":"
-        << snapshot.sdkCache.componentKeyCacheHitCount
-        << ",\"component_key_cache_miss_count\":"
-        << snapshot.sdkCache.componentKeyCacheMissCount
-        << ",\"begin_frame_scan_count\":"
-        << snapshot.sdkCache.beginFrameScanCount
-        << ",\"begin_frame_process_count\":"
-        << snapshot.sdkCache.beginFrameProcessCount
-        << ",\"begin_frame_unknown_count\":"
-        << snapshot.sdkCache.beginFrameUnknownCount
-        << "},\"entity_scan_detail\":{\"entity_list\":";
+    const auto& vm = snapshot.viewMatrixPublish;
+    const auto& vt = snapshot.viewMatrixTiming;
+    const auto& rv = snapshot.renderViewMatrixUse;
+    const auto& epub = snapshot.entityPublish;
+    const auto& ecopy = snapshot.entitySnapshotCopy;
+    const auto& dcopy = snapshot.dynamicSnapshotCopy;
+    const auto& vms = snapshot.viewMatrixStability;
+    const auto& ps = snapshot.projectionStability;
+    const auto& oc = snapshot.overlayCanvas;
+    auto appendSources = [](JsonObj& j, const Diagnostics::PresentSourceCounts& src) {
+        j.F("raw", src.raw).F("interp", src.interp).F("extrap", src.extrap).F("hold", src.hold);
+    };
+    auto appendCopy = [](JsonObj& j, const Diagnostics::SnapshotCopyStats& c) {
+        j.F("copies", c.copies).F("last_count", c.lastCount).N("last_ms", c.lastMs).N("max_ms", c.maxMs);
+    };
+    out << ",\"diagnostics\":";
+    JsonObj diag(out);
+    diag.B("dma_ready", snapshot.dmaReady).B("process_attached", snapshot.processAttached)
+        .N("entity_scan_hz", snapshot.entityScanHz).N("entity_process_hz", snapshot.entityProcessHz)
+        .F("entity_count", snapshot.entityCount).F("last_scan_entity_count", snapshot.lastScanEntityCount)
+        .F("entity_scan_cycles", snapshot.entityScanCycles).F("entity_process_cycles", snapshot.entityProcessCycles)
+        .N("render_fps", snapshot.fps).N("viewmatrix_publish_hz", vm.hz)
+        .S("runtime_profile", OW::offset::ActiveProfileName()).B("entity_pipeline_v2_enabled", true)
+        .B("scan_latest_wins_enabled", V2::Acquisition::kLatestWins).B("cold_topology_scan_enabled", V2::Acquisition::kColdTopology)
+        .F("viewmatrix_poll_sleep_ms", 0).N("viewmatrix_effective_poll_sleep_ms", 1000.0f / V2::Acquisition::kTargetHz)
+        .F("viewmatrix_effective_poll_period_us", 1000000 / V2::Acquisition::kTargetHz).F("acquisition_target_hz", V2::Acquisition::kTargetHz)
+        .B("steady_entity_scheduler_enabled", true).B("critical_batch_fusion_enabled", true)
+        .B("critical_batch_fusion_active", fusedCameraScatterActive).B("critical_matrix_plan_valid", criticalMatrixPlan.valid)
+        .F("critical_matrix_plan_generation", criticalMatrixPlan.generation).F("connection_epoch", OW::ProcessConnection::ConnectionEpoch())
+        .F("critical_matrix_plan_connection_epoch", criticalMatrixPlan.connectionEpoch)
+        .F("viewmatrix_scan_backoff_ms", 0).F("viewmatrix_scan_due_guard_ms", 0)
+        .F("viewmatrix_scan_backoff_count", OW::ViewMatrixScanBackoffCount()).F("viewmatrix_scan_due_guard_count", OW::ViewMatrixScanDueGuardCount())
+        .F("viewmatrix_publish_age_ms", vm.ageMs).F("viewmatrix_publish_cycles", vm.cycles)
+        .F("viewmatrix_publish_last_interval_ms", vm.lastIntervalMs).F("viewmatrix_publish_max_interval_ms", vm.maxIntervalMs)
+        .F("viewmatrix_publish_last_interval_us", vm.lastIntervalUs).F("viewmatrix_publish_max_interval_us", vm.maxIntervalUs)
+        .F("viewmatrix_timing_requested_period_us", vt.requestedPeriodUs).F("viewmatrix_timing_spin_tail_us", vt.configuredSpinTailUs)
+        .B("process_timer_resolution_requested", vt.processTimerResolutionRequested)
+        .B("process_timer_resolution_enabled", vt.processTimerResolutionEnabled)
+        .F("process_timer_resolution_result", vt.processTimerResolutionResult)
+        .B("viewmatrix_above_normal_requested", vt.aboveNormalRequested).B("viewmatrix_above_normal_applied", vt.aboveNormalApplied)
+        .F("viewmatrix_timing_samples", vt.samples).F("viewmatrix_missed_periods", vt.missedPeriods)
+        .N("viewmatrix_actual_wait_us_avg", vt.actualWaitAvgUs).F("viewmatrix_actual_wait_us_last", vt.actualWaitLastUs).F("viewmatrix_actual_wait_us_max", vt.actualWaitMaxUs)
+        .N("viewmatrix_scheduler_lateness_us_avg", vt.schedulerLatenessAvgUs).F("viewmatrix_scheduler_lateness_us_last", vt.schedulerLatenessLastUs).F("viewmatrix_scheduler_lateness_us_max", vt.schedulerLatenessMaxUs)
+        .N("viewmatrix_dma_execute_us_avg", vt.dmaExecuteAvgUs).F("viewmatrix_dma_execute_us_last", vt.dmaExecuteLastUs).F("viewmatrix_dma_execute_us_max", vt.dmaExecuteMaxUs)
+        .N("viewmatrix_cycle_interval_us_avg", vt.cycleIntervalAvgUs).F("viewmatrix_cycle_interval_us_last", vt.cycleIntervalLastUs).F("viewmatrix_cycle_interval_us_max", vt.cycleIntervalMaxUs)
+        .N("viewmatrix_sample_execute_us_avg", vt.sampleExecuteAvgUs).F("viewmatrix_sample_execute_us_last", vt.sampleExecuteLastUs).F("viewmatrix_sample_execute_us_max", vt.sampleExecuteMaxUs)
+        .F("render_viewmatrix_age_ms", rv.lastAgeMs).F("render_viewmatrix_max_age_ms", rv.maxAgeMs).F("render_viewmatrix_uses", rv.uses)
+        .F("render_viewmatrix_missing_publish_uses", rv.missingPublishUses)
+        .F("render_viewmatrix_over_16ms", rv.over16Ms).F("render_viewmatrix_over_33ms", rv.over33Ms).F("render_viewmatrix_over_50ms", rv.over50Ms)
+        .N("entity_publish_hz", epub.hz).N("entity_raw_publish_hz", epub.hz).N("entity_present_hz", snapshot.entityPresent.hz)
+        .Obj("entity_present_source_counts", [&](JsonObj& j) { appendSources(j, snapshot.entityPresentSources); })
+        .N("entity_present_prediction_ms_avg", snapshot.entityPresentPrediction.avgMs)
+        .N("entity_present_prediction_ms_max", snapshot.entityPresentPrediction.maxMs)
+        .F("entity_present_delay_ms", 0).N("entity_render_present_hz", snapshot.entityRenderPresent.hz)
+        .Obj("entity_render_present_source_counts", [&](JsonObj& j) { appendSources(j, snapshot.entityRenderPresentSources); })
+        .N("entity_render_present_prediction_ms_avg", snapshot.entityRenderPresentPrediction.avgMs)
+        .N("entity_render_present_prediction_ms_max", snapshot.entityRenderPresentPrediction.maxMs)
+        .F("entity_render_present_delay_ms", 0).F("render_present_micro_extrap_ms", 0)
+        .B("present_interp_enabled", false).B("present_for_aim_enabled", false).B("present_for_render_enabled", false)
+        .F("entity_publish_age_ms", epub.ageMs).F("entity_publish_cycles", epub.cycles).F("entity_publish_count", epub.lastCount)
+        .F("entity_publish_last_interval_ms", epub.lastIntervalMs).F("entity_publish_max_interval_ms", epub.maxIntervalMs)
+        .N("snapshot_entities_copy_ms", ecopy.lastMs).N("snapshot_entities_copy_max_ms", ecopy.maxMs)
+        .F("snapshot_entities_copy_count", ecopy.copies).F("snapshot_entities_copy_last_count", ecopy.lastCount)
+        .N("snapshot_dynamic_copy_ms", dcopy.lastMs).N("snapshot_dynamic_copy_max_ms", dcopy.maxMs)
+        .F("snapshot_dynamic_copy_count", dcopy.copies).F("snapshot_dynamic_copy_last_count", dcopy.lastCount)
+        .B("view_matrix_ok", snapshot.viewMatrixResolved && snapshot.viewMatrixValid)
+        .B("view_matrix_resolved", snapshot.viewMatrixResolved).B("view_matrix_valid", snapshot.viewMatrixValid)
+        .Obj("publish", [&](JsonObj& p) {
+            p.Obj("viewmatrix", [&](JsonObj& j) {
+                j.N("hz", vm.hz).F("age_ms", vm.ageMs).F("cycles", vm.cycles)
+                 .F("last_interval_ms", vm.lastIntervalMs).F("max_interval_ms", vm.maxIntervalMs);
+            }).Obj("entity", [&](JsonObj& j) {
+                j.N("hz", epub.hz).F("age_ms", epub.ageMs).F("cycles", epub.cycles).F("count", epub.lastCount)
+                 .F("last_interval_ms", epub.lastIntervalMs).F("max_interval_ms", epub.maxIntervalMs);
+            });
+        }).Obj("consume", [&](JsonObj& c) {
+            c.Obj("viewmatrix", [&](JsonObj& j) {
+                j.F("uses", rv.uses).F("age_ms", rv.lastAgeMs).F("max_age_ms", rv.maxAgeMs)
+                 .F("missing_publish_uses", rv.missingPublishUses)
+                 .F("over_16ms", rv.over16Ms).F("over_33ms", rv.over33Ms).F("over_50ms", rv.over50Ms);
+            });
+        }).Obj("snapshot_copy", [&](JsonObj& sc) {
+            sc.Obj("entities", [&](JsonObj& j) { appendCopy(j, ecopy); })
+              .Obj("dynamic_entities", [&](JsonObj& j) { appendCopy(j, dcopy); });
+        }).Obj("view_matrix_stability", [&](JsonObj& j) {
+            j.F("rejected", vms.rejected).F("transient_rejected", vms.transientRejected)
+             .F("accepted_large_jump", vms.acceptedLargeJump).F("last_reject_age_ms", vms.lastRejectAgeMs)
+             .F("last_reject_delta_milli", vms.lastRejectDeltaMilli).F("max_reject_delta_milli", vms.maxRejectDeltaMilli)
+             .F("last_accepted_jump_delta_milli", vms.lastAcceptedJumpDeltaMilli);
+        }).Obj("projection_stability", [&](JsonObj& j) {
+            j.F("global_jump_frames", ps.globalJumpFrames).F("last_global_jump_age_ms", ps.lastGlobalJumpAgeMs)
+             .F("last_global_jump_matched", ps.lastGlobalJumpMatched)
+             .F("last_global_jump_median_dx_px", ps.lastGlobalJumpMedianDxPx).F("last_global_jump_median_dy_px", ps.lastGlobalJumpMedianDyPx)
+             .F("last_global_jump_delta_px", ps.lastGlobalJumpDeltaPx).F("max_global_jump_delta_px", ps.maxGlobalJumpDeltaPx);
+        }).Obj("screen", [&](JsonObj& j) {
+            j.F("manual_width", OW::Config::manualScreenWidth).F("manual_height", OW::Config::manualScreenHeight)
+             .F("detected_width", OW::detectedScreenWidth.load(std::memory_order_relaxed))
+             .F("detected_height", OW::detectedScreenHeight.load(std::memory_order_relaxed))
+             .N("resolved_wx", OW::ScreenWidth()).N("resolved_wy", OW::ScreenHeight());
+        }).Obj("overlay_canvas", [&](JsonObj& j) {
+            j.F("x", oc.x).F("y", oc.y).F("window_width", oc.windowWidth).F("window_height", oc.windowHeight)
+             .F("client_width", oc.clientWidth).F("client_height", oc.clientHeight)
+             .F("swapchain_width", oc.swapchainWidth).F("swapchain_height", oc.swapchainHeight)
+             .F("display_width", oc.displayWidth).F("display_height", oc.displayHeight).B("visible", oc.visible)
+             .F("bounds_changes", oc.boundsChanges).F("swapchain_resizes", oc.swapchainResizes)
+             .F("last_bounds_change_age_ms", oc.lastBoundsChangeAgeMs).F("last_swapchain_resize_age_ms", oc.lastSwapchainResizeAgeMs);
+        }).S("key_status", Diagnostics::ToString(snapshot.keyStatus)).N("fps", snapshot.fps)
+        .Obj("dma_reads", [&](JsonObj& j) {
+            j.F("total", snapshot.dmaReads.total).F("succeeded", snapshot.dmaReads.succeeded).F("failed", snapshot.dmaReads.failed)
+             .F("avg_latency_us", snapshot.dmaReads.avgLatencyUs).F("max_latency_us", snapshot.dmaReads.maxLatencyUs);
+            AppendDmaWindowFields(out, snapshot.dmaWindow);
+            AppendDmaSlowReadSamples(out, snapshot.dmaWindow.windowMs, snapshot.dmaWindow.slowThresholdUs, 16);
+        }).Obj("roster", [&](JsonObj& j) {
+            j.F("fresh", snapshot.roster.fresh).F("dead", snapshot.roster.dead).F("missing", snapshot.roster.missing)
+             .F("expired", snapshot.roster.expired).F("hero_changed", snapshot.roster.heroChanged);
+        }).Obj("sdk", [&](JsonObj& j) {
+            j.F("component_key_cache_hit_count", snapshot.sdkCache.componentKeyCacheHitCount)
+             .F("component_key_cache_miss_count", snapshot.sdkCache.componentKeyCacheMissCount)
+             .F("begin_frame_scan_count", snapshot.sdkCache.beginFrameScanCount)
+             .F("begin_frame_process_count", snapshot.sdkCache.beginFrameProcessCount)
+             .F("begin_frame_unknown_count", snapshot.sdkCache.beginFrameUnknownCount);
+        });
+    out << ",\"entity_scan_detail\":{\"entity_list\":";
     AppendHexOrNull(out, snapshot.entityScanDetail.entityList);
     OW::EntityRegistry::State registry;
     {std::lock_guard<std::mutex> lock(OW::entityRegistryMonitor.mutex);registry=OW::entityRegistryMonitor.state;}
@@ -2433,291 +1820,141 @@ std::string BuildDiagnosticsJson()
         << "},\"planned_bytes\":" << snapshot.entityScanDetail.plannedBytes
         << ",\"scan_registry_generation\":" << snapshot.entityScanDetail.registryGeneration
         << ",\"scan_status\":" << unsigned(snapshot.entityScanDetail.registryScanStatus);
-    out << ",\"scanner_subphases\":{\"scan_root_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanRootMs));
-    out << ",\"scan_list_read_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanListReadMs));
-    out << ",\"scan_slot_walk_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanSlotWalkMs));
-    out << ",\"scan_record_build_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanRecordBuildMs));
-    out << ",\"scan_match_link_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanMatchLinkMs));
-    out << ",\"scan_cn_ne_target_map_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanCnTargetMapMs));
-    out << ",\"scan_cn_ne_self_validation_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanCnSelfValidationMs));
-    out << ",\"scan_component_only_validation_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanComponentOnlyValidationMs));
-    out << ",\"scan_dynamic_pair_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanDynamicPairMs));
-    out << ",\"scan_finalize_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.entityScanDetail.scanFinalizeMs));
-    out << ",\"scan_dma_reads_delta\":" << snapshot.entityScanDetail.scanDmaReadsDelta
-        << ",\"scan_dma_fail_delta\":" << snapshot.entityScanDetail.scanDmaFailDelta
-        << ",\"scan_dma_range_diag_enabled\":"
-        << (snapshot.entityScanDetail.scanDmaRangeDiagEnabled ? "true" : "false")
-        << ",\"scan_dma_range_reads\":" << snapshot.entityScanDetail.scanDmaRangeReads
-        << ",\"scan_dma_range_failed\":" << snapshot.entityScanDetail.scanDmaRangeFailed
-        << ",\"scan_dma_range_max_latency_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeMaxLatencyUs
-        << ",\"scan_dma_range_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            snapshot.entityScanDetail.scanDmaRangeMaxCallsite)));
-    out << ",\"scan_dma_range_scanner_reads\":"
-        << snapshot.entityScanDetail.scanDmaRangeScannerReads
-        << ",\"scan_dma_range_scanner_max_latency_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeScannerMaxLatencyUs
-        << ",\"scan_dma_range_scanner_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            snapshot.entityScanDetail.scanDmaRangeScannerMaxCallsite)));
-    out << ",\"scan_dma_range_foreign_reads\":"
-        << snapshot.entityScanDetail.scanDmaRangeForeignReads
-        << ",\"scan_dma_range_foreign_max_latency_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeForeignMaxLatencyUs
-        << ",\"scan_dma_range_foreign_max_callsite\":";
-    AppendJsonString(out, Diagnostics::ToString(
-        static_cast<Diagnostics::DmaCallsite>(
-            snapshot.entityScanDetail.scanDmaRangeForeignMaxCallsite)));
-    out << ",\"scan_dma_range_root_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeRootMaxUs
-        << ",\"scan_dma_range_list_read_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeListReadMaxUs
-        << ",\"scan_dma_range_record_header_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeRecordHeaderMaxUs
-        << ",\"scan_dma_range_record_pool_id_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeRecordPoolIdMaxUs
-        << ",\"scan_dma_range_target_map_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeTargetMapMaxUs
-        << ",\"scan_dma_range_component_validation_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeComponentValidationMaxUs
-        << ",\"scan_dma_range_viewmatrix_max_us\":"
-        << snapshot.entityScanDetail.scanDmaRangeViewMatrixMaxUs
-        << "},\"scanner_counters\":{\"list_read_count\":" << snapshot.entityScanDetail.listReadCount
-        << ",\"list_read_fail_count\":" << snapshot.entityScanDetail.listReadFailCount
-        << ",\"list_fallback_read_count\":" << snapshot.entityScanDetail.listFallbackReadCount
-        << ",\"list_read_skipped_count\":" << snapshot.entityScanDetail.listReadSkippedCount
-        << ",\"cn_ne_entity_list_chunk_size\":"
-        << snapshot.entityScanDetail.cnEntityListChunkSize
-        << ",\"record_add_attempt_count\":" << snapshot.entityScanDetail.recordAddAttemptCount
-        << ",\"record_duplicate_count\":" << snapshot.entityScanDetail.recordDuplicateCount
-        << ",\"record_header_read_count\":" << snapshot.entityScanDetail.recordHeaderReadCount
-        << ",\"record_header_fail_count\":" << snapshot.entityScanDetail.recordHeaderFailCount
-        << ",\"record_remote_fallback_read_count\":" << snapshot.entityScanDetail.recordRemoteFallbackReadCount
-        << ",\"record_match_id_direct_read_count\":" << snapshot.entityScanDetail.recordMatchIdDirectReadCount
-        << ",\"record_match_id_direct_zero_count\":" << snapshot.entityScanDetail.recordMatchIdDirectZeroCount
-        << ",\"record_match_id_header_hit_count\":" << snapshot.entityScanDetail.recordMatchIdHeaderHitCount
-        << ",\"record_match_id_header_miss_count\":" << snapshot.entityScanDetail.recordMatchIdHeaderMissCount
-        << ",\"record_match_id_header_match_count\":" << snapshot.entityScanDetail.recordMatchIdHeaderMatchCount
-        << ",\"record_match_id_header_mismatch_count\":" << snapshot.entityScanDetail.recordMatchIdHeaderMismatchCount
-        << ",\"record_match_id_header_use_count\":" << snapshot.entityScanDetail.recordMatchIdHeaderUseCount
-        << ",\"cn_ne_record_match_id_from_header_enabled\":"
-        << (snapshot.entityScanDetail.cnRecordMatchIdFromHeaderEnabled ? "true" : "false")
-        << ",\"cn_ne_entity_list_root_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnEntityListRootCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_entity_list_root_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheTtlMs
-        << ",\"cn_ne_entity_list_root_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheHitCount
-        << ",\"cn_ne_entity_list_root_cache_read_count\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheReadCount
-        << ",\"cn_ne_entity_list_root_cache_store_count\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheStoreCount
-        << ",\"cn_ne_entity_list_root_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheExpiredCount
-        << ",\"cn_ne_entity_list_root_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListRootCacheStaleHitCount
-        << ",\"cn_ne_entity_list_read_negative_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnEntityListReadNegativeCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_entity_list_read_negative_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheTtlMs
-        << ",\"cn_ne_entity_list_read_negative_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheLookupCount
-        << ",\"cn_ne_entity_list_read_negative_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheHitCount
-        << ",\"cn_ne_entity_list_read_negative_cache_store_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheStoreCount
-        << ",\"cn_ne_entity_list_read_negative_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheExpiredCount
-        << ",\"cn_ne_entity_list_read_negative_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadNegativeCacheStaleHitCount
-        << ",\"cn_ne_entity_list_read_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnEntityListReadCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_entity_list_read_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheTtlMs
-        << ",\"cn_ne_entity_list_read_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheLookupCount
-        << ",\"cn_ne_entity_list_read_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheHitCount
-        << ",\"cn_ne_entity_list_read_cache_store_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheStoreCount
-        << ",\"cn_ne_entity_list_read_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheExpiredCount
-        << ",\"cn_ne_entity_list_read_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnEntityListReadCacheStaleHitCount
-        << ",\"cn_ne_scanner_stale_metadata_ms\":"
-        << snapshot.entityScanDetail.cnScannerStaleMetadataMs
-        << ",\"cn_ne_scanner_stale_metadata_only_enabled\":"
-        << (snapshot.entityScanDetail.cnScannerStaleMetadataOnlyEnabled ? "true" : "false")
-        << ",\"cn_ne_record_snapshot_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnRecordSnapshotCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_record_snapshot_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheTtlMs
-        << ",\"cn_ne_record_snapshot_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheLookupCount
-        << ",\"cn_ne_record_snapshot_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheHitCount
-        << ",\"cn_ne_record_snapshot_cache_store_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheStoreCount
-        << ",\"cn_ne_record_snapshot_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheExpiredCount
-        << ",\"cn_ne_record_snapshot_cache_refresh_budget\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheRefreshBudget
-        << ",\"cn_ne_record_snapshot_cache_refresh_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheRefreshCount
-        << ",\"cn_ne_record_snapshot_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnRecordSnapshotCacheStaleHitCount
-        << ",\"pool_id_read_count\":" << snapshot.entityScanDetail.poolIdReadCount
-        << ",\"match_lookup_count\":" << snapshot.entityScanDetail.matchLookupCount
-        << ",\"match_lookup_hit_count\":" << snapshot.entityScanDetail.matchLookupHitCount
-        << ",\"add_pair_attempt_count\":" << snapshot.entityScanDetail.addPairAttemptCount
-        << ",\"add_pair_duplicate_count\":" << snapshot.entityScanDetail.addPairDuplicateCount
-        << ",\"link_decrypt_attempt_count\":" << snapshot.entityScanDetail.linkDecryptAttemptCount
-        << ",\"link_decrypt_success_count\":" << snapshot.entityScanDetail.linkDecryptSuccessCount
-        << ",\"cn_ne_link_decrypt_negative_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnLinkDecryptNegativeCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_link_decrypt_negative_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheTtlMs
-        << ",\"cn_ne_link_decrypt_negative_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheLookupCount
-        << ",\"cn_ne_link_decrypt_negative_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheHitCount
-        << ",\"cn_ne_link_decrypt_negative_cache_store_count\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheStoreCount
-        << ",\"cn_ne_link_decrypt_negative_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheExpiredCount
-        << ",\"cn_ne_link_decrypt_negative_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnLinkDecryptNegativeCacheStaleHitCount
-        << ",\"playable_validation_attempt_count\":" << snapshot.entityScanDetail.playableValidationAttemptCount
-        << ",\"playable_validation_success_count\":" << snapshot.entityScanDetail.playableValidationSuccessCount
-        << ",\"cn_ne_map_candidate_count\":" << snapshot.entityScanDetail.cnMapCandidateCount
-        << ",\"cn_ne_target_map_attempt_count\":" << snapshot.entityScanDetail.cnTargetMapAttemptCount
-        << ",\"cn_ne_target_map_success_count\":" << snapshot.entityScanDetail.cnTargetMapSuccessCount
-        << ",\"cn_ne_bucket_entry_scan_count\":" << snapshot.entityScanDetail.cnBucketEntryScanCount
-        << ",\"cn_ne_map_candidate_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnMapCandidateCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_map_candidate_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateCacheLookupCount
-        << ",\"cn_ne_map_candidate_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateCacheHitCount
-        << ",\"cn_ne_map_candidate_cache_miss_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateCacheMissCount
-        << ",\"cn_ne_map_candidate_persistent_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnMapCandidatePersistentCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_map_candidate_persistent_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheTtlMs
-        << ",\"cn_ne_map_candidate_persistent_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheLookupCount
-        << ",\"cn_ne_map_candidate_persistent_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheHitCount
-        << ",\"cn_ne_map_candidate_persistent_cache_miss_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheMissCount
-        << ",\"cn_ne_map_candidate_persistent_cache_store_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheStoreCount
-        << ",\"cn_ne_map_candidate_persistent_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheExpiredCount
-        << ",\"cn_ne_map_candidate_persistent_cache_refresh_budget\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheRefreshBudget
-        << ",\"cn_ne_map_candidate_persistent_cache_refresh_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheRefreshCount
-        << ",\"cn_ne_map_candidate_persistent_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePersistentCacheStaleHitCount
-        << ",\"cn_ne_component_negative_cache_enabled\":"
-        << (snapshot.entityScanDetail.cnComponentNegativeCacheEnabled ? "true" : "false")
-        << ",\"cn_ne_component_negative_cache_ttl_ms\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheTtlMs
-        << ",\"cn_ne_component_negative_cache_lookup_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheLookupCount
-        << ",\"cn_ne_component_negative_cache_hit_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheHitCount
-        << ",\"cn_ne_component_negative_cache_store_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheStoreCount
-        << ",\"cn_ne_component_negative_cache_expired_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheExpiredCount
-        << ",\"cn_ne_component_negative_cache_refresh_budget\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheRefreshBudget
-        << ",\"cn_ne_component_negative_cache_refresh_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheRefreshCount
-        << ",\"cn_ne_component_negative_cache_stale_hit_count\":"
-        << snapshot.entityScanDetail.cnComponentNegativeCacheStaleHitCount
-        << ",\"cn_ne_map_diag_enabled\":"
-        << (snapshot.entityScanDetail.cnMapDiagEnabled ? "true" : "false")
-        << ",\"cn_ne_map_candidate_parent_lookup_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateParentLookupCount
-        << ",\"cn_ne_map_candidate_unique_parent_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateUniqueParentCount
-        << ",\"cn_ne_map_candidate_duplicate_parent_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateDuplicateParentCount
-        << ",\"cn_ne_map_candidate_direct_source_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateDirectSourceCount
-        << ",\"cn_ne_map_candidate_plus8_source_count\":"
-        << snapshot.entityScanDetail.cnMapCandidatePlus8SourceCount
-        << ",\"cn_ne_map_candidate_wrapper_source_count\":"
-        << snapshot.entityScanDetail.cnMapCandidateWrapperSourceCount
-        << ",\"component_only_validation_attempt_count\":"
-        << snapshot.entityScanDetail.componentOnlyValidationAttemptCount
-        << ",\"component_only_validation_success_count\":"
-        << snapshot.entityScanDetail.componentOnlyValidationSuccessCount
-        << "},\"readable_bytes\":" << snapshot.entityScanDetail.readableBytes
-        << ",\"readable_chunks\":" << snapshot.entityScanDetail.readableChunks
-        << ",\"slots_scanned\":" << snapshot.entityScanDetail.slotsScanned
-        << ",\"nonzero_slots\":" << snapshot.entityScanDetail.nonZeroSlots
-        << ",\"plausible_slots\":" << snapshot.entityScanDetail.plausibleSlots
-        << ",\"records\":" << snapshot.entityScanDetail.records
-        << ",\"match_ids\":" << snapshot.entityScanDetail.matchIds
-        << ",\"link_present\":" << snapshot.entityScanDetail.linkPresent
-        << ",\"link_uid_nonzero\":" << snapshot.entityScanDetail.linkUidNonZero
-        << ",\"link_matched\":" << snapshot.entityScanDetail.linkMatched
-        << ",\"link_pairs\":" << snapshot.entityScanDetail.linkPairs
-        << ",\"self_health_base\":" << snapshot.entityScanDetail.selfHealthBase
-        << ",\"self_health_read\":" << snapshot.entityScanDetail.selfHealthRead
-        << ",\"self_health_plausible\":" << snapshot.entityScanDetail.selfHealthPlausible
-        << ",\"self_hero_base\":" << snapshot.entityScanDetail.selfHeroBase
-        << ",\"self_hero_read\":" << snapshot.entityScanDetail.selfHeroRead
-        << ",\"self_hero_known\":" << snapshot.entityScanDetail.selfHeroKnown
-        << ",\"self_velocity_base\":" << snapshot.entityScanDetail.selfVelocityBase
-        << ",\"self_bone_base\":" << snapshot.entityScanDetail.selfBoneBase
-        << ",\"self_playable\":" << snapshot.entityScanDetail.selfPlayable
-        << ",\"dynamic_pairs\":" << snapshot.entityScanDetail.dynamicPairs
-        << ",\"total_pairs\":" << snapshot.entityScanDetail.totalPairs
-        << ",\"light_scan_requested\":"
-        << (snapshot.entityScanDetail.lightScanRequested ? "true" : "false")
-        << ",\"light_scan_enabled\":"
-        << (snapshot.entityScanDetail.lightScanEnabled ? "true" : "false")
-        << ",\"light_scan_pair_cap\":" << snapshot.entityScanDetail.lightScanPairCap
-        << ",\"light_scan_cap_hits\":" << snapshot.entityScanDetail.lightScanCapHits
-        << ",\"light_scan_unvalidated_pairs\":"
-        << snapshot.entityScanDetail.lightScanUnvalidatedPairs
-        << ",\"sample_reject\":{\"reason\":" << snapshot.entityScanDetail.sampleRejectReason
-        << ",\"parent\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectParent);
-    out << ",\"match_id\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectMatchId);
-    out << ",\"health_base\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectHealthBase);
-    out << ",\"hero_base\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectHeroBase);
-    out << ",\"hero_id\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectHeroId);
-    out << ",\"velocity_base\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectVelocityBase);
-    out << ",\"bone_base\":";
-    AppendHexOrNull(out, snapshot.entityScanDetail.sampleRejectBoneBase);
-    out << ",\"health_cm\":" << snapshot.entityScanDetail.sampleRejectHealthCm
-        << ",\"health_max_cm\":" << snapshot.entityScanDetail.sampleRejectHealthMaxCm
-        << "}},\"entity_pipeline\":";
+    {
+        const auto& sd = snapshot.entityScanDetail;
+        JsonObj d(out, false); d.first = false;
+        d.Obj("scanner_subphases", [&](JsonObj& j) {
+            j.N("scan_root_ms", sd.scanRootMs).N("scan_list_read_ms", sd.scanListReadMs)
+             .N("scan_slot_walk_ms", sd.scanSlotWalkMs).N("scan_record_build_ms", sd.scanRecordBuildMs)
+             .N("scan_match_link_ms", sd.scanMatchLinkMs).N("scan_cn_ne_target_map_ms", sd.scanCnTargetMapMs)
+             .N("scan_cn_ne_self_validation_ms", sd.scanCnSelfValidationMs)
+             .N("scan_component_only_validation_ms", sd.scanComponentOnlyValidationMs)
+             .N("scan_dynamic_pair_ms", sd.scanDynamicPairMs).N("scan_finalize_ms", sd.scanFinalizeMs)
+             .F("scan_dma_reads_delta", sd.scanDmaReadsDelta).F("scan_dma_fail_delta", sd.scanDmaFailDelta)
+             .B("scan_dma_range_diag_enabled", sd.scanDmaRangeDiagEnabled)
+             .F("scan_dma_range_reads", sd.scanDmaRangeReads).F("scan_dma_range_failed", sd.scanDmaRangeFailed)
+             .F("scan_dma_range_max_latency_us", sd.scanDmaRangeMaxLatencyUs).CS("scan_dma_range_max_callsite", sd.scanDmaRangeMaxCallsite)
+             .F("scan_dma_range_scanner_reads", sd.scanDmaRangeScannerReads)
+             .F("scan_dma_range_scanner_max_latency_us", sd.scanDmaRangeScannerMaxLatencyUs).CS("scan_dma_range_scanner_max_callsite", sd.scanDmaRangeScannerMaxCallsite)
+             .F("scan_dma_range_foreign_reads", sd.scanDmaRangeForeignReads)
+             .F("scan_dma_range_foreign_max_latency_us", sd.scanDmaRangeForeignMaxLatencyUs).CS("scan_dma_range_foreign_max_callsite", sd.scanDmaRangeForeignMaxCallsite)
+             .F("scan_dma_range_root_max_us", sd.scanDmaRangeRootMaxUs).F("scan_dma_range_list_read_max_us", sd.scanDmaRangeListReadMaxUs)
+             .F("scan_dma_range_record_header_max_us", sd.scanDmaRangeRecordHeaderMaxUs).F("scan_dma_range_record_pool_id_max_us", sd.scanDmaRangeRecordPoolIdMaxUs)
+             .F("scan_dma_range_target_map_max_us", sd.scanDmaRangeTargetMapMaxUs)
+             .F("scan_dma_range_component_validation_max_us", sd.scanDmaRangeComponentValidationMaxUs)
+             .F("scan_dma_range_viewmatrix_max_us", sd.scanDmaRangeViewMatrixMaxUs);
+        }).Obj("scanner_counters", [&](JsonObj& j) {
+            j.F("list_read_count", sd.listReadCount).F("list_read_fail_count", sd.listReadFailCount)
+             .F("list_fallback_read_count", sd.listFallbackReadCount).F("list_read_skipped_count", sd.listReadSkippedCount)
+             .F("cn_ne_entity_list_chunk_size", sd.cnEntityListChunkSize)
+             .F("record_add_attempt_count", sd.recordAddAttemptCount).F("record_duplicate_count", sd.recordDuplicateCount)
+             .F("record_header_read_count", sd.recordHeaderReadCount).F("record_header_fail_count", sd.recordHeaderFailCount)
+             .F("record_remote_fallback_read_count", sd.recordRemoteFallbackReadCount)
+             .F("record_match_id_direct_read_count", sd.recordMatchIdDirectReadCount).F("record_match_id_direct_zero_count", sd.recordMatchIdDirectZeroCount)
+             .F("record_match_id_header_hit_count", sd.recordMatchIdHeaderHitCount).F("record_match_id_header_miss_count", sd.recordMatchIdHeaderMissCount)
+             .F("record_match_id_header_match_count", sd.recordMatchIdHeaderMatchCount).F("record_match_id_header_mismatch_count", sd.recordMatchIdHeaderMismatchCount)
+             .F("record_match_id_header_use_count", sd.recordMatchIdHeaderUseCount)
+             .B("cn_ne_record_match_id_from_header_enabled", sd.cnRecordMatchIdFromHeaderEnabled)
+             .B("cn_ne_entity_list_root_cache_enabled", sd.cnEntityListRootCacheEnabled)
+             .F("cn_ne_entity_list_root_cache_ttl_ms", sd.cnEntityListRootCacheTtlMs)
+             .F("cn_ne_entity_list_root_cache_hit_count", sd.cnEntityListRootCacheHitCount)
+             .F("cn_ne_entity_list_root_cache_read_count", sd.cnEntityListRootCacheReadCount)
+             .F("cn_ne_entity_list_root_cache_store_count", sd.cnEntityListRootCacheStoreCount)
+             .F("cn_ne_entity_list_root_cache_expired_count", sd.cnEntityListRootCacheExpiredCount)
+             .F("cn_ne_entity_list_root_cache_stale_hit_count", sd.cnEntityListRootCacheStaleHitCount)
+             .B("cn_ne_entity_list_read_negative_cache_enabled", sd.cnEntityListReadNegativeCacheEnabled)
+             .F("cn_ne_entity_list_read_negative_cache_ttl_ms", sd.cnEntityListReadNegativeCacheTtlMs)
+             .F("cn_ne_entity_list_read_negative_cache_lookup_count", sd.cnEntityListReadNegativeCacheLookupCount)
+             .F("cn_ne_entity_list_read_negative_cache_hit_count", sd.cnEntityListReadNegativeCacheHitCount)
+             .F("cn_ne_entity_list_read_negative_cache_store_count", sd.cnEntityListReadNegativeCacheStoreCount)
+             .F("cn_ne_entity_list_read_negative_cache_expired_count", sd.cnEntityListReadNegativeCacheExpiredCount)
+             .F("cn_ne_entity_list_read_negative_cache_stale_hit_count", sd.cnEntityListReadNegativeCacheStaleHitCount)
+             .B("cn_ne_entity_list_read_cache_enabled", sd.cnEntityListReadCacheEnabled)
+             .F("cn_ne_entity_list_read_cache_ttl_ms", sd.cnEntityListReadCacheTtlMs)
+             .F("cn_ne_entity_list_read_cache_lookup_count", sd.cnEntityListReadCacheLookupCount)
+             .F("cn_ne_entity_list_read_cache_hit_count", sd.cnEntityListReadCacheHitCount)
+             .F("cn_ne_entity_list_read_cache_store_count", sd.cnEntityListReadCacheStoreCount)
+             .F("cn_ne_entity_list_read_cache_expired_count", sd.cnEntityListReadCacheExpiredCount)
+             .F("cn_ne_entity_list_read_cache_stale_hit_count", sd.cnEntityListReadCacheStaleHitCount)
+             .F("cn_ne_scanner_stale_metadata_ms", sd.cnScannerStaleMetadataMs)
+             .B("cn_ne_scanner_stale_metadata_only_enabled", sd.cnScannerStaleMetadataOnlyEnabled)
+             .B("cn_ne_record_snapshot_cache_enabled", sd.cnRecordSnapshotCacheEnabled)
+             .F("cn_ne_record_snapshot_cache_ttl_ms", sd.cnRecordSnapshotCacheTtlMs)
+             .F("cn_ne_record_snapshot_cache_lookup_count", sd.cnRecordSnapshotCacheLookupCount)
+             .F("cn_ne_record_snapshot_cache_hit_count", sd.cnRecordSnapshotCacheHitCount)
+             .F("cn_ne_record_snapshot_cache_store_count", sd.cnRecordSnapshotCacheStoreCount)
+             .F("cn_ne_record_snapshot_cache_expired_count", sd.cnRecordSnapshotCacheExpiredCount)
+             .F("cn_ne_record_snapshot_cache_refresh_budget", sd.cnRecordSnapshotCacheRefreshBudget)
+             .F("cn_ne_record_snapshot_cache_refresh_count", sd.cnRecordSnapshotCacheRefreshCount)
+             .F("cn_ne_record_snapshot_cache_stale_hit_count", sd.cnRecordSnapshotCacheStaleHitCount)
+             .F("pool_id_read_count", sd.poolIdReadCount).F("match_lookup_count", sd.matchLookupCount)
+             .F("match_lookup_hit_count", sd.matchLookupHitCount).F("add_pair_attempt_count", sd.addPairAttemptCount)
+             .F("add_pair_duplicate_count", sd.addPairDuplicateCount).F("link_decrypt_attempt_count", sd.linkDecryptAttemptCount)
+             .F("link_decrypt_success_count", sd.linkDecryptSuccessCount)
+             .B("cn_ne_link_decrypt_negative_cache_enabled", sd.cnLinkDecryptNegativeCacheEnabled)
+             .F("cn_ne_link_decrypt_negative_cache_ttl_ms", sd.cnLinkDecryptNegativeCacheTtlMs)
+             .F("cn_ne_link_decrypt_negative_cache_lookup_count", sd.cnLinkDecryptNegativeCacheLookupCount)
+             .F("cn_ne_link_decrypt_negative_cache_hit_count", sd.cnLinkDecryptNegativeCacheHitCount)
+             .F("cn_ne_link_decrypt_negative_cache_store_count", sd.cnLinkDecryptNegativeCacheStoreCount)
+             .F("cn_ne_link_decrypt_negative_cache_expired_count", sd.cnLinkDecryptNegativeCacheExpiredCount)
+             .F("cn_ne_link_decrypt_negative_cache_stale_hit_count", sd.cnLinkDecryptNegativeCacheStaleHitCount)
+             .F("playable_validation_attempt_count", sd.playableValidationAttemptCount)
+             .F("playable_validation_success_count", sd.playableValidationSuccessCount)
+             .F("cn_ne_map_candidate_count", sd.cnMapCandidateCount).F("cn_ne_target_map_attempt_count", sd.cnTargetMapAttemptCount)
+             .F("cn_ne_target_map_success_count", sd.cnTargetMapSuccessCount).F("cn_ne_bucket_entry_scan_count", sd.cnBucketEntryScanCount)
+             .B("cn_ne_map_candidate_cache_enabled", sd.cnMapCandidateCacheEnabled)
+             .F("cn_ne_map_candidate_cache_lookup_count", sd.cnMapCandidateCacheLookupCount)
+             .F("cn_ne_map_candidate_cache_hit_count", sd.cnMapCandidateCacheHitCount)
+             .F("cn_ne_map_candidate_cache_miss_count", sd.cnMapCandidateCacheMissCount)
+             .B("cn_ne_map_candidate_persistent_cache_enabled", sd.cnMapCandidatePersistentCacheEnabled)
+             .F("cn_ne_map_candidate_persistent_cache_ttl_ms", sd.cnMapCandidatePersistentCacheTtlMs)
+             .F("cn_ne_map_candidate_persistent_cache_lookup_count", sd.cnMapCandidatePersistentCacheLookupCount)
+             .F("cn_ne_map_candidate_persistent_cache_hit_count", sd.cnMapCandidatePersistentCacheHitCount)
+             .F("cn_ne_map_candidate_persistent_cache_miss_count", sd.cnMapCandidatePersistentCacheMissCount)
+             .F("cn_ne_map_candidate_persistent_cache_store_count", sd.cnMapCandidatePersistentCacheStoreCount)
+             .F("cn_ne_map_candidate_persistent_cache_expired_count", sd.cnMapCandidatePersistentCacheExpiredCount)
+             .F("cn_ne_map_candidate_persistent_cache_refresh_budget", sd.cnMapCandidatePersistentCacheRefreshBudget)
+             .F("cn_ne_map_candidate_persistent_cache_refresh_count", sd.cnMapCandidatePersistentCacheRefreshCount)
+             .F("cn_ne_map_candidate_persistent_cache_stale_hit_count", sd.cnMapCandidatePersistentCacheStaleHitCount)
+             .B("cn_ne_component_negative_cache_enabled", sd.cnComponentNegativeCacheEnabled)
+             .F("cn_ne_component_negative_cache_ttl_ms", sd.cnComponentNegativeCacheTtlMs)
+             .F("cn_ne_component_negative_cache_lookup_count", sd.cnComponentNegativeCacheLookupCount)
+             .F("cn_ne_component_negative_cache_hit_count", sd.cnComponentNegativeCacheHitCount)
+             .F("cn_ne_component_negative_cache_store_count", sd.cnComponentNegativeCacheStoreCount)
+             .F("cn_ne_component_negative_cache_expired_count", sd.cnComponentNegativeCacheExpiredCount)
+             .F("cn_ne_component_negative_cache_refresh_budget", sd.cnComponentNegativeCacheRefreshBudget)
+             .F("cn_ne_component_negative_cache_refresh_count", sd.cnComponentNegativeCacheRefreshCount)
+             .F("cn_ne_component_negative_cache_stale_hit_count", sd.cnComponentNegativeCacheStaleHitCount)
+             .B("cn_ne_map_diag_enabled", sd.cnMapDiagEnabled)
+             .F("cn_ne_map_candidate_parent_lookup_count", sd.cnMapCandidateParentLookupCount)
+             .F("cn_ne_map_candidate_unique_parent_count", sd.cnMapCandidateUniqueParentCount)
+             .F("cn_ne_map_candidate_duplicate_parent_count", sd.cnMapCandidateDuplicateParentCount)
+             .F("cn_ne_map_candidate_direct_source_count", sd.cnMapCandidateDirectSourceCount)
+             .F("cn_ne_map_candidate_plus8_source_count", sd.cnMapCandidatePlus8SourceCount)
+             .F("cn_ne_map_candidate_wrapper_source_count", sd.cnMapCandidateWrapperSourceCount)
+             .F("component_only_validation_attempt_count", sd.componentOnlyValidationAttemptCount)
+             .F("component_only_validation_success_count", sd.componentOnlyValidationSuccessCount);
+        });
+        d.F("readable_bytes", sd.readableBytes).F("readable_chunks", sd.readableChunks)
+         .F("slots_scanned", sd.slotsScanned).F("nonzero_slots", sd.nonZeroSlots).F("plausible_slots", sd.plausibleSlots)
+         .F("records", sd.records).F("match_ids", sd.matchIds).F("link_present", sd.linkPresent)
+         .F("link_uid_nonzero", sd.linkUidNonZero).F("link_matched", sd.linkMatched).F("link_pairs", sd.linkPairs)
+         .F("self_health_base", sd.selfHealthBase).F("self_health_read", sd.selfHealthRead).F("self_health_plausible", sd.selfHealthPlausible)
+         .F("self_hero_base", sd.selfHeroBase).F("self_hero_read", sd.selfHeroRead).F("self_hero_known", sd.selfHeroKnown)
+         .F("self_velocity_base", sd.selfVelocityBase).F("self_bone_base", sd.selfBoneBase).F("self_playable", sd.selfPlayable)
+         .F("dynamic_pairs", sd.dynamicPairs).F("total_pairs", sd.totalPairs)
+         .B("light_scan_requested", sd.lightScanRequested).B("light_scan_enabled", sd.lightScanEnabled)
+         .F("light_scan_pair_cap", sd.lightScanPairCap).F("light_scan_cap_hits", sd.lightScanCapHits)
+         .F("light_scan_unvalidated_pairs", sd.lightScanUnvalidatedPairs)
+         .Obj("sample_reject", [&](JsonObj& j) {
+            j.F("reason", sd.sampleRejectReason).H("parent", sd.sampleRejectParent)
+             .H("match_id", sd.sampleRejectMatchId).H("health_base", sd.sampleRejectHealthBase)
+             .H("hero_base", sd.sampleRejectHeroBase).H("hero_id", sd.sampleRejectHeroId)
+             .H("velocity_base", sd.sampleRejectVelocityBase).H("bone_base", sd.sampleRejectBoneBase)
+             .F("health_cm", sd.sampleRejectHealthCm).F("health_max_cm", sd.sampleRejectHealthMaxCm);
+         });
+    }
+    out << "},\"entity_pipeline\":";
     AppendEntityPipelineJson(out, snapshot);
     OW::ViewMatrixSampleState cameraSample{};
     {std::lock_guard<std::mutex> lock(OW::g_viewMatrixMutex);cameraSample=OW::viewMatrixSampleState;}
@@ -2728,375 +1965,204 @@ std::string BuildDiagnosticsJson()
         << ",\"dropped\":" << RuntimeTrace::dropped.load() << ",\"io_errors\":" << RuntimeTrace::ioErrors.load() << ",\"events\":[";
     for(unsigned i=0;i<RuntimeTrace::Count;++i){if(i)out<<',';out<<RuntimeTrace::counts[i].load();}
     out << "]}";
-    out << ",\"render\":{\"mode\":";
-    AppendJsonString(out, snapshot.renderWorkload.boxPerfMode ? "box_perf" : "normal");
-    out << ",\"box_perf_mode\":" << (snapshot.renderWorkload.boxPerfMode ? "true" : "false")
-        << ",\"draw_radar_called\":" << (snapshot.renderDrawRadarCalled ? "true" : "false")
-        << ",\"player_info_called\":" << (snapshot.renderPlayerInfoCalled ? "true" : "false")
-        << ",\"skill_info_called\":" << (snapshot.renderSkillInfoCalled ? "true" : "false")
-        << ",\"entity_list_empty\":" << (snapshot.renderEntityListEmpty ? "true" : "false")
-        << ",\"frame_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.renderWorkload.totalMs));
-    out << ",\"render_callback_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.renderWorkload.renderCallbackMs));
-    out << ",\"present_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.renderWorkload.presentMs));
-    out << ",\"line_primitives\":" << snapshot.renderWorkload.linePrimitives
-        << ",\"rect_primitives\":" << snapshot.renderWorkload.rectPrimitives
-        << ",\"filled_rect_primitives\":" << snapshot.renderWorkload.filledRectPrimitives
-        << ",\"text_calls\":" << snapshot.renderWorkload.textCalls
-        << ",\"icon_calls\":" << snapshot.renderWorkload.iconCalls
-        << ",\"corner_boxes\":" << snapshot.renderWorkload.cornerBoxes
-        << ",\"fast_boxes\":" << snapshot.renderWorkload.fastBoxes
-        << "},\"player_info\":{\"box_perf_mode\":" << (snapshot.playerInfo.boxPerfMode ? "true" : "false")
-        << ",\"fast_box_path\":" << (snapshot.playerInfo.fastBoxPath ? "true" : "false")
-        << ",\"elapsed_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(snapshot.playerInfo.elapsedMs));
-    out << ",\"input\":" << snapshot.playerInfo.input
-        << ",\"projected\":" << snapshot.playerInfo.projected
-        << ",\"drawn\":" << snapshot.playerInfo.drawn
-        << ",\"skipped_dead\":" << snapshot.playerInfo.skippedDead
-        << ",\"skipped_local_health\":" << snapshot.playerInfo.skippedLocalHealth
-        << ",\"skipped_local_entity\":" << snapshot.playerInfo.skippedLocalEntity
-        << ",\"skipped_distance\":" << snapshot.playerInfo.skippedDistance
-        << ",\"skipped_opacity\":" << snapshot.playerInfo.skippedOpacity
-        << ",\"skipped_world_to_screen\":" << snapshot.playerInfo.skippedWorldToScreen
-        << ",\"skipped_world_to_screen_low\":" << snapshot.playerInfo.skippedWorldToScreenLow
-        << ",\"skipped_world_to_screen_high\":" << snapshot.playerInfo.skippedWorldToScreenHigh
-        << ",\"skipped_box\":" << snapshot.playerInfo.skippedBox
-        << ",\"skipped_window\":" << snapshot.playerInfo.skippedWindow
-        << ",\"sample_projected\":{\"available\":" << (snapshot.playerInfo.sampleProjected ? "true" : "false")
-        << ",\"address\":";
-    AppendHexOrNull(out, snapshot.playerInfo.sampleProjectedAddress);
-    out << ",\"hero_id\":";
-    AppendHexOrNull(out, snapshot.playerInfo.sampleProjectedHeroId);
-    out << ",\"left\":" << snapshot.playerInfo.sampleProjectedLeft
-        << ",\"top\":" << snapshot.playerInfo.sampleProjectedTop
-        << ",\"width\":" << snapshot.playerInfo.sampleProjectedWidth
-        << ",\"height\":" << snapshot.playerInfo.sampleProjectedHeight
-        << ",\"center_x\":" << snapshot.playerInfo.sampleProjectedCenterX
-        << ",\"bottom\":" << snapshot.playerInfo.sampleProjectedBottom
-        << ",\"distance_m\":" << snapshot.playerInfo.sampleProjectedDistanceM
-        << "},\"sample_drawn\":{\"available\":" << (snapshot.playerInfo.sampleDrawn ? "true" : "false")
-        << ",\"address\":";
-    AppendHexOrNull(out, snapshot.playerInfo.sampleDrawnAddress);
-    out << ",\"hero_id\":";
-    AppendHexOrNull(out, snapshot.playerInfo.sampleDrawnHeroId);
-    out << ",\"left\":" << snapshot.playerInfo.sampleDrawnLeft
-        << ",\"top\":" << snapshot.playerInfo.sampleDrawnTop
-        << ",\"width\":" << snapshot.playerInfo.sampleDrawnWidth
-        << ",\"height\":" << snapshot.playerInfo.sampleDrawnHeight
-        << ",\"center_x\":" << snapshot.playerInfo.sampleDrawnCenterX
-        << ",\"bottom\":" << snapshot.playerInfo.sampleDrawnBottom
-        << ",\"distance_m\":" << snapshot.playerInfo.sampleDrawnDistanceM
-        << "},\"render_prediction\":{\"candidates\":"
-        << snapshot.playerInfo.renderPredictionCandidates
-        << ",\"applied\":" << snapshot.playerInfo.renderPredictionApplied
-        << ",\"world_delta_fallback\":" << snapshot.playerInfo.renderPredictionWorldDeltaFallback
-        << ",\"max_lead_ms\":" << snapshot.playerInfo.renderPredictionMaxLeadMs
-        << ",\"max_offset_cm\":" << snapshot.playerInfo.renderPredictionMaxOffsetCm
-        << "},\"training_bot_prediction\":{\"candidates\":"
-        << snapshot.playerInfo.trainingBotPredictionCandidates
-        << ",\"applied\":" << snapshot.playerInfo.trainingBotPredictionApplied
-        << ",\"lead_drops\":" << snapshot.playerInfo.trainingBotPredictionLeadDrops
-        << ",\"max_lead_ms\":" << snapshot.playerInfo.trainingBotPredictionMaxLeadMs
-        << ",\"max_offset_cm\":" << snapshot.playerInfo.trainingBotPredictionMaxOffsetCm
-        << ",\"last_drop\":{\"address\":";
-    AppendHexOrNull(out, snapshot.playerInfo.trainingBotPredictionLastDropAddress);
-    out << ",\"from_ms\":" << snapshot.playerInfo.trainingBotPredictionLastDropFromMs
-        << ",\"to_ms\":" << snapshot.playerInfo.trainingBotPredictionLastDropToMs
-        << ",\"offset_cm\":" << snapshot.playerInfo.trainingBotPredictionLastDropOffsetCm
-        << "}}},\"entity_process\":{\"raw\":" << snapshot.entityProcess.raw
-        << ",\"validated\":" << snapshot.entityProcess.validated
-        << ",\"dynamic\":" << snapshot.entityProcess.dynamic
-        << ",\"null_pair\":" << snapshot.entityProcess.nullPair
-        << ",\"duplicate\":" << snapshot.entityProcess.duplicate
-        << ",\"health_base_fail\":" << snapshot.entityProcess.healthBaseFail
-        << ",\"health_base_missing\":" << snapshot.entityProcess.healthBaseMissing
-        << ",\"health_read_fail\":" << snapshot.entityProcess.healthReadFail
-        << ",\"link_base_fail\":" << snapshot.entityProcess.linkBaseFail
-        << ",\"hero_base_missing\":" << snapshot.entityProcess.heroBaseMissing
-        << ",\"hero_fallback_fail\":" << snapshot.entityProcess.heroFallbackFail
-        << ",\"name_unknown\":" << snapshot.entityProcess.nameUnknown
-        << ",\"bone_candidates\":" << snapshot.entityProcess.boneCandidates
-        << ",\"bone_base_nonzero\":" << snapshot.entityProcess.boneBaseNonZero
-        << ",\"velocity_bone_data_nonzero\":" << snapshot.entityProcess.velocityBoneDataNonZero
-        << ",\"bone_data_ptr_nonzero\":" << snapshot.entityProcess.boneDataPtrNonZero
-        << ",\"bones_base_nonzero\":" << snapshot.entityProcess.bonesBaseNonZero
-        << ",\"velocity_bone_id_table_nonzero\":" << snapshot.entityProcess.velocityBoneIdTableNonZero
-        << ",\"velocity_bone_count_valid\":" << snapshot.entityProcess.velocityBoneCountValid
-        << ",\"velocity_bone_id_table_readable\":" << snapshot.entityProcess.velocityBoneIdTableReadable
-        << ",\"velocity_bone_head_id_found\":" << snapshot.entityProcess.velocityBoneHeadIdFound
-        << ",\"skeleton_any_valid\":" << snapshot.entityProcess.skeletonAnyValid
-        << ",\"skeleton_head_valid\":" << snapshot.entityProcess.skeletonHeadValid
-        << ",\"head_probe_candidates\":" << snapshot.entityProcess.headProbeCandidates
-        << ",\"head_probe_resolved\":" << snapshot.entityProcess.headProbeResolved
-        << ",\"head_probe_id_found\":" << snapshot.entityProcess.headProbeIdFound
-        << ",\"head_probe_local_finite\":" << snapshot.entityProcess.headProbeLocalFinite
-        << ",\"head_probe_local_nonzero\":" << snapshot.entityProcess.headProbeLocalNonZero
-        << ",\"head_probe_world_nonzero\":" << snapshot.entityProcess.headProbeWorldNonZero
-        << ",\"head_probe_exceptions\":" << snapshot.entityProcess.headProbeExceptions
-        << ",\"head_probe_near_candidates\":" << snapshot.entityProcess.headProbeNearCandidates
-        << ",\"head_probe_near_world_nonzero\":" << snapshot.entityProcess.headProbeNearWorldNonZero
-        << ",\"head_probe_far_candidates\":" << snapshot.entityProcess.headProbeFarCandidates
-        << ",\"head_probe_far_world_nonzero\":" << snapshot.entityProcess.headProbeFarWorldNonZero
-        << ",\"sample_bone_address\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleBoneAddress);
-    out << ",\"sample_health_fail_component_parent\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailComponentParent);
-    out << ",\"sample_health_fail_link_parent\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailLinkParent);
-    out << ",\"sample_health_fail_health_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailHealthBase);
-    out << ",\"sample_health_fail_link_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailLinkBase);
-    out << ",\"sample_health_fail_velocity_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailVelocityBase);
-    out << ",\"sample_health_fail_hero_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailHeroBase);
-    out << ",\"sample_health_fail_team_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailTeamBase);
-    out << ",\"sample_health_fail_bone_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleHealthFailBoneBase);
-    out << ",\"sample_health_fail_read_ok\":" << snapshot.entityProcess.sampleHealthFailReadOk
-        << ",\"sample_name_unknown_component_parent\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownComponentParent);
-    out << ",\"sample_name_unknown_link_parent\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownLinkParent);
-    out << ",\"sample_name_unknown_component_match_id\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownComponentMatchId);
-    out << ",\"sample_name_unknown_link_match_id\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownLinkMatchId);
-    out << ",\"sample_name_unknown_hero_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownHeroBase);
-    out << ",\"sample_name_unknown_hero_id\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownHeroId);
-    out << ",\"sample_name_unknown_hero_id_candidate\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownHeroIdCandidate);
-    out << ",\"sample_name_unknown_hero_id_candidate_offset\":" << snapshot.entityProcess.sampleNameUnknownHeroIdCandidateOffset;
-    out << ",\"sample_name_unknown_component_hero_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownComponentHeroBase);
-    out << ",\"sample_name_unknown_component_hero_id\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownComponentHeroId);
-    out << ",\"sample_name_unknown_component_hero_id_candidate\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownComponentHeroIdCandidate);
-    out << ",\"sample_name_unknown_component_hero_id_candidate_offset\":" << snapshot.entityProcess.sampleNameUnknownComponentHeroIdCandidateOffset;
-    out << ",\"sample_name_unknown_link_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownLinkBase);
-    out << ",\"sample_name_unknown_skill_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownSkillBase);
-    out << ",\"sample_name_unknown_team_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownTeamBase);
-    out << ",\"sample_name_unknown_bone_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleNameUnknownBoneBase);
-    out << ",\"sample_name_unknown_kind\":" << snapshot.entityProcess.sampleNameUnknownKind
-        << ",\"sample_velocity_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleVelocityBase);
-    out << ",\"sample_bone_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleBoneBase);
-    out << ",\"sample_velocity_bone_data\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleVelocityBoneData);
-    out << ",\"sample_bone_data_ptr\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleBoneDataPtr);
-    out << ",\"sample_bones_base\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleBonesBase);
-    out << ",\"sample_bone_id_table\":";
-    AppendHexOrNull(out, snapshot.entityProcess.sampleBoneIdTable);
-    out << ",\"sample_bone_count\":" << snapshot.entityProcess.sampleBoneCount
-        << ",\"sample_bone_id_table_readable\":" << snapshot.entityProcess.sampleBoneIdTableReadable
-        << ",\"sample_bone_head_index\":" << snapshot.entityProcess.sampleBoneHeadIndex
-        << "},\"local_entity\":{\"selected\":" << snapshot.localEntity.selected
-        << ",\"selected_health\":" << snapshot.localEntity.selectedHealth
-        << ",\"best_distance_cm\":" << snapshot.localEntity.bestDistanceCm
-        << "},\"serialized_priority_mode\":" << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
-        << ",\"dual_thread_split_active\":" << (coldWorker.dualThreadSplitActive ? "true" : "false")
-        << ",\"hot_wait_us_p99\":" << phase3Admission.hotWaitUsP99
-        << ",\"cold_quantum_us_p95\":" << phase3Admission.coldQuantumUsP95
-        << ",\"cold_quantum_us_p99\":" << phase3Admission.coldQuantumUsP99
-        << ",\"cold_max_wait_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
-    out << ",\"ray_max_wait_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
-    out << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
-        << ",\"handoff_read_us_p99\":";
-    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
-    out << ",\"hot_deadline_miss_pct\":";
-    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
-    out << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
-        << ",\"phase3\":{\"serialized_priority_mode\":"
-        << (phase3Admission.serializedPriorityEnabled ? "true" : "false")
-        << ",\"dual_thread_split_enabled\":"
-        << (coldWorker.dualThreadSplitEnabled ? "true" : "false")
-        << ",\"dual_thread_split_active\":"
-        << (coldWorker.dualThreadSplitActive ? "true" : "false")
-        << ",\"hot_wait_us\":{\"samples\":" << phase3Admission.hotWaitSamples
-        << ",\"mean\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.hotWaitUsMean));
-    out << ",\"p95\":" << phase3Admission.hotWaitUsP95
-        << ",\"p99\":" << phase3Admission.hotWaitUsP99
-        << ",\"max\":" << phase3Admission.hotWaitUsMax
-        << "},\"cold_quantum_us\":{\"samples\":" << phase3Admission.coldQuantumSamples
-        << ",\"mean\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldQuantumUsMean));
-    out << ",\"p95\":" << phase3Admission.coldQuantumUsP95
-        << ",\"p99\":" << phase3Admission.coldQuantumUsP99
-        << ",\"max\":" << phase3Admission.coldQuantumUsMax
-        << "},\"cold_max_wait_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.coldMaxWaitMs));
-    out << ",\"ray_max_wait_ms\":";
-    AppendNumberOrNull(out, static_cast<float>(phase3Admission.rayMaxWaitMs));
-    out << ",\"cold_cycles\":" << coldWorker.coldCycles
-        << ",\"cold_discovery_steps\":" << coldWorker.coldDiscoverySteps
-        << ",\"cold_metadata_publishes\":" << coldWorker.coldMetadataPublishes
-        << ",\"cold_metadata_merges\":" << coldWorker.coldMetadataMerges
-        << ",\"cold_queue_depth\":" << coldWorker.coldQueueDepth
-        << ",\"cold_queue_peak\":" << coldWorker.coldQueuePeak
-        << ",\"handoff_read_us_p99\":";
-    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsP99));
-    out << ",\"handoff_read_us_max\":";
-    AppendNumberOrNull(out, static_cast<float>(coldWorker.handoffReadUsMax));
-    out << ",\"handoff_read_samples\":" << coldWorker.handoffReadSamples
-        << ",\"hot_deadline_miss_pct\":";
-    AppendNumberOrNull(out, static_cast<float>(coldWorker.hotDeadlineMissPct));
-    out << ",\"hot_cycles_total\":" << coldWorker.hotCyclesTotal
-        << ",\"hot_deadline_miss_count\":" << coldWorker.hotDeadlineMissCount
-        << ",\"stale_epoch_drops\":" << coldWorker.staleEpochDrops
-        << "}}}";
+    {
+        const auto& rw = snapshot.renderWorkload;
+        const auto& pi = snapshot.playerInfo;
+        const auto& ep = snapshot.entityProcess;
+        JsonObj d(out, false); d.first = false;
+        d.Obj("render", [&](JsonObj& j) {
+            j.S("mode", rw.boxPerfMode ? "box_perf" : "normal").B("box_perf_mode", rw.boxPerfMode)
+             .B("draw_radar_called", snapshot.renderDrawRadarCalled).B("player_info_called", snapshot.renderPlayerInfoCalled)
+             .B("skill_info_called", snapshot.renderSkillInfoCalled).B("entity_list_empty", snapshot.renderEntityListEmpty)
+             .N("frame_ms", rw.totalMs).N("render_callback_ms", rw.renderCallbackMs).N("present_ms", rw.presentMs)
+             .F("line_primitives", rw.linePrimitives).F("rect_primitives", rw.rectPrimitives)
+             .F("filled_rect_primitives", rw.filledRectPrimitives).F("text_calls", rw.textCalls)
+             .F("icon_calls", rw.iconCalls).F("corner_boxes", rw.cornerBoxes).F("fast_boxes", rw.fastBoxes);
+        }).Obj("player_info", [&](JsonObj& j) {
+            auto appendBoxSample = [&](const char* name, bool avail, uint64_t addr, uint64_t hero, int l, int t, int w, int h, int cx, int b, int dm) {
+                j.Obj(name, [&](JsonObj& s) {
+                    s.B("available", avail).H("address", addr).H("hero_id", hero)
+                     .F("left", l).F("top", t).F("width", w).F("height", h)
+                     .F("center_x", cx).F("bottom", b).F("distance_m", dm);
+                });
+            };
+            j.B("box_perf_mode", pi.boxPerfMode).B("fast_box_path", pi.fastBoxPath).N("elapsed_ms", pi.elapsedMs)
+             .F("input", pi.input).F("projected", pi.projected).F("drawn", pi.drawn)
+             .F("skipped_dead", pi.skippedDead).F("skipped_local_health", pi.skippedLocalHealth)
+             .F("skipped_local_entity", pi.skippedLocalEntity).F("skipped_distance", pi.skippedDistance)
+             .F("skipped_opacity", pi.skippedOpacity).F("skipped_world_to_screen", pi.skippedWorldToScreen)
+             .F("skipped_world_to_screen_low", pi.skippedWorldToScreenLow).F("skipped_world_to_screen_high", pi.skippedWorldToScreenHigh)
+             .F("skipped_box", pi.skippedBox).F("skipped_window", pi.skippedWindow);
+            appendBoxSample("sample_projected", pi.sampleProjected, pi.sampleProjectedAddress, pi.sampleProjectedHeroId,
+                pi.sampleProjectedLeft, pi.sampleProjectedTop, pi.sampleProjectedWidth, pi.sampleProjectedHeight,
+                pi.sampleProjectedCenterX, pi.sampleProjectedBottom, pi.sampleProjectedDistanceM);
+            appendBoxSample("sample_drawn", pi.sampleDrawn, pi.sampleDrawnAddress, pi.sampleDrawnHeroId,
+                pi.sampleDrawnLeft, pi.sampleDrawnTop, pi.sampleDrawnWidth, pi.sampleDrawnHeight,
+                pi.sampleDrawnCenterX, pi.sampleDrawnBottom, pi.sampleDrawnDistanceM);
+            j.Obj("render_prediction", [&](JsonObj& s) {
+                s.F("candidates", pi.renderPredictionCandidates).F("applied", pi.renderPredictionApplied)
+                 .F("world_delta_fallback", pi.renderPredictionWorldDeltaFallback)
+                 .F("max_lead_ms", pi.renderPredictionMaxLeadMs).F("max_offset_cm", pi.renderPredictionMaxOffsetCm);
+            }).Obj("training_bot_prediction", [&](JsonObj& s) {
+                s.F("candidates", pi.trainingBotPredictionCandidates).F("applied", pi.trainingBotPredictionApplied)
+                 .F("lead_drops", pi.trainingBotPredictionLeadDrops).F("max_lead_ms", pi.trainingBotPredictionMaxLeadMs)
+                 .F("max_offset_cm", pi.trainingBotPredictionMaxOffsetCm)
+                 .Obj("last_drop", [&](JsonObj& ld) {
+                    ld.H("address", pi.trainingBotPredictionLastDropAddress)
+                      .F("from_ms", pi.trainingBotPredictionLastDropFromMs).F("to_ms", pi.trainingBotPredictionLastDropToMs)
+                      .F("offset_cm", pi.trainingBotPredictionLastDropOffsetCm);
+                 });
+            });
+        }).Obj("entity_process", [&](JsonObj& j) {
+            j.F("raw", ep.raw).F("validated", ep.validated).F("dynamic", ep.dynamic)
+             .F("null_pair", ep.nullPair).F("duplicate", ep.duplicate).F("health_base_fail", ep.healthBaseFail)
+             .F("health_base_missing", ep.healthBaseMissing).F("health_read_fail", ep.healthReadFail)
+             .F("link_base_fail", ep.linkBaseFail).F("hero_base_missing", ep.heroBaseMissing)
+             .F("hero_fallback_fail", ep.heroFallbackFail).F("name_unknown", ep.nameUnknown)
+             .F("bone_candidates", ep.boneCandidates).F("bone_base_nonzero", ep.boneBaseNonZero)
+             .F("velocity_bone_data_nonzero", ep.velocityBoneDataNonZero).F("bone_data_ptr_nonzero", ep.boneDataPtrNonZero)
+             .F("bones_base_nonzero", ep.bonesBaseNonZero).F("velocity_bone_id_table_nonzero", ep.velocityBoneIdTableNonZero)
+             .F("velocity_bone_count_valid", ep.velocityBoneCountValid).F("velocity_bone_id_table_readable", ep.velocityBoneIdTableReadable)
+             .F("velocity_bone_head_id_found", ep.velocityBoneHeadIdFound).F("skeleton_any_valid", ep.skeletonAnyValid)
+             .F("skeleton_head_valid", ep.skeletonHeadValid).F("head_probe_candidates", ep.headProbeCandidates)
+             .F("head_probe_resolved", ep.headProbeResolved).F("head_probe_id_found", ep.headProbeIdFound)
+             .F("head_probe_local_finite", ep.headProbeLocalFinite).F("head_probe_local_nonzero", ep.headProbeLocalNonZero)
+             .F("head_probe_world_nonzero", ep.headProbeWorldNonZero).F("head_probe_exceptions", ep.headProbeExceptions)
+             .F("head_probe_near_candidates", ep.headProbeNearCandidates).F("head_probe_near_world_nonzero", ep.headProbeNearWorldNonZero)
+             .F("head_probe_far_candidates", ep.headProbeFarCandidates).F("head_probe_far_world_nonzero", ep.headProbeFarWorldNonZero)
+             .H("sample_bone_address", ep.sampleBoneAddress)
+             .H("sample_health_fail_component_parent", ep.sampleHealthFailComponentParent)
+             .H("sample_health_fail_link_parent", ep.sampleHealthFailLinkParent)
+             .H("sample_health_fail_health_base", ep.sampleHealthFailHealthBase)
+             .H("sample_health_fail_link_base", ep.sampleHealthFailLinkBase)
+             .H("sample_health_fail_velocity_base", ep.sampleHealthFailVelocityBase)
+             .H("sample_health_fail_hero_base", ep.sampleHealthFailHeroBase)
+             .H("sample_health_fail_team_base", ep.sampleHealthFailTeamBase)
+             .H("sample_health_fail_bone_base", ep.sampleHealthFailBoneBase)
+             .F("sample_health_fail_read_ok", ep.sampleHealthFailReadOk)
+             .H("sample_name_unknown_component_parent", ep.sampleNameUnknownComponentParent)
+             .H("sample_name_unknown_link_parent", ep.sampleNameUnknownLinkParent)
+             .H("sample_name_unknown_component_match_id", ep.sampleNameUnknownComponentMatchId)
+             .H("sample_name_unknown_link_match_id", ep.sampleNameUnknownLinkMatchId)
+             .H("sample_name_unknown_hero_base", ep.sampleNameUnknownHeroBase)
+             .H("sample_name_unknown_hero_id", ep.sampleNameUnknownHeroId)
+             .H("sample_name_unknown_hero_id_candidate", ep.sampleNameUnknownHeroIdCandidate)
+             .F("sample_name_unknown_hero_id_candidate_offset", ep.sampleNameUnknownHeroIdCandidateOffset)
+             .H("sample_name_unknown_component_hero_base", ep.sampleNameUnknownComponentHeroBase)
+             .H("sample_name_unknown_component_hero_id", ep.sampleNameUnknownComponentHeroId)
+             .H("sample_name_unknown_component_hero_id_candidate", ep.sampleNameUnknownComponentHeroIdCandidate)
+             .F("sample_name_unknown_component_hero_id_candidate_offset", ep.sampleNameUnknownComponentHeroIdCandidateOffset)
+             .H("sample_name_unknown_link_base", ep.sampleNameUnknownLinkBase)
+             .H("sample_name_unknown_skill_base", ep.sampleNameUnknownSkillBase)
+             .H("sample_name_unknown_team_base", ep.sampleNameUnknownTeamBase)
+             .H("sample_name_unknown_bone_base", ep.sampleNameUnknownBoneBase)
+             .F("sample_name_unknown_kind", ep.sampleNameUnknownKind)
+             .H("sample_velocity_base", ep.sampleVelocityBase).H("sample_bone_base", ep.sampleBoneBase)
+             .H("sample_velocity_bone_data", ep.sampleVelocityBoneData).H("sample_bone_data_ptr", ep.sampleBoneDataPtr)
+             .H("sample_bones_base", ep.sampleBonesBase).H("sample_bone_id_table", ep.sampleBoneIdTable)
+             .F("sample_bone_count", ep.sampleBoneCount).F("sample_bone_id_table_readable", ep.sampleBoneIdTableReadable)
+             .F("sample_bone_head_index", ep.sampleBoneHeadIndex);
+        });
+    }
+    {
+        JsonObj tail(out, false); tail.first = false;
+        tail.Obj("local_entity", [&](JsonObj& j) {
+            j.F("selected", snapshot.localEntity.selected).F("selected_health", snapshot.localEntity.selectedHealth)
+             .F("best_distance_cm", snapshot.localEntity.bestDistanceCm);
+        }).B("serialized_priority_mode", phase3Admission.serializedPriorityEnabled)
+          .B("dual_thread_split_active", coldWorker.dualThreadSplitActive)
+          .F("hot_wait_us_p99", phase3Admission.hotWaitUsP99)
+          .F("cold_quantum_us_p95", phase3Admission.coldQuantumUsP95).F("cold_quantum_us_p99", phase3Admission.coldQuantumUsP99)
+          .N("cold_max_wait_ms", phase3Admission.coldMaxWaitMs).N("ray_max_wait_ms", phase3Admission.rayMaxWaitMs)
+          .F("cold_queue_depth", coldWorker.coldQueueDepth).N("handoff_read_us_p99", coldWorker.handoffReadUsP99)
+          .N("hot_deadline_miss_pct", coldWorker.hotDeadlineMissPct).F("stale_epoch_drops", coldWorker.staleEpochDrops)
+          .Obj("phase3", [&](JsonObj& p) {
+              p.B("serialized_priority_mode", phase3Admission.serializedPriorityEnabled)
+               .B("dual_thread_split_enabled", coldWorker.dualThreadSplitEnabled)
+               .B("dual_thread_split_active", coldWorker.dualThreadSplitActive)
+               .Obj("hot_wait_us", [&](JsonObj& h) {
+                   h.F("samples", phase3Admission.hotWaitSamples).N("mean", phase3Admission.hotWaitUsMean)
+                    .F("p95", phase3Admission.hotWaitUsP95).F("p99", phase3Admission.hotWaitUsP99).F("max", phase3Admission.hotWaitUsMax);
+               }).Obj("cold_quantum_us", [&](JsonObj& c) {
+                   c.F("samples", phase3Admission.coldQuantumSamples).N("mean", phase3Admission.coldQuantumUsMean)
+                    .F("p95", phase3Admission.coldQuantumUsP95).F("p99", phase3Admission.coldQuantumUsP99).F("max", phase3Admission.coldQuantumUsMax);
+               }).N("cold_max_wait_ms", phase3Admission.coldMaxWaitMs).N("ray_max_wait_ms", phase3Admission.rayMaxWaitMs)
+                .F("cold_cycles", coldWorker.coldCycles).F("cold_discovery_steps", coldWorker.coldDiscoverySteps)
+                .F("cold_metadata_publishes", coldWorker.coldMetadataPublishes).F("cold_metadata_merges", coldWorker.coldMetadataMerges)
+                .F("cold_queue_depth", coldWorker.coldQueueDepth).F("cold_queue_peak", coldWorker.coldQueuePeak)
+                .N("handoff_read_us_p99", coldWorker.handoffReadUsP99).N("handoff_read_us_max", coldWorker.handoffReadUsMax)
+                .F("handoff_read_samples", coldWorker.handoffReadSamples).N("hot_deadline_miss_pct", coldWorker.hotDeadlineMissPct)
+                .F("hot_cycles_total", coldWorker.hotCyclesTotal).F("hot_deadline_miss_count", coldWorker.hotDeadlineMissCount)
+                .F("stale_epoch_drops", coldWorker.staleEpochDrops);
+          });
+    }
+    out << "}}";
     return out.str();
 }
 
 void AppendHeroPerkJson(std::ostringstream& out, const OW::HeroPerks::State& perk)
 {
-    const OW::HeroPerks::Classification& classification = perk.classification;
-    const OW::HeroPerks::ResearchSelectedBoolean& researchSelected = perk.researchSelected;
-    out << "{\"available\":" << (perk.available ? "true" : "false")
-        << ",\"lookup_ready\":" << (perk.lookupReady ? "true" : "false")
-        << ",\"policy\":";
-    AppendJsonString(out, OW::HeroPerkLookupSeed::kPolicyName);
-    out << ",\"seed_generated_at_utc\":";
-    AppendJsonString(out, OW::HeroPerkLookupSeed::kGeneratedAtUtc);
-    out << ",\"seed_trusted_rows\":" << OW::HeroPerkLookupSeed::kTrustedRows
-        << ",\"seed_trusted_samples\":" << OW::HeroPerkLookupSeed::kTrustedSamples
-        << ",\"seed_source_holdout_known\":" << OW::HeroPerkLookupSeed::kSourceHoldoutKnownSamples
-        << ",\"seed_source_holdout_samples\":" << OW::HeroPerkLookupSeed::kSourceHoldoutSamples
-        << ",\"seed_source_holdout_false_known\":" << OW::HeroPerkLookupSeed::kSourceHoldoutFalseKnown
-        << ",\"skill_base\":";
-    AppendHexOrNull(out, perk.skillBase);
-    out << ",\"e44_read\":" << (perk.e44Read ? "true" : "false")
-        << ",\"e44_u32\":";
-    AppendHexString(out, perk.e44U32);
-    out << ",\"e44_u64\":";
-    AppendHexString(out, perk.e44U64);
-    out << ",\"e78_read\":" << (perk.e78Read ? "true" : "false")
-        << ",\"e78_u32\":";
-    AppendHexString(out, perk.e78U32);
-    out << ",\"e78_u64\":";
-    AppendHexString(out, perk.e78U64);
-    out << ",\"research_selected_boolean\":{"
-        << "\"evidence\":\"20260615_live_validation_fail_closed\","
-        << "\"supported_hero\":" << (researchSelected.supportedHero ? "true" : "false")
-        << ",\"available\":" << (researchSelected.available ? "true" : "false")
-        << ",\"selected\":";
-    if (researchSelected.available)
-        out << (researchSelected.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"rule\":";
-    if (researchSelected.rule && researchSelected.rule[0] != '\0')
-        AppendJsonString(out, researchSelected.rule);
-    else
-        out << "null";
-    out << ",\"raw\":{"
-        << "\"skill_16c2_read\":" << (researchSelected.skill16C2Read ? "true" : "false")
-        << ",\"skill_16c2_u16\":";
-    AppendHexString(out, researchSelected.skill16C2);
-    out << ",\"symmetra_02e8_read\":" << (researchSelected.symmetra02E8Read ? "true" : "false")
-        << ",\"symmetra_02e8_u64\":";
-    AppendHexString(out, researchSelected.symmetra02E8);
-    out << ",\"component55_base\":";
-    AppendHexOrNull(out, researchSelected.component55Base);
-    out << ",\"component55_270_read\":" << (researchSelected.component55_270Read ? "true" : "false")
-        << ",\"component55_270_u32\":";
-    AppendHexString(out, researchSelected.component55_270);
-    out << "}}";
-    out << ",\"selected_boolean\":";
-    AppendMergedSelectedBooleanJson(out, perk.mergedSelected);
-    out << ",\"statescript_ea0c_selected_boolean\":";
-    AppendStateScriptEa0cSelectedBooleanJson(out, perk.stateScriptEa0cSelected);
-    out << ",\"ana_headshot_selected_boolean\":";
-    AppendAnaHeadshotSelectedBooleanJson(out, perk.anaHeadshotSelected);
-    out << ",\"raw_selected_boolean\":";
-    AppendRawSelectedBooleanJson(out, perk.rawSelected);
-    out << ",\"candidate_slot_selected_boolean\":";
-    AppendCandidateSlotSelectedBooleanJson(out, perk.candidateSlotSelected);
-    out << ",\"candidate_slots\":";
-    AppendCandidateSlotsJson(out, perk);
-    out << ",\"result\":";
-    AppendJsonString(out, OW::HeroPerks::ResultName(classification.result));
-    out << ",\"selected\":";
-    if (OW::HeroPerks::IsKnown(classification.result))
-        out << (classification.selected ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"tier\":";
-    if (classification.tier && classification.tier[0] != '\0')
-        AppendJsonString(out, classification.tier);
-    else
-        out << "null";
-    out << ",\"key\":";
-    AppendHexOrNull(out, classification.key);
-    out << ",\"signatures\":{"
-        << "\"ordered\":";
-    AppendHexString(out, perk.orderedSignature);
-    out << ",\"cluster\":";
-    AppendHexString(out, perk.clusterSignature);
-    out << ",\"unique_no338\":";
-    AppendHexString(out, perk.uniqueNo338Signature);
-    out << ",\"multiset\":";
-    AppendHexString(out, perk.multisetSignature);
-    out << "},\"keys\":{"
-        << "\"ordered\":";
-    AppendHexString(out, perk.orderedKey);
-    out << ",\"cluster\":";
-    AppendHexString(out, perk.clusterKey);
-    out << ",\"unique_no338\":";
-    AppendHexString(out, perk.uniqueNo338Key);
-    out << ",\"multiset\":";
-    AppendHexString(out, perk.multisetKey);
-    out << ",\"state_code\":";
-    AppendHexString(out, perk.stateCodeKey);
-    out << "},\"research_candidate_signatures\":{";
-    for (size_t index = 0; index < perk.researchCandidateKeyCount; ++index) {
-        if (index != 0)
-            out << ',';
-        const OW::HeroPerks::ResearchCandidateKey& candidate = perk.researchCandidateKeys[index];
-        AppendJsonString(out, candidate.name ? candidate.name : "");
-        out << ':';
-        AppendHexString(out, candidate.signature);
-    }
-    out << "},\"research_candidate_keys\":{";
-    for (size_t index = 0; index < perk.researchCandidateKeyCount; ++index) {
-        if (index != 0)
-            out << ',';
-        const OW::HeroPerks::ResearchCandidateKey& candidate = perk.researchCandidateKeys[index];
-        AppendJsonString(out, candidate.name ? candidate.name : "");
-        out << ':';
-        AppendHexString(out, candidate.key);
-    }
-    out << "},\"checked\":[";
-    for (size_t index = 0; index < classification.checkedCount; ++index) {
-        if (index != 0)
-            out << ',';
-        const OW::HeroPerks::CheckedTier& checked = classification.checked[index];
-        out << "{\"tier\":";
-        AppendJsonString(out, checked.tier ? checked.tier : "");
-        out << ",\"key\":";
-        AppendHexString(out, checked.key);
-        out << ",\"hit\":" << (checked.hit ? "true" : "false")
-            << ",\"collision\":" << (checked.collision ? "true" : "false")
-            << '}';
-    }
-    out << "]}";
+    const auto& cl = perk.classification;
+    const auto& rs = perk.researchSelected;
+    JsonObj j(out);
+    j.B("available", perk.available).B("lookup_ready", perk.lookupReady)
+     .S("policy", OW::HeroPerkLookupSeed::kPolicyName).S("seed_generated_at_utc", OW::HeroPerkLookupSeed::kGeneratedAtUtc)
+     .F("seed_trusted_rows", OW::HeroPerkLookupSeed::kTrustedRows).F("seed_trusted_samples", OW::HeroPerkLookupSeed::kTrustedSamples)
+     .F("seed_source_holdout_known", OW::HeroPerkLookupSeed::kSourceHoldoutKnownSamples)
+     .F("seed_source_holdout_samples", OW::HeroPerkLookupSeed::kSourceHoldoutSamples)
+     .F("seed_source_holdout_false_known", OW::HeroPerkLookupSeed::kSourceHoldoutFalseKnown)
+     .H("skill_base", perk.skillBase)
+     .B("e44_read", perk.e44Read).HS("e44_u32", perk.e44U32).HS("e44_u64", perk.e44U64)
+     .B("e78_read", perk.e78Read).HS("e78_u32", perk.e78U32).HS("e78_u64", perk.e78U64)
+     .Obj("research_selected_boolean", [&](JsonObj& r) {
+         r.S("evidence", "20260615_live_validation_fail_closed").B("supported_hero", rs.supportedHero).B("available", rs.available)
+          .OptB("selected", rs.available, rs.selected).OptS("rule", rs.rule)
+          .Obj("raw", [&](JsonObj& rw) {
+              rw.B("skill_16c2_read", rs.skill16C2Read).HS("skill_16c2_u16", rs.skill16C2)
+                .B("symmetra_02e8_read", rs.symmetra02E8Read).HS("symmetra_02e8_u64", rs.symmetra02E8)
+                .H("component55_base", rs.component55Base).B("component55_270_read", rs.component55_270Read).HS("component55_270_u32", rs.component55_270);
+          });
+     })
+     .Raw("selected_boolean", [&] { AppendMergedSelectedBooleanJson(out, perk.mergedSelected); })
+     .Raw("statescript_ea0c_selected_boolean", [&] { AppendStateScriptEa0cSelectedBooleanJson(out, perk.stateScriptEa0cSelected); })
+     .Raw("ana_headshot_selected_boolean", [&] { AppendAnaHeadshotSelectedBooleanJson(out, perk.anaHeadshotSelected); })
+     .Raw("raw_selected_boolean", [&] { AppendRawSelectedBooleanJson(out, perk.rawSelected); })
+     .Raw("candidate_slot_selected_boolean", [&] { AppendCandidateSlotSelectedBooleanJson(out, perk.candidateSlotSelected); })
+     .Raw("candidate_slots", [&] { AppendCandidateSlotsJson(out, perk); })
+     .S("result", OW::HeroPerks::ResultName(cl.result)).OptB("selected", OW::HeroPerks::IsKnown(cl.result), cl.selected)
+     .OptS("tier", cl.tier).H("key", cl.key)
+     .Obj("signatures", [&](JsonObj& s) {
+         s.HS("ordered", perk.orderedSignature).HS("cluster", perk.clusterSignature)
+          .HS("unique_no338", perk.uniqueNo338Signature).HS("multiset", perk.multisetSignature);
+     }).Obj("keys", [&](JsonObj& k) {
+         k.HS("ordered", perk.orderedKey).HS("cluster", perk.clusterKey)
+          .HS("unique_no338", perk.uniqueNo338Key).HS("multiset", perk.multisetKey).HS("state_code", perk.stateCodeKey);
+     }).Raw("research_candidate_signatures", [&] {
+         out << '{';
+         for (size_t i = 0; i < perk.researchCandidateKeyCount; ++i) {
+             if (i) out << ',';
+             const auto& c = perk.researchCandidateKeys[i];
+             AppendJsonString(out, c.name ? c.name : ""); out << ':'; AppendHexString(out, c.signature);
+         }
+         out << '}';
+     }).Raw("research_candidate_keys", [&] {
+         out << '{';
+         for (size_t i = 0; i < perk.researchCandidateKeyCount; ++i) {
+             if (i) out << ',';
+             const auto& c = perk.researchCandidateKeys[i];
+             AppendJsonString(out, c.name ? c.name : ""); out << ':'; AppendHexString(out, c.key);
+         }
+         out << '}';
+     }).Arr("checked", [&] {
+         for (size_t i = 0; i < cl.checkedCount; ++i) {
+             if (i) out << ',';
+             const auto& ck = cl.checked[i];
+             JsonObj item(out);
+             item.S("tier", ck.tier ? ck.tier : "").HS("key", ck.key).B("hit", ck.hit).B("collision", ck.collision);
+             item.Close();
+         }
+     });
+    j.Close();
 }
 
 std::string BuildLocalJson()
@@ -3107,76 +2173,31 @@ std::string BuildLocalJson()
     const OW::TargetingDetail::FovRuntimeContext fov = OW::TargetingDetail::SnapshotFovRuntimeContext();
     const OW::HeroPerks::State perk{};
     const bool hasLocal = local.address != 0 || local.HeroID != 0 || local.LinkBase != 0;
-    if (!hasLocal)
-        warnings.emplace_back("local entity snapshot is unavailable");
-    if (!fov.valid)
-        warnings.emplace_back("camera/view direction is unavailable");
+    if (!hasLocal) warnings.emplace_back("local entity snapshot is unavailable");
+    if (!fov.valid) warnings.emplace_back("camera/view direction is unavailable");
 
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out, warnings);
-    out << ",\"local\":{";
-    out << "\"hero_id\":";
-    if (local.HeroID != 0)
-        AppendHexString(out, local.HeroID);
-    else
-        out << "null";
-    out << ",\"hero_name\":";
     const std::string heroName = HeroName(local.HeroID, local.LinkBase);
-    if (!heroName.empty())
-        AppendJsonString(out, heroName);
-    else
-        out << "null";
-    out << ",\"health\":";
-    if (hasLocal)
-        AppendNumberOrNull(out, local.PlayerHealth);
-    else
-        out << "null";
-    out << ",\"health_max\":";
-    if (hasLocal)
-        AppendNumberOrNull(out, local.PlayerHealthMax);
-    else
-        out << "null";
-    out << ",\"alive\":";
-    if (hasLocal)
-        out << (local.Alive ? "true" : "false");
-    else
-        out << "null";
-    out << ",\"position\":";
-    if (hasLocal)
-        AppendVectorOrNull(out, local.pos);
-    else
-        out << "null";
-    out << ",\"camera_position\":";
-    if (fov.valid)
-        AppendVectorOrNull(out, fov.camera);
-    else
-        out << "null";
-    out << ",\"view_direction\":";
-    if (fov.valid)
-        AppendVectorOrNull(out, fov.forward);
-    else
-        out << "null";
-    out << ",\"link_base\":";
-    AppendHexOrNull(out, local.LinkBase);
-    out << ",\"skill_base\":";
-    AppendHexOrNull(out, local.SkillBase);
     const bool sojournChargeFresh = local.hero_skill_signals.sojournRailChargeKnown &&
         local.hero_skill_signals.sojournRailChargeTick != 0 &&
         DWORD(GetTickCount() - local.hero_skill_signals.sojournRailChargeTick) <= 250;
-    out << ",\"sojourn_rail_charge\":";
-    if (local.HeroID == OW::eHero::HERO_SOJOURN && sojournChargeFresh &&
-        std::isfinite(local.hero_skill_signals.sojournRailCharge))
-        AppendNumberOrNull(out, local.hero_skill_signals.sojournRailCharge * 100.0f);
-    else
-        out << "null";
-    out << ",\"sojourn_rail_charge_known\":"
-        << ((local.HeroID == OW::eHero::HERO_SOJOURN && sojournChargeFresh) ? "true" : "false");
-    out << ",\"player_controller\":";
-    AppendHexOrNull(out, OW::SDK ? OW::SDK->g_player_controller.load() : 0);
-    out << ",\"ultimate_perk\":";
-    AppendHeroPerkJson(out, perk);
-    out << "}}";
+    out << ",\"local\":";
+    JsonObj j(out);
+    j.OptHS("hero_id", local.HeroID != 0, local.HeroID)
+     .OptS("hero_name", heroName.empty() ? nullptr : heroName.c_str())
+     .OptN("health", hasLocal, local.PlayerHealth).OptN("health_max", hasLocal, local.PlayerHealthMax)
+     .OptB("alive", hasLocal, local.Alive).OptV("position", hasLocal, local.pos)
+     .OptV("camera_position", fov.valid, fov.camera).OptV("view_direction", fov.valid, fov.forward)
+     .H("link_base", local.LinkBase).H("skill_base", local.SkillBase)
+     .OptN("sojourn_rail_charge", local.HeroID == OW::eHero::HERO_SOJOURN && sojournChargeFresh && std::isfinite(local.hero_skill_signals.sojournRailCharge),
+           local.hero_skill_signals.sojournRailCharge * 100.0f)
+     .B("sojourn_rail_charge_known", local.HeroID == OW::eHero::HERO_SOJOURN && sojournChargeFresh)
+     .H("player_controller", OW::SDK ? OW::SDK->g_player_controller.load() : 0)
+     .Raw("ultimate_perk", [&] { AppendHeroPerkJson(out, perk); });
+    j.Close();
+    out << '}';
     return out.str();
 }
 
@@ -3245,168 +2266,77 @@ std::string BuildEntitiesJson(const std::unordered_map<std::string, std::string>
         const OW::c_entity& entity = candidates[index].entity;
         const std::string heroName = HeroName(entity.HeroID, entity.LinkBase);
         const bool syntheticCnTrainingBot =
-            OW::offset::UsesProtectedEntityLayout() &&
-            !entity.HeroBase &&
-            OW::GameData::IsTrainingBotHeroId(entity.HeroID);
-        const bool trainingBot = IsTrainingBotEntity(entity);
-        const bool knownRealHero = IsKnownRealHeroEntity(entity);
-        const bool rotationZero = IsZeroRotation(entity.Rot);
-        const int skeletonValidCount = SkeletonValidCount(entity);
-        out << "{\"key\":";
-        AppendHexString(out, candidates[index].key);
-        out << ",\"roster_key\":";
-        AppendHexOrNull(out, entity.roster_key);
-        out << ",\"participant_key\":";
-        AppendHexOrNull(out, entity.participant_key);
-        out << ",\"match_id\":" << entity.match_id
-            << ",\"actor_generation\":" << entity.actor_generation
-            << ",\"connection_epoch\":" << entity.connection_epoch
-            << ",\"scene_generation\":" << entity.scene_generation
-            << ",\"last_discovered_tick_ms\":" << entity.last_discovered_tick_ms
-            << ",\"body_valid\":" << (entity.HasUsableBody(GetTickCount(),OW::EntitySceneGeneration()) ? "true" : "false")
-            << ",\"publish_sequence\":" << entity.publish_sequence
-            << ",\"actual_scan_generation\":" << entity.actual_scan_generation
-            << ",\"actual_scan_source\":" << unsigned(entity.actual_scan_source)
-            << ",\"anchor_sample_tick_ms\":" << entity.anchor_sample_tick_ms
-            << ",\"read_started_tick_ms\":" << entity.read_started_tick_ms
-            << ",\"read_completed_tick_ms\":" << entity.read_completed_tick_ms
-            << ",\"skeleton_sample_tick_ms\":" << entity.skeleton_sample_tick_ms;
-        out << ",\"skeleton_revision\":" << entity.skeleton_revision
-            << ",\"rotation_valid\":" << (entity.rotation_valid ? "true" : "false")
-            << ",\"skeleton_form\":";
-        AppendJsonString(out, OW::SkeletonSemantics::FormName(entity.skeleton_form));
-        out << ",\"skeleton_status\":";
-        AppendJsonString(out, OW::Skeleton::StatusName(entity.skeleton_status));
-        out << ",\"skeleton_mapping_source\":";
-        AppendJsonString(out, OW::SkeletonSemantics::MappingSource(entity.skeleton_form));
-        out << ",\"skeleton_requested_ids\":";
-        AppendIntArray(out, entity.skeleton_requested_ids);
-        out << ",\"core_anchor_sources\":[";
-        for (size_t slot = 0; slot < entity.core_anchor_source.size(); ++slot) {
-            if (slot) out << ',';
-            const auto source = entity.core_anchor_source[slot];
-            AppendJsonString(out, source == OW::SkeletonSemantics::CoreAnchorSource::ObservedBone ? "observed_bone" :
-                source == OW::SkeletonSemantics::CoreAnchorSource::PositionEstimate ? "position_estimate" : "unavailable");
-        }
-        out << ']';
-        out << ",\"address\":";
-        AppendHexString(out, entity.address);
-        out << ",\"component_parent\":";
-        AppendHexOrNull(out, entity.address);
-        out << ",\"link_parent\":";
-        AppendHexOrNull(out, entity.LinkParent);
-        out << ",\"health_base\":";
-        AppendHexOrNull(out, entity.HealthBase);
-        out << ",\"link_base\":";
-        AppendHexOrNull(out, entity.LinkBase);
-        out << ",\"team_base\":";
-        AppendHexOrNull(out, entity.TeamBase);
-        out << ",\"velocity_base\":";
-        AppendHexOrNull(out, entity.VelocityBase);
-        out << ",\"model_world_valid\":" << (entity.HasCurrentModelWorldTransform()?"true":"false")
-            << ",\"native_hitbox_count\":" << entity.native_hitboxes.shapes.size()
-            << ",\"native_hitbox_tick\":" << entity.native_hitboxes.tick
-            << ",\"native_hitbox_revision\":" << entity.native_hitboxes.skeletonRevision
-            << ",\"bone_count_offset\":" << OW::Skeleton::BoneCountOffset();
-        out << ",\"hero_base\":";
-        AppendHexOrNull(out, entity.HeroBase);
-        out << ",\"bone_base\":";
-        AppendHexOrNull(out, entity.BoneBase);
-        out << ",\"skill_base\":";
-        AppendHexOrNull(out, entity.SkillBase);
-        out << ",\"skill_active\":[" << (entity.skill1act ? "true" : "false") << ','
-            << (entity.skill2act ? "true" : "false") << ']';
-        out << ",\"display_ultimate\":{\"tick\":" << entity.display_ultimate_tick
-            << ",\"valid\":" << (entity.display_ultimate_tick && DWORD(GetTickCount()-entity.display_ultimate_tick)<=1500 ? "true" : "false")
-            << ",\"percent\":";
-        AppendNumberOrNull(out, entity.ultimate);
-        out << '}';
-        out << ",\"cooldown_timers\":[";
-        for (size_t slot = 0; slot < entity.display_cooldowns.size(); ++slot) {
-            if (slot) out << ',';
-            const auto& cd = entity.display_cooldowns[slot];
-            out << "{\"slot\":" << slot << ",\"valid\":" << (cd.Fresh(GetTickCount()) ? "true" : "false")
-                << ",\"estimated\":" << (cd.estimated ? "true" : "false")
-                << ",\"tick\":" << cd.tick << ",\"seconds\":";
-            AppendNumberOrNull(out, cd.Remaining());
-            out << '}';
-        }
-        out << ']';
-        out << ",\"visibility_base\":";
-        AppendHexOrNull(out, entity.VisBase);
-        out << ",\"player_controller_base\":";
-        AppendHexOrNull(out, entity.AngleBase);
-        out << ",\"enemy_angle_base\":";
-        AppendHexOrNull(out, entity.EnemyAngleBase);
-        out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity, false);
-        out << ",\"hero_id\":";
-        AppendHexString(out, entity.HeroID);
-        out << ",\"hero_source\":";
-        AppendJsonString(out, entity.HeroBase ? "component" : (syntheticCnTrainingBot ? "health_fallback" : "missing"));
-        out << ",\"hero_name\":";
-        AppendJsonString(out, heroName.empty() ? "Unknown" : heroName);
-        out << ",\"known_real_hero\":" << (knownRealHero ? "true" : "false")
-            << ",\"training_bot\":" << (trainingBot ? "true" : "false")
-            << ",\"rotation_zero\":" << (rotationZero ? "true" : "false")
-            << ",\"skeleton_valid_count\":" << skeletonValidCount;
-        out << ",\"team\":";
-        AppendJsonString(out, !entity.team_known ? "unknown" : (entity.Team ? "enemy" : "ally"));
-        out << ",\"team_known\":" << (entity.team_known ? "true" : "false");
-        if (query.teamDebug) {
-            out << ",\"team_debug\":";
-            AppendTeamDebugJson(out, entity.TeamBase);
-        }
-        out << ",\"alive\":" << (entity.Alive ? "true" : "false")
-            << ",\"visible\":" << (entity.Vis ? "true" : "false")
-            << ",\"visibility_source\":";
-        AppendJsonString(out, entity.VisBase ? "component" : (syntheticCnTrainingBot ? "synthetic_training_bot" : "missing"));
-        out << ",\"health\":";
-        AppendNumberOrNull(out, entity.PlayerHealth);
-        out << ",\"health_max\":";
-        AppendNumberOrNull(out, entity.PlayerHealthMax);
-        out << ",\"distance_m\":";
-        AppendNumberOrNull(out, candidates[index].distanceM);
-        out << ",\"position\":";
-        AppendVectorOrNull(out, entity.pos);
-        out << ",\"head_position\":";
-        AppendVectorOrNull(out, entity.head_pos);
-        out << ",\"chest_position\":";
-        AppendVectorOrNull(out, entity.chest_pos);
-        out << ",\"rotation_base\":";
-        AppendHexOrNull(out, entity.RotationBase);
-        out << ",\"rotation\":";
-        AppendVectorOrNull(out, entity.Rot);
-        out << ",\"yaw_forward\":";
-        AppendVectorOrNull(out, YawForwardFromRotation(entity.Rot));
-        out << ",\"skeleton\":";
-        AppendSkeletonDiagnosticJson(out, entity, false);
+            OW::offset::UsesProtectedEntityLayout() && !entity.HeroBase && OW::GameData::IsTrainingBotHeroId(entity.HeroID);
         const OW::EntityMotionState motion = OW::TargetingDetail::EstimateMotionState(entity, OW::Vector2{});
         const float groundedBaselineY = DiagnosticGroundedBaselineY(candidates[index].key, entity, motion);
-        out << ",\"velocity\":";
-        AppendVectorOrNull(out, motion.worldVelocity);
-        out << ",\"motion_state\":";
-        AppendJsonString(out, MotionKindName(motion.kind));
-        out << ",\"motion_confidence\":";
-        AppendNumberOrNull(out, motion.confidence);
-        out << ",\"grounded_y_baseline\":";
-        AppendNumberOrNull(out, groundedBaselineY);
-        out << ",\"height_above_ground\":";
-        AppendNumberOrNull(out,
-            IsFiniteVector(entity.pos) && std::isfinite(groundedBaselineY)
-                ? entity.pos.Y - groundedBaselineY
-                : (std::numeric_limits<float>::quiet_NaN)());
-        out << ",\"vertical_velocity_y\":";
-        AppendNumberOrNull(out, motion.verticalVelocity);
-        out << ",\"roster_state\":";
-        AppendJsonString(out, RosterStateName(entity.roster_state));
-        out << ",\"last_scan_seen_tick_ms\":" << entity.last_scan_seen_tick_ms
-            << ",\"last_hot_read_tick_ms\":" << entity.last_hot_read_tick_ms
-            << ",\"scan_seen_gap_ms\":" << entity.scan_seen_gap_ms
-            << ",\"hot_read_gap_ms\":" << entity.hot_read_gap_ms
-            << ",\"consecutive_scan_miss_count\":"
-            << entity.consecutive_scan_miss_count;
-        out << '}';
+        const DWORD nowTick = GetTickCount();
+        JsonObj ej(out);
+        ej.HS("key", candidates[index].key).H("roster_key", entity.roster_key).H("participant_key", entity.participant_key)
+          .F("match_id", entity.match_id).F("actor_generation", entity.actor_generation)
+          .F("connection_epoch", entity.connection_epoch).F("scene_generation", entity.scene_generation)
+          .F("last_discovered_tick_ms", entity.last_discovered_tick_ms)
+          .B("body_valid", entity.HasUsableBody(nowTick, OW::EntitySceneGeneration()))
+          .F("publish_sequence", entity.publish_sequence).F("actual_scan_generation", entity.actual_scan_generation)
+          .F("actual_scan_source", unsigned(entity.actual_scan_source))
+          .F("anchor_sample_tick_ms", entity.anchor_sample_tick_ms).F("read_started_tick_ms", entity.read_started_tick_ms)
+          .F("read_completed_tick_ms", entity.read_completed_tick_ms).F("skeleton_sample_tick_ms", entity.skeleton_sample_tick_ms)
+          .F("skeleton_revision", entity.skeleton_revision).B("rotation_valid", entity.rotation_valid)
+          .S("skeleton_form", OW::SkeletonSemantics::FormName(entity.skeleton_form))
+          .S("skeleton_status", OW::Skeleton::StatusName(entity.skeleton_status))
+          .S("skeleton_mapping_source", OW::SkeletonSemantics::MappingSource(entity.skeleton_form))
+          .Raw("skeleton_requested_ids", [&] { AppendIntArray(out, entity.skeleton_requested_ids); })
+          .Arr("core_anchor_sources", [&] {
+              for (size_t slot = 0; slot < entity.core_anchor_source.size(); ++slot) {
+                  if (slot) out << ',';
+                  const auto src = entity.core_anchor_source[slot];
+                  AppendJsonString(out, src == OW::SkeletonSemantics::CoreAnchorSource::ObservedBone ? "observed_bone" :
+                      src == OW::SkeletonSemantics::CoreAnchorSource::PositionEstimate ? "position_estimate" : "unavailable");
+              }
+          })
+          .HS("address", entity.address).H("component_parent", entity.address).H("link_parent", entity.LinkParent)
+          .H("health_base", entity.HealthBase).H("link_base", entity.LinkBase).H("team_base", entity.TeamBase).H("velocity_base", entity.VelocityBase)
+          .B("model_world_valid", entity.HasCurrentModelWorldTransform())
+          .F("native_hitbox_count", entity.native_hitboxes.shapes.size()).F("native_hitbox_tick", entity.native_hitboxes.tick)
+          .F("native_hitbox_revision", entity.native_hitboxes.skeletonRevision).F("bone_count_offset", OW::Skeleton::BoneCountOffset())
+          .H("hero_base", entity.HeroBase).H("bone_base", entity.BoneBase).H("skill_base", entity.SkillBase)
+          .Arr("skill_active", [&] { out << (entity.skill1act ? "true" : "false") << ',' << (entity.skill2act ? "true" : "false"); })
+          .Obj("display_ultimate", [&](JsonObj& u) {
+              u.F("tick", entity.display_ultimate_tick)
+               .B("valid", entity.display_ultimate_tick && DWORD(nowTick - entity.display_ultimate_tick) <= 1500)
+               .N("percent", entity.ultimate);
+          })
+          .Arr("cooldown_timers", [&] {
+              for (size_t slot = 0; slot < entity.display_cooldowns.size(); ++slot) {
+                  if (slot) out << ',';
+                  const auto& cd = entity.display_cooldowns[slot];
+                  JsonObj c(out);
+                  c.F("slot", slot).B("valid", cd.Fresh(nowTick)).B("estimated", cd.estimated).F("tick", cd.tick).N("seconds", cd.Remaining());
+                  c.Close();
+              }
+          })
+          .H("visibility_base", entity.VisBase).H("player_controller_base", entity.AngleBase).H("enemy_angle_base", entity.EnemyAngleBase)
+          .Raw("enemy_angle_probe", [&] { AppendEnemyAngleProbeJson(out, entity, false); })
+          .HS("hero_id", entity.HeroID)
+          .S("hero_source", entity.HeroBase ? "component" : (syntheticCnTrainingBot ? "health_fallback" : "missing"))
+          .S("hero_name", heroName.empty() ? "Unknown" : heroName)
+          .B("known_real_hero", IsKnownRealHeroEntity(entity)).B("training_bot", IsTrainingBotEntity(entity))
+          .B("rotation_zero", IsZeroRotation(entity.Rot)).F("skeleton_valid_count", SkeletonValidCount(entity))
+          .S("team", !entity.team_known ? "unknown" : (entity.Team ? "enemy" : "ally")).B("team_known", entity.team_known);
+        if (query.teamDebug) ej.Raw("team_debug", [&] { AppendTeamDebugJson(out, entity.TeamBase); });
+        ej.B("alive", entity.Alive).B("visible", entity.Vis)
+          .S("visibility_source", entity.VisBase ? "component" : (syntheticCnTrainingBot ? "synthetic_training_bot" : "missing"))
+          .N("health", entity.PlayerHealth).N("health_max", entity.PlayerHealthMax).N("distance_m", candidates[index].distanceM)
+          .V("position", entity.pos).V("head_position", entity.head_pos).V("chest_position", entity.chest_pos)
+          .H("rotation_base", entity.RotationBase).V("rotation", entity.Rot).V("yaw_forward", YawForwardFromRotation(entity.Rot))
+          .Raw("skeleton", [&] { AppendSkeletonDiagnosticJson(out, entity, false); })
+          .V("velocity", motion.worldVelocity).S("motion_state", MotionKindName(motion.kind)).N("motion_confidence", motion.confidence)
+          .N("grounded_y_baseline", groundedBaselineY)
+          .N("height_above_ground", IsFiniteVector(entity.pos) && std::isfinite(groundedBaselineY) ? entity.pos.Y - groundedBaselineY : (std::numeric_limits<float>::quiet_NaN)())
+          .N("vertical_velocity_y", motion.verticalVelocity).S("roster_state", RosterStateName(entity.roster_state))
+          .F("last_scan_seen_tick_ms", entity.last_scan_seen_tick_ms).F("last_hot_read_tick_ms", entity.last_hot_read_tick_ms)
+          .F("scan_seen_gap_ms", entity.scan_seen_gap_ms).F("hot_read_gap_ms", entity.hot_read_gap_ms)
+          .F("consecutive_scan_miss_count", entity.consecutive_scan_miss_count);
+        ej.Close();
     }
 
     out << "]}";
@@ -3540,218 +2470,67 @@ std::string BuildProjectionDebugJson(const std::unordered_map<std::string, std::
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out, query.warnings);
-    out << ",\"query\":{\"max_distance_m\":";
-    AppendNumberOrNull(out, query.maxDistanceM);
-    out << ",\"team\":";
-    AppendJsonString(out, query.team);
-    out << ",\"limit\":" << query.limit
-        << "},\"hero_summary\":";
-    AppendHeroDiagnosticSummaryJson(out, candidates);
-    out << ",\"screen\":{\"width\":";
-    AppendNumberOrNull(out, window.X);
-    out << ",\"height\":";
-    AppendNumberOrNull(out, window.Y);
-    out << "},\"matrix_chain\":{\"profile\":";
-    AppendJsonString(out, activeOffsets.name);
-    out << ",\"render_backend\":";
-    AppendJsonString(out, OW::offset::RenderBackendName(activeBackend));
-    out << ",\"render_backend_status\":";
-    AppendJsonString(out, V2::Profiles::RenderBackendProbeStatusName(backendState.status));
-    out << ",\"render_backend_raw\":" << backendState.rawValue
-        << ",\"render_backend_raw_valid\":" << (backendState.rawValueValid ? "true" : "false")
-        << ",\"render_backend_manual\":" << (backendState.manualOverride != OW::offset::RenderBackend::Unknown ? "true" : "false");
-    out << ",\"mode\":" << static_cast<int>(viewMatrixMode)
-        << ",\"selected_chain\":";
-    AppendJsonString(out, selectedShortChain ? "camera-projection-short" : "legacy-long");
-    out << ",\"chain_selection\":\"profile-static\""
-        << ",\"published_source\":";
-    AppendJsonString(out, (selectedShortChain || OW::offset::UsesProtectedEntityLayout()) ? "camera_times_projection" : "render_vp");
-    out
-        << ",\"module_base\":";
-    AppendHexOrNull(out, moduleBase);
-    out << ",\"root_rva\":";
-    AppendHexString(out, activeOffsets.Address_viewmatrix_base);
-    out << ",\"root\":";
-    AppendHexOrNull(out, root);
-    out << ",\"decoded\":";
-    AppendHexOrNull(out, decoded);
-    out << ",\"p1\":";
-    AppendHexOrNull(out, p1);
-    out << ",\"p2\":";
-    AppendHexOrNull(out, p2);
-    out << ",\"p3\":";
-    AppendHexOrNull(out, p3);
-    out << ",\"p4\":";
-    AppendHexOrNull(out, p4);
-    out << ",\"direct_render_ptr\":";
-    AppendHexOrNull(out, directRenderPtr);
-    out << ",\"camera_ptr\":";
-    AppendHexOrNull(out, cameraPtr);
-    out << ",\"projection_ptr\":";
-    AppendHexOrNull(out, projectionPtr);
-    out << ",\"published_ptr\":";
-    AppendHexOrNull(out, OW::offset::UsesProtectedEntityLayout() ? 0 : directRenderPtr);
-    out << ",\"published_camera_ptr\":";
-    AppendHexOrNull(out, cameraPtr);
-    out << ",\"direct_read\":" << (directRead ? "true" : "false")
-        << ",\"direct_valid\":" << (directValid ? "true" : "false")
-        << ",\"camera_read\":" << (cameraRead ? "true" : "false")
-        << ",\"camera_valid\":" << (cameraValid ? "true" : "false")
-        << ",\"projection_read\":" << (projectionRead ? "true" : "false")
-        << ",\"projection_valid\":" << (projectionValid ? "true" : "false")
-        << ",\"camera_times_projection_valid\":" << (cameraProjectionValid ? "true" : "false")
-        << ",\"projection_times_camera_valid\":" << (projectionCameraValid ? "true" : "false")
-        << ",\"published_valid\":" << (publishedValid ? "true" : "false")
-        << ",\"published_camera_valid\":" << (publishedCameraValid ? "true" : "false")
-        << ",\"camera_position\":";
-    AppendVectorOrNull(out, cameraPos);
-    out << ",\"camera_forward\":";
-    AppendVectorOrNull(out, cameraForward);
-    out << ",\"projection_fov\":";
-    AppendProjectionFovJson(out, projection, projectionRead, window);
-    out << "},\"entities\":[";
-
-    for (size_t index = 0; index < candidates.size(); ++index) {
-        if (index != 0)
-            out << ',';
-        const OW::c_entity& entity = candidates[index].entity;
-        const std::string heroName = HeroName(entity.HeroID, entity.LinkBase);
-        const bool trainingBot = IsTrainingBotEntity(entity);
-        const bool knownRealHero = IsKnownRealHeroEntity(entity);
-        const bool rotationZero = IsZeroRotation(entity.Rot);
-        const int skeletonValidCount = SkeletonValidCount(entity);
-        const OW::Vector3 rootPos = entity.pos;
-        const OW::Vector3 headPos = entity.head_pos;
-        const OW::Vector3 chestPos = entity.chest_pos;
-        const float forwardDotRoot = IsFiniteVector(rootPos) && IsFiniteVector(cameraPos) && IsFiniteVector(cameraForward)
-            ? Dot(rootPos - cameraPos, cameraForward)
-            : std::numeric_limits<float>::quiet_NaN();
-        const float forwardDotChest = IsFiniteVector(chestPos) && IsFiniteVector(cameraPos) && IsFiniteVector(cameraForward)
-            ? Dot(chestPos - cameraPos, cameraForward)
-            : std::numeric_limits<float>::quiet_NaN();
-
-        out << "{\"key\":";
-        AppendHexString(out, candidates[index].key);
-        out << ",\"address\":";
-        AppendHexString(out, entity.address);
-        out << ",\"hero_id\":";
-        AppendHexString(out, entity.HeroID);
-        out << ",\"hero_name\":";
-        AppendJsonString(out, heroName.empty() ? "Unknown" : heroName);
-        out << ",\"known_real_hero\":" << (knownRealHero ? "true" : "false")
-            << ",\"training_bot\":" << (trainingBot ? "true" : "false")
-            << ",\"rotation_zero\":" << (rotationZero ? "true" : "false")
-            << ",\"skeleton_valid_count\":" << skeletonValidCount;
-        out << ",\"team\":";
-        AppendJsonString(out, !entity.team_known ? "unknown" : (entity.Team ? "enemy" : "ally"));
-        out << ",\"team_known\":" << (entity.team_known ? "true" : "false");
-        out << ",\"alive\":" << (entity.Alive ? "true" : "false")
-            << ",\"visible\":" << (entity.Vis ? "true" : "false")
-            << ",\"health\":";
-        AppendNumberOrNull(out, entity.PlayerHealth);
-        out << ",\"health_max\":";
-        AppendNumberOrNull(out, entity.PlayerHealthMax);
-        out << ",\"distance_m\":";
-        AppendNumberOrNull(out, candidates[index].distanceM);
-        out << ",\"forward_dot_root\":";
-        AppendNumberOrNull(out, forwardDotRoot);
-        out << ",\"forward_dot_chest\":";
-        AppendNumberOrNull(out, forwardDotChest);
-        out << ",\"rotation_base\":";
-        AppendHexOrNull(out, entity.RotationBase);
-        out << ",\"rotation\":";
-        AppendVectorOrNull(out, entity.Rot);
-        out << ",\"yaw_forward\":";
-        AppendVectorOrNull(out, YawForwardFromRotation(entity.Rot));
-        out << ",\"enemy_angle_base\":";
-        AppendHexOrNull(out, entity.EnemyAngleBase);
-        out << ",\"enemy_angle_probe\":";
-        AppendEnemyAngleProbeJson(out, entity, true);
-        out << ",\"skeleton\":";
-        AppendSkeletonDiagnosticJson(out, entity, true);
-        out << ",\"positions\":{\"root\":";
-        AppendVectorOrNull(out, rootPos);
-        out << ",\"head\":";
-        AppendVectorOrNull(out, headPos);
-        out << ",\"chest\":";
-        AppendVectorOrNull(out, chestPos);
-        out << "},\"projection\":{\"root\":";
-        AppendProjectionSetJson(out,
-            rootPos,
-            window,
-            published,
-            publishedValid,
-            directRender,
-            directRead,
-            directValid,
-            cameraProjection,
-            composedRead,
-            cameraProjectionValid,
-            projectionCamera,
-            composedRead,
-            projectionCameraValid);
-        out << ",\"head\":";
-        AppendProjectionSetJson(out,
-            headPos,
-            window,
-            published,
-            publishedValid,
-            directRender,
-            directRead,
-            directValid,
-            cameraProjection,
-            composedRead,
-            cameraProjectionValid,
-            projectionCamera,
-            composedRead,
-            projectionCameraValid);
-        out << ",\"chest\":";
-        AppendProjectionSetJson(out,
-            chestPos,
-            window,
-            published,
-            publishedValid,
-            directRender,
-            directRead,
-            directValid,
-            cameraProjection,
-            composedRead,
-            cameraProjectionValid,
-            projectionCamera,
-            composedRead,
-            projectionCameraValid);
-        out << "}}";
-    }
-
-    out << "]}";
+    JsonObj top(out, false); top.first = false;
+    top.Obj("query", [&](JsonObj& j) { j.N("max_distance_m", query.maxDistanceM).S("team", query.team).F("limit", query.limit); })
+        .Raw("hero_summary", [&] { AppendHeroDiagnosticSummaryJson(out, candidates); })
+        .Obj("screen", [&](JsonObj& j) { j.N("width", window.X).N("height", window.Y); })
+        .Obj("matrix_chain", [&](JsonObj& mc) {
+            mc.S("profile", activeOffsets.name).S("render_backend", OW::offset::RenderBackendName(activeBackend))
+              .S("render_backend_status", V2::Profiles::RenderBackendProbeStatusName(backendState.status))
+              .F("render_backend_raw", backendState.rawValue).B("render_backend_raw_valid", backendState.rawValueValid)
+              .B("render_backend_manual", backendState.manualOverride != OW::offset::RenderBackend::Unknown)
+              .F("mode", static_cast<int>(viewMatrixMode))
+              .S("selected_chain", selectedShortChain ? "camera-projection-short" : "legacy-long")
+              .S("chain_selection", "profile-static")
+              .S("published_source", (selectedShortChain || OW::offset::UsesProtectedEntityLayout()) ? "camera_times_projection" : "render_vp")
+              .H("module_base", moduleBase).HS("root_rva", activeOffsets.Address_viewmatrix_base)
+              .H("root", root)
+              .H("decoded", decoded).H("p1", p1).H("p2", p2).H("p3", p3).H("p4", p4)
+              .H("direct_render_ptr", directRenderPtr).H("camera_ptr", cameraPtr).H("projection_ptr", projectionPtr)
+              .H("published_ptr", OW::offset::UsesProtectedEntityLayout() ? 0 : directRenderPtr).H("published_camera_ptr", cameraPtr)
+              .B("direct_read", directRead).B("direct_valid", directValid).B("camera_read", cameraRead).B("camera_valid", cameraValid)
+              .B("projection_read", projectionRead).B("projection_valid", projectionValid)
+              .B("camera_times_projection_valid", cameraProjectionValid).B("projection_times_camera_valid", projectionCameraValid)
+              .B("published_valid", publishedValid).B("published_camera_valid", publishedCameraValid)
+              .V("camera_position", cameraPos).V("camera_forward", cameraForward)
+              .Raw("projection_fov", [&] { AppendProjectionFovJson(out, projection, projectionRead, window); });
+        })
+        .Arr("entities", [&] {
+            auto appendProj = [&](const OW::Vector3& pt) {
+                AppendProjectionSetJson(out, pt, window, published, publishedValid,
+                    directRender, directRead, directValid,
+                    cameraProjection, composedRead, cameraProjectionValid,
+                    projectionCamera, composedRead, projectionCameraValid);
+            };
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (i) out << ',';
+                const OW::c_entity& e = candidates[i].entity;
+                const std::string heroName = HeroName(e.HeroID, e.LinkBase);
+                const auto fdot = [&](const OW::Vector3& p) {
+                    return IsFiniteVector(p) && IsFiniteVector(cameraPos) && IsFiniteVector(cameraForward)
+                        ? Dot(p - cameraPos, cameraForward) : std::numeric_limits<float>::quiet_NaN();
+                };
+                JsonObj ej(out);
+                ej.HS("key", candidates[i].key).HS("address", e.address).HS("hero_id", e.HeroID)
+                  .S("hero_name", heroName.empty() ? "Unknown" : heroName)
+                  .B("known_real_hero", IsKnownRealHeroEntity(e)).B("training_bot", IsTrainingBotEntity(e))
+                  .B("rotation_zero", IsZeroRotation(e.Rot)).F("skeleton_valid_count", SkeletonValidCount(e))
+                  .S("team", !e.team_known ? "unknown" : (e.Team ? "enemy" : "ally")).B("team_known", e.team_known)
+                  .B("alive", e.Alive).B("visible", e.Vis).N("health", e.PlayerHealth).N("health_max", e.PlayerHealthMax)
+                  .N("distance_m", candidates[i].distanceM).N("forward_dot_root", fdot(e.pos)).N("forward_dot_chest", fdot(e.chest_pos))
+                  .H("rotation_base", e.RotationBase).V("rotation", e.Rot).V("yaw_forward", YawForwardFromRotation(e.Rot))
+                  .H("enemy_angle_base", e.EnemyAngleBase)
+                  .Raw("enemy_angle_probe", [&] { AppendEnemyAngleProbeJson(out, e, true); })
+                  .Raw("skeleton", [&] { AppendSkeletonDiagnosticJson(out, e, true); })
+                  .Obj("positions", [&](JsonObj& p) { p.V("root", e.pos).V("head", e.head_pos).V("chest", e.chest_pos); })
+                  .Obj("projection", [&](JsonObj& p) {
+                      p.Raw("root", [&] { appendProj(e.pos); }).Raw("head", [&] { appendProj(e.head_pos); }).Raw("chest", [&] { appendProj(e.chest_pos); });
+                  });
+                ej.Close();
+            }
+        });
+    out << '}';
     return out.str();
-}
-
-struct MatrixSweepProjection {
-    bool ok = false;
-    ProjectionRawSample head{};
-    ProjectionRawSample root{};
-    ProjectionRawSample chest{};
-};
-
-MatrixSweepProjection ProjectEntityForSweep(
-    const OW::Matrix& matrix,
-    const OW::c_entity& entity,
-    const OW::Vector2& window,
-    bool rowMajor)
-{
-    MatrixSweepProjection projection{};
-    projection.head = rowMajor
-        ? ProjectRawRowMajor(matrix, entity.head_pos, window)
-        : ProjectRaw(matrix, entity.head_pos, window);
-    projection.root = rowMajor
-        ? ProjectRawRowMajor(matrix, entity.pos, window)
-        : ProjectRaw(matrix, entity.pos, window);
-    projection.chest = rowMajor
-        ? ProjectRawRowMajor(matrix, entity.chest_pos, window)
-        : ProjectRaw(matrix, entity.chest_pos, window);
-    projection.ok = projection.head.ok && projection.root.ok && projection.chest.finite;
-    return projection;
 }
 
 std::optional<std::pair<size_t, OW::c_entity>> FindTargetEntity(
@@ -3796,154 +2575,50 @@ void AppendTargetObjectJson(std::ostringstream& out, std::vector<std::string>* w
             warnings->emplace_back("target angular error is unavailable");
     }
 
-    out << "{\"selected_index\":";
-    if (target)
-        out << target->first;
-    else if (lock.entityIndex >= 0)
-        out << lock.entityIndex;
-    else if (candidate.valid && candidate.entityIndex >= 0)
-        out << candidate.entityIndex;
-    else
-        out << "null";
-    out << ",\"selected_key\":";
+    JsonObj j(out);
+    if (target) j.F("selected_index", target->first);
+    else if (lock.entityIndex >= 0) j.F("selected_index", lock.entityIndex);
+    else if (candidate.valid && candidate.entityIndex >= 0) j.F("selected_index", candidate.entityIndex);
+    else j.Null("selected_index");
     uint64_t selectedKey = target ? EntityKey(target->second) : lock.entityKey;
-    if (selectedKey == 0 && candidate.valid)
-        selectedKey = candidate.entityKey;
-    AppendHexOrNull(out, selectedKey);
-    out << ",\"lock_active\":" << (lock.active ? "true" : "false");
+    if (selectedKey == 0 && candidate.valid) selectedKey = candidate.entityKey;
+    j.H("selected_key", selectedKey).B("lock_active", lock.active);
 
     if (target || candidate.valid) {
         const OW::c_entity& entity = target ? target->second : candidate.entitySnapshot;
-        const bool candidateMatches =
-            candidate.valid &&
-            candidate.entityKey != 0 &&
-            candidate.entityKey == selectedKey;
+        const bool cm = candidate.valid && candidate.entityKey != 0 && candidate.entityKey == selectedKey;
         OW::Vector3 aimPoint = entity.head_pos;
-        if (!IsFiniteVector(aimPoint) || aimPoint == OW::Vector3(0, 0, 0))
-            aimPoint = entity.chest_pos;
-        if (!IsFiniteVector(aimPoint) || aimPoint == OW::Vector3(0, 0, 0))
-            aimPoint = entity.pos;
+        if (!IsFiniteVector(aimPoint) || aimPoint == OW::Vector3(0, 0, 0)) aimPoint = entity.chest_pos;
+        if (!IsFiniteVector(aimPoint) || aimPoint == OW::Vector3(0, 0, 0)) aimPoint = entity.pos;
 
-        out << ",\"health\":";
-        AppendNumberOrNull(out, entity.PlayerHealth);
-        out << ",\"distance_m\":";
         const float distance = IsFiniteVector(entity.pos) && IsFiniteVector(local.pos)
-            ? entity.pos.DistTo(local.pos)
-            : (std::numeric_limits<float>::quiet_NaN)();
-        AppendNumberOrNull(out, distance);
-        out << ",\"aim_point\":";
-        AppendVectorOrNull(out, aimPoint);
-        out << ",\"angular_error_deg\":";
-        if (fov.valid && IsFiniteVector(aimPoint))
-            AppendNumberOrNull(out, OW::TargetingDetail::FovScoreDeg(fov, aimPoint));
-        else
-            out << "null";
-        out << ",\"effective_fov_deg\":";
-        if (candidateMatches)
-            AppendNumberOrNull(out, candidate.effectiveFovDeg);
-        else
-            out << "null";
-        out << ",\"dynamic_fov\":" << (candidateMatches && candidate.dynamicFov ? "true" : "false");
-        out << ",\"dynamic_fov_preset_id\":";
-        if (candidateMatches && candidate.dynamicFovPresetId >= 0)
-            out << candidate.dynamicFovPresetId;
-        else
-            out << "null";
-        out << ",\"candidate_fov_score_deg\":";
-        if (candidateMatches)
-            AppendNumberOrNull(out, candidate.fovScore);
-        else
-            out << "null";
-        out << ",\"raw_aim_point\":";
-        if (candidateMatches)
-            AppendVectorOrNull(out, candidate.rawAimPoint);
-        else
-            out << "null";
-        out << ",\"predicted_aim_point\":";
-        if (candidateMatches)
-            AppendVectorOrNull(out, candidate.predictedAimPoint);
-        else
-            out << "null";
-        out << ",\"final_aim_point\":";
-        if (candidateMatches)
-            AppendVectorOrNull(out, candidate.aimPoint);
-        else
-            out << "null";
+            ? entity.pos.DistTo(local.pos) : (std::numeric_limits<float>::quiet_NaN)();
+        const OW::WeaponSpec* weaponSpec = cm ? candidate.weaponSpec : nullptr;
+        const OW::ProjectileRuntimeSpec projectile = OW::TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local, false);
+        const bool predictionEnabled = cm && OW::ResolvePredictionEnabled(
+            OW::ClampPredictionOverride(OW::Config::View_aimbotPredictionMode()), weaponSpec, OW::Config::View_Prediction());
+        const OW::Motion::EntityMotionEstimate motion = cm ? OW::Motion::EstimateEntityMotion(candidate.entitySnapshot) : OW::Motion::EntityMotionEstimate{};
+        const OW::Vector3 targetVelocity = cm ? OW::TargetingDetail::AccelerationAwareVelocity(candidate.entitySnapshot, candidate.distance, projectile.projectileSpeed) : OW::Vector3{};
+        const OW::LeadTimingEstimate timing = cm ? OW::TargetingDetail::EstimateLeadTimingForAimPoint(candidate.rawAimPoint, false) : OW::LeadTimingEstimate{};
 
-        const OW::WeaponSpec* weaponSpec = candidateMatches ? candidate.weaponSpec : nullptr;
-        const OW::ProjectileRuntimeSpec projectile =
-            OW::TargetingDetail::ResolveProjectileRuntimeSpec(weaponSpec, local, false);
-        const bool predictionEnabled = candidateMatches &&
-            OW::ResolvePredictionEnabled(
-                OW::ClampPredictionOverride(OW::Config::View_aimbotPredictionMode()),
-                weaponSpec,
-                OW::Config::View_Prediction());
-        const OW::Motion::EntityMotionEstimate motion =
-            candidateMatches
-                ? OW::Motion::EstimateEntityMotion(candidate.entitySnapshot)
-                : OW::Motion::EntityMotionEstimate{};
-        const OW::Vector3 targetVelocity =
-            candidateMatches
-                ? OW::TargetingDetail::AccelerationAwareVelocity(
-                    candidate.entitySnapshot,
-                    candidate.distance,
-                    projectile.projectileSpeed)
-                : OW::Vector3{};
-        const OW::LeadTimingEstimate timing =
-            candidateMatches
-                ? OW::TargetingDetail::EstimateLeadTimingForAimPoint(candidate.rawAimPoint, false)
-                : OW::LeadTimingEstimate{};
-
-        out << ",\"prediction_enabled\":";
-        if (candidateMatches)
-            out << (predictionEnabled ? "true" : "false");
-        else
-            out << "null";
-        out << ",\"projectile_speed\":";
-        if (candidateMatches)
-            AppendNumberOrNull(out, projectile.projectileSpeed);
-        else
-            out << "null";
-        out << ",\"gravity\":";
-        if (candidateMatches)
-            out << (projectile.gravity ? "true" : "false");
-        else
-            out << "null";
-        out << ",\"motion_source\":";
-        if (candidateMatches)
-            AppendJsonString(out, OW::TargetingDetail::MotionVelocitySourceName(motion.velocitySource));
-        else
-            out << "null";
-        out << ",\"motion_confidence\":";
-        if (candidateMatches)
-            AppendNumberOrNull(out, motion.confidence);
-        else
-            out << "null";
-        out << ",\"target_velocity\":";
-        if (candidateMatches)
-            AppendVectorOrNull(out, targetVelocity);
-        else
-            out << "null";
-        out << ",\"lead_timing_ms\":";
-        if (candidateMatches) {
-            out << "{\"settle\":";
-            AppendNumberOrNull(out, timing.estimatedSettleMs);
-            out << ",\"input\":" << timing.inputDelayMs
-                << ",\"prefire\":";
-            AppendNumberOrNull(out, timing.preFireDelayMs);
-            out << '}';
-        } else {
-            out << "null";
-        }
+        j.N("health", entity.PlayerHealth).N("distance_m", distance).V("aim_point", aimPoint)
+         .OptN("angular_error_deg", fov.valid && IsFiniteVector(aimPoint), fov.valid && IsFiniteVector(aimPoint) ? OW::TargetingDetail::FovScoreDeg(fov, aimPoint) : 0.0f)
+         .OptN("effective_fov_deg", cm, candidate.effectiveFovDeg).B("dynamic_fov", cm && candidate.dynamicFov);
+        if (cm && candidate.dynamicFovPresetId >= 0) j.F("dynamic_fov_preset_id", candidate.dynamicFovPresetId);
+        else j.Null("dynamic_fov_preset_id");
+        j.OptN("candidate_fov_score_deg", cm, candidate.fovScore)
+         .OptV("raw_aim_point", cm, candidate.rawAimPoint).OptV("predicted_aim_point", cm, candidate.predictedAimPoint).OptV("final_aim_point", cm, candidate.aimPoint)
+         .OptB("prediction_enabled", cm, predictionEnabled).OptN("projectile_speed", cm, projectile.projectileSpeed).OptB("gravity", cm, projectile.gravity)
+         .OptS("motion_source", cm ? OW::TargetingDetail::MotionVelocitySourceName(motion.velocitySource) : nullptr)
+         .OptN("motion_confidence", cm, motion.confidence).OptV("target_velocity", cm, targetVelocity);
+        if (cm) j.Obj("lead_timing_ms", [&](JsonObj& lt) { lt.N("settle", timing.estimatedSettleMs).F("input", timing.inputDelayMs).N("prefire", timing.preFireDelayMs); });
+        else j.Null("lead_timing_ms");
     } else {
-        out << ",\"health\":null,\"distance_m\":null,\"aim_point\":null,\"angular_error_deg\":null"
-            << ",\"raw_aim_point\":null,\"predicted_aim_point\":null,\"final_aim_point\":null"
-            << ",\"prediction_enabled\":null,\"projectile_speed\":null,\"gravity\":null"
-            << ",\"motion_source\":null,\"motion_confidence\":null,\"target_velocity\":null"
-            << ",\"lead_timing_ms\":null";
+        for (const char* k : {"health","distance_m","aim_point","angular_error_deg","raw_aim_point","predicted_aim_point","final_aim_point",
+                              "prediction_enabled","projectile_speed","gravity","motion_source","motion_confidence","target_velocity","lead_timing_ms"})
+            j.Null(k);
     }
-
-    out << '}';
+    j.Close();
 }
 
 std::string BuildTargetJson()
@@ -4205,82 +2880,37 @@ std::string BuildExtrapolationJson()
     std::ostringstream out;
     out.imbue(std::locale::classic());
     AppendCommonStart(out);
-    out << ",\"config\":{"
-        << "\"enabled\":" << (cfg.enabled ? "true" : "false")
-        << ",\"mode\":" << cfg.mode
-        << ",\"mode_name\":";
-    AppendJsonString(out, OW::Extrapolation::ModeName(extCfg.mode));
-    out << ",\"pipeline_latency_ms\":";
-    AppendNumberOrNull(out, cfg.pipelineLatencyMs);
-    out << ",\"max_horizon_ms\":";
-    AppendNumberOrNull(out, cfg.maxHorizonMs);
-    out << ",\"max_displacement_m\":";
-    AppendNumberOrNull(out, cfg.maxDisplacementM);
-    out << ",\"accel_weight\":";
-    AppendNumberOrNull(out, cfg.accelWeight);
-    out << ",\"reversal_damp_ms\":";
-    AppendNumberOrNull(out, cfg.reversalDampMs);
-    out << ",\"stationary_deadband_mps\":";
-    AppendNumberOrNull(out, cfg.stationaryDeadbandMps);
-    out << ",\"ballistic_gravity\":" << (cfg.ballisticGravity ? "true" : "false")
-        << ",\"embree_world_clip\":" << (cfg.embreeWorldClip ? "true" : "false")
-        << ",\"sim_clock_sync\":" << (cfg.simClockSync ? "true" : "false")
-        << ",\"apply_to_triggerbot\":" << (cfg.applyToTriggerbot ? "true" : "false")
-        << ",\"visual_debug_overlay\":" << (cfg.visualDebugOverlay ? "true" : "false")
-        << "},\"simulation_clock\":{"
-        << "\"status\":";
-    AppendJsonString(out, OW::SimulationClock::StatusName(sim.status));
-    out << ",\"valid\":" << (sim.valid ? "true" : "false")
-        << ",\"level_context\":";
-    AppendHexOrNull(out, sim.levelContext);
-    out << ",\"server_system_manager\":";
-    AppendHexOrNull(out, sim.serverSystemManager);
-    out << ",\"interp_context\":";
-    AppendHexOrNull(out, sim.interpContext);
-    out << ",\"current_tick\":" << sim.currentTick
-        << ",\"subtick_us\":" << sim.subtickUs
-        << ",\"base_delay_ms\":";
-    AppendNumberOrNull(out, sim.baseDelayMs);
-    out << ",\"cached_ind_ms\":";
-    AppendNumberOrNull(out, sim.cachedIndMs);
-    out << ",\"measured_tick_hz\":";
-    AppendNumberOrNull(out, sim.measuredTickHz);
-    out << ",\"tick_advance_count\":" << sim.tickAdvanceCount
-        << ",\"read_count\":" << sim.readCount
-        << ",\"reject_count\":" << sim.rejectCount
-        << "},\"runtime_telemetry\":{"
-        << "\"active\":" << (tele.active ? "true" : "false")
-        << ",\"regime\":";
-    AppendJsonString(out, OW::Extrapolation::RegimeName(tele.lastRegime));
-    out << ",\"sample_age_ms\":";
-    AppendNumberOrNull(out, tele.lastSampleAgeMs);
-    out << ",\"pipeline_lead_ms\":";
-    AppendNumberOrNull(out, tele.lastPipelineLeadMs);
-    out << ",\"applied_horizon_ms\":";
-    AppendNumberOrNull(out, tele.lastAppliedHorizonMs);
-    out << ",\"displacement_cm\":";
-    AppendNumberOrNull(out, tele.lastDisplacementCm);
-    out << ",\"confidence\":";
-    AppendNumberOrNull(out, tele.lastConfidence);
-    out << ",\"eval_count\":" << tele.evalCount
-        << ",\"validation_samples\":" << tele.validationSamples
-        << ",\"raw_mae_cm\":";
-    AppendNumberOrNull(out, tele.rawMaeCm);
-    out << ",\"extrap_mae_cm\":";
-    AppendNumberOrNull(out, tele.extrapMaeCm);
-    out << "},\"probe_entities\":[";
-
+    JsonObj root(out, false); root.first = false;
+    root.Obj("config", [&](JsonObj& j) {
+        j.B("enabled", cfg.enabled).F("mode", cfg.mode).S("mode_name", OW::Extrapolation::ModeName(extCfg.mode))
+         .N("pipeline_latency_ms", cfg.pipelineLatencyMs).N("max_horizon_ms", cfg.maxHorizonMs)
+         .N("max_displacement_m", cfg.maxDisplacementM).N("accel_weight", cfg.accelWeight)
+         .N("reversal_damp_ms", cfg.reversalDampMs).N("stationary_deadband_mps", cfg.stationaryDeadbandMps)
+         .B("ballistic_gravity", cfg.ballisticGravity).B("embree_world_clip", cfg.embreeWorldClip)
+         .B("sim_clock_sync", cfg.simClockSync).B("apply_to_triggerbot", cfg.applyToTriggerbot)
+         .B("visual_debug_overlay", cfg.visualDebugOverlay);
+    }).Obj("simulation_clock", [&](JsonObj& j) {
+        j.S("status", OW::SimulationClock::StatusName(sim.status)).B("valid", sim.valid)
+         .H("level_context", sim.levelContext).H("server_system_manager", sim.serverSystemManager).H("interp_context", sim.interpContext)
+         .F("current_tick", sim.currentTick).F("subtick_us", sim.subtickUs)
+         .N("base_delay_ms", sim.baseDelayMs).N("cached_ind_ms", sim.cachedIndMs).N("measured_tick_hz", sim.measuredTickHz)
+         .F("tick_advance_count", sim.tickAdvanceCount).F("read_count", sim.readCount).F("reject_count", sim.rejectCount);
+    }).Obj("runtime_telemetry", [&](JsonObj& j) {
+        j.B("active", tele.active).S("regime", OW::Extrapolation::RegimeName(tele.lastRegime))
+         .N("sample_age_ms", tele.lastSampleAgeMs).N("pipeline_lead_ms", tele.lastPipelineLeadMs)
+         .N("applied_horizon_ms", tele.lastAppliedHorizonMs).N("displacement_cm", tele.lastDisplacementCm)
+         .N("confidence", tele.lastConfidence).F("eval_count", tele.evalCount).F("validation_samples", tele.validationSamples)
+         .N("raw_mae_cm", tele.rawMaeCm).N("extrap_mae_cm", tele.extrapMaeCm);
+    });
     OW::Extrapolation::OnlineValidationStats probeStats{};
-    {
+    root.Arr("probe_entities", [&] {
         std::lock_guard<std::mutex> lock(probeMutex);
         bool first = true;
         for (const auto& entity : frame->entities) {
-            if (!entity.Alive || entity.address == 0 || !entity.body_valid)
-                continue;
-            const OW::Vector3 root = entity.pos;
+            if (!entity.Alive || entity.address == 0 || !entity.body_valid) continue;
+            const OW::Vector3 rootPos = entity.pos;
             const OW::Vector3 bone = (entity.head_pos != OW::Vector3{}) ? entity.head_pos : entity.chest_pos;
-            if (root == OW::Vector3{} || bone == OW::Vector3{})
-                continue;
+            if (rootPos == OW::Vector3{} || bone == OW::Vector3{}) continue;
             OW::Extrapolation::Input in{};
             in.actorKey = OW::TargetingDetail::StableTargetKey(entity);
             in.actorGeneration = entity.actor_generation;
@@ -4291,56 +2921,33 @@ std::string BuildExtrapolationJson()
             in.simTick = entity.sim_tick;
             in.simSubtickUs = entity.sim_subtick_us;
             in.simClockValid = entity.sim_clock_valid;
-            in.rootPos = root;
+            in.rootPos = rootPos;
             in.aimBonePos = bone;
             in.reportedVelocity = entity.velocity;
             in.motionState = OW::TargetingDetail::EstimateMotionState(entity, OW::Vector2{});
             in.horizonKind = OW::Extrapolation::WeaponHorizonKind::HitscanOrBeam;
             in.allowWorldClip = embreeReady;
             const auto res = probeEngine.Evaluate(
-                in,
-                extCfg,
-                embreeReady ? &OW::ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr,
-                embreeSnap.get());
+                in, extCfg, embreeReady ? &OW::ExtrapolationRuntime::EmbreeWorldClipTrampoline : nullptr, embreeSnap.get());
             if (!first) out << ',';
             first = false;
-            out << "{\"key\":";
-            AppendHexOrNull(out, in.actorKey);
-            out << ",\"hero_name\":";
-            AppendJsonString(out, HeroName(entity.HeroID, entity.LinkBase));
-            out << ",\"regime\":";
-            AppendJsonString(out, OW::Extrapolation::RegimeName(res.regime));
-            out << ",\"speed_mps\":";
-            AppendNumberOrNull(out, res.filteredVelocity.Size());
-            out << ",\"sample_age_ms\":";
-            AppendNumberOrNull(out, res.sampleAgeMs);
-            out << ",\"applied_horizon_ms\":";
-            AppendNumberOrNull(out, res.appliedHorizonMs);
-            out << ",\"displacement_cm\":";
-            AppendNumberOrNull(out, res.displacement.Size() * 100.0f);
-            out << ",\"confidence\":";
-            AppendNumberOrNull(out, res.confidence);
-            out << ",\"used_sim_clock\":" << (res.usedSimClock ? "true" : "false")
-                << ",\"clipped_by_world\":" << (res.clippedByWorld ? "true" : "false")
-                << ",\"reversal\":" << (res.reversalDetected ? "true" : "false")
-                << '}';
+            JsonObj pe(out);
+            pe.H("key", in.actorKey).S("hero_name", HeroName(entity.HeroID, entity.LinkBase))
+              .S("regime", OW::Extrapolation::RegimeName(res.regime)).N("speed_mps", res.filteredVelocity.Size())
+              .N("sample_age_ms", res.sampleAgeMs).N("applied_horizon_ms", res.appliedHorizonMs)
+              .N("displacement_cm", res.displacement.Size() * 100.0f).N("confidence", res.confidence)
+              .B("used_sim_clock", res.usedSimClock).B("clipped_by_world", res.clippedByWorld).B("reversal", res.reversalDetected);
+            pe.Close();
         }
         probeStats = probeEngine.Stats();
-    }
-    out << "],\"probe_validation\":{"
-        << "\"eval_count\":" << probeStats.evalCount
-        << ",\"validation_samples\":" << probeStats.validationSamples
-        << ",\"raw_mae_cm\":";
-    AppendNumberOrNull(out, probeStats.rawMaeMeters * 100.0f);
-    out << ",\"extrap_mae_cm\":";
-    AppendNumberOrNull(out, probeStats.extrapMaeMeters * 100.0f);
-    out << ",\"reversal_damp_count\":" << probeStats.reversalDampCount
-        << ",\"strafe_damp_count\":" << probeStats.strafeDampCount
-        << ",\"world_clip_count\":" << probeStats.worldClipCount
-        << ",\"wall_push_suppressed_count\":" << probeStats.wallPushSuppressedCount
-        << ",\"airborne_ballistic_count\":" << probeStats.airborneBallisticCount
-        << ",\"teleport_reset_count\":" << probeStats.teleportResetCount
-        << "}}";
+    }).Obj("probe_validation", [&](JsonObj& j) {
+        j.F("eval_count", probeStats.evalCount).F("validation_samples", probeStats.validationSamples)
+         .N("raw_mae_cm", probeStats.rawMaeMeters * 100.0f).N("extrap_mae_cm", probeStats.extrapMaeMeters * 100.0f)
+         .F("reversal_damp_count", probeStats.reversalDampCount).F("strafe_damp_count", probeStats.strafeDampCount)
+         .F("world_clip_count", probeStats.worldClipCount).F("wall_push_suppressed_count", probeStats.wallPushSuppressedCount)
+         .F("airborne_ballistic_count", probeStats.airborneBallisticCount).F("teleport_reset_count", probeStats.teleportResetCount);
+    });
+    out << '}';
     return out.str();
 }
 
