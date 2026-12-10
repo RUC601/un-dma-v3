@@ -41,7 +41,7 @@ struct StaticTakeoverConfig {
     float alignmentThreshold = 0.65f;      // Cosine alignment between player A->B vector and target C [0, 1]
     float takeoverFovDeg = 12.0f;          // Maximum remaining angle to target for A->B->C continuation
     bool microAdjustHandsOff = true;       // Keep hands off tiny player micro-adjustments
-    float microAdjustThresholdDeg = 0.65f; // Angle below which microAdjustHandsOff suppresses takeover
+    float microAdjustThresholdDeg = 0.85f; // Angle below which microAdjustHandsOff suppresses takeover
 
     bool operator==(const StaticTakeoverConfig&) const = default;
 };
@@ -111,7 +111,7 @@ inline StaticTakeoverConfig NormalizeStaticTakeoverConfig(StaticTakeoverConfig c
         : 12.0f;
     cfg.microAdjustThresholdDeg = std::isfinite(cfg.microAdjustThresholdDeg)
         ? (std::clamp)(cfg.microAdjustThresholdDeg, 0.0f, 5.0f)
-        : 0.65f;
+        : 0.85f;
     return cfg;
 }
 

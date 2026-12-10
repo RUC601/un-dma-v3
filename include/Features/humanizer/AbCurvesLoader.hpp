@@ -61,12 +61,15 @@ public:
     //   1. `explicitDllPath` (if non-empty)
     //   2. Executable directory (`<exe_dir>/abcurves.dll`)
     //   3. Current working directory (`./abcurves.dll`)
-    // Validates C ABI compatibility (major == 1, minor >= 4) and binds all
-    // required planner + segment + renderer symbols.
+    // Validates C ABI compatibility (major == 1, minor >= 4) and binds core ABI
+    // plus decoupled planner (`ABC_CAP_PLANNER`) and renderer (`ABC_CAP_RENDERER`)
+    // symbol groups independently. Succeeds if core ABI and at least one group bind.
     bool Load(const std::string& explicitDllPath = {});
     void Unload();
 
     bool IsLoaded() const noexcept { return moduleHandle_ != nullptr && valid_; }
+    bool HasPlannerApi() const noexcept { return IsLoaded() && plannerApiReady_; }
+    bool HasRendererApi() const noexcept { return IsLoaded() && rendererApiReady_; }
     const AbCurvesFunctionTable& Api() const noexcept { return api_; }
     const Abi::abc_version_info& VersionInfo() const noexcept { return versionInfo_; }
     const std::string& LoadedPath() const noexcept { return loadedPath_; }
@@ -78,6 +81,8 @@ public:
 private:
     void* moduleHandle_ = nullptr; // HMODULE stored opaquely to keep header Windows.h-free
     bool valid_ = false;
+    bool plannerApiReady_ = false;
+    bool rendererApiReady_ = false;
     AbCurvesFunctionTable api_{};
     Abi::abc_version_info versionInfo_{};
     std::string loadedPath_;

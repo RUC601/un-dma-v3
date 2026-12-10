@@ -57,11 +57,16 @@ public:
             actorGeneration_ = actorGeneration;
             boneId_ = boneId;
 
+            const float safeHardCap = std::isfinite(cfg.hardCapMeters)
+                ? (std::max)(0.0f, cfg.hardCapMeters) : 0.035f;
+            const float safeMaxFrac = std::isfinite(cfg.maxFractionOfHitWindow)
+                ? std::clamp(cfg.maxFractionOfHitWindow, 0.05f, 0.45f) : 0.30f;
+            const float safeSigmaFrac = std::isfinite(cfg.sigmaFractionOfHitWindow)
+                ? std::clamp(cfg.sigmaFractionOfHitWindow, 0.02f, 0.30f) : 0.14f;
             const float maxR = (std::min)(
-                cfg.hardCapMeters,
-                effectiveHitWindowMeters * std::clamp(cfg.maxFractionOfHitWindow, 0.05f, 0.45f));
-            const float sigma = effectiveHitWindowMeters *
-                std::clamp(cfg.sigmaFractionOfHitWindow, 0.02f, 0.30f);
+                safeHardCap,
+                effectiveHitWindowMeters * safeMaxFrac);
+            const float sigma = effectiveHitWindowMeters * safeSigmaFrac;
 
             float dx = prng_.NextTruncatedGaussian(0.0f, sigma, -maxR, maxR);
             float dy = prng_.NextTruncatedGaussian(0.0f, sigma * 0.85f, -maxR, maxR);

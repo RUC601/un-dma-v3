@@ -35,8 +35,15 @@ public:
     }
 
     float NextUniform(float minVal, float maxVal) noexcept {
-        if (maxVal <= minVal) return minVal;
-        return minVal + (maxVal - minVal) * NextUnitFloat();
+        const float safeMin = std::isfinite(minVal) ? minVal : 0.0f;
+        const float safeMax = std::isfinite(maxVal) ? maxVal : safeMin;
+        if (safeMax <= safeMin) return safeMin;
+        const double dMin = static_cast<double>(safeMin);
+        const double dMax = static_cast<double>(safeMax);
+        const double sample = dMin + (dMax - dMin) * static_cast<double>(NextUnitFloat());
+        return std::isfinite(sample)
+            ? std::clamp(static_cast<float>(sample), safeMin, safeMax)
+            : safeMin;
     }
 
     // Standard normal N(0, 1) via Box-Muller transform.
@@ -57,25 +64,36 @@ public:
 
     // Truncated Gaussian clamped to [minVal, maxVal].
     float NextTruncatedGaussian(float mean, float sigma, float minVal, float maxVal) noexcept {
-        if (maxVal <= minVal) return minVal;
+        const float safeMin = std::isfinite(minVal) ? minVal : 0.0f;
+        const float safeMax = std::isfinite(maxVal) ? maxVal : safeMin;
+        if (safeMax <= safeMin) return safeMin;
+        const float safeMean = std::isfinite(mean)
+            ? mean
+            : static_cast<float>(0.5 * (static_cast<double>(safeMin) + static_cast<double>(safeMax)));
         if (!std::isfinite(sigma) || sigma <= 0.0f) {
-            return std::clamp(mean, minVal, maxVal);
+            return std::clamp(safeMean, safeMin, safeMax);
         }
         for (int attempt = 0; attempt < 8; ++attempt) {
-            const float sample = mean + sigma * NextGaussian();
-            if (sample >= minVal && sample <= maxVal) {
+            const float sample = safeMean + sigma * NextGaussian();
+            if (std::isfinite(sample) && sample >= safeMin && sample <= safeMax) {
                 return sample;
             }
         }
-        return std::clamp(mean + sigma * NextGaussian(), minVal, maxVal);
+        const float fallback = safeMean + sigma * NextGaussian();
+        return std::isfinite(fallback) ? std::clamp(fallback, safeMin, safeMax) : std::clamp(safeMean, safeMin, safeMax);
     }
 
     // Log-normal sample parameterized by target arithmetic mean and std dev, clamped to [minVal, maxVal].
     float NextClampedLogNormal(float targetMean, float targetSigma, float minVal, float maxVal) noexcept {
-        if (maxVal <= minVal) return minVal;
+        const float safeMin = std::isfinite(minVal) ? minVal : 0.0f;
+        const float safeMax = std::isfinite(maxVal) ? maxVal : safeMin;
+        if (safeMax <= safeMin) return safeMin;
         if (!std::isfinite(targetMean) || targetMean <= 1e-4f ||
             !std::isfinite(targetSigma) || targetSigma <= 1e-4f) {
-            return std::clamp(targetMean, minVal, maxVal);
+            const float fallbackMean = std::isfinite(targetMean)
+                ? targetMean
+                : static_cast<float>(0.5 * (static_cast<double>(safeMin) + static_cast<double>(safeMax)));
+            return std::clamp(fallbackMean, safeMin, safeMax);
         }
         const double m = static_cast<double>(targetMean);
         const double s = static_cast<double>(targetSigma);
@@ -85,12 +103,14 @@ public:
         const double muLn = std::log(m) - 0.5 * sigmaSq;
         for (int attempt = 0; attempt < 8; ++attempt) {
             const double val = std::exp(muLn + sigmaLn * static_cast<double>(NextGaussian()));
-            if (std::isfinite(val) && val >= minVal && val <= maxVal) {
+            if (std::isfinite(val) && val >= safeMin && val <= safeMax) {
                 return static_cast<float>(val);
             }
         }
         const double fallback = std::exp(muLn + sigmaLn * static_cast<double>(NextGaussian()));
-        return std::clamp(static_cast<float>(fallback), minVal, maxVal);
+        if (!std::isfinite(fallback))
+            return std::clamp(targetMean, safeMin, safeMax);
+        return std::clamp(static_cast<float>(fallback), safeMin, safeMax);
     }
 
 private:

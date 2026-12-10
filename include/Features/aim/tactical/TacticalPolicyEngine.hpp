@@ -6,11 +6,12 @@
 #include "Features/aim/tactical/AirborneTacticalPolicy.hpp"
 #include "Features/aim/tactical/EmbreePeekHoldEngine.hpp"
 #include "Features/aim/tactical/InitiationTakeoverGate.hpp"
-#include "Features/aim/tactical/PostKillInertiaController.hpp"
+#include "Features/aim/tactical/KinematicTailController.hpp"
 #include "Features/aim/tactical/RandomizedReactionGate.hpp"
 #include "Features/aim/tactical/SessionTelemetryGuard.hpp"
 #include "Features/aim/tactical/TargetPointMicroOffset.hpp"
 #include "Game/AimArchitecture.hpp"
+#include "Game/BehaviorPreset.hpp"
 #include "Game/EmbreeWorldScene.hpp"
 #include "Utils/Types.hpp"
 
@@ -24,10 +25,52 @@ struct TacticalPolicyConfig {
     EmbreePeekHoldConfig peekHold{};
     AirbornePolicyConfig airborne{};
     PostKillInertiaConfig postKillInertia{};
+    OW::Remake::TailMotionConfig tailMotion{};
     RandomizedReactionConfig reaction{};
     TargetMicroOffsetConfig microOffset{};
     bool telemetryGuardEnabled = true;
 };
+
+// Overlays preset-owned tactical, tail-inertia, and ABCurves-static overrides cleanly
+// onto base global TacticalPolicyConfig while preserving global master & telemetry switches.
+inline TacticalPolicyConfig ApplyBehaviorPresetTacticalOverrides(
+    const TacticalPolicyConfig& baseCfg,
+    const OW::Remake::BehaviorPreset& preset) noexcept {
+    TacticalPolicyConfig out = baseCfg;
+    const auto& tac = preset.tactical;
+
+    out.peekHold.enabled = tac.embreePeekHold;
+    out.peekHold.shoulderPeekMaxExposure = tac.shoulderPeekMaxExposure;
+    out.peekHold.shoulderPeekMaxMs = tac.shoulderPeekMaxMs;
+    out.peekHold.dynamicParkMarginMinM = tac.dynamicParkMarginM;
+    out.peekHold.dynamicParkMarginMaxM = (std::max)(out.peekHold.dynamicParkMarginMaxM, tac.dynamicParkMarginM);
+    out.peekHold.baseParkMarginM = tac.dynamicParkMarginM;
+
+    out.airborne.enabled = tac.airborneMixedPolicy;
+    out.airborne.hitscanSingleHoldLandingProb = tac.airborneHoldProb;
+
+    out.reaction.enabled = tac.randomizedReaction;
+    out.reaction.standardMeanMs = tac.reactionStdMeanMs;
+    out.reaction.standardSigmaMs = tac.reactionStdSigmaMs;
+    out.reaction.highMobilityMeanMs = tac.reactionHiMobMeanMs;
+    out.reaction.highMobilitySigmaMs = tac.reactionHiMobSigmaMs;
+    out.reaction.preparedHoldMeanMs = tac.reactionPreparedMeanMs;
+
+    out.microOffset.enabled = tac.targetMicroOffset;
+
+    out.postKillInertia.enabled = preset.tailMotion.postKillEnabled;
+    out.postKillInertia.lagMinMs = preset.tailMotion.postKillLagMinMs;
+    out.postKillInertia.lagMaxMs = preset.tailMotion.postKillLagMaxMs;
+    out.postKillInertia.decayTauMs = preset.tailMotion.postKillDecayTauMs;
+    out.tailMotion = preset.tailMotion;
+
+    out.initiation.minSpeedDegPerSec = preset.abCurvesStaticMinSpeedDegPerSec;
+    out.initiation.alignmentThreshold = preset.abCurvesStaticAlignThreshold;
+    out.initiation.takeoverFovDeg = preset.abCurvesStaticTakeoverFovDeg;
+    out.initiation.microAdjustHandsOff = preset.abCurvesStaticMicroHandsOff;
+    out.initiation.microAdjustThresholdDeg = preset.abCurvesStaticMicroThresholdDeg;
+    return out;
+}
 
 struct TacticalTickInput {
     const TargetCandidate* candidate = nullptr;
@@ -43,6 +86,8 @@ struct TacticalTickInput {
     float yawCountsPerRad = 1000.0f;
     float pitchCountsPerRad = 1000.0f;
     bool staticTakeoverMode = false;
+    // Set true when Stage 3 ContinuousAnchorResolver already owns spatial positioning.
+    bool skipMicroOffset = false;
 };
 
 struct TacticalTickDecision {
@@ -63,7 +108,7 @@ class TacticalPolicyEngine {
 public:
     explicit TacticalPolicyEngine(uint64_t seed = 0xC0FFEE1234567890ULL) noexcept
         : airborne_(seed ^ 0x1111ULL),
-          postKillInertia_(seed ^ 0x2222ULL),
+          kinematicTail_(seed ^ 0x2222ULL),
           reaction_(seed ^ 0x3333ULL),
           microOffset_(seed ^ 0x4444ULL) {}
 
@@ -71,7 +116,7 @@ public:
         initiation_.Reset();
         peekHold_.Reset();
         airborne_.Reset();
-        postKillInertia_.Reset();
+        kinematicTail_.Reset();
         microOffset_.Reset();
     }
 
@@ -123,8 +168,9 @@ public:
         }
 
         // 3. Low-frequency Gaussian micro-offset fixed per target lock (skipped during PreAim /
-        //    landing pre-hold / multipoint edge targeting).
-        if (cand.tier == VisibilityTier::Engageable &&
+        //    landing pre-hold / multipoint edge targeting / ContinuousAnchor ownership).
+        if (!in.skipMicroOffset &&
+            cand.tier == VisibilityTier::Engageable &&
             !out.suppressPull &&
             !out.airborne.overrideAimPoint) {
             out.effectiveAimPoint = microOffset_.Apply(
@@ -165,7 +211,9 @@ public:
     EmbreePeekHoldEngine& PeekHold() noexcept { return peekHold_; }
     AirborneTacticalPolicy& Airborne() noexcept { return airborne_; }
     InitiationTakeoverGate& InitiationGate() noexcept { return initiation_; }
-    PostKillInertiaController& PostKillInertia() noexcept { return postKillInertia_; }
+    KinematicTailController& KinematicTail() noexcept { return kinematicTail_; }
+    const KinematicTailController& KinematicTail() const noexcept { return kinematicTail_; }
+    KinematicTailController& PostKillInertia() noexcept { return kinematicTail_; }
     RandomizedReactionGate& Reaction() noexcept { return reaction_; }
     TargetPointMicroOffset& MicroOffset() noexcept { return microOffset_; }
     SessionTelemetryGuard& TelemetryGuard() noexcept { return telemetryGuard_; }
@@ -176,7 +224,7 @@ private:
     InitiationTakeoverGate initiation_{};
     EmbreePeekHoldEngine peekHold_{};
     AirborneTacticalPolicy airborne_{};
-    PostKillInertiaController postKillInertia_{};
+    KinematicTailController kinematicTail_{};
     RandomizedReactionGate reaction_{};
     TargetPointMicroOffset microOffset_{};
     SessionTelemetryGuard telemetryGuard_{};

@@ -23,6 +23,11 @@ namespace OW {
     bool HasUrgentGameMouseSensitivityRequest() noexcept;
     GameSensitivityRequestStatus SnapshotGameSensitivityRequestStatus() noexcept;
     bool ServicePendingGameMouseSensitivityRequest();
+    void ObserveRuntimeMicroTickEmittedPacket(int dx,
+                                              int dy,
+                                              std::uint64_t timestampUs,
+                                              float yawCountsPerRad,
+                                              float pitchCountsPerRad) noexcept;
 }
 namespace AimbotDetail {
     void LogMagneticTriggerQuantizationReset(
@@ -96,7 +101,11 @@ namespace AimbotDetail {
     };
     bool IsZeroVector(const OW::Vector3& value);
     bool IsInputVkDown(int vk, int keySetting = -1);
-    void MoveAimDelta(const OW::Vector3& current_angle, const OW::Vector3& target_angle, int move_time_ms = -1);
+    void MoveAimDelta(const OW::Vector3& current_angle,
+                      const OW::Vector3& target_angle,
+                      int move_time_ms = -1,
+                      bool fromTail = false,
+                      const OW::Vector3* full_target_angle = nullptr);
     bool IsPrimaryTargetActionable(OW::c_entity& target);
     bool IsPrimaryTargetSnapshotActionable(const OW::c_entity& target);
     AimData BuildAimData(const OW::Vector3& world_target,

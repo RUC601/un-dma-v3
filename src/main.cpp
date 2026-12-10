@@ -51,6 +51,7 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "Game/Offsets.hpp"       // offset constants
 #include "output/OutputRuntime.hpp" // single-owner Output runtime controller
 #include "output/MicroTickOutputPacer.hpp" // 1kHz QPC output pacer lifecycle
+#include "Features/ghost/GhostRuntime.hpp" // 1kHz Ghost passive sensitivity compression lifecycle
 #include "Features/humanizer/HumanizerRuntime.hpp" // 1kHz humanizer lifecycle
 #include "Utils/Config.hpp"       // OW::Config
 #include "Utils/ProcessConnection.hpp"
@@ -136,6 +137,49 @@ namespace {
         }
     }
 
+    std::wstring Utf8OrAcpToWide(const std::string& text)
+    {
+        if (text.empty())
+            return {};
+        const auto convert = [&](UINT codePage, DWORD flags) -> std::wstring {
+            const int len = MultiByteToWideChar(
+                codePage, flags, text.data(), static_cast<int>(text.size()), nullptr, 0);
+            if (len <= 0)
+                return {};
+            std::wstring out(static_cast<size_t>(len), L'\0');
+            if (MultiByteToWideChar(
+                    codePage, flags, text.data(), static_cast<int>(text.size()), out.data(), len) <= 0) {
+                return {};
+            }
+            return out;
+        };
+        std::wstring wide = convert(CP_UTF8, MB_ERR_INVALID_CHARS);
+        if (!wide.empty())
+            return wide;
+        return convert(CP_ACP, 0);
+    }
+
+    void ShowConfigLoadFailureDialog(const std::string& configPathForLog,
+                                     const std::string& errorDetail)
+    {
+        std::wstring body = L"UNDMA V3 配置加载失败，程序已安全退出（原配置文件未被覆盖）。\n"
+                            L"Failed to load configuration. Startup aborted and original files were preserved.\n\n";
+        body += L"Config: ";
+        body += Utf8OrAcpToWide(configPathForLog);
+        body += L"\n";
+        if (!errorDetail.empty()) {
+            body += L"Error: ";
+            body += Utf8OrAcpToWide(errorDetail);
+            body += L"\n";
+        }
+        body += L"\n请检查配置文件或查看同目录日志 undma_v3_diag.log。";
+        MessageBoxW(
+            nullptr,
+            body.c_str(),
+            L"UNDMA V3 - Config Load Failed",
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    }
+
     bool HasCommandLineFlag(int argc, char** argv, const char* flag)
     {
         for (int index = 1; index < argc; ++index) {
@@ -177,7 +221,7 @@ namespace {
         static constexpr const char* kHeroAvatarNames[] = {
             "Ana", "Anran", "Ashe", "Baptiste", "Bastion", "Brigitte",
             "Cassidy", "Doctrine", "Domina", "Doomfist", "D.Va", "D.Mon", "Echo", "Emre",
-            "Freja", "Genji", "Hanzo", "Hazard", "Illari", "Jetpack Cat",
+            "Freja", "Genji", "Hanzo", "Hazard", "Hudson", "Illari", "Jetpack Cat",
             "Junker Queen", "Junkrat", "Juno", "Kiriko", "LifeWeaver",
             "Lucio", "Mauga", "Mei", "Mercy", "Mizuki", "Moira", "Orisa",
             "Pharah", "Ramattra", "Reaper", "Reinhardt", "Roadhog",
@@ -298,6 +342,8 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     V2::Runtime::RestoreNativeOutlineBeforeShutdown();
     OW::RequestRuntimeShutdown([] {
         OW::SetRuntimeOutputSessionEnabled(false);
+        OW::Ghost::ActiveGhostRuntime().AbortImmediate(
+            OW::Ghost::GhostReleaseReason::Disconnected);
         OW::RuntimeMicroTickPacer().EmergencyStop();
         OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
             OW::Humanizer::HumanizerTransition::HardReset);
@@ -310,8 +356,11 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     V2::Alerts::Stop();
     V2::Runtime::DrainProcessRuntimeWorkers(reason);
     OW::SetOutputRuntimeLifecycleHooks({});
+    OW::Ghost::ActiveGhostRuntime().Stop();
     OW::RuntimeMicroTickPacer().Stop();
     OW::RuntimeMicroTickPacer().ClearStepCallback();
+    OW::RuntimeMicroTickPacer().ClearEmitObserver();
+    OW::RuntimeMicroTickPacer().ClearAutoDisarmPredicate();
     OW::RuntimeMicroTickPacer().SetIntentEngine(nullptr);
     OW::Humanizer::ActiveHumanizerRuntime().CancelTextureCalibration();
     OW::Humanizer::ActiveHumanizerRuntime().Backend().Shutdown();
@@ -355,7 +404,7 @@ static int RunConfigCheckCli()
     const auto* cassCadence = OW::RuntimeWeaponCadenceTable().Find("cassidy_peacekeeper");
     std::printf("[CONFIG] cassMouse5 behavior=%d key=%d action=%d keepFiring=%d smoothPct=%.3f behaviorPresetId=%d shotClampMs=%.3f postFireDelayMs=%.3f cadenceMs=%.3f evidence=compiled_catalog_not_live\n",
         cassFlick.aimBehavior, cassFlick.key, cassFlick.trigger.action, cassFlick.keepFiring ? 1 : 0,
-        cassFlick.smooth, cassFlick.aimBehaviorPresetId, cassFlick.flickShotClampMs, cassFlick.flickPostFireDelayMs,
+        cassFlick.smooth, cassFlick.behaviorRef.presetId, cassFlick.flickShotClampMs, cassFlick.flickPostFireDelayMs,
         cassCadence && cassCadence->triggerCycleIntervalMs ? *cassCadence->triggerCycleIntervalMs : 0.0f);
     const auto printOffsetProfile = [](const OW::offset::RuntimeOffsetProfile& profile) {
         std::printf("[OFFSETS] profile=%s team=0x%02X playerController=0x%02X rotation=0x%02X link=0x%02X health=0x%02X hero=0x%02X entityRoot=0x%llX\n",
@@ -405,12 +454,14 @@ static int RunConfigCheckCli()
             profile.projectionFromRender ? "render-output" : "context-primary");
     };
     printOffsetProfile(OW::offset::Active());
-    std::printf("[CONFIG] countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d\n",
+    std::printf("[CONFIG] countsPerRadian=%.6f calibratedCountsPerRadian=%.6f gameMouseSensitivity=%.6f referenceGameSensitivity=%.6f autoScaleByGameSensitivity=%d autoScopedZoomCompensation=%d scopedRelativeSensitivityPercent=%.2f\n",
         OW::Config::outputCountsPerRadian,
         OW::Config::calibratedCountsPerRadian,
         OW::Config::gameMouseSensitivity,
         OW::Config::referenceGameSensitivity,
-        OW::Config::autoScaleByGameSensitivity ? 1 : 0);
+        OW::Config::autoScaleByGameSensitivity ? 1 : 0,
+        OW::Config::autoScopedZoomCompensation ? 1 : 0,
+        OW::Config::scopedRelativeSensitivityPercent);
     std::printf("[CONFIG] commandPort=%d effectiveMonitorPort=%d monitorPortSetting=%d manualOverride=%d\n",
         OW::Config::outputPort,
         OW::Config::EffectiveOutputMonitorPort(),
@@ -428,11 +479,14 @@ static int RunConfigCheckCli()
         static_cast<unsigned int>(OW::kSkeletonBoneAllMask));
     const OW::AimStartLimiterProfile trackingStartLimiter =
         OW::Config::ResolveAimStartLimiterProfile(OW::Config::kAimBehaviorTracking);
-    const OW::Config::AimBehaviorPreset* trackingBehaviorPreset =
-        OW::Config::ActiveAimBehaviorPreset(OW::Config::kAimBehaviorTracking);
-    std::printf("[CONFIG] trackingStartLimiter source=%s presetId=%d enabled=%d initialCapDegPerSec=%.3f capRiseDegPerSec2=%.3f restartOnTargetChange=%d\n",
-        trackingBehaviorPreset ? "behavior-preset" : "class-default",
-        trackingBehaviorPreset ? trackingBehaviorPreset->id : -1,
+    const OW::Remake::BehaviorPreset trackingBehaviorPreset =
+        OW::Config::ResolveBehaviorPreset(OW::Config::View_activeBehaviorRef());
+    std::printf("[CONFIG] trackingStartLimiter source=behavior-preset presetId=%d gate=%s planner=%s renderer=%s speedScale=%.1f enabled=%d initialCapDegPerSec=%.3f capRiseDegPerSec2=%.3f restartOnTargetChange=%d\n",
+        trackingBehaviorPreset.id,
+        OW::Remake::EngagementGateName(trackingBehaviorPreset.engagementGate),
+        OW::Remake::TrajectoryPlannerName(trackingBehaviorPreset.planner),
+        OW::Remake::OutputRendererName(trackingBehaviorPreset.renderer),
+        trackingBehaviorPreset.speedScale,
         trackingStartLimiter.enabled ? 1 : 0,
         trackingStartLimiter.initialCapDegPerSec,
         trackingStartLimiter.capRiseDegPerSec2,
@@ -648,8 +702,17 @@ int main(int argc, char** argv)
     const std::string configPath = OW::Config::ConfigPath();
     const std::string configPathForLog = AbsolutePathForLog(configPath);
     if (OW::Config::LoadConfig(configPath) != OW::Config::ConfigLoadResult::Loaded) {
-        Diagnostics::Error("Config load failed: %s", OW::Config::LastPersistenceError().c_str());
+        const std::string loadError = OW::Config::LastPersistenceError();
+        std::fprintf(stderr, "[FATAL] Config load failed (%s): %s\n",
+            configPathForLog.c_str(), loadError.c_str());
+        Diagnostics::Error("Config load failed (%s): %s",
+            configPathForLog.c_str(), loadError.c_str());
         shutdownEarlyDiagnosticsAndTrace();
+        if (!V2::Launcher::enabled &&
+            runSeconds == 0 &&
+            !HasCommandLineFlag(argc, argv, "--ray-probe")) {
+            ShowConfigLoadFailureDialog(configPathForLog, loadError);
+        }
         return EXIT_FAILURE;
     }
     if (HasCommandLineFlag(argc, argv, "--ray-probe")) {

@@ -94,6 +94,8 @@ void AbCurvesLoader::Unload()
         moduleHandle_ = nullptr;
     }
     valid_ = false;
+    plannerApiReady_ = false;
+    rendererApiReady_ = false;
     api_ = {};
     versionInfo_ = {};
     loadedPath_.clear();
@@ -149,48 +151,60 @@ bool AbCurvesLoader::Load(const std::string& explicitDllPath)
     }
 
     AbCurvesFunctionTable table{};
-    std::string missing;
-    bool ok = true;
+    std::string missingCore;
+    std::string missingPlanner;
+    std::string missingRenderer;
 
-    ok &= BindSymbol(loaded, "abc_get_version", table.get_version, true, missing);
-    ok &= BindSymbol(loaded, "abc_check_abi", table.check_abi, true, missing);
-    ok &= BindSymbol(loaded, "abc_status_message", table.status_message, true, missing);
-    ok &= BindSymbol(loaded, "abc_last_error", table.last_error, true, missing);
+    bool coreOk = true;
+    coreOk &= BindSymbol(loaded, "abc_get_version", table.get_version, true, missingCore);
+    coreOk &= BindSymbol(loaded, "abc_check_abi", table.check_abi, true, missingCore);
+    coreOk &= BindSymbol(loaded, "abc_status_message", table.status_message, true, missingCore);
+    coreOk &= BindSymbol(loaded, "abc_last_error", table.last_error, true, missingCore);
 
-    BindSymbol(loaded, "abc_model_load", table.model_load, false, missing);
-    ok &= BindSymbol(loaded, "abc_model_load_embedded", table.model_load_embedded, true, missing);
-    BindSymbol(loaded, "abc_model_get_info", table.model_get_info, false, missing);
-    ok &= BindSymbol(loaded, "abc_model_release", table.model_release, true, missing);
+    bool plannerOk = true;
+    BindSymbol(loaded, "abc_model_load", table.model_load, false, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_model_load_embedded", table.model_load_embedded, true, missingPlanner);
+    BindSymbol(loaded, "abc_model_get_info", table.model_get_info, false, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_model_release", table.model_release, true, missingPlanner);
 
-    ok &= BindSymbol(loaded, "abc_planner_options_init", table.planner_options_init, true, missing);
-    ok &= BindSymbol(loaded, "abc_planner_create", table.planner_create, true, missing);
-    ok &= BindSymbol(loaded, "abc_planner_destroy", table.planner_destroy, true, missing);
-    ok &= BindSymbol(loaded, "abc_planner_reset", table.planner_reset, true, missing);
-    BindSymbol(loaded, "abc_planner_reset_session", table.planner_reset_session, false, missing);
-    ok &= BindSymbol(loaded, "abc_planner_reinitialize", table.planner_reinitialize, true, missing);
-    ok &= BindSymbol(loaded, "abc_prepare_history", table.prepare_history, true, missing);
+    plannerOk &= BindSymbol(loaded, "abc_planner_options_init", table.planner_options_init, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_planner_create", table.planner_create, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_planner_destroy", table.planner_destroy, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_planner_reset", table.planner_reset, true, missingPlanner);
+    BindSymbol(loaded, "abc_planner_reset_session", table.planner_reset_session, false, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_planner_reinitialize", table.planner_reinitialize, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_prepare_history", table.prepare_history, true, missingPlanner);
 
-    ok &= BindSymbol(loaded, "abc_segment_options_init", table.segment_options_init, true, missing);
-    ok &= BindSymbol(loaded, "abc_segment_create", table.segment_create, true, missing);
-    ok &= BindSymbol(loaded, "abc_segment_destroy", table.segment_destroy, true, missing);
-    ok &= BindSymbol(loaded, "abc_segment_submit_observation", table.segment_submit_observation, true, missing);
-    BindSymbol(loaded, "abc_segment_required_capacity", table.segment_required_capacity, false, missing);
-    ok &= BindSymbol(loaded, "abc_segment_next", table.segment_next, true, missing);
-    BindSymbol(loaded, "abc_segment_get_state", table.segment_get_state, false, missing);
-    ok &= BindSymbol(loaded, "abc_segment_reset_session", table.segment_reset_session, true, missing);
-    BindSymbol(loaded, "abc_segment_clear_pending_observations", table.segment_clear_pending_observations, false, missing);
+    plannerOk &= BindSymbol(loaded, "abc_segment_options_init", table.segment_options_init, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_segment_create", table.segment_create, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_segment_destroy", table.segment_destroy, true, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_segment_submit_observation", table.segment_submit_observation, true, missingPlanner);
+    BindSymbol(loaded, "abc_segment_required_capacity", table.segment_required_capacity, false, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_segment_next", table.segment_next, true, missingPlanner);
+    BindSymbol(loaded, "abc_segment_get_state", table.segment_get_state, false, missingPlanner);
+    plannerOk &= BindSymbol(loaded, "abc_segment_reset_session", table.segment_reset_session, true, missingPlanner);
+    BindSymbol(loaded, "abc_segment_clear_pending_observations", table.segment_clear_pending_observations, false, missingPlanner);
 
-    BindSymbol(loaded, "abc_renderer_create", table.renderer_create, false, missing);
-    ok &= BindSymbol(loaded, "abc_renderer_create_embedded", table.renderer_create_embedded, true, missing);
-    ok &= BindSymbol(loaded, "abc_renderer_destroy", table.renderer_destroy, true, missing);
-    ok &= BindSymbol(loaded, "abc_renderer_set_profile", table.renderer_set_profile, true, missing);
-    ok &= BindSymbol(loaded, "abc_renderer_reset", table.renderer_reset, true, missing);
-    ok &= BindSymbol(loaded, "abc_renderer_step", table.renderer_step, true, missing);
-    BindSymbol(loaded, "abc_renderer_step_batch", table.renderer_step_batch, false, missing);
-    BindSymbol(loaded, "abc_segment_render", table.segment_render, false, missing);
+    bool rendererOk = true;
+    BindSymbol(loaded, "abc_renderer_create", table.renderer_create, false, missingRenderer);
+    rendererOk &= BindSymbol(loaded, "abc_renderer_create_embedded", table.renderer_create_embedded, true, missingRenderer);
+    rendererOk &= BindSymbol(loaded, "abc_renderer_destroy", table.renderer_destroy, true, missingRenderer);
+    rendererOk &= BindSymbol(loaded, "abc_renderer_set_profile", table.renderer_set_profile, true, missingRenderer);
+    rendererOk &= BindSymbol(loaded, "abc_renderer_reset", table.renderer_reset, true, missingRenderer);
+    rendererOk &= BindSymbol(loaded, "abc_renderer_step", table.renderer_step, true, missingRenderer);
+    BindSymbol(loaded, "abc_renderer_step_batch", table.renderer_step_batch, false, missingRenderer);
+    BindSymbol(loaded, "abc_segment_render", table.segment_render, false, missingRenderer);
 
-    if (!ok) {
-        lastError_ = "abcurves.dll missing required C ABI exports: " + missing;
+    if (!coreOk) {
+        lastError_ = "abcurves.dll missing required core C ABI exports: " + missingCore;
+        FreeLibrary(loaded);
+        loadedPath_.clear();
+        return false;
+    }
+
+    if (!plannerOk && !rendererOk) {
+        lastError_ = "abcurves.dll missing both planner (" + missingPlanner +
+                     ") and renderer (" + missingRenderer + ") C ABI exports";
         FreeLibrary(loaded);
         loadedPath_.clear();
         return false;
@@ -216,19 +230,45 @@ bool AbCurvesLoader::Load(const std::string& explicitDllPath)
         return false;
     }
 
-    if (info.sample_size != sizeof(Abi::abc_sample) ||
-        info.vec2_size != sizeof(Abi::abc_vec2) ||
-        info.report_size != sizeof(Abi::abc_report) ||
-        info.options_size != sizeof(Abi::abc_planner_options)) {
-        lastError_ = "abcurves.dll struct layout size mismatch with AbCurvesAbi.hpp";
+    if (info.capabilities != 0u) {
+        if ((info.capabilities & Abi::ABC_CAP_PLANNER) == 0u)
+            plannerOk = false;
+        if ((info.capabilities & Abi::ABC_CAP_RENDERER) == 0u)
+            rendererOk = false;
+    }
+
+    if (!plannerOk && !rendererOk) {
+        lastError_ = "abcurves.dll reports neither ABC_CAP_PLANNER nor ABC_CAP_RENDERER capability";
         FreeLibrary(loaded);
         loadedPath_.clear();
         return false;
     }
 
+    if (info.vec2_size != sizeof(Abi::abc_vec2) ||
+        info.report_size != sizeof(Abi::abc_report)) {
+        lastError_ = "abcurves.dll core struct layout size mismatch with AbCurvesAbi.hpp";
+        FreeLibrary(loaded);
+        loadedPath_.clear();
+        return false;
+    }
+
+    if (plannerOk &&
+        (info.sample_size != sizeof(Abi::abc_sample) ||
+         info.options_size != sizeof(Abi::abc_planner_options))) {
+        plannerOk = false;
+        if (!rendererOk) {
+            lastError_ = "abcurves.dll planner struct layout size mismatch with AbCurvesAbi.hpp";
+            FreeLibrary(loaded);
+            loadedPath_.clear();
+            return false;
+        }
+    }
+
     moduleHandle_ = static_cast<void*>(loaded);
     api_ = table;
     versionInfo_ = info;
+    plannerApiReady_ = plannerOk;
+    rendererApiReady_ = rendererOk;
     valid_ = true;
     return true;
 }

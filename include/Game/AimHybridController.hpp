@@ -9,6 +9,7 @@ namespace OW::AimHybrid {
 
 inline constexpr float kDegToRad = M_PI_F / 180.0f;
 inline constexpr float kRadToDeg = 180.0f / M_PI_F;
+inline constexpr float kReferenceDeltaTimeSeconds = 1.0f / 144.0f;
 
 struct Tuning {
     float p = 0.45f;
@@ -29,9 +30,11 @@ struct Tuning {
 struct State {
     Vector3 integral{};
     Vector3 previousError{};
+    Vector3 filteredDerivative{};
     Vector3 lastTarget{};
     Vector3 targetVelocity{};
     Vector3 outputVelocity{};
+    float elapsedSinceTargetChange = 0.0f;
     bool initialized = false;
 };
 
@@ -113,6 +116,13 @@ inline StepResult Advance(Vector3 current,
     result.value = current;
     if (!std::isfinite(errorMagnitude) || errorMagnitude <= 0.000001f) {
         state.outputVelocity = Vector3{};
+        state.filteredDerivative = Vector3{};
+        state.targetVelocity = Vector3{};
+        state.elapsedSinceTargetChange = 0.0f;
+        if (std::isfinite(target.X) && std::isfinite(target.Y) && std::isfinite(target.Z)) {
+            state.lastTarget = target;
+            state.previousError = Vector3{};
+        }
         return result;
     }
 
@@ -130,25 +140,66 @@ inline StepResult Advance(Vector3 current,
     if (errorMagnitude <= deadzone) {
         state.integral = Vector3{};
         state.previousError = error;
-        state.lastTarget = target;
+        state.filteredDerivative = Vector3{};
         state.outputVelocity = Vector3{};
+        const float tdMag = (target - state.lastTarget).Size();
+        if (std::isfinite(tdMag) && tdMag > 1e-6f) {
+            const float effDt = std::clamp(state.elapsedSinceTargetChange + dt, dt, 0.080f);
+            state.targetVelocity = (target - state.lastTarget) / effDt;
+            state.elapsedSinceTargetChange = 0.0f;
+        } else {
+            state.elapsedSinceTargetChange = (std::min)(state.elapsedSinceTargetChange + dt, 0.250f);
+            if (state.elapsedSinceTargetChange > 0.018f) {
+                state.targetVelocity = state.targetVelocity * std::exp(-dt / 0.012f);
+            }
+        }
+        state.lastTarget = target;
         return result;
     }
 
     const Vector3 previousTargetVelocity = state.targetVelocity;
-    state.targetVelocity = (target - state.lastTarget) / dt;
-    const Vector3 targetAcceleration = (state.targetVelocity - previousTargetVelocity) / dt;
+    const Vector3 targetDelta = target - state.lastTarget;
+    const float targetDeltaMag = targetDelta.Size();
+    Vector3 targetAcceleration{};
+    if (std::isfinite(targetDeltaMag) && targetDeltaMag > 1e-6f) {
+        // Accumulate elapsed time across unchanged 300Hz sub-frames so 62.5Hz game ticks
+        // report true physical velocity instead of 4.8x sawtooth spikes.
+        const float effectiveDt = std::clamp(state.elapsedSinceTargetChange + dt, dt, 0.080f);
+        const Vector3 measuredVel = targetDelta / effectiveDt;
+        const bool hadPreviousVel = previousTargetVelocity.Size() > 1e-6f;
+        // Snap immediately on velocity reversal (e.g. OW2 AD-strafe spam) so feedforward
+        // never pushes in the stale opposite direction; smooth lightly only during steady motion.
+        const bool reversed = hadPreviousVel && ((measuredVel | previousTargetVelocity) < 0.0f);
+        const float velAlpha = (!hadPreviousVel || reversed)
+            ? 1.0f
+            : std::clamp(effectiveDt / (0.006f + effectiveDt), 0.45f, 1.0f);
+        state.targetVelocity = previousTargetVelocity + (measuredVel - previousTargetVelocity) * velAlpha;
+        targetAcceleration = (measuredVel - previousTargetVelocity) / effectiveDt;
+        state.elapsedSinceTargetChange = 0.0f;
+    } else {
+        state.elapsedSinceTargetChange = (std::min)(state.elapsedSinceTargetChange + dt, 0.250f);
+        // Hold velocity across one 62.5Hz intra-tick window (<= 18ms); decay rapidly once stationary.
+        if (state.elapsedSinceTargetChange > 0.018f) {
+            const float decay = std::exp(-dt / 0.012f);
+            state.targetVelocity = state.targetVelocity * decay;
+        }
+    }
     result.targetSpeedDegPerSec = state.targetVelocity.Size() * kRadToDeg;
     result.targetAccelerationDegPerSec2 = targetAcceleration.Size() * kRadToDeg;
 
     state.integral = ClampIntegral(
         state.integral + error * dt,
         tuning.maxIntegral);
-    const Vector3 derivative = (error - state.previousError) / dt;
+    const Vector3 rawDerivative = (error - state.previousError) / dt;
+    constexpr float kDerivativeFilterTauSec = 0.012f;
+    const float derivAlpha = result.reset
+        ? 1.0f
+        : std::clamp(dt / (kDerivativeFilterTauSec + dt), 0.0f, 1.0f);
+    state.filteredDerivative += (rawDerivative - state.filteredDerivative) * derivAlpha;
     const Vector3 pidCommand =
         error * tuning.p +
         state.integral * tuning.i +
-        derivative * tuning.d;
+        state.filteredDerivative * tuning.d;
 
     const Vector3 direction = error / errorMagnitude;
     const float nearScale = std::clamp(
@@ -157,8 +208,10 @@ inline StepResult Advance(Vector3 current,
         1.0f);
     const Vector3 constantVelocity = direction *
         (tuning.constantSpeedDegPerSec * nearScale * kDegToRad);
+    // Normalize PID command against the canonical 144Hz reference step rather than raw 1/dt
+    // so proportional/integral/derivative velocity response is framerate-invariant across 60..1000Hz.
     Vector3 desiredVelocity =
-        pidCommand / dt +
+        pidCommand / kReferenceDeltaTimeSeconds +
         constantVelocity +
         state.targetVelocity * tuning.targetMotionGain;
 

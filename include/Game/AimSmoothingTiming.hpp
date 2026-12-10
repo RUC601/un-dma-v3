@@ -24,11 +24,12 @@ inline float NormalizePerTickFactor(float factor,
     const float delta = std::isfinite(deltaTimeSeconds) && deltaTimeSeconds > 0.0f
         ? deltaTimeSeconds
         : referenceDelta;
-    const float referenceSteps = delta / referenceDelta;
-    return std::clamp(
-        1.0f - std::pow(1.0f - clampedFactor, referenceSteps),
-        0.0f,
-        1.0f);
+    const double referenceSteps = static_cast<double>(delta) / static_cast<double>(referenceDelta);
+    const double normalized = -std::expm1(
+        std::log1p(-static_cast<double>(clampedFactor)) * referenceSteps);
+    return std::isfinite(normalized)
+        ? std::clamp(static_cast<float>(normalized), 0.0f, 1.0f)
+        : clampedFactor;
 }
 
 } // namespace OW::AimSmoothingTiming

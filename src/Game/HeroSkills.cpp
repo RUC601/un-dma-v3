@@ -24,6 +24,8 @@
 #include "output/OutputRuntime.hpp"
 #include "output/MicroTickOutputPacer.hpp"
 #include "output/GameMemoryActions.hpp"
+#include "output/Quantization.hpp"
+#include "Features/aim/UnifiedAimExecutor.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/InputLabels.hpp"
@@ -136,6 +138,7 @@ namespace {
         std::jthread worker{};
         std::shared_ptr<SequenceWorkerCompletion> workerCompletion{};
         SkillConditions::BodyIdentity aimTarget{};
+        OW::Remake::AimExecutorInstanceState executorState{};
         Clock::time_point hitMonitorStarted{};
         Clock::time_point hitLastChange{};
         uint64_t hitTargetAddress = 0;
@@ -176,6 +179,7 @@ namespace {
         bool rightDown = false;
         bool shiftDown = false;
         bool meleeDown = false;
+        OW::Remake::AimExecutorInstanceState executorState{};
     };
 
     namespace ViewpointPhase {
@@ -256,33 +260,7 @@ namespace {
 
     struct SkillAimMotionRuntime {
         SkillConditions::BodyIdentity target{};
-        MouseMoveQuantizationState quantization{};
-        Vector3 submittedFrom{}, submittedTo{};
-        uint64_t submittedMs = 0;
-        bool pending = false;
-
-        static float Wrap(float value) { return std::remainder(value, 2.0f * 3.14159265358979323846f); }
-        static float Along(float value, float limit) {
-            return std::clamp(value, (std::min)(0.0f, limit), (std::max)(0.0f, limit));
-        }
-        Vector3 Outstanding(const Vector3& observed, uint64_t now) {
-            // A queued relative move is not yet an observed camera correction.
-            if (!pending || now - submittedMs >= 100) { pending = false; return {}; }
-            return {Along(submittedTo.X - observed.X, submittedTo.X - submittedFrom.X),
-                Along(Wrap(submittedTo.Y - observed.Y), Wrap(submittedTo.Y - submittedFrom.Y)), 0};
-        }
-        Vector3 Unsent(const Vector3& observed, const Vector3& proposed, uint64_t now) {
-            const auto outstanding = Outstanding(observed, now);
-            const Vector3 requested{proposed.X - observed.X, Wrap(proposed.Y - observed.Y), 0};
-            return {Along(requested.X - outstanding.X, requested.X),
-                Along(requested.Y - outstanding.Y, requested.Y), 0};
-        }
-        void Record(const Vector3& observed, const Vector3& accepted, uint64_t now) {
-            submittedTo = observed + Outstanding(observed, now) + accepted;
-            submittedFrom = observed;
-            submittedMs = now;
-            pending = true;
-        }
+        OW::Remake::AimExecutorInstanceState executor{};
     };
 
     struct AmmoGuardSample {
@@ -489,9 +467,11 @@ namespace {
         uint64_t releasedAtMs = 0;
         uint64_t unmaskedAtMs = 0;
         bool masked = false;
+        OW::Remake::AimExecutorInstanceState executorState{};
     };
     RocketPunchRuntime g_rocketPunch;
     std::atomic<bool> g_rocketPunchOwnsAim{ false };
+    std::atomic<bool> g_blinkTurnOwnsAim{ false };
 
     void RefreshAnyInputSequenceActive();
     bool IsActionDebounced(const std::string& runtimeKey);
@@ -643,11 +623,55 @@ namespace {
         };
     }
 
+    struct PhysicalPreferredKeySample {
+        bool available = false;
+        bool down = false;
+        bool fromPhysical = false;
+    };
+
+    std::uint32_t PhysicalMouseButtonMaskForVk(int vk)
+    {
+        switch (vk) {
+        case VK_LBUTTON:  return 0x01u;
+        case VK_RBUTTON:  return 0x02u;
+        case VK_MBUTTON:  return 0x04u;
+        case VK_XBUTTON1: return 0x08u;
+        case VK_XBUTTON2: return 0x10u;
+        default:          return 0u;
+        }
+    }
+
+    PhysicalPreferredKeySample SampleActivationKeyPhysicalPreferred(int activationKey)
+    {
+        const int vk = Labels::AimActivationKeyVk(activationKey);
+        if (vk <= 0)
+            return { false, false, false };
+
+        const std::uint32_t mouseMask = PhysicalMouseButtonMaskForVk(vk);
+        if (mouseMask != 0u) {
+            const auto physical = V2::Output::ActivePhysicalInput();
+            if (physical.available)
+                return { true, (physical.buttons & mouseMask) != 0u, true };
+        }
+
+        const auto input = KeyState::SampleVk(vk);
+        return { input.available, input.down, false };
+    }
+
     bool IsActivationKeyHeld(int activationKey)
     {
         const int vk = Labels::AimActivationKeyVk(activationKey);
         if (vk <= 0)
             return false;
+
+        // Prefer true physical mouse button state when a hardware monitor is active
+        // so sequences outputting RMB/LMB cannot self-latch on their own generated output.
+        const std::uint32_t mouseMask = PhysicalMouseButtonMaskForVk(vk);
+        if (mouseMask != 0u) {
+            const auto physical = V2::Output::ActivePhysicalInput();
+            if (physical.available)
+                return (physical.buttons & mouseMask) != 0u;
+        }
 
         return AimbotDetail::IsInputVkDown(vk, activationKey);
     }
@@ -662,7 +686,8 @@ namespace {
     AsheActivationSample SampleAsheActivation(int activationKey, bool trace = false)
     {
         const int vk = Labels::AimActivationKeyVk(activationKey);
-        if (vk != VK_XBUTTON1) {
+        const std::uint32_t mouseMask = PhysicalMouseButtonMaskForVk(vk);
+        if (mouseMask == 0u) {
             const auto input = KeyState::SampleVk(vk);
             return { input.available, input.down };
         }
@@ -672,8 +697,8 @@ namespace {
             const auto input = KeyState::SampleVk(vk);
             return { input.available, input.down };
         }
-        const auto buttons = physical.buttons & (1u | kAshePhysicalMouse4Mask);
-        if (trace && Config::aimVerboseLog) {
+        const auto buttons = physical.buttons & (1u | mouseMask);
+        if (trace && Config::aimVerboseLog && vk == VK_XBUTTON1) {
             static int lastState = -2;
             const int state = physical.available ? static_cast<int>(buttons) : -1;
             if (state != lastState) {
@@ -684,7 +709,7 @@ namespace {
                 lastState = state;
             }
         }
-        return { physical.available, (buttons & kAshePhysicalMouse4Mask) != 0 };
+        return { physical.available, (buttons & mouseMask) != 0u };
     }
 
     bool SequenceDiagnosticsEnabled()
@@ -853,6 +878,7 @@ namespace {
                 (void)TimedOutputScheduler().Cancel(ViewpointOwnerKey(skillId));
                 runtime.jumpDown = false;
                 runtime.phase = ViewpointPhase::Cancelled;
+                RefreshAnyInputSequenceActive();
                 Diagnostics::Warn(
                     "Hero skill viewpoint secondary release failed. skill=%s",
                     skillId.c_str());
@@ -869,6 +895,7 @@ namespace {
                 (void)TimedOutputScheduler().Cancel(ViewpointOwnerKey(skillId));
                 runtime.secondaryDown = false;
                 runtime.phase = ViewpointPhase::Cancelled;
+                RefreshAnyInputSequenceActive();
                 Diagnostics::Warn(
                     "Hero skill viewpoint keyboard release failed. skill=%s vk=%d",
                     skillId.c_str(),
@@ -1067,7 +1094,7 @@ namespace {
         LogSequenceHitSummary(skillId, runtime);
 
         if (runtime.active || hadWorker) {
-            ResetAimSmoothingState();
+            runtime.executorState.Reset();
             Diagnostics::Info("Hero skill sequence cancelled. skill=%s reason=%s",
                 skillId.c_str(), reason ? reason : "unknown");
         }
@@ -1094,6 +1121,7 @@ namespace {
         ReleaseViewpointOutputs(skillId, runtime);
         runtime.phase = ViewpointPhase::Cancelled;
         runtime.lastTick = Clock::now();
+        RefreshAnyInputSequenceActive();
         if (wasActive) {
             Diagnostics::Warn("Hero skill viewpoint controller cancelled. skill=%s reason=%s",
                 skillId.c_str(), reason ? reason : "unknown");
@@ -1638,6 +1666,18 @@ namespace {
         runtime = ViewpointRuntime{};
         runtime.prevKeyDown = prevKeyDown;
 
+        const int activationVk = Labels::AimActivationKeyVk(params.key);
+        if (activationVk > 0 && params.runtimeOutputVk > 0 && activationVk == params.runtimeOutputVk) {
+            runtime.phase = ViewpointPhase::Cancelled;
+            RefreshAnyInputSequenceActive();
+            if (ShouldLogSkillGuard(skillId + ":viewpoint_key_conflict")) {
+                Diagnostics::Warn(
+                    "Hero skill viewpoint blocked: activation key conflicts with secondary-fire output. skill=%s vk=%d",
+                    skillId.c_str(), activationVk);
+            }
+            return;
+        }
+
         Vector3 currentAngles{};
         if (!TryReadCurrentViewAngles(currentAngles)) {
             runtime.phase = ViewpointPhase::Cancelled;
@@ -1779,19 +1819,18 @@ namespace {
         Config::SlotTargetRules previousTargetRules = Config::slotTargetRules;
         explicit ScopedTrackingConfig(const Config::HeroSkillTrackingParams& params)
         {
-            Config::HeroPreset overlay=Config::MakeHeroPresetFromCurrent();
-            overlay.behaviorConfigs.clear();overlay.resolvedModeId=-2;
-            overlay.aimBehavior=Config::ClampAimBehaviorIndex(params.aimBehavior);
-            overlay.aimMode=Config::IsTrackingBehavior(overlay.aimBehavior)?0:1;
-            overlay.aimBehaviorPresetId=Config::ClampAimBehaviorPresetId(params.aimBehaviorPresetId);
-            overlay.modeConfigVersion=overlay.aimBehaviorPresetId>=0?1:0;
-            overlay.aimMethod=Config::ClampAimMethodIndex(params.method);
-            overlay.aimPlan={};
-            overlay.aimPlan.overrideMotion=true;
-            overlay.aimPlan.motion=Config::CaptureBehaviorMotion(overlay.aimBehavior);
-            overlay.aimPlan.motion.method=overlay.aimMethod;
-            Config::ResolveHeroBehaviorMode(overlay);
-            overlay.fov=params.fov;overlay.smooth=params.speedScale;
+            Config::HeroPreset overlay = Config::MakeHeroPresetFromCurrent();
+            overlay.behaviorRef = params.behaviorRef;
+            OW::Remake::NormalizeBehaviorPresetRef(overlay.behaviorRef);
+            const auto resolvedPreset = Config::ResolveBehaviorPreset(overlay.behaviorRef);
+            overlay.aimBehavior = OW::Remake::LegacyBehaviorIndexFromKind(resolvedPreset.behavior);
+            overlay.aimMode = Config::IsTrackingBehavior(overlay.aimBehavior) ? 0 : 1;
+            overlay.aimPlan = {};
+            overlay.aimPlan.overrideMotion = true;
+            overlay.aimPlan.motion = resolvedPreset.motionParams;
+            overlay.aimPlan.motion.method = resolvedPreset.EffectiveRulePlannerIndex();
+            overlay.fov = params.fov;
+            overlay.smooth = resolvedPreset.speedScale;
             // Skill tracking has its own FOV and bone selection. The ordinary
             // Aim Slot's capture/contour, distance-FOV, range, team, and
             // candidate target rules cannot narrow or drop skill targets.
@@ -1821,7 +1860,6 @@ namespace {
             overlay.barrierPolicy=static_cast<int>(BarrierPolicy::IgnoreBarrier);
             overlay.roleUtilityMode=static_cast<int>(RoleUtilityMode::Auto);
             overlay.hitbox=params.hitbox;
-            Config::StoreHeroBehaviorMode(overlay);
             Config::ApplyLocalHeroAimPreset(overlay);
             Config::targetAimPlanEnabled = false;
             Config::SlotTargetRules trackingRules{};
@@ -1943,17 +1981,108 @@ namespace {
         return Config::View_aimbotIgnoreInvisible();
     }
 
-    Vector3 ScaleSkillAimStep(const Vector3& current, const Vector3& command,
-                             const Config::HeroSkillTrackingParams& tracking);
-
-    Vector3 ScaleSequenceAimStep(const Vector3& current, const Vector3& command,
-                                const Config::HeroSkillTrackingParams& tracking,
-                                const AimFirePhase::Phase& phase)
+    uint64_t HashSkillBodyIdentity(const SkillConditions::BodyIdentity& body) noexcept
     {
-        auto axes = tracking;
-        axes.yawScale *= std::clamp(phase.yawScale, 0.0f, 1.0f);
-        axes.pitchScale *= std::clamp(phase.pitchScale, 0.0f, 1.0f);
-        return ScaleSkillAimStep(current, command, axes);
+        uint64_t h = 14695981039346656037ULL;
+        for (const uint64_t part : body) {
+            h ^= part;
+            h *= 1099511628211ULL;
+        }
+        return h ? h : 1ULL;
+    }
+
+    bool TryReadSkillCameraPose(Vector3& outLocalAngle,
+                                Vector3& outCameraPos,
+                                Matrix& outViewMatrix,
+                                Vector2& outScreenSize)
+    {
+        if (!RuntimeWorkersRunning() || !HasFreshViewMatrices())
+            return false;
+        Matrix viewXor{};
+        GetViewMatricesSnapshot(outViewMatrix, viewXor);
+        const DirectX::XMFLOAT3 cam = viewXor.get_location();
+        const float camLen = std::sqrt(cam.x * cam.x + cam.y * cam.y + cam.z * cam.z);
+        if (!std::isfinite(camLen) || camLen < 1.0f)
+            return false;
+        if (!TryReadCurrentViewAngles(outLocalAngle) ||
+            !std::isfinite(outLocalAngle.X) || !std::isfinite(outLocalAngle.Y)) {
+            return false;
+        }
+        outCameraPos = Vector3(cam.x, cam.y, cam.z);
+        outScreenSize = ScreenSizeSnapshot();
+        return true;
+    }
+
+    void PopulateCommonSkillStepInput(OW::Remake::UnifiedAimStepInput& stepIn,
+                                      const Vector3& localAngle,
+                                      const Vector3& cameraPos,
+                                      const Vector3& targetWorldPos,
+                                      const Matrix& viewMatrix,
+                                      const Vector2& screenSize,
+                                      const OW::Remake::BehaviorPresetRef& behaviorRef,
+                                      float fovDeg,
+                                      uint64_t targetKey,
+                                      uint64_t sampleTimeUs)
+    {
+        const auto conversion = Config::ReadOutputConversionSnapshot();
+        float yawCpr = 0.0f;
+        float pitchCpr = 0.0f;
+        OW::ResolveEffectiveOutputCountsPerRadian(
+            conversion,
+            TargetingDetail::SnapshotLocalEntity().HeroID,
+            viewMatrix,
+            yawCpr,
+            pitchCpr);
+
+        stepIn.behaviorRef = behaviorRef;
+        OW::Remake::NormalizeBehaviorPresetRef(stepIn.behaviorRef);
+        stepIn.hasBehaviorRef = true;
+        stepIn.localAngle = localAngle;
+        stepIn.cameraPos = cameraPos;
+        stepIn.targetWorldPos = targetWorldPos;
+        stepIn.hasCameraAndTargetPos = true;
+        stepIn.viewMatrix = viewMatrix;
+        stepIn.screenSize = screenSize;
+        stepIn.hasScreenProjection = (screenSize.X >= 64.0f && screenSize.Y >= 64.0f);
+        stepIn.effectiveFovDeg = (std::isfinite(fovDeg) && fovDeg > 0.0f) ? fovDeg : 15.0f;
+        stepIn.sampleTimeUs = sampleTimeUs;
+        stepIn.targetKey = targetKey;
+        stepIn.sessionGeneration = CurrentOutputRuntimeState().backendGeneration;
+        stepIn.connectionEpoch = ProcessConnection::ConnectionEpoch();
+        stepIn.yawCountsPerRad = yawCpr;
+        stepIn.pitchCountsPerRad = pitchCpr;
+        stepIn.effectiveGameSensitivity =
+            (std::isfinite(conversion.effectiveGameSensitivity) && conversion.effectiveGameSensitivity > 0.0f)
+                ? conversion.effectiveGameSensitivity
+                : 5.0f;
+        stepIn.moveTimeMs = Config::outputInputDelayMs;
+        stepIn.acquireHeroSkillLease = true;
+        stepIn.heroSkillTrailingSoftMuteUs = 25000ULL;
+        stepIn.recordIntentProgramSent = true;
+        stepIn.recordIntoAimKinematicTail = false; // Strictly isolated from Aim KinematicTail
+        stepIn.allowAbCurvesHandoff = false;
+    }
+
+    OW::Remake::UnifiedAimDispatchCallbacks MakeHeroSkillExecutorCallbacks()
+    {
+        OW::Remake::UnifiedAimDispatchCallbacks cb{};
+        cb.resolvePreset = [](const OW::Remake::BehaviorPresetRef& ref) {
+            return Config::ResolveBehaviorPreset(ref);
+        };
+        cb.ownershipArbiter = &RuntimeMouseMoveOwnership();
+        cb.sendMouseMove = [](const Vector3& deltaRad,
+                              int moveTimeMs,
+                              const MouseMoveQuantizationOptions& options) {
+            return SendMouseMove(deltaRad, moveTimeMs, options);
+        };
+        cb.recordIntentProgramSent = [](const Vector3& acceptedAngularRad, uint64_t dispatchMidUs) {
+            TargetingDetail::RecordIntentProgramSent(acceptedAngularRad, dispatchMidUs);
+        };
+        cb.recordAimKinematicTail = {};
+        cb.monotonicNowUs = []() {
+            return TargetingDetail::MonotonicNowUs();
+        };
+        return cb;
     }
 
     void RunTrackingOverlayTick(const std::string& skillId,
@@ -1962,18 +2091,21 @@ namespace {
                                 bool prediction,
                                 const AimFirePhase::Phase& phase = {})
     {
-        const int behavior = Config::ClampAimBehaviorIndex(params.aimBehavior);
+        const auto resolvedPreset = Config::ResolveBehaviorPreset(params.behaviorRef);
         const float trackingScale = std::clamp(phase.trackingScale, 0.0f, 3.0f);
-        if (params.fov <= 0.0f || params.speedScale <= 0.0f || trackingScale <= 0.0f)
+        if (params.fov <= 0.0f || resolvedPreset.speedScale <= 0.0f || trackingScale <= 0.0f) {
+            if (runtime.executorState.contextInitialized) {
+                runtime.executorState.HoldClock();
+                runtime.executorState.inFlight.Reset();
+            }
             return;
+        }
 
-        Config::HeroSkillTrackingParams effectiveParams = params;
-        effectiveParams.speedScale = std::clamp(params.speedScale * trackingScale, 0.0f, 300.0f);
-        ScopedTrackingConfig trackingOverride(effectiveParams);
-        const int method = Config::ActiveAimBehaviorPreset(behavior)
-            ? Config::AimBehaviorMethod(behavior)
-            : Config::ClampAimMethodIndex(params.method);
-        const TargetCandidate candidate = AcquireCurrentAimTarget(prediction);
+        TargetCandidate candidate{};
+        {
+            ScopedTrackingConfig trackingOverride(params);
+            candidate = AcquireCurrentAimTarget(prediction);
+        }
         const Vector3 targetVector =
             (candidate.valid &&
              candidate.tier == VisibilityTier::Engageable &&
@@ -1984,47 +2116,64 @@ namespace {
         if (AimbotDetail::IsZeroVector(targetVector) ||
             !AimbotDetail::IsPrimaryTargetSnapshotActionable(target)) {
             if (runtime.aimTarget[0]) {
-                ResetAimSmoothingState();
+                runtime.executorState.Reset();
                 runtime.aimTarget = {};
             }
             return;
         }
         const auto body = SkillBodyIdentity(target);
         if (runtime.aimTarget != body) {
-            ResetAimSmoothingState();
+            runtime.executorState.Reset();
             runtime.aimTarget = body;
         }
 
-        const float smoothInput = Config::AimBehaviorSmoothInput(behavior, effectiveParams.speedScale);
-        AimbotDetail::AimData aim = AimbotDetail::BuildAimData(
+        Vector3 localAngle{}, cameraPos{};
+        Matrix viewMatrix{};
+        Vector2 screenSize{};
+        if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
+            return;
+
+        const uint64_t sampleTimeUs = target.sample_time_us
+            ? target.sample_time_us
+            : static_cast<uint64_t>(target.anchor_sample_tick_ms) * 1000ULL;
+        OW::Remake::UnifiedAimStepInput stepIn{};
+        PopulateCommonSkillStepInput(
+            stepIn,
+            localAngle,
+            cameraPos,
             targetVector,
-            Config::IsFlickBehavior(behavior),
-            smoothInput,
-            Config::AimBehaviorAcceleration(behavior),
-            method, -1.0f, true, true, false);
-        if (aim.valid && !AimbotDetail::IsZeroVector(aim.smoothed_angle)) {
-            ScopedMouseMoveOwnership skillMouseLease(
-                MouseMoveOwner::HeroSkill,
-                /*trailingSoftMuteHoldUs=*/25000ULL);
-            const Vector3 outputAngle = ScaleSequenceAimStep(
-                aim.local_angle, aim.smoothed_angle, params, phase);
-            AimbotDetail::MoveAimDelta(aim.local_angle, outputAngle);
-            if (Config::aimVerboseLog) {
-                Diagnostics::Aim("sequence.aim_tick skill=%s behavior=%d method=%d speedScale=%.3f phaseScale=%.3f yawScale=%.3f pitchScale=%.3f paused=%d recovery=%d prefire=%d fov=%.3f prediction=%d targetIndex=%d",
-                    skillId.c_str(),
-                    behavior,
-                    method,
-                    effectiveParams.speedScale,
-                    trackingScale,
-                    params.yawScale / 100.0f * phase.yawScale,
-                    params.pitchScale / 100.0f * phase.pitchScale,
-                    phase.paused ? 1 : 0,
-                    phase.recovering ? 1 : 0,
-                    phase.preFireBoost ? 1 : 0,
-                    params.fov,
-                    prediction ? 1 : 0,
-                    Config::Targetenemyi);
-            }
+            viewMatrix,
+            screenSize,
+            params.behaviorRef,
+            params.fov,
+            HashSkillBodyIdentity(body),
+            sampleTimeUs);
+        stepIn.externalSpeedScale = trackingScale;
+        stepIn.yawScale = std::clamp(phase.yawScale, 0.0f, 1.0f);
+        stepIn.pitchScale = std::clamp(phase.pitchScale, 0.0f, 1.0f);
+        stepIn.deduplicateInFlightMove = true;
+        stepIn.nowMs = GetTickCount64();
+
+        const auto stepRes = OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+            runtime.executorState, stepIn, MakeHeroSkillExecutorCallbacks());
+        if (stepRes.valid && Config::aimVerboseLog) {
+            const int behavior = OW::Remake::LegacyBehaviorIndexFromKind(stepRes.resolvedPreset.behavior);
+            Diagnostics::Aim("sequence.aim_tick skill=%s preset=%d behavior=%d method=%d speedScale=%.3f phaseScale=%.3f yawScale=%.3f pitchScale=%.3f paused=%d recovery=%d prefire=%d fov=%.3f prediction=%d purePx=%d targetIndex=%d",
+                skillId.c_str(),
+                stepRes.resolvedPreset.id,
+                behavior,
+                stepRes.resolvedRuleMethod,
+                stepRes.resolvedPreset.speedScale * stepIn.externalSpeedScale,
+                trackingScale,
+                stepIn.yawScale,
+                stepIn.pitchScale,
+                phase.paused ? 1 : 0,
+                phase.recovering ? 1 : 0,
+                phase.preFireBoost ? 1 : 0,
+                params.fov,
+                prediction ? 1 : 0,
+                stepRes.usedPurePixels ? 1 : 0,
+                Config::Targetenemyi);
         }
     }
 
@@ -2481,12 +2630,6 @@ namespace {
         return best;
     }
 
-    Vector3 ScaleSkillAimStep(const Vector3& current,const Vector3& command,
-                             const Config::HeroSkillTrackingParams& tracking) {
-        return {current.X+(command.X-current.X)*tracking.pitchScale/100.f,
-            current.Y+NormalizeAngle(command.Y-current.Y)*tracking.yawScale/100.f,command.Z};
-    }
-
     void RecordTrajectoryCast(const std::string& key, const HeroSkillDefinition& definition,
                               const Config::HeroSkillSettings& settings) {
         const auto action=definition.inputAction;
@@ -2524,92 +2667,117 @@ namespace {
                                    const SkillAimCandidate& candidate,
                                    const SkillProjectileRuntime& projectile)
     {
-        if (!candidate.valid || !IsUsablePosition(candidate.aimPoint))
+        const auto resolvedPreset = Config::ResolveBehaviorPreset(settings.tracking.behaviorRef);
+        if (!candidate.valid || !IsUsablePosition(candidate.aimPoint) ||
+            candidate.hitWindow <= 0.0f ||
+            settings.tracking.fov <= 0.0f || resolvedPreset.speedScale <= 0.0f) {
             return false;
+        }
 
         auto& motion = g_skillAimMotions[runtimeKey];
-        thread_local std::string previousSkill;
         const bool hasMotionIdentity = candidate.motionIdentity != SkillConditions::BodyIdentity{};
         const auto target = hasMotionIdentity ? candidate.motionIdentity : SkillBodyIdentity(candidate.entity);
-        if(motion.target!=target) {
-            motion={};motion.target=target;
-            ResetAimSmoothingState();
+        if (motion.target != target) {
+            motion = {};
+            motion.target = target;
         }
-        if(previousSkill!=runtimeKey) {
-            ResetAimSmoothingState();previousSkill=runtimeKey;
-        }
-        Config::selectedAimHero=target[1];
-        Config::selectedAimActor=target[2];
-        Config::selectedAimEpoch=target[3];
-        Config::selectedAimScene=target[4];
-        Config::selectedAimSample=hasMotionIdentity ? uint64_t(candidate.motionSampleTick)*1000 :
-            candidate.entity.sample_time_us?candidate.entity.sample_time_us:
-            uint64_t(candidate.entity.anchor_sample_tick_ms)*1000;
-        const int behavior = Config::ClampAimBehaviorIndex(settings.tracking.aimBehavior);
-        if (settings.tracking.fov <= 0.0f || settings.tracking.speedScale <= 0.0f)
+
+        Vector3 localAngle{}, cameraPos{};
+        Matrix viewMatrix{};
+        Vector2 screenSize{};
+        if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
             return false;
 
-        const float smoothInput = Config::AimBehaviorSmoothInput(
-            behavior,
-            settings.tracking.speedScale);
-        AimbotDetail::AimData aim = AimbotDetail::BuildAimData(
-            candidate.aimPoint,
-            Config::IsFlickBehavior(behavior),
-            smoothInput,
-            Config::AimBehaviorAcceleration(behavior),
-            Config::AimBehaviorMethod(behavior), -1.0f, false, true, false);
-        if (!aim.valid || !IsFiniteVector(aim.local_angle) ||
-            !IsFiniteVector(aim.target_angle) ||
-            !IsFiniteVector(aim.local_pos) ||
-            candidate.hitWindow <= 0.0f) {
+        const float dist = cameraPos.DistTo(candidate.aimPoint);
+        if (!std::isfinite(dist) || dist <= 0.0001f)
             return false;
-        }
+
+        const Vector3 targetAngle = OW::Remake::UnifiedAimExecutor::ComputeWrappedTargetEuler(
+            cameraPos, candidate.aimPoint, localAngle);
+        if (!IsFiniteVector(targetAngle))
+            return false;
 
         const bool hitBeforeMove = OW::in_range(
-            aim.local_angle,
-            aim.target_angle,
-            aim.local_pos,
+            localAngle,
+            targetAngle,
+            cameraPos,
             candidate.aimPoint,
             candidate.hitWindow);
 
         bool hitAfterMove = hitBeforeMove;
-        if (!hitBeforeMove && !AimbotDetail::IsZeroVector(aim.smoothed_angle)) {
-            // Acquire exclusive mouse ownership and hold a 25ms trailing soft-mute window
-            // so the 1kHz MicroTickOutputPacer yields cleanly across multi-tick skill aims.
-            ScopedMouseMoveOwnership skillMouseLease(
-                MouseMoveOwner::HeroSkill,
-                /*trailingSoftMuteHoldUs=*/25000ULL);
-            const auto output=ScaleSkillAimStep(aim.local_angle,aim.smoothed_angle,settings.tracking);
-            const auto now=GetTickCount64();
-            const auto delta=motion.Unsent(aim.local_angle,output,now);
-            MouseMoveQuantizationOptions options{};options.state=&motion.quantization;
-            const auto sent=SendMouseMove(delta,Config::outputInputDelayMs,options);
-            const float yaw=Config::OutputYawCountsPerRadian(),pitch=Config::OutputPitchCountsPerRadian();
-            Vector3 accepted{};
-            if(sent.dispatched && sent.status==0 && yaw>0 && pitch>0) {
-                accepted={sent.countY/pitch,-sent.countX/yaw,0};
-                motion.Record(aim.local_angle,accepted,now);
-                CommitAimSmoothingOutput(accepted);
-                TargetingDetail::RecordIntentProgramSent(accepted);
-            }
-            CommitAimMotionCommand(accepted);
-            hitAfterMove = OW::in_range(
-                output,
-                aim.target_angle,
-                aim.local_pos,
+        int resolvedBehavior = OW::Remake::LegacyBehaviorIndexFromKind(resolvedPreset.behavior);
+        int resolvedMethod = resolvedPreset.EffectiveRulePlannerIndex();
+        float resolvedSpeedScale = resolvedPreset.speedScale;
+        bool usedPurePx = false;
+        if (hitBeforeMove) {
+            motion.executor.inFlight.Reconcile(localAngle, GetTickCount64());
+            motion.executor.lastTick = std::chrono::steady_clock::now();
+        } else {
+            const uint64_t sampleTimeUs = hasMotionIdentity
+                ? static_cast<uint64_t>(candidate.motionSampleTick) * 1000ULL
+                : (candidate.entity.sample_time_us
+                       ? candidate.entity.sample_time_us
+                       : static_cast<uint64_t>(candidate.entity.anchor_sample_tick_ms) * 1000ULL);
+            OW::Remake::UnifiedAimStepInput stepIn{};
+            PopulateCommonSkillStepInput(
+                stepIn,
+                localAngle,
+                cameraPos,
                 candidate.aimPoint,
-                candidate.hitWindow);
+                viewMatrix,
+                screenSize,
+                settings.tracking.behaviorRef,
+                settings.tracking.fov,
+                HashSkillBodyIdentity(target),
+                sampleTimeUs);
+            stepIn.targetAngle = targetAngle;
+            stepIn.targetAngleValid = true;
+            stepIn.externalSpeedScale = 1.0f;
+            stepIn.yawScale = 1.0f;
+            stepIn.pitchScale = 1.0f;
+            stepIn.deduplicateInFlightMove = true;
+            stepIn.nowMs = GetTickCount64();
+
+            const auto stepRes = OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+                motion.executor, stepIn, MakeHeroSkillExecutorCallbacks());
+            if (stepRes.valid) {
+                resolvedBehavior = OW::Remake::LegacyBehaviorIndexFromKind(stepRes.resolvedPreset.behavior);
+                resolvedMethod = stepRes.resolvedRuleMethod;
+                resolvedSpeedScale = stepRes.resolvedPreset.speedScale;
+                usedPurePx = stepRes.usedPurePixels;
+                // Only confirm hitAfterMove when output dispatch succeeded (status == 0)
+                // and output was not suppressed (e.g. menu open / paused / disconnected),
+                // using the actual post-dispatch predicted camera orientation (including
+                // accepted quantized counts) rather than the unquantized proposed angle.
+                if (stepRes.quantization.status == 0 &&
+                    (stepRes.dispatched || !ShouldSuppressOutput("mouse_move"))) {
+                    const Vector3 outstandingAfter =
+                        motion.executor.inFlight.Outstanding(stepRes.localAngle, stepIn.nowMs);
+                    const Vector3 predictedAfterMove(
+                        stepRes.localAngle.X + outstandingAfter.X,
+                        stepRes.localAngle.Y + OW::Remake::UnifiedAimExecutor::WrapAngleRad(outstandingAfter.Y),
+                        0.0f);
+                    hitAfterMove = OW::in_range(
+                        predictedAfterMove,
+                        stepRes.targetAngle,
+                        cameraPos,
+                        candidate.aimPoint,
+                        candidate.hitWindow);
+                }
+            }
         }
 
         if (Config::aimVerboseLog) {
-            Diagnostics::Aim("skill.aim_tick skill=%s behavior=%d speedScale=%.3f fov=%.3f prediction=%d projectileSpeed=%.3f preFireMs=%.3f targetIndex=%d fovScore=%.3f distance=%.3f hitWindow=%.3f ready[before/after]=%d/%d raw=(%.3f,%.3f,%.3f) aim=(%.3f,%.3f,%.3f)",
+            Diagnostics::Aim("skill.aim_tick skill=%s behavior=%d method=%d speedScale=%.3f fov=%.3f prediction=%d projectileSpeed=%.3f preFireMs=%.3f purePx=%d targetIndex=%d fovScore=%.3f distance=%.3f hitWindow=%.3f ready[before/after]=%d/%d raw=(%.3f,%.3f,%.3f) aim=(%.3f,%.3f,%.3f)",
                 runtimeKey.c_str(),
-                behavior,
-                settings.tracking.speedScale,
+                resolvedBehavior,
+                resolvedMethod,
+                resolvedSpeedScale,
                 settings.tracking.fov,
                 1,
                 projectile.speed,
                 projectile.preFireDelayMs,
+                usedPurePx ? 1 : 0,
                 candidate.entityIndex,
                 candidate.fovScore,
                 candidate.distance,
@@ -2908,10 +3076,11 @@ namespace {
 
     int ScaledGenjiMoveMs(int baseMs, const Config::HeroSkillSettings& settings)
     {
+        const auto resolvedPreset = Config::ResolveBehaviorPreset(settings.tracking.behaviorRef);
         const float speedScale = std::clamp(
-            std::isfinite(settings.tracking.speedScale) ? settings.tracking.speedScale / 100.0f : 1.0f,
+            std::isfinite(resolvedPreset.speedScale) ? resolvedPreset.speedScale / 100.0f : 1.0f,
             0.25f,
-            1.5f);
+            3.0f);
         return std::clamp(static_cast<int>(std::lround(static_cast<float>(baseMs) / speedScale)), 1, 20);
     }
 
@@ -3083,26 +3252,26 @@ namespace {
     GenjiDashPositionClass ClassifyGenjiDashPosition(const SkillAimCandidate& candidate,
                                                      const Config::HeroSkillSettings& settings)
     {
+        (void)settings;
         if (!candidate.valid || !IsUsablePosition(candidate.aimPoint))
             return GenjiDashPositionClass::Behind;
 
-        ScopedTrackingConfig trackingOverride(settings.tracking);
-        const int method = Config::ClampAimMethodIndex(settings.tracking.method);
-        const AimbotDetail::AimData aim = AimbotDetail::BuildAimData(
-            candidate.aimPoint,
-            false,
-            1.0f,
-            0.0f,
-            method);
-        if (!IsFiniteVector(aim.local_angle) || !IsFiniteVector(aim.target_angle))
+        Vector3 localAngle{}, cameraPos{};
+        Matrix viewMatrix{};
+        Vector2 screenSize{};
+        if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
+            return GenjiDashPositionClass::Behind;
+        const Vector3 targetAngle = OW::Remake::UnifiedAimExecutor::ComputeWrappedTargetEuler(
+            cameraPos, candidate.aimPoint, localAngle);
+        if (!IsFiniteVector(targetAngle))
             return GenjiDashPositionClass::Behind;
 
         const float yawDeltaDeg = std::fabs(NormalizeAngle(
-            aim.target_angle.Y - aim.local_angle.Y)) * kRadToDeg;
-        const float pitchDeltaDeg = (aim.target_angle.X - aim.local_angle.X) * kRadToDeg;
+            targetAngle.Y - localAngle.Y)) * kRadToDeg;
+        const float pitchDeltaDeg = (targetAngle.X - localAngle.X) * kRadToDeg;
 
         Vector2 projected{};
-        const bool onScreen = ProjectToScreen(candidate.aimPoint, projected);
+        const bool onScreen = viewMatrix.WorldToScreen(candidate.aimPoint, &projected, screenSize, false);
         const Vector2 crosshair = TargetingDetail::CrosshairCenter();
         const float screenHeight = ScreenHeight() > 0.0f
             ? ScreenHeight()
@@ -3110,8 +3279,7 @@ namespace {
         const bool highOnScreen = onScreen &&
             projected.Y < crosshair.Y - (std::max)(120.0f, screenHeight * 0.12f);
 
-        const Vector3 camera = TargetingDetail::CameraPosition();
-        const Vector3 delta = candidate.aimPoint - camera;
+        const Vector3 delta = candidate.aimPoint - cameraPos;
         const float horizontal = std::sqrt(delta.X * delta.X + delta.Z * delta.Z);
         const bool verticallyOverhead =
             std::isfinite(delta.Y) && std::isfinite(horizontal) &&
@@ -3131,34 +3299,46 @@ namespace {
                              float yawJitterDeg,
                              const char* phaseName)
     {
-        if (!IsUsablePosition(aimPoint) || settings.tracking.speedScale <= 0.0f)
+        const auto resolvedPreset = Config::ResolveBehaviorPreset(settings.tracking.behaviorRef);
+        if (!IsUsablePosition(aimPoint) || resolvedPreset.speedScale <= 0.0f)
             return false;
 
-        ScopedTrackingConfig trackingOverride(settings.tracking);
-        const int method = Config::ClampAimMethodIndex(settings.tracking.method);
-        const AimbotDetail::AimData aim = AimbotDetail::BuildAimData(
+        Vector3 localAngle{}, cameraPos{};
+        Matrix viewMatrix{};
+        Vector2 screenSize{};
+        if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
+            return false;
+
+        auto& comboRuntime = g_genjiCombos[runtimeKey];
+        comboRuntime.executorState.Reset();
+        OW::Remake::UnifiedAimStepInput stepIn{};
+        PopulateCommonSkillStepInput(
+            stepIn,
+            localAngle,
+            cameraPos,
             aimPoint,
-            false,
-            1.0f,
-            0.0f,
-            method);
-        if (!IsFiniteVector(aim.local_angle) || !IsFiniteVector(aim.target_angle))
-            return false;
+            viewMatrix,
+            screenSize,
+            settings.tracking.behaviorRef,
+            settings.tracking.fov,
+            comboRuntime.targetKey ? comboRuntime.targetKey : 1ULL,
+            0ULL);
+        stepIn.directSnap = true;
+        stepIn.yawOffsetRad = yawJitterDeg * kDegToRad;
+        stepIn.moveTimeMs = std::clamp(moveMs, 1, 20);
 
-        Vector3 targetAngle = aim.target_angle;
-        targetAngle.Y += yawJitterDeg * kDegToRad;
-        ScopedMouseMoveOwnership skillMouseLease(
-            MouseMoveOwner::HeroSkill,
-            /*trailingSoftMuteHoldUs=*/25000ULL);
-        AimbotDetail::MoveAimDelta(aim.local_angle, targetAngle, std::clamp(moveMs, 1, 20));
+        const auto stepRes = OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+            comboRuntime.executorState, stepIn, MakeHeroSkillExecutorCallbacks());
+        if (!stepRes.valid)
+            return false;
 
         Diagnostics::Aim("genji.combo flick skill=%s phase=%s moveMs=%d yawJitterDeg=%.2f deltaPitchDeg=%.2f deltaYawDeg=%.2f target=(%.3f,%.3f,%.3f)",
             runtimeKey.c_str(),
             phaseName ? phaseName : "unknown",
             moveMs,
             yawJitterDeg,
-            (targetAngle.X - aim.local_angle.X) * kRadToDeg,
-            NormalizeAngle(targetAngle.Y - aim.local_angle.Y) * kRadToDeg,
+            (stepRes.targetAngle.X - stepRes.localAngle.X) * kRadToDeg,
+            NormalizeAngle(stepRes.targetAngle.Y - stepRes.localAngle.Y) * kRadToDeg,
             aimPoint.X,
             aimPoint.Y,
             aimPoint.Z);
@@ -3736,7 +3916,8 @@ namespace {
         // Secondary projectiles are not Ability 2. Their release latch and
         // explicit local interval work without pretending to know an active slot.
         if ((SkillControls(definition, HeroSkillControls::TrajectoryAction) ||
-             definition.automation==SkillAutomation::ProjectileDefense) &&
+             definition.automation==SkillAutomation::ProjectileDefense ||
+             definition.automation==SkillAutomation::TracerBlinkTurn) &&
             definition.inputAction == HeroSkillInputAction::SecondaryFire)
             return false;
 
@@ -3826,6 +4007,17 @@ namespace {
             for (const auto& item : g_genjiCombos) {
                 const GenjiComboRuntime& runtime = item.second;
                 if (runtime.active || runtime.rightDown || runtime.shiftDown || runtime.meleeDown) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        if (!active) {
+            for (const auto& item : g_viewpoints) {
+                const ViewpointRuntime& runtime = item.second;
+                if (runtime.phase == ViewpointPhase::PitchDown ||
+                    runtime.phase == ViewpointPhase::PitchUp ||
+                    runtime.secondaryDown || runtime.jumpDown) {
                     active = true;
                     break;
                 }
@@ -4103,14 +4295,22 @@ namespace {
     {
         auto& session = g_skillAimSessions[runtimeKey];
         const bool wasActive=session.active;
-        const auto input = KeyState::SampleVk(Labels::AimActivationKeyVk(settings.key));
+        const auto input = SampleActivationKeyPhysicalPreferred(settings.key);
         const bool ready=session.Advance(input.down, GetTickCount64(),
             settings.assistanceDelayMs, settings.maxAimTimeMs, input.available);
         if(!wasActive && session.active) {
-            ResetAimSmoothingState();g_skillAimMotions.erase(runtimeKey);
+            g_skillAimMotions.erase(runtimeKey);
+            if (definition.inputAction == HeroSkillInputAction::SecondaryFire &&
+                Labels::AimActivationKeyVk(settings.key) == settings.runtimeOutputVk &&
+                ShouldLogSkillGuard(runtimeKey + ":rmb_overlap")) {
+                Diagnostics::Warn(
+                    "SecondaryFire trajectory skill shares its activation key with secondary output (physical press fires immediately). skill=%s",
+                    runtimeKey.c_str());
+            }
         }
-        if(!ready) return false;
+        if(!ready || g_blinkTurnOwnsAim.load(std::memory_order_acquire)) return false;
         if(!g_projectileOwnsAim.exchange(true,std::memory_order_acq_rel)) {
+            SyncSkillGlobalAimPreemptLease(true);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         }
@@ -4439,8 +4639,19 @@ namespace {
             g_rocketPunchOwnsAim.store(false, std::memory_order_release);
             return;
         }
-        const auto rightSample = KeyState::SampleVk(V2::HeroSettings::Key(local.HeroID,V2::HeroSettings::Action::Secondary));
-        const auto assistSample = KeyState::SampleVk(Labels::AimActivationKeyVk(settings.key));
+        const int secondaryVk = V2::HeroSettings::Key(local.HeroID, V2::HeroSettings::Action::Secondary);
+        const int assistVk = Labels::AimActivationKeyVk(settings.key);
+        if (assistVk <= 0 || assistVk == secondaryVk) {
+            CancelRocketPunch();
+            if (ShouldLogSkillGuard(runtimeKey + ":punch_key_conflict")) {
+                Diagnostics::Warn(
+                    "doomfist.punch blocked reason=activation_key_conflicts_with_secondary_charge vk=%d",
+                    assistVk);
+            }
+            return;
+        }
+        const auto rightSample = KeyState::SampleVk(secondaryVk);
+        const auto assistSample = SampleActivationKeyPhysicalPreferred(settings.key);
         if (!rightSample.available || !assistSample.available) {
             if (ShouldLogSkillGuard(runtimeKey + ":punch_keys"))
                 Diagnostics::Info("doomfist.punch blocked reason=dma_key_sample_unavailable");
@@ -4477,6 +4688,7 @@ namespace {
             (rightDown && (runtime.charge.requested || assistHeld));
         const bool previouslyOwned = g_rocketPunchOwnsAim.exchange(ownsAim, std::memory_order_acq_rel);
         if (ownsAim && !previouslyOwned) {
+            runtime.executorState.Reset();
             SyncSkillGlobalAimPreemptLease(true);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
@@ -4485,6 +4697,8 @@ namespace {
             Diagnostics::Info("doomfist.punch blocked reason=%s elapsedMs=%llu",
                 DoomfistPunch::BlockReasonName(runtime.charge.blockReason), now-runtime.charge.startedMs);
         if (!active) {
+            if (runtime.executorState.contextInitialized)
+                runtime.executorState.Reset();
             if (assistHeld && ShouldLogSkillGuard(runtimeKey + ":punch_inactive"))
                 Diagnostics::Info("doomfist.punch inactive rightDown=%d armed=%d blocked=%d released=%d monitorFresh=%d reason=%s elapsedMs=%llu maxHoldMs=%.0f",
                     rightDown, runtime.charge.armed, runtime.charge.blocked, runtime.charge.released, fresh,
@@ -4495,29 +4709,56 @@ namespace {
         const float elapsed = static_cast<float>(now - runtime.charge.startedMs);
         const float fraction = DoomfistPunch::ChargeFraction(elapsed, settings.punchFullChargeMs);
         ScopedTrackingConfig trackingOverride(settings.tracking);
+        const auto resolvedPreset = Config::ResolveBehaviorPreset(settings.tracking.behaviorRef);
         const bool empowered = inferEmpowerment && runtime.empowerment.Empowered(now);
         const auto candidate = FindRocketPunchCandidate(settings, local, fraction, empowered);
-        if (!candidate.valid || settings.tracking.fov <= 0.0f || settings.tracking.speedScale <= 0.0f) {
+        if (!candidate.valid || candidate.hitWindow <= 0.0f ||
+            settings.tracking.fov <= 0.0f || resolvedPreset.speedScale <= 0.0f) {
+            if (runtime.executorState.contextInitialized)
+                runtime.executorState.Reset();
             if (ShouldLogSkillGuard(runtimeKey + ":punch_target"))
                 Diagnostics::Info("doomfist.punch waiting reason=no_eligible_target_or_aim_disabled elapsedMs=%.1f fraction=%.3f", elapsed, fraction);
             return;
         }
-        const int behavior = Config::ClampAimBehaviorIndex(settings.tracking.aimBehavior);
-        auto aim = AimbotDetail::BuildAimData(candidate.aimPoint, Config::IsFlickBehavior(behavior),
-            Config::AimBehaviorSmoothInput(behavior, settings.tracking.speedScale),
-            Config::AimBehaviorAcceleration(behavior), Config::AimBehaviorMethod(behavior));
-        if (!IsFiniteVector(aim.local_angle) || !IsFiniteVector(aim.target_angle) ||
-            !IsFiniteVector(aim.smoothed_angle) || candidate.hitWindow <= 0.0f)
+        Vector3 localAngle{}, cameraPos{};
+        Matrix viewMatrix{};
+        Vector2 screenSize{};
+        if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
             return;
-        const float yawError = std::fabs(NormalizeAngle(aim.target_angle.Y - aim.local_angle.Y));
+        const Vector3 targetAngle = OW::Remake::UnifiedAimExecutor::ComputeWrappedTargetEuler(
+            cameraPos, candidate.aimPoint, localAngle);
+        if (!IsFiniteVector(targetAngle))
+            return;
+        const float yawError = std::fabs(NormalizeAngle(targetAngle.Y - localAngle.Y));
         const float tolerance = std::atan2(candidate.hitWindow, candidate.distance);
         if (yawError > tolerance) {
-            ScopedMouseMoveOwnership skillMouseLease(
-                MouseMoveOwner::HeroSkill,
-                /*trailingSoftMuteHoldUs=*/25000ULL);
-            aim.smoothed_angle.X = aim.local_angle.X;
-            aim.smoothed_angle.Z = aim.local_angle.Z;
-            AimbotDetail::MoveAimDelta(aim.local_angle, aim.smoothed_angle);
+            const auto body = SkillBodyIdentity(candidate.entity);
+            const uint64_t sampleTimeUs = candidate.entity.sample_time_us
+                ? candidate.entity.sample_time_us
+                : static_cast<uint64_t>(candidate.entity.anchor_sample_tick_ms) * 1000ULL;
+            OW::Remake::UnifiedAimStepInput stepIn{};
+            PopulateCommonSkillStepInput(
+                stepIn,
+                localAngle,
+                cameraPos,
+                candidate.aimPoint,
+                viewMatrix,
+                screenSize,
+                settings.tracking.behaviorRef,
+                settings.tracking.fov,
+                HashSkillBodyIdentity(body),
+                sampleTimeUs);
+            stepIn.targetAngle = targetAngle;
+            stepIn.targetAngleValid = true;
+            stepIn.externalSpeedScale = 1.0f;
+            stepIn.yawScale = 1.0f;
+            stepIn.pitchScale = 0.0f;
+            stepIn.horizontalOnly = true;
+            stepIn.deduplicateInFlightMove = true;
+            stepIn.nowMs = now;
+
+            (void)OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+                runtime.executorState, stepIn, MakeHeroSkillExecutorCallbacks());
             return;
         }
         // Release only from an observed aligned view; queued motion may run after button output.
@@ -4856,6 +5097,8 @@ bool ShouldBlockForActiveSequence(ExecutionSource requester)
     if (g_specialOwnsAim.load(std::memory_order_acquire)) return true;
     if (g_genjiBladeOwnsAim.load(std::memory_order_acquire) &&
         (requester==ExecutionSource::GlobalAim || requester==ExecutionSource::Trigger)) return true;
+    if (g_blinkTurnOwnsAim.load(std::memory_order_acquire) &&
+        (requester==ExecutionSource::GlobalAim || requester==ExecutionSource::Trigger)) return true;
     if (g_automaticOwnsAim.load(std::memory_order_acquire) &&
         (requester==ExecutionSource::GlobalAim || requester==ExecutionSource::Trigger)) return true;
     if (ShouldPauseHeroAssist(requester)) return true;
@@ -4992,7 +5235,7 @@ void RunAsheInputSequence(const std::string& skillId, int key,
         SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
-        ResetAimSmoothingState();
+        runtime.executorState.Reset();
         MarkActionExecuted(skillId);
         runtime.workerCompletion = std::make_shared<SequenceWorkerCompletion>();
         runtime.workerCompletion->activationHeld.store(held, std::memory_order_release);
@@ -5005,7 +5248,7 @@ void RunAsheInputSequence(const std::string& skillId, int key,
     // at KOI's original checkpoints. All outer CancelSkill paths stay hard.
     if (!held) {
         if (runtime.aimTarget[0]) {
-            ResetAimSmoothingState();
+            runtime.executorState.Reset();
             runtime.aimTarget = {};
         }
         return;
@@ -5078,7 +5321,7 @@ void RunInputSequence(const std::string& skillId,
         SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
-        ResetAimSmoothingState();
+        runtime.executorState.Reset();
         MarkActionExecuted(skillId);
 
         if (useWorker) {
@@ -5332,6 +5575,7 @@ HeroSkillRunState RunViewpointController(const std::string& skillId,
         if (runtime.jumped && !runtime.jumpDown &&
             (returnTimedOut || (pitchDone && (yawDone || returnElapsed >= kViewpointYawRestoreBudget)))) {
             runtime.phase = ViewpointPhase::Completed;
+            RefreshAnyInputSequenceActive();
             Diagnostics::Info("Hero skill viewpoint completed. skill=%s timeout=%d pitchDone=%d yawDone=%d",
                 skillId.c_str(),
                 returnTimedOut ? 1 : 0,
@@ -5356,6 +5600,7 @@ void CancelActiveSkillStateLocked()
     UpdateMeleeMemoryPulse(false);
     UpdateOwnedSkillMemoryPulse(false);
     CancelGenjiBlade();
+    CancelTracerBlinkTurn(true);
     g_lastGenjiDashTry = 0;
     for(auto& [key,state]:g_superJumps)CancelSuperJump(key,state);
     g_superJumps.clear();g_returnWindow={};
@@ -5534,7 +5779,7 @@ void ProcessHeroSkills()
             !SkillControls(definition, HeroSkillControls::ComboAction) && definition.automation==SkillAutomation::None;
         // Observe release even while a cooldown prevents execution.
         if (aimedProjectile) {
-            const auto input = KeyState::SampleVk(Labels::AimActivationKeyVk(settings.key));
+            const auto input = SampleActivationKeyPhysicalPreferred(settings.key);
             if (!input.available) g_skillAimSessions[skillKey].Block();
             else if (!input.down) g_skillAimSessions[skillKey].Advance(false, GetTickCount64(), 0, settings.maxAimTimeMs);
         }
@@ -5589,6 +5834,9 @@ void ProcessHeroSkills()
         }
         if(definition.automation==SkillAutomation::EmreJump) {
             EvaluateSuperJump(skillKey,definition,settings,localSnapshot);continue;
+        }
+        if(definition.automation==SkillAutomation::TracerBlinkTurn) {
+            EvaluateTracerBlinkTurn(skillKey,settings,localSnapshot);continue;
         }
 
         if (definition.inputAction == HeroSkillInputAction::Ultimate &&
@@ -5783,12 +6031,34 @@ bool RunHeroSkillRuntimeStopSelfTest()
     guardsPreserveState &= !request.Advance(true, 30, 0, 650);
     bool ok = !RuntimeWorkersRunning() && seed();
     ok &= guardsPreserveState;
+    // Zarya propel-jump viewpoint lifecycle: RefreshAnyInputSequenceActive must track active viewpoint
+    // and clear AnyInputSequenceActive / GlobalAim+Trigger blocking on cancel or completion (no permanent lock).
+    RefreshAnyInputSequenceActive();
+    ok &= AnyInputSequenceActive() &&
+        ShouldBlockForActiveSequence(ExecutionSource::GlobalAim) &&
+        ShouldBlockForActiveSequence(ExecutionSource::Trigger);
     Config::HeroSkillSettings settings{};
     settings.key = -1;
-    ok &= RunViewpointController(key, settings) == HeroSkillRunState::Cancelled && released();
+    ok &= RunViewpointController(key, settings) == HeroSkillRunState::Cancelled && released() &&
+        !AnyInputSequenceActive() &&
+        !ShouldBlockForActiveSequence(ExecutionSource::GlobalAim) &&
+        !ShouldBlockForActiveSequence(ExecutionSource::Trigger);
+    ok &= seed();
+    RefreshAnyInputSequenceActive();
+    ok &= AnyInputSequenceActive();
+    // Simulate Completed transition directly (mirrors RunViewpointController PitchUp completion).
+    {
+        auto& rt = g_viewpoints[key];
+        ReleaseViewpointOutputs(key, rt);
+        rt.phase = ViewpointPhase::Completed;
+        RefreshAnyInputSequenceActive();
+        ok &= !AnyInputSequenceActive() &&
+            !ShouldBlockForActiveSequence(ExecutionSource::GlobalAim) &&
+            !ShouldBlockForActiveSequence(ExecutionSource::Trigger);
+    }
     ok &= seed();
     ProcessHeroSkills();
-    ok &= released();
+    ok &= released() && !AnyInputSequenceActive();
     const uint64_t generation = V2::Output::ActiveRuntimeSnapshot().generation;
     g_rocketPunch.generation = generation;
     g_rocketPunch.maskKey = key + ":physical_rmb_mask";

@@ -147,7 +147,7 @@ inline AimStartLimiterResult ApplyAimStartLimiter(
     const float pitchDelta = finiteAngles ? requestedAngle.X - currentAngle.X : 0.0f;
     const float yawDelta = finiteAngles ? requestedAngle.Y - currentAngle.Y : 0.0f;
     const float requestedRadians = finiteAngles
-        ? std::sqrt(pitchDelta * pitchDelta + yawDelta * yawDelta)
+        ? std::hypot(pitchDelta, yawDelta)
         : 0.0f;
 
     // Anti-fighting guard: strictly bypass Start Speed Limit whenever Humanizer is active.

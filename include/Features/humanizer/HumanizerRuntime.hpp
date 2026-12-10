@@ -27,6 +27,7 @@ public:
 
     void UpdateMacroCommand(const HumanizerMacroCommand& cmd) noexcept;
     void OnTransition(HumanizerTransition transition) noexcept;
+    bool IsSoftFadeSettled() const noexcept { return backend_.IsSoftFadeSettled(); }
 
     // 3-second local Raw Input mouse texture calibration controls (for UI).
     bool StartTextureCalibration(const std::string& profileName);
@@ -45,12 +46,15 @@ private:
     mutable std::mutex syncMutex_;
     AbCurvesFullBackend backend_{};
     RawInputTextureCalibrator calibrator_{};
+    int initializedMotionMode_ = static_cast<int>(HumanizerMotionMode::Off);
+    HumanizerExecutionMode initializedExecutionMode_ = HumanizerExecutionMode::Off;
     std::uint32_t initializedCommitmentMs_ = 0u;
     bool initializedUseGlobalRenderer_ = true;
     std::uint64_t initializedRngSeed_ = 0u;
     std::string initializedProfilesDir_;
     std::string initializedDllPath_;
     std::string initializedProfileName_;
+    StaticTakeoverConfig initializedStaticTakeover_{};
     bool attemptedInit_ = false;
 };
 
@@ -58,5 +62,8 @@ HumanizerRuntime& ActiveHumanizerRuntime();
 
 // Free-function callback matching `MicroTickOutputPacer`'s 1kHz step contract.
 bool StepActiveHumanizer1kHz(int& outDx, int& outDy, bool& outEmit) noexcept;
+
+// Free-function predicate for `MicroTickOutputPacer` auto-disarm once SoftFade GRU decay settles.
+bool ShouldAutoDisarmActiveHumanizer() noexcept;
 
 } // namespace OW::Humanizer

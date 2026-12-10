@@ -5,11 +5,10 @@
 #include <limits>
 #include <string>
 #include <vector>
-#include "Game/ShuwuCore.hpp"
 #include "Game/AimResponseCurve.hpp"
 
 namespace OW::AimPlan {
-inline constexpr int kMotionMethodCount = 10;
+inline constexpr int kMotionMethodCount = 3; // 0=HybridPid, 1=ResponseCurve, 2=Bezier
 inline constexpr int kMaxGroups = 12;
 inline constexpr int kMaxHeroes = 64;
 inline constexpr int kMaxSelectionRules = 8;
@@ -18,34 +17,29 @@ inline float Finite(float v, float fallback, float lo, float hi) {
     return (std::clamp)(std::isfinite(v) ? v : fallback, lo, hi);
 }
 struct Motion {
-        int method = 0;
-        float angularSpeedScale = 100.0f;
-        float pidP = 0.5f;
-        float pidI = 0.01f;
-        float pidD = 0.1f;
-        float pidMaxIntegral = 10.0f;
-        float pidDeadzone = 1.0f;
-        int bezierControlPoints = 2;
-        float bezierCurvature = 0.5f;
-        float bezierSpeed = 50.0f;
-        float piecewiseNearDegrees = 2.0f;
-        float piecewiseMidDegrees = 6.0f;
-        float piecewiseFarDegrees = 12.0f;
-        float piecewiseNearScale = 0.20f;
-        float piecewiseMidScale = 0.45f;
-        float piecewiseFarScale = 0.75f;
-        float accelLimitedAcceleration = 0.1f;
-        float constantAngularSpeedDeg = 30.0f;
-        float hybridConstantSpeedDeg = 45.0f;
-        float hybridMaxSpeedDeg = 720.0f;
-        float hybridAccelerationDeg = 1800.0f;
-        float hybridDecelerationDeg = 2600.0f;
-        float hybridNearRadiusDeg = 3.0f;
-        float hybridTargetMotionGain = 0.35f;
-        float hybridSuddenMotionBoost = 2.5f;
-        float hybridDeadzoneDeg = 0.10f;
+    int method = 0; // 0=HybridPid, 1=ResponseCurve, 2=Bezier
+    float angularSpeedScale = 100.0f;
+    // HybridPID parameters
+    float pidP = 0.5f;
+    float pidI = 0.01f;
+    float pidD = 0.1f;
+    float pidMaxIntegral = 10.0f;
+    float pidDeadzone = 1.0f;
+    float hybridConstantSpeedDeg = 45.0f;
+    float hybridMaxSpeedDeg = 720.0f;
+    float hybridAccelerationDeg = 1800.0f;
+    float hybridDecelerationDeg = 2600.0f;
+    float hybridNearRadiusDeg = 3.0f;
+    float hybridTargetMotionGain = 0.35f;
+    float hybridSuddenMotionBoost = 2.5f;
+    float hybridDeadzoneDeg = 0.10f;
+    // Bezier parameters (bezierSpeed is in deg/s angular speed)
+    int bezierControlPoints = 2;
+    float bezierCurvature = 0.5f;
+    float bezierSpeed = 220.0f;
+    // ErrorResponseCurve parameters (with optional linear/proportional mode)
     AimResponseCurve::Points responseCurve{};
-    koi::ShuwuConfig shuwu{};
+    bool responseCurveProportionalMode = false;
     bool operator==(const Motion&) const = default;
 };
 enum class RuleMeasure : int {
@@ -284,48 +278,24 @@ inline bool Better(bool preferred,float score,uint64_t key,bool bestPreferred,fl
 inline void NormalizeMotion(Motion& m) {
     const Motion d;
     AimResponseCurve::Normalize(m.responseCurve);
-    m.method=(std::clamp)(m.method,0,kMotionMethodCount-1);
-    m.angularSpeedScale=Finite(m.angularSpeedScale,100,0,200);
-    m.pidP=Finite(m.pidP,d.pidP,0,10); m.pidI=Finite(m.pidI,d.pidI,0,10);
-    m.pidD=Finite(m.pidD,d.pidD,0,10); m.pidMaxIntegral=Finite(m.pidMaxIntegral,10,0,1000);
-    m.pidDeadzone=Finite(m.pidDeadzone,1,0,100);
-    m.bezierControlPoints=(std::clamp)(m.bezierControlPoints,2,6);
-    m.bezierCurvature=Finite(m.bezierCurvature,0.5f,0,1); m.bezierSpeed=Finite(m.bezierSpeed,50,0,200);
-    m.piecewiseNearDegrees=Finite(m.piecewiseNearDegrees,2,0,180);
-    m.piecewiseMidDegrees=Finite(m.piecewiseMidDegrees,6,m.piecewiseNearDegrees,180);
-    m.piecewiseFarDegrees=Finite(m.piecewiseFarDegrees,12,m.piecewiseMidDegrees,180);
-    m.piecewiseNearScale=Finite(m.piecewiseNearScale,.2f,0,1);
-    m.piecewiseMidScale=Finite(m.piecewiseMidScale,.45f,0,1);
-    m.piecewiseFarScale=Finite(m.piecewiseFarScale,.75f,0,1);
-    m.accelLimitedAcceleration=Finite(m.accelLimitedAcceleration,.1f,0,20);
-    m.constantAngularSpeedDeg=Finite(m.constantAngularSpeedDeg,30,0,7200);
-    m.hybridConstantSpeedDeg=Finite(m.hybridConstantSpeedDeg,45,0,7200);
-    m.hybridMaxSpeedDeg=Finite(m.hybridMaxSpeedDeg,720,0,7200);
-    m.hybridAccelerationDeg=Finite(m.hybridAccelerationDeg,1800,0,100000);
-    m.hybridDecelerationDeg=Finite(m.hybridDecelerationDeg,2600,0,100000);
-    m.hybridNearRadiusDeg=Finite(m.hybridNearRadiusDeg,3,.001f,180);
-    m.hybridTargetMotionGain=Finite(m.hybridTargetMotionGain,.35f,0,10);
-    m.hybridSuddenMotionBoost=Finite(m.hybridSuddenMotionBoost,2.5f,0,10);
-    m.hybridDeadzoneDeg=Finite(m.hybridDeadzoneDeg,.1f,0,180);
-    // Core normalizes every parameter before use. Persist the same finite ranges.
-    auto sane=[](double& v,double def,double lo,double hi) { v=(std::clamp)(std::isfinite(v)?v:def,lo,hi); };
-    auto& s=m.shuwu; const koi::ShuwuConfig q;
-    sane(s.kp,q.kp,0,2); sane(s.kd,q.kd,0,1);
-    sane(s.predict_x,q.predict_x,-2,3); sane(s.predict_y,q.predict_y,-2,3);
-    sane(s.rate,q.rate,.01,1); sane(s.smooth,q.smooth,0,1);
-    sane(s.deadzone,q.deadzone,0,10); sane(s.reset_jump,q.reset_jump,5,160);
-    sane(s.integral_threshold,q.integral_threshold,1,320); sane(s.integral_rate,q.integral_rate,.001,1);
-    sane(s.kp_threshold,q.kp_threshold,1,10000); sane(s.gain_decay,q.gain_decay,.001,1);
-    sane(s.velocity_q,q.velocity_q,.0001,10); sane(s.velocity_r,q.velocity_r,.0001,10);
-    sane(s.integral_q,q.integral_q,.0001,10); sane(s.integral_r,q.integral_r,.0001,10);
-    sane(s.micro_error,q.micro_error,0,10); sane(s.micro_diff,q.micro_diff,0,5);
-    sane(s.ki_deadband,q.ki_deadband,0,10); sane(s.soft_a,q.soft_a,0,2); sane(s.soft_b,q.soft_b,0,2);
-    sane(s.ki_scale,q.ki_scale,10,100000); sane(s.max_move_per_frame,q.max_move_per_frame,1,100);
-    sane(s.suppression_x,q.suppression_x,0,3); sane(s.suppression_y,q.suppression_y,0,3);
-    sane(s.soft_lock_x,q.soft_lock_x,0,3); sane(s.soft_lock_y,q.soft_lock_y,0,3);
-    sane(s.soft_lock_delay_ms,q.soft_lock_delay_ms,0,5000);
-    // Soft lock has no separate activation binding in UN. Do not invent one.
-    s.soft_lock_enabled=false;
+    m.method = (std::clamp)(m.method, 0, kMotionMethodCount - 1);
+    m.angularSpeedScale = Finite(m.angularSpeedScale, 100.0f, 0.0f, 300.0f);
+    m.pidP = Finite(m.pidP, d.pidP, 0.0f, 10.0f);
+    m.pidI = Finite(m.pidI, d.pidI, 0.0f, 10.0f);
+    m.pidD = Finite(m.pidD, d.pidD, 0.0f, 10.0f);
+    m.pidMaxIntegral = Finite(m.pidMaxIntegral, 10.0f, 0.0f, 1000.0f);
+    m.pidDeadzone = Finite(m.pidDeadzone, 1.0f, 0.0f, 100.0f);
+    m.bezierControlPoints = (std::clamp)(m.bezierControlPoints, 2, 6);
+    m.bezierCurvature = Finite(m.bezierCurvature, 0.5f, 0.0f, 1.0f);
+    m.bezierSpeed = Finite(m.bezierSpeed, 220.0f, 10.0f, 3600.0f);
+    m.hybridConstantSpeedDeg = Finite(m.hybridConstantSpeedDeg, 45.0f, 0.0f, 7200.0f);
+    m.hybridMaxSpeedDeg = Finite(m.hybridMaxSpeedDeg, 720.0f, 1.0f, 7200.0f);
+    m.hybridAccelerationDeg = Finite(m.hybridAccelerationDeg, 1800.0f, 1.0f, 100000.0f);
+    m.hybridDecelerationDeg = Finite(m.hybridDecelerationDeg, 2600.0f, 1.0f, 100000.0f);
+    m.hybridNearRadiusDeg = Finite(m.hybridNearRadiusDeg, 3.0f, 0.001f, 180.0f);
+    m.hybridTargetMotionGain = Finite(m.hybridTargetMotionGain, 0.35f, 0.0f, 10.0f);
+    m.hybridSuddenMotionBoost = Finite(m.hybridSuddenMotionBoost, 2.5f, 0.0f, 10.0f);
+    m.hybridDeadzoneDeg = Finite(m.hybridDeadzoneDeg, 0.1f, 0.0f, 180.0f);
 }
 inline void NormalizeIds(std::vector<uint64_t>& ids) {
     if(ids.size()>kMaxHeroes) ids.resize(kMaxHeroes);

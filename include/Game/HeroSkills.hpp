@@ -82,10 +82,6 @@ constexpr SkeletonBoneMask TrackingBoneMaskForSelection(int aimBone)
     }
 }
 
-// The dedicated KOI controller carries its own gain; the skill speed is a
-// neutral multiplier rather than the old linear-controller damping factor.
-inline constexpr float kAsheFirePatternTrackingSpeedScale = 100.0f;
-
 } // namespace HeroSkillDetail
 
 enum class HeroSkillCategory {
@@ -162,7 +158,7 @@ namespace HeroSkillHotkey {
 enum class SkillAutomation {
     None, Reticle, LowEnemyHealth, NormalInterrupt, FollowAim,
     RecastReturn, EmreJump, GenjiBlade, RecentDamageDeflect, HealthSurvival, ShieldBash,
-    MercyBeam, LucioSong, ProjectileDefense
+    MercyBeam, LucioSong, ProjectileDefense, TracerBlinkTurn
 };
 
 struct HeroSkillDefinition {
@@ -269,11 +265,10 @@ inline Config::HeroSkillSettings MakeDoomfistRocketPunchDefaults()
     settings.distance = 15.0f;
     settings.prediction = true;
     settings.cooldownGuard = false;
-    settings.tracking.aimBehavior = Config::kAimBehaviorFlick;
-    settings.tracking.speedScale = 100.0f;
     settings.tracking.fov = 30.0f;
     settings.tracking.bone = Config::kAimBoneChest;
     settings.tracking.hitbox = Config::kDefaultHitboxScalePercent;
+    settings.tracking.behaviorRef = OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSkillProjectile };
     return settings;
 }
 
@@ -293,13 +288,10 @@ inline Config::HeroSkillSettings MakeAsheComboSequenceDefaults()
     settings.minTargets = 1;
     settings.radius = 0.0f;
     settings.tracking = {
-        Config::kAimBehaviorTracking,
-        9,
-        0.0f,
-        HeroSkillDetail::kAsheFirePatternTrackingSpeedScale,
         Config::kDefaultFovDeg,
         Config::kAimBoneHead,
-        Config::kDefaultHitboxScalePercent
+        Config::kDefaultHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSequenceCombo }
     };
     settings.sequencePhaseAwareTracking = true;
     settings.sequencePostFirePauseMs = 35.0f;
@@ -375,13 +367,10 @@ inline Config::HeroSkillSettings MakeFrejaSequenceSetDefaults()
     settings.minTargets = 1;
     settings.radius = 0.0f;
     settings.tracking = {
-        Config::kAimBehaviorTracking,
-        0,
-        0.0f,
-        100.0f,
         Config::kDefaultFovDeg,
         Config::kAimBoneChest,
-        Config::kDefaultHitboxScalePercent
+        Config::kDefaultHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSequenceCombo }
     };
     settings.ammoGuard = false;
     settings.ammoGuardReserve = 1;
@@ -415,13 +404,10 @@ inline Config::HeroSkillSettings MakeGenjiDashComboDefaults()
     settings.minTargets = 1;
     settings.radius = 0.0f;
     settings.tracking = {
-        Config::kAimBehaviorFlick,
-        0,
-        0.0f,
-        100.0f,
         30.0f,
         Config::kAimBoneHead,
-        Config::kDefaultHitboxScalePercent
+        Config::kDefaultHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSkillProjectile }
     };
     settings.projectileSpeed = 75.0f;
     settings.projectileRadius = 0.125f;
@@ -491,13 +477,10 @@ inline Config::HeroSkillSettings MakeAutoMeleeDefaults()
     settings.minTargets = 1;
     settings.radius = 0.0f;
     settings.tracking = {
-        Config::kAimBehaviorTracking,
-        0,
-        0.0f,
-        100.0f,
         Config::kDefaultFovDeg,
         Config::kAimBoneClosest,
-        Config::kMaxHitboxScalePercent
+        Config::kMaxHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSequenceCombo }
     };
     settings.ammoGuard = false;
     settings.ammoGuardReserve = 1;
@@ -527,13 +510,10 @@ inline Config::HeroSkillSettings MakeProjectileAimSkillDefaults(float distance,
     settings.minTargets = 1;
     settings.radius = 0.0f;
     settings.tracking = {
-        Config::kAimBehaviorFlick,
-        0,
-        0.0f,
-        100.0f,
         Config::kDefaultFovDeg,
         Config::kAimBoneChest,
-        Config::kDefaultHitboxScalePercent
+        Config::kDefaultHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSkillProjectile }
     };
     settings.projectileSpeed = projectileSpeed;
     settings.projectileRadius = projectileRadius;
@@ -547,6 +527,16 @@ inline Config::HeroSkillSettings MakeAnaSleepDartDefaults()
     Config::HeroSkillSettings settings =
         MakeProjectileAimSkillDefaults(45.0f, 14.0f, 60.0f, 0.2f, 320.0f);
     settings.enemyHealthThreshold = 100.0f;
+    return settings;
+}
+
+inline Config::HeroSkillSettings MakeAnaBioticGrenadeDefaults()
+{
+    Config::HeroSkillSettings settings =
+        MakeProjectileAimSkillDefaults(35.0f, 12.0f, 30.0f, 0.2f, 0.0f,
+                                       HeroSkillHotkey::EKey, true);
+    settings.enemyHealthThreshold = 100.0f;
+    settings.radius = 4.0f;
     return settings;
 }
 
@@ -580,6 +570,30 @@ inline Config::HeroSkillSettings MakeTracerRecallDefaults()
     return settings;
 }
 
+inline Config::HeroSkillSettings MakeTracerBlinkTurnDefaults()
+{
+    Config::HeroSkillSettings settings{};
+    settings.enabled = false;
+    settings.key = HeroSkillHotkey::RightMouse;
+    settings.skillKey = HeroSkillHotkey::RightMouse;
+    settings.distance = 25.0f;
+    settings.cooldown = 0.0f;
+    settings.cooldownGuard = false;
+    settings.prediction = false;
+    settings.requireVisible = true;
+    settings.tracking = {
+        Config::kMaxFovDeg,
+        Config::kAimBoneChest,
+        Config::kDefaultHitboxScalePercent,
+        OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSkillProjectile }
+    };
+    settings.blinkTurnMode = Config::kBlinkTurnTargetReacquire;
+    settings.blinkTurnDelayMs = 90;
+    settings.blinkTurnWindowMs = 240;
+    settings.blinkTurnInstantSnap = true;
+    return settings;
+}
+
 inline Config::HeroSkillSettings MakeReaperWraithFormDefaults()
 {
     Config::HeroSkillSettings settings{};
@@ -590,6 +604,17 @@ inline Config::HeroSkillSettings MakeReaperWraithFormDefaults()
     settings.distance = 30.0f;
     settings.cooldown = 8.0f;
     settings.cooldownGuard = true;
+    return settings;
+}
+
+inline Config::HeroSkillSettings MakeReaperReloadCancelDefaults()
+{
+    Config::HeroSkillSettings settings{};
+    settings.enabled = false;
+    settings.key = HeroSkillHotkey::VKey;
+    settings.skillKey = HeroSkillHotkey::VKey;
+    settings.cooldownGuard = false;
+    settings.cooldown = 0.0f;
     return settings;
 }
 
@@ -707,19 +732,7 @@ inline const HeroSkillDefinition kHeroSkillDefinitions[] = {
             HeroSkillControls::SequenceSteps,
         MakeFrejaSequenceSetDefaults()
     },
-    {
-        OW::eHero::HERO_HANJO,
-        "hanzo",
-        "lunge",
-        "Lunge",
-        "lunge",
-        HeroSkillInputAction::Jump,
-        HeroSkillCategory::Skill,
-        HeroSkillControls::Enabled | HeroSkillControls::Key |
-            HeroSkillControls::Distance | HeroSkillControls::CooldownGuard |
-            HeroSkillControls::Cooldown,
-        { false, HeroSkillHotkey::Space, 50.0f, 50.0f, 50.0f, 7.85f, 0, 4.0f, true, true, static_cast<int>(OW::PredictionAlgorithm::BallisticIntercept), 1, 0.0f }
-    },
+    // Hanzo Lunge (double-jump) has no runtime handler; omitted so no inert UI card appears.
     {
         OW::eHero::HERO_GENJI,
         "genji",
@@ -799,11 +812,12 @@ inline const HeroSkillDefinition kHeroSkillDefinitions[] = {
         HeroSkillInputAction::Ability2,
         HeroSkillCategory::Skill,
         HeroSkillControls::Enabled | HeroSkillControls::Key |
-            HeroSkillControls::EnemyHealthThreshold | HeroSkillControls::AllyHealthThreshold |
+            HeroSkillControls::EnemyHealthThreshold |
             HeroSkillControls::Distance | HeroSkillControls::CooldownGuard |
-            HeroSkillControls::Prediction | HeroSkillControls::MinTargets |
-            HeroSkillControls::Radius | HeroSkillControls::Cooldown,
-        { false, HeroSkillHotkey::EKey, 50.0f, 50.0f, 60.0f, 35.0f, 0, 12.0f, true, true, static_cast<int>(OW::PredictionAlgorithm::BallisticIntercept), 1, 4.0f }
+            HeroSkillControls::Prediction | HeroSkillControls::Radius |
+            HeroSkillControls::Cooldown | HeroSkillControls::TrackingOverlay |
+            HeroSkillControls::TrajectoryAction,
+        MakeAnaBioticGrenadeDefaults()
     },
     {
         OW::eHero::HERO_ZARYA,
@@ -987,11 +1001,13 @@ inline constexpr HeroSkillHeroEntry kHeroSkillAutoMeleeHeroes[] = {
     { OW::eHero::HERO_VENDETTA,     "vendetta" },
     { OW::eHero::HERO_ANRAN,        "anran" },
     { OW::eHero::HERO_SHION,        "shion" },
+    { OW::eHero::HERO_HUDSON,       "hudson" },
     { OW::eHero::HERO_REINHARDT,    "reinhardt" },
     { OW::eHero::HERO_WINSTON,      "winston" },
     { OW::eHero::HERO_ZARYA,        "zarya" },
     { OW::eHero::HERO_DVA,          "dva" },
     { OW::eHero::HERO_DMON,         "dmon" },
+    { OW::eHero::HERO_DOMINA,       "domina" },
     { OW::eHero::HERO_DOCTRINE,     "doctrine" },
     { OW::eHero::HERO_ROADHOG,      "roadhog" },
     { OW::eHero::HERO_ORISA,        "orisa" },
@@ -1168,9 +1184,8 @@ inline const std::vector<HeroSkillDefinition>& AllHeroSkillDefinitions()
         blade.key = HeroSkillHotkey::QKey;
         blade.prediction = false;
         blade.enemyHealthThreshold = 100;
-        blade.tracking.aimBehavior = Config::kAimBehaviorTracking;
         blade.tracking.fov = Config::kMaxFovDeg;
-        blade.tracking.speedScale = 80;
+        blade.tracking.behaviorRef = OW::Remake::BehaviorPresetRef{ OW::Remake::kBuiltInPresetSequenceCombo };
         blade.targetPriority = 2;
         result.push_back({eHero::HERO_GENJI,"genji","dragonblade","Dragonblade Assist","dragonblade",
             HeroSkillInputAction::Ultimate,HeroSkillCategory::Ultimate,
@@ -1284,6 +1299,22 @@ inline const std::vector<HeroSkillDefinition>& AllHeroSkillDefinitions()
         result.back().controls |= HeroSkillControls::TrackingOverlay;
         defense(eHero::HERO_ORISA,"orisa","javelin-spin","Javelin Spin",HeroSkillInputAction::Ability2,8);
 
+        result.push_back({
+            eHero::HERO_TRACER, "tracer", "blink-turn", "Blink Turn (180)", "blink",
+            HeroSkillInputAction::SecondaryFire, HeroSkillCategory::Skill,
+            HeroSkillControls::Enabled | HeroSkillControls::Key |
+                HeroSkillControls::Distance | HeroSkillControls::TrackingOverlay,
+            MakeTracerBlinkTurnDefaults()
+        });
+        result.back().automation = SkillAutomation::TracerBlinkTurn;
+
+        result.push_back({
+            eHero::HERO_REAPER, "reaper", "reload-cancel", "Reload Cancel", "hellfire-shotguns",
+            HeroSkillInputAction::QuickMelee, HeroSkillCategory::Skill,
+            HeroSkillControls::Enabled,
+            MakeReaperReloadCancelDefaults()
+        });
+
         for (const auto hero : {eHero::HERO_REAPER, eHero::HERO_TRACER, eHero::HERO_MEI,
                                 eHero::HERO_VENTURE, eHero::HERO_DOOMFIST}) {
             const char* slug = hero == eHero::HERO_REAPER ? "reaper" : hero == eHero::HERO_TRACER ? "tracer"
@@ -1296,7 +1327,7 @@ inline const std::vector<HeroSkillDefinition>& AllHeroSkillDefinitions()
             const std::string id = definition.skillId;
             if (definition.heroId == eHero::HERO_ZARYA && id == "particle-bomb")
                 definition.iconSlug = "particle-cannon-alt-fire";
-            if (id == "sleep-dart" || id == "chain-hook" || id == "pulse-bomb" ||
+            if (id == "sleep-dart" || id == "biotic-grenade" || id == "chain-hook" || id == "pulse-bomb" ||
                 id == "helix-rockets" || id == "sticky-bombs" || id == "whip-shot" || id == "accretion")
                 definition.controls |= HeroSkillControls::TrajectoryAction;
             if (id == "wraith-form" || id == "recall" || id == "transcendence")

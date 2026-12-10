@@ -99,13 +99,21 @@ public:
         out.randomizeWindow = cfg.enabled;
 
         auto resolvedBounds = [](float mean, float sigma, float defMin, float defMax, float floorMin) noexcept {
-            const float safeSigma = (std::max)(0.0f, sigma);
-            const float lo = (mean < defMin + safeSigma * 0.5f)
-                ? (std::max)(floorMin, mean - safeSigma * 2.0f)
-                : defMin;
-            const float hi = (mean > defMax - safeSigma * 0.5f)
-                ? (std::max)(lo + 1.0f, mean + safeSigma * 3.0f)
-                : (std::max)(lo + 1.0f, defMax);
+            constexpr float kMaxReasonableMs = 10000.0f;
+            const float safeDefMin = std::isfinite(defMin)
+                ? std::clamp(defMin, floorMin, kMaxReasonableMs - 1.0f) : floorMin;
+            const float safeDefMax = std::isfinite(defMax)
+                ? std::clamp(defMax, safeDefMin + 1.0f, kMaxReasonableMs) : (safeDefMin + 1.0f);
+            const float safeMean = std::isfinite(mean)
+                ? std::clamp(mean, floorMin, kMaxReasonableMs) : (0.5f * (safeDefMin + safeDefMax));
+            const float safeSigma = std::isfinite(sigma)
+                ? std::clamp(sigma, 0.0f, kMaxReasonableMs * 0.25f) : 0.0f;
+            const float lo = (safeMean < safeDefMin + safeSigma * 0.5f)
+                ? (std::max)(floorMin, safeMean - safeSigma * 2.0f)
+                : safeDefMin;
+            const float hi = (safeMean > safeDefMax - safeSigma * 0.5f)
+                ? (std::min)(kMaxReasonableMs, (std::max)(lo + 1.0f, safeMean + safeSigma * 3.0f))
+                : (std::max)(lo + 1.0f, safeDefMax);
             return std::pair<float, float>{ lo, hi };
         };
 
@@ -116,16 +124,19 @@ public:
         const auto [prepMin, prepMax] = resolvedBounds(
             cfg.preparedHoldMeanMs, cfg.preparedHoldSigmaMs, cfg.preparedHoldMinMs, cfg.preparedHoldMaxMs, 10.0f);
 
-        out.standardWindowMs = cfg.standardMeanMs;
-        out.standardSigmaMs = cfg.standardSigmaMs;
+        auto sanitizeBounded = [](float v, float fallback) noexcept {
+            return std::isfinite(v) ? std::clamp(v, 0.0f, 10000.0f) : fallback;
+        };
+        out.standardWindowMs = sanitizeBounded(cfg.standardMeanMs, 0.5f * (stdMin + stdMax));
+        out.standardSigmaMs = sanitizeBounded(cfg.standardSigmaMs, 0.0f);
         out.standardMinMs = stdMin;
         out.standardMaxMs = stdMax;
-        out.highMobilityWindowMs = cfg.highMobilityMeanMs;
-        out.highMobilitySigmaMs = cfg.highMobilitySigmaMs;
+        out.highMobilityWindowMs = sanitizeBounded(cfg.highMobilityMeanMs, 0.5f * (hiMin + hiMax));
+        out.highMobilitySigmaMs = sanitizeBounded(cfg.highMobilitySigmaMs, 0.0f);
         out.highMobilityMinMs = hiMin;
         out.highMobilityMaxMs = hiMax;
-        out.preparedHoldMeanMs = cfg.preparedHoldMeanMs;
-        out.preparedHoldSigmaMs = cfg.preparedHoldSigmaMs;
+        out.preparedHoldMeanMs = sanitizeBounded(cfg.preparedHoldMeanMs, 0.5f * (prepMin + prepMax));
+        out.preparedHoldSigmaMs = sanitizeBounded(cfg.preparedHoldSigmaMs, 0.0f);
         out.preparedHoldMinMs = prepMin;
         out.preparedHoldMaxMs = prepMax;
         return out;

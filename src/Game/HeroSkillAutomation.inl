@@ -13,6 +13,39 @@ struct GenjiBladeRuntime {
 GenjiBladeRuntime g_genjiBlade;
 std::atomic<bool> g_genjiBladeOwnsAim{false};
 
+struct TracerBlinkTurnRuntime {
+    enum class Phase : int { Idle = 0, WaitingBlink = 1, Turning = 2 };
+    Phase phase = Phase::Idle;
+    std::string key;
+    bool prevKeyDown = false;
+    uint64_t triggeredAtMs = 0;
+    uint64_t turnStartedAtMs = 0;
+    Vector3 originPos{};
+    Vector3 initialAngles{};
+    float targetFlipYaw = 0.0f;
+    SkillConditions::BodyIdentity latchedTarget{};
+    OW::Remake::AimExecutorInstanceState executorState{};
+};
+TracerBlinkTurnRuntime g_blinkTurn;
+
+void FinishTracerBlinkTurn(const char* reason = nullptr) {
+    const bool wasActive = g_blinkTurn.phase != TracerBlinkTurnRuntime::Phase::Idle;
+    const bool prevKeyDown = g_blinkTurn.prevKeyDown;
+    if (wasActive && reason) {
+        Diagnostics::Aim("tracer.blink_turn ended reason=%s", reason);
+    }
+    g_blinkTurn = {};
+    g_blinkTurn.prevKeyDown = prevKeyDown;
+    g_blinkTurnOwnsAim.store(false, std::memory_order_release);
+}
+
+void CancelTracerBlinkTurn(bool clearKeyState = false) {
+    const bool prevKeyDown = clearKeyState ? false : g_blinkTurn.prevKeyDown;
+    g_blinkTurn = {};
+    g_blinkTurn.prevKeyDown = prevKeyDown;
+    g_blinkTurnOwnsAim.store(false, std::memory_order_release);
+}
+
 void CancelGenjiBlade() {
     if (!g_genjiBlade.key.empty()) {
         CancelSkillMemoryPulse(g_genjiBlade.key + ":dash");
@@ -84,7 +117,8 @@ void EvaluateGenjiBlade(const std::string& key, const Config::HeroSkillSettings&
     g_genjiBlade.key = key;
     g_genjiBladeOwnsAim.store(true,std::memory_order_release);
     if (!wasActive) {
-        ResetAimSmoothingState();
+        g_skillAimMotions.erase(key);
+        SyncSkillGlobalAimPreemptLease(true);
         Diagnostics::Info("Genji blade assist started from manual ultimate input.");
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
@@ -157,6 +191,7 @@ bool EvaluateAutomaticAim(const std::string& key, const HeroSkillDefinition& def
     }
     // A manual skill request or a running combo keeps its existing target.
     if (g_automaticOwnsAim.load(std::memory_order_acquire) || AnyInputSequenceActive() || g_rocketPunchOwnsAim.load(std::memory_order_acquire) ||
+        g_blinkTurnOwnsAim.load(std::memory_order_acquire) ||
         std::any_of(g_skillAimSessions.begin(),g_skillAimSessions.end(),[](const auto& item){return item.second.active;})) {
         window.Reset();return false;
     }
@@ -187,6 +222,7 @@ bool EvaluateAutomaticAim(const std::string& key, const HeroSkillDefinition& def
         return false;
     if (canAim) {
         g_automaticOwnsAim.store(true,std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
         if (!MoveSkillAimAndCheckReady(key, settings, candidate, projectile)) return false;
@@ -279,6 +315,7 @@ void EvaluateSuperJump(const std::string& key, const HeroSkillDefinition& defini
         if (IsInRechargeInterval(definition,settings,local) || IsInRechargeInterval(shiftDefinition,settings,local)) return;
         state.phase = 1;state.started = now;state.lastTick=now;
         g_specialOwnsAim.store(true,std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
     }
@@ -304,8 +341,225 @@ void EvaluateSuperJump(const std::string& key, const HeroSkillDefinition& defini
     }
 }
 
+void EvaluateTracerBlinkTurn(const std::string& key,
+                             const Config::HeroSkillSettings& settings,
+                             const c_entity& local) {
+    if (!HasFreshViewMatrices() || Config::aimDryRun ||
+        !local.HasUsableBody(GetTickCount(), EntitySceneGeneration()) ||
+        !std::isfinite(local.PlayerHealth) || local.PlayerHealth <= 0.0f) {
+        CancelTracerBlinkTurn(true);
+        return;
+    }
+
+    // Passively observe RMB (or configured hotkey) without EVER acquiring a physical
+    // mouse mask on VK_RBUTTON so Tracer's own Blink reaches Overwatch unimpeded.
+    const auto sample = SampleActivationKeyPhysicalPreferred(settings.key);
+    if (!sample.available) {
+        CancelTracerBlinkTurn(true);
+        return;
+    }
+
+    const uint64_t now = GetTickCount64();
+    const bool risingEdge = sample.down && !g_blinkTurn.prevKeyDown;
+    g_blinkTurn.prevKeyDown = sample.down;
+
+    if (risingEdge &&
+        (g_blinkTurn.phase == TracerBlinkTurnRuntime::Phase::Idle ||
+         (now >= g_blinkTurn.triggeredAtMs && (now - g_blinkTurn.triggeredAtMs) >= 100ULL))) {
+        Vector3 currentAngles{};
+        if (TryReadCurrentViewAngles(currentAngles)) {
+            g_blinkTurn.key = key;
+            g_blinkTurn.triggeredAtMs = now;
+            g_blinkTurn.turnStartedAtMs = 0;
+            g_blinkTurn.originPos = local.pos;
+            g_blinkTurn.initialAngles = currentAngles;
+            g_blinkTurn.targetFlipYaw = NormalizeAngle(currentAngles.Y + kPi);
+            g_blinkTurn.latchedTarget = {};
+            g_blinkTurn.executorState.Reset();
+            const auto targets = TargetingDetail::SnapshotEntities();
+            const int currentIndex = Config::Targetenemyi;
+            if (TargetingDetail::IsValidIndex(currentIndex, targets.size())) {
+                const c_entity& currentTarget = targets[static_cast<size_t>(currentIndex)];
+                if (TargetingDetail::IsSelectableCandidate(currentTarget, 0, local)) {
+                    g_blinkTurn.latchedTarget = SkillBodyIdentity(currentTarget);
+                }
+            }
+            const int delayMs = std::clamp(settings.blinkTurnDelayMs, 0, 250);
+            if (delayMs <= 0) {
+                g_blinkTurn.phase = TracerBlinkTurnRuntime::Phase::Turning;
+                g_blinkTurn.turnStartedAtMs = now;
+                g_blinkTurnOwnsAim.store(true, std::memory_order_release);
+                SyncSkillGlobalAimPreemptLease(true);
+                TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
+            } else {
+                g_blinkTurn.phase = TracerBlinkTurnRuntime::Phase::WaitingBlink;
+                g_blinkTurnOwnsAim.store(false, std::memory_order_release);
+            }
+            Diagnostics::Aim(
+                "tracer.blink_turn triggered mode=%d delayMs=%d windowMs=%d instant=%d latched=%d physical=%d",
+                settings.blinkTurnMode,
+                delayMs,
+                settings.blinkTurnWindowMs,
+                settings.blinkTurnInstantSnap ? 1 : 0,
+                g_blinkTurn.latchedTarget[0] ? 1 : 0,
+                sample.fromPhysical ? 1 : 0);
+        }
+    }
+
+    if (g_blinkTurn.phase == TracerBlinkTurnRuntime::Phase::WaitingBlink) {
+        const int delayMs = std::clamp(settings.blinkTurnDelayMs, 0, 250);
+        bool displaced = false;
+        if (IsUsablePosition(g_blinkTurn.originPos) && IsUsablePosition(local.pos)) {
+            const float dx = local.pos.X - g_blinkTurn.originPos.X;
+            const float dz = local.pos.Z - g_blinkTurn.originPos.Z;
+            displaced = std::isfinite(dx) && std::isfinite(dz) && (dx * dx + dz * dz) >= 16.0f;
+        }
+        const bool delayElapsed = now >= g_blinkTurn.triggeredAtMs &&
+            (now - g_blinkTurn.triggeredAtMs) >= static_cast<uint64_t>(delayMs);
+        if (!displaced && !delayElapsed)
+            return;
+
+        g_blinkTurn.phase = TracerBlinkTurnRuntime::Phase::Turning;
+        g_blinkTurn.turnStartedAtMs = now;
+        g_blinkTurn.executorState.Reset();
+        g_blinkTurnOwnsAim.store(true, std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
+        TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
+    }
+
+    if (g_blinkTurn.phase != TracerBlinkTurnRuntime::Phase::Turning)
+        return;
+
+    const uint64_t windowMs = static_cast<uint64_t>(std::clamp(settings.blinkTurnWindowMs, 60, 500));
+    if (now < g_blinkTurn.turnStartedAtMs || (now - g_blinkTurn.turnStartedAtMs) >= windowMs) {
+        FinishTracerBlinkTurn("window_elapsed");
+        return;
+    }
+
+    g_blinkTurnOwnsAim.store(true, std::memory_order_release);
+    SyncSkillGlobalAimPreemptLease(true);
+
+    const auto resolvedPreset = Config::ResolveBehaviorPreset(settings.tracking.behaviorRef);
+    if (!settings.blinkTurnInstantSnap && resolvedPreset.speedScale <= 0.0f) {
+        FinishTracerBlinkTurn("zero_speed");
+        return;
+    }
+
+    Vector3 localAngle{}, cameraPos{};
+    Matrix viewMatrix{};
+    Vector2 screenSize{};
+    if (!TryReadSkillCameraPose(localAngle, cameraPos, viewMatrix, screenSize))
+        return;
+
+    if (settings.blinkTurnMode == Config::kBlinkTurnFixed180) {
+        const float remainingYaw = NormalizeAngle(g_blinkTurn.targetFlipYaw - localAngle.Y);
+        if (std::fabs(remainingYaw) <= 2.0f * kDegToRad) {
+            FinishTracerBlinkTurn("flip_reached");
+            return;
+        }
+        const Vector3 targetAngle(localAngle.X, localAngle.Y + remainingYaw, 0.0f);
+        const Vector3 syntheticTargetPos =
+            cameraPos + OW::Remake::UnifiedAimExecutor::DirectionFromAimEuler(targetAngle) * 10.0f;
+        OW::Remake::UnifiedAimStepInput stepIn{};
+        PopulateCommonSkillStepInput(
+            stepIn,
+            localAngle,
+            cameraPos,
+            syntheticTargetPos,
+            viewMatrix,
+            screenSize,
+            settings.tracking.behaviorRef,
+            Config::kMaxFovDeg,
+            0x5452414345523138ULL,
+            0ULL);
+        stepIn.targetAngle = targetAngle;
+        stepIn.targetAngleValid = true;
+        stepIn.directSnap = settings.blinkTurnInstantSnap;
+        stepIn.horizontalOnly = true;
+        stepIn.yawScale = 1.0f;
+        stepIn.pitchScale = 0.0f;
+        stepIn.externalSpeedScale = 1.0f;
+        stepIn.moveTimeMs = settings.blinkTurnInstantSnap ? 1 : Config::outputInputDelayMs;
+        stepIn.deduplicateInFlightMove = true;
+        stepIn.nowMs = now;
+        (void)OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+            g_blinkTurn.executorState, stepIn, MakeHeroSkillExecutorCallbacks());
+        return;
+    }
+
+    // Target Reacquire: prefer pre-blink latched target within 180 deg, fallback closest visible enemy.
+    Config::HeroSkillSettings searchSettings = settings;
+    searchSettings.prediction = false;
+    if (searchSettings.tracking.fov <= 0.0f)
+        searchSettings.tracking.fov = Config::kMaxFovDeg;
+    searchSettings.targetPriority = 2;
+    const SkillProjectileRuntime instantProjectile{
+        0.0f, (std::max)(searchSettings.distance, 5.0f), false, 0.0f, 0.0f
+    };
+    SkillAimCandidate candidate{};
+    {
+        ScopedTrackingConfig trackingOverride(searchSettings.tracking);
+        if (g_blinkTurn.latchedTarget != SkillConditions::BodyIdentity{}) {
+            Config::HeroSkillSettings latchedSettings = searchSettings;
+            latchedSettings.tracking.fov = Config::kMaxFovDeg;
+            candidate = FindBestSkillAimCandidate(
+                latchedSettings,
+                instantProjectile,
+                0.0f,
+                false,
+                [&](const c_entity& entity) { return SkillBodyIdentity(entity) == g_blinkTurn.latchedTarget; });
+        }
+        if (!candidate.valid) {
+            candidate = FindBestSkillAimCandidate(searchSettings, instantProjectile);
+        }
+    }
+    if (!candidate.valid || !IsUsablePosition(candidate.aimPoint) || candidate.hitWindow <= 0.0f) {
+        FinishTracerBlinkTurn("no_target");
+        return;
+    }
+
+    const Vector3 targetAngle = OW::Remake::UnifiedAimExecutor::ComputeWrappedTargetEuler(
+        cameraPos, candidate.aimPoint, localAngle);
+    if (!IsFiniteVector(targetAngle))
+        return;
+    if (OW::in_range(localAngle, targetAngle, cameraPos, candidate.aimPoint, candidate.hitWindow)) {
+        FinishTracerBlinkTurn("target_acquired");
+        return;
+    }
+
+    const auto body = SkillBodyIdentity(candidate.entity);
+    const uint64_t sampleTimeUs = candidate.entity.sample_time_us
+        ? candidate.entity.sample_time_us
+        : static_cast<uint64_t>(candidate.entity.anchor_sample_tick_ms) * 1000ULL;
+    OW::Remake::UnifiedAimStepInput stepIn{};
+    PopulateCommonSkillStepInput(
+        stepIn,
+        localAngle,
+        cameraPos,
+        candidate.aimPoint,
+        viewMatrix,
+        screenSize,
+        settings.tracking.behaviorRef,
+        Config::kMaxFovDeg,
+        HashSkillBodyIdentity(body),
+        sampleTimeUs);
+    stepIn.targetAngle = targetAngle;
+    stepIn.targetAngleValid = true;
+    stepIn.directSnap = settings.blinkTurnInstantSnap;
+    stepIn.horizontalOnly = false;
+    stepIn.yawScale = 1.0f;
+    stepIn.pitchScale = 1.0f;
+    stepIn.externalSpeedScale = 1.0f;
+    stepIn.moveTimeMs = settings.blinkTurnInstantSnap ? 1 : Config::outputInputDelayMs;
+    stepIn.deduplicateInFlightMove = true;
+    stepIn.nowMs = now;
+    (void)OW::Remake::UnifiedAimExecutor::ExecuteWithCallbacks(
+        g_blinkTurn.executorState, stepIn, MakeHeroSkillExecutorCallbacks());
+}
+
 void CancelAutomation(const std::string& key) {
     const auto found=g_superJumps.find(key);
     if(found!=g_superJumps.end())CancelSuperJump(key,found->second);
+    if(g_blinkTurn.key==key)CancelTracerBlinkTurn(true);
     g_automaticAimWindows.erase(key);
 }

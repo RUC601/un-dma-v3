@@ -157,6 +157,7 @@ bool EvaluateProjectileDefense(const std::string& key,const HeroSkillDefinition&
             candidate.distance=source.DistTo(candidate.aimPoint); candidate.hitWindow=.5f;
             ScopedTrackingConfig tracking(settings.tracking);
             g_automaticOwnsAim.store(true,std::memory_order_release);
+            SyncSkillGlobalAimPreemptLease(true);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
             TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
             MoveSkillAimAndCheckReady(key,settings,candidate,SkillProjectileRuntime{});
@@ -171,6 +172,7 @@ bool EvaluateProjectileDefense(const std::string& key,const HeroSkillDefinition&
     if (definition.heroId==eHero::HERO_DVA && settings.automaticAim) {
         g_matrixAimKey=key;
         g_automaticOwnsAim.store(true,std::memory_order_release);
+        SyncSkillGlobalAimPreemptLease(true);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::GlobalAim);
         TimedOutputScheduler().CancelSource(OutputOwnerSource::Trigger);
     }

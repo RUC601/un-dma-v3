@@ -32,7 +32,7 @@ struct ReaperReloadCancelInput {
 
 // Advances the state machine by one tick. Returns true on the single tick where
 // Melee should be pulsed to cancel Reaper's reload animation (only when explicitly
-// enabled via AutoSkill and after magazine ammo has refilled above 0).
+// enabled via Reaper's `reload-cancel` skill setting and after magazine ammo refills above 0).
 inline bool StepReaperReloadCancel(ReaperReloadCancelState& state,
                                    const ReaperReloadCancelInput& in) noexcept {
     auto cancelPending = [&]() noexcept {
@@ -185,6 +185,10 @@ inline bool StepAntiAfk(AntiAfkState& state,
 }
 
 // Debounced, visibility- and team-safe Close-Range / AutoMelee gate:
+// Note: Production close-range melee is owned by `AutoMelee` (`HeroSkills.cpp` /
+// `AutoMelee.hpp`, 53 heroes), which supersedes calling this helper from
+// `BehaviorController.cpp` so there is never a double-melee conflict. Retained
+// here as a pure header-only decision helper covered by unit/property selftests.
 // - Never melees teammates (e.g. Support healing low-HP allies at close range);
 // - Never punches walls/shields in PreAim, ReactionDelayGate, ObservationVacuum, or BarrierOccluded;
 // - Never punches burrowed Venture;
@@ -240,8 +244,8 @@ inline bool StepCloseRangeMelee(CloseRangeMeleeState& state,
         !std::isfinite(in.meleeDistanceThreshold) || in.trueEnemyDistance > in.meleeDistanceThreshold) {
         return false;
     }
-    if (state.hasPulsed && in.nowMs >= state.lastPulseMs &&
-        (in.nowMs - state.lastPulseMs) < in.cooldownMs) {
+    if (state.hasPulsed &&
+        (in.nowMs < state.lastPulseMs || (in.nowMs - state.lastPulseMs) < in.cooldownMs)) {
         return false;
     }
     state.lastPulseMs = in.nowMs;

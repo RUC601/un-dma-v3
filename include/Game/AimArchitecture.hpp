@@ -236,7 +236,15 @@ struct TargetCandidate {
     SkeletonBoneMask acceptanceMask = 0;
     uint32_t worldClearSlotMask = 0;
     uint32_t barrierClearSlotMask = 0;
+    bool coreOccluded = false;
+    bool targetExecuteEligible = false;
+    bool humanLedSwitch = false;
     Vector3 rawAimPoint{};
+
+    uint32_t effectiveClearSlotMask() const noexcept
+    {
+        return worldClearSlotMask & barrierClearSlotMask;
+    }
     Vector3 predictedAimPoint{};
     Vector3 aimPoint{};
     Vector2 screenPoint{};
@@ -276,6 +284,9 @@ struct TargetCandidate {
     bool usedMultipointEdge = false;
     bool exposureRatioMeasured = false;
     float multipointExposureRatio = 0.0f;
+    // Trigger-path same-target head visibility & predicted point (0 extra DMA / rays for Head-Intent Defer).
+    bool triggerHeadVisible = false;
+    Vector3 triggerHeadPoint{};
     ExtrapolationCandidateState extrapolation{};
 };
 
@@ -308,7 +319,15 @@ struct TargetSolution {
     SkeletonBoneMask acceptanceMask = 0;
     uint32_t worldClearSlotMask = 0;
     uint32_t barrierClearSlotMask = 0;
+    bool coreOccluded = false;
+    bool targetExecuteEligible = false;
+    bool humanLedSwitch = false;
     float effectiveHitWindow = 0.0f;
+
+    uint32_t effectiveClearSlotMask() const noexcept
+    {
+        return worldClearSlotMask & barrierClearSlotMask;
+    }
     NativeHitWindowInput nativeHitWindow{};
 
     // Utility scoring, commitment, and intent evidence snapshot
@@ -380,6 +399,9 @@ struct TargetSolution {
         c.acceptanceMask = acceptanceMask;
         c.worldClearSlotMask = worldClearSlotMask;
         c.barrierClearSlotMask = barrierClearSlotMask;
+        c.coreOccluded = coreOccluded;
+        c.targetExecuteEligible = targetExecuteEligible;
+        c.humanLedSwitch = humanLedSwitch;
         c.rawAimPoint = rawGuidancePoint;
         c.predictedAimPoint = predictedGuidancePoint;
         c.aimPoint = guidanceAimPoint;
@@ -449,6 +471,9 @@ struct TargetSolution {
         s.acceptanceMask = c.acceptanceMask;
         s.worldClearSlotMask = c.worldClearSlotMask;
         s.barrierClearSlotMask = c.barrierClearSlotMask;
+        s.coreOccluded = c.coreOccluded;
+        s.targetExecuteEligible = c.targetExecuteEligible;
+        s.humanLedSwitch = c.humanLedSwitch;
         s.effectiveHitWindow = c.effectiveHitWindow;
         s.nativeHitWindow = c.nativeHitWindow;
         s.utilityScore = c.utilityScore;

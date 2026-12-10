@@ -30,7 +30,7 @@ inline float Evaluate(Points p,float x) {
     float t=x;
     for(int i=0;i<8;++i) {
         const float residual=Cubic(t,p.x1,p.x2)-x;
-        if(std::abs(residual)<1e-6f) return Cubic(t,p.y1,p.y2);
+        if(std::abs(residual)<1e-6f) return (std::clamp)(Cubic(t,p.y1,p.y2),0.f,1.f);
         const float u=1-t;
         const float derivative=3*u*u*p.x1+6*u*t*(p.x2-p.x1)+3*t*t*(1-p.x2);
         if(std::abs(derivative)<1e-6f) break;
@@ -49,7 +49,9 @@ inline float StepFactor(float error,float fov,float strength,float dt,const Poin
     if(!std::isfinite(error)||!std::isfinite(fov)||!std::isfinite(strength)||
        error<=1e-7f||fov<=1e-7f||strength<=0) return 0;
     const float r=error/fov;
-    const float factor=(std::clamp)(strength*Evaluate(p,(std::min)(r,1.f))/r,0.f,1.f);
+    if(!std::isfinite(r)||r<=0.f) return 0;
+    const float rawFactor=strength*Evaluate(p,(std::min)(r,1.f))/r;
+    const float factor=std::isfinite(rawFactor)?(std::clamp)(rawFactor,0.f,1.f):1.f;
     return AimSmoothingTiming::NormalizePerTickFactor(factor,dt);
 }
 }
