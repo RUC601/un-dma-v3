@@ -84,6 +84,7 @@ set(GAME_HEADERS
     include/Game/ExtrapolationRuntime.hpp
     include/Game/Offsets.hpp
     include/Game/EngineTrace.hpp
+    include/Game/EngineTrace/SimTraceBackend.hpp
     include/Game/EmbreeWorldScene.hpp
     include/Game/HybridRayConfluence.hpp
     include/Game/PreAimState.hpp
@@ -113,6 +114,7 @@ set(GAME_HEADERS
     include/Memory/KeyState.hpp
     include/Memory/Memory.h
     include/Memory/MemoryRanges.h
+    include/Memory/SimDmaClient.hpp
     include/Renderer/HitboxFillRenderer.hpp
     include/Renderer/IconManager.hpp
     include/Renderer/MonitorSelection.hpp
@@ -158,6 +160,18 @@ add_library(RemakeBehaviorPresets STATIC
 target_include_directories(RemakeBehaviorPresets PUBLIC include PRIVATE src vendor/imgui)
 if(MSVC)
     target_compile_options(RemakeBehaviorPresets PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+
+# SimDMA client (opt-in shared-memory transport; shared by UnleashedV3 and selftests referencing Memory).
+add_library(SimDmaClientLib STATIC
+    src/Memory/SimDmaClient.cpp
+)
+target_include_directories(SimDmaClientLib PUBLIC
+    include
+    "${CMAKE_SOURCE_DIR}/../ecs-sim-lab-copy/protocol"
+)
+if(MSVC)
+    target_compile_options(SimDmaClientLib PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
 endif()
 
 # Capture and pixel processing have no DMA or output-device dependency.
@@ -233,6 +247,7 @@ set(UNLEASHED_SOURCES
     src/Game/HeroSkills.cpp
     src/Game/Offsets.cpp
     src/Game/EngineTrace.cpp
+    src/Game/EngineTrace/SimTraceBackend.cpp
     src/Game/EmbreeWorldScene.cpp
     src/Game/HybridRayConfluence.cpp
     src/Game/EngineTrace/UnicornBackend.cpp
@@ -296,6 +311,7 @@ target_include_directories(UnleashedV3 PRIVATE
     vendor/stb
     "${UNICORN_DIR}/include"
     "${EMBREE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/../ecs-sim-lab-copy/protocol"
 )
 
 # ============================================================================
@@ -305,6 +321,7 @@ target_include_directories(UnleashedV3 PRIVATE
 target_link_libraries(UnleashedV3 PRIVATE
     comdlg32
     RemakeBehaviorPresets
+    SimDmaClientLib
     UnContourVision
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
@@ -435,7 +452,8 @@ endif()
 # ============================================================================
 
 if(UNLEASHED_ENABLE_TESTS)
-link_libraries(RemakeBehaviorPresets)
+include_directories("${CMAKE_SOURCE_DIR}/../ecs-sim-lab-copy/protocol")
+link_libraries(RemakeBehaviorPresets SimDmaClientLib)
 
 # V3 raycast geometry and selector regression. This target is pure local/replay
 # work and never opens a game process or an input/output device.
@@ -1158,7 +1176,8 @@ option(UNLEASHED_ENABLE_LEGACY_V3_SCENARIO_TESTS
     "Include legacy 04_SCENARIO/un-dma-v3/tests/cmake/SelfTests.cmake (targets pre-Remake V3 schema)" OFF)
 
 if(UNLEASHED_ENABLE_TESTS)
-link_libraries(RemakeBehaviorPresets)
+include_directories("${CMAKE_SOURCE_DIR}/../ecs-sim-lab-copy/protocol")
+link_libraries(RemakeBehaviorPresets SimDmaClientLib)
     if(NOT UNLEASHED_TEST_ROOT)
         set(_DEFAULT_TEST_ROOT_CANDIDATES
             "${CMAKE_SOURCE_DIR}/../../04_SCENARIO/un-dma-v3/tests"

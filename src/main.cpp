@@ -63,6 +63,7 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 #include "Utils/Diagnostics.hpp"   // lightweight runtime diagnostics
 #include "Utils/RuntimeTrace.hpp"
 #include "Utils/TestServer.hpp"    // optional Scenario telemetry server
+#include "config/UiPreferences.hpp"
 
 // =============================================================================
 // Render callback  --  called every frame by the overlay
@@ -71,9 +72,53 @@ namespace OW {int RunSkillModeScopeSelfTest();}
 namespace {
 
     constexpr const char* kProductVariantName = "un-dma-v3";
+    constexpr int kMaxValidationRunSeconds = 86400;
 
     std::atomic<bool> g_DiagnosticsThreadRunning{ false };
     std::thread g_DiagnosticsThread;
+    std::atomic<bool> g_HeadlessExitRequested{ false };
+
+    BOOL WINAPI HeadlessConsoleCtrlHandler(DWORD ctrlType)
+    {
+        switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_HeadlessExitRequested.store(true, std::memory_order_release);
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+
+    struct OverlayValidationSchedule {
+        bool hasExitDeadline = false;
+        std::chrono::steady_clock::time_point exitDeadline{};
+        bool hasReconnectDeadline = false;
+        bool reconnectTriggered = false;
+        std::chrono::steady_clock::time_point reconnectDeadline{};
+    };
+    OverlayValidationSchedule g_OverlayValidationSchedule{};
+
+    VOID CALLBACK OverlayValidationTimerProc(HWND, UINT, UINT_PTR timerId, DWORD)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (g_OverlayValidationSchedule.hasReconnectDeadline &&
+            !g_OverlayValidationSchedule.reconnectTriggered &&
+            now >= g_OverlayValidationSchedule.reconnectDeadline) {
+            g_OverlayValidationSchedule.reconnectTriggered = true;
+            Diagnostics::Info("Validation timer requesting normal reconnect.");
+            OW::ProcessConnection::RequestReconnect();
+        }
+        if (g_OverlayValidationSchedule.hasExitDeadline &&
+            now >= g_OverlayValidationSchedule.exitDeadline) {
+            KillTimer(nullptr, timerId);
+            Diagnostics::Info("Validation duration reached; requesting normal exit.");
+            g_Overlay.RequestExit();
+        }
+    }
 
     bool ProcessTimerResolutionRequested()
     {
@@ -348,6 +393,9 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
         OW::Humanizer::ActiveHumanizerRuntime().OnTransition(
             OW::Humanizer::HumanizerTransition::HardReset);
     });
+    // Stop telemetry serving before draining acquisition/ray workers so HTTP polls
+    // never observe a frozen post-drain snapshot during shutdown.
+    TestServer::Stop();
     // Close ordinary output and signal workers before a capture driver can
     // block in Stop/join. Brightness restoration above still needs the reader.
     V2::Vision::GetService().Stop();
@@ -366,7 +414,6 @@ static void ShutdownHeadlessRuntime(const char* reason = "headless_shutdown")
     OW::Humanizer::ActiveHumanizerRuntime().Backend().Shutdown();
     OW::RayRuntime::StopProbe();
     OW::RayRuntime::Stop();
-    TestServer::Stop();
     RemoteMenuCursor::OnDmaReset();
     KeyState::Stop();
     OW::ProcessConnection::SetStatus(false, false, 0, 0, "Shutting down");
@@ -550,6 +597,7 @@ int main(int argc, char** argv)
     std::printf("\n");
 
     std::string rayScenePath;
+    std::string dmaConfigPath;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index] ? argv[index] : "";
         if (argument == "--help" || argument == "-h") {
@@ -559,9 +607,19 @@ int main(int argc, char** argv)
                         "       [--ray-capture-seed] [--ray-capture-seconds N] [--ray-seed-endpoints]\n"
                         "       [--ray-chain] [--ray-filter-item HEX] [--ray-seed-save FILE] [--ray-engines N]\n"
                         "       [--ray-repeat N] [--ray-watch SECONDS] [--ray-setup FILE]\n"
-                        "       [--test-server]\n"
-                        "       [--test-server-port 1..65535] [--test-server-cors] [--box-perf-mode]\n       [--run-seconds 1..1800] [--reconnect-after 1..1799] [--canvas-only]\n       [--profile auto|cn|world|nexon] [--capture-screen] [--aim-diagnostics]\n");
+                        "       [--headless] [--dma-config FILE] [--test-server]\n"
+                        "       [--test-server-port 1..65535] [--test-server-cors] [--box-perf-mode]\n"
+                        "       [--run-seconds 1..86400] [--reconnect-after 1..86399] [--canvas-only]\n"
+                        "       [--profile auto|cn|world|nexon] [--capture-screen] [--aim-diagnostics]\n");
             return 0;
+        }
+        if (argument == "--dma-config") {
+            if (++index >= argc || !argv[index] || !argv[index][0]) {
+                std::fprintf(stderr, "[FATAL] --dma-config requires a file path.\n");
+                return 2;
+            }
+            dmaConfigPath = argv[index];
+            continue;
         }
         if (argument == "--ray-scene") {
             if (++index >= argc || !argv[index][0] || !rayScenePath.empty()) {
@@ -598,6 +656,7 @@ int main(int argc, char** argv)
             continue;
         }
         if (argument == "--config-check" || argument == "--transport-bench" || argument == "--test-server" || argument == "--ray-probe" ||
+            argument == "--headless" ||
             argument == "--ray-capture-seed" || argument == "--ray-seed-endpoints" ||
             argument == "--ray-capture-hint" || argument == "--ray-chain" ||
             argument == "--test-server-cors" || argument == "--box-perf-mode" || argument == "--canvas-only" || argument == "--launcher-stdio" || argument == "--capture-screen" || argument == "--aim-diagnostics")
@@ -648,9 +707,14 @@ int main(int argc, char** argv)
         }
         return RunTransportBenchCli(benchIterations);
     }
+    const bool headlessMode = HasCommandLineFlag(argc, argv, "--headless");
     const bool testServerRequested = HasCommandLineFlag(argc, argv, "--test-server");
     const bool testServerCorsRequested = HasCommandLineFlag(argc, argv, "--test-server-cors");
     const bool boxPerfModeRequested = HasCommandLineFlag(argc, argv, "--box-perf-mode");
+    if (headlessMode && !rayScenePath.empty()) {
+        std::fprintf(stderr, "[FATAL] --headless cannot be combined with --ray-scene.\n");
+        return 2;
+    }
     int testServerPortValue = 19560;
     if (HasCommandLineFlag(argc, argv, "--test-server-port")) {
         if (!TryGetCommandLineInt(argc, argv, "--test-server-port", testServerPortValue) ||
@@ -666,14 +730,18 @@ int main(int argc, char** argv)
                               std::pair{"--reconnect-after", &reconnectAfter}}) {
         if(HasCommandLineFlag(argc,argv,option.first) &&
            (!TryGetCommandLineInt(argc,argv,option.first,*option.second) ||
-            *option.second<1 || *option.second>1800)) {
-            std::fprintf(stderr,"[FATAL] Invalid %s; expected 1..1800.\n",option.first);
+            *option.second<1 || *option.second>kMaxValidationRunSeconds)) {
+            std::fprintf(stderr,"[FATAL] Invalid %s; expected 1..%d.\n",
+                option.first, kMaxValidationRunSeconds);
             return 1;
         }
     }
     if(reconnectAfter && (!runSeconds || reconnectAfter>=runSeconds)) {
         std::fprintf(stderr,"[FATAL] --reconnect-after must be less than --run-seconds.\n");
         return 1;
+    }
+    if (!dmaConfigPath.empty()) {
+        V2::Runtime::SetDmaConfigPath(dmaConfigPath);
     }
 
     if (!RuntimeTrace::Start()) { std::fprintf(stderr,"Trace file open failed.\n"); return 2; }
@@ -709,6 +777,7 @@ int main(int argc, char** argv)
             configPathForLog.c_str(), loadError.c_str());
         shutdownEarlyDiagnosticsAndTrace();
         if (!V2::Launcher::enabled &&
+            !headlessMode &&
             runSeconds == 0 &&
             !HasCommandLineFlag(argc, argv, "--ray-probe")) {
             ShowConfigLoadFailureDialog(configPathForLog, loadError);
@@ -794,6 +863,66 @@ int main(int argc, char** argv)
     // Preserve KeyStatus::Skipped for diagnostic JSON compatibility.
     Diagnostics::SetKeyStatus(Diagnostics::KeyStatus::Skipped);
 
+    if (headlessMode) {
+        OW::Config::Menu.store(false, std::memory_order_release);
+        UI::Preferences::Load(OW::Config::uiLanguage);
+        std::printf("[MAIN] Headless mode enabled; skipping DX11 overlay and asset preloads (visibilityMode=%d).\n",
+            UI::Preferences::ActiveVisibilityMode());
+        Diagnostics::Info("Headless mode enabled; skipping overlay initialization and icon preloads (visibilityMode=%d).",
+            UI::Preferences::ActiveVisibilityMode());
+        if (!dmaConfigPath.empty()) {
+            Diagnostics::Info("Using explicit DMA config path: %s", AbsolutePathForLog(dmaConfigPath).c_str());
+        }
+        g_HeadlessExitRequested.store(false, std::memory_order_release);
+        SetConsoleCtrlHandler(HeadlessConsoleCtrlHandler, TRUE);
+
+        V2::Alerts::Start();
+        V2::Launcher::Send("{\"event\":\"ready\"}");
+        OW::RayRuntime::Start();
+        OW::RayRuntime::StartProbe();
+        StartProcessConnectionThread();
+
+        const auto startedAt = std::chrono::steady_clock::now();
+        const bool hasExitDeadline = runSeconds > 0;
+        const auto exitDeadline = startedAt + std::chrono::seconds(runSeconds);
+        bool reconnectTriggered = (reconnectAfter <= 0);
+        const auto reconnectDeadline = startedAt + std::chrono::seconds(reconnectAfter);
+
+        Diagnostics::Info("Entering headless wait loop (run_seconds=%d reconnect_after=%d).",
+            runSeconds, reconnectAfter);
+        while (!g_HeadlessExitRequested.load(std::memory_order_acquire) &&
+               !OW::RuntimeShutdownRequested()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!reconnectTriggered && now >= reconnectDeadline) {
+                reconnectTriggered = true;
+                Diagnostics::Info("Headless validation timer requesting normal reconnect.");
+                OW::ProcessConnection::RequestReconnect();
+            }
+            if (hasExitDeadline && now >= exitDeadline) {
+                Diagnostics::Info("Headless validation duration reached; requesting normal exit.");
+                break;
+            }
+            auto step = std::chrono::milliseconds(50);
+            if (hasExitDeadline) {
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(exitDeadline - now);
+                if (remaining <= std::chrono::milliseconds(0))
+                    break;
+                if (remaining < step)
+                    step = remaining;
+            }
+            std::this_thread::sleep_for(step);
+        }
+
+        SetConsoleCtrlHandler(HeadlessConsoleCtrlHandler, FALSE);
+        std::printf("\n[MAIN] Headless exit requested. Shutting down...\n");
+        Diagnostics::Info("Headless exit requested. Shutting down.");
+        Diagnostics::DumpStatus();
+        ShutdownHeadlessRuntime("headless_exit");
+        std::printf("[MAIN] Goodbye.\n");
+        return 0;
+    }
+
     // ---------------------------------------------------------------
     // Step 4 -- Initialise the DX11 overlay windows
     // ---------------------------------------------------------------
@@ -862,24 +991,27 @@ int main(int argc, char** argv)
 #endif
     // 有界现场验证使用正式消息循环和正式停机/重连路径，不强杀、不改持久配置。
     if(HasCommandLineFlag(argc,argv,"--canvas-only"))g_Overlay.HideMenu();
-    UINT_PTR runTimerId = 0;
-    UINT_PTR reconnectTimerId = 0;
-    if(runSeconds) runTimerId = SetTimer(nullptr,0,UINT(runSeconds*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
-        KillTimer(nullptr,timer);
-        Diagnostics::Info("Validation duration reached; requesting normal exit.");
-        g_Overlay.RequestExit();
-    });
-    if(!localScene && reconnectAfter) reconnectTimerId = SetTimer(nullptr,0,UINT(reconnectAfter*1000),[](HWND,UINT,UINT_PTR timer,DWORD) {
-        KillTimer(nullptr,timer);
-        Diagnostics::Info("Validation timer requesting normal reconnect.");
-        OW::ProcessConnection::RequestReconnect();
-    });
+    g_OverlayValidationSchedule = OverlayValidationSchedule{};
+    UINT_PTR validationTimerId = 0;
+    if (runSeconds > 0 || (!localScene && reconnectAfter > 0)) {
+        const auto startedAt = std::chrono::steady_clock::now();
+        if (runSeconds > 0) {
+            g_OverlayValidationSchedule.hasExitDeadline = true;
+            g_OverlayValidationSchedule.exitDeadline =
+                startedAt + std::chrono::seconds(runSeconds);
+        }
+        if (!localScene && reconnectAfter > 0) {
+            g_OverlayValidationSchedule.hasReconnectDeadline = true;
+            g_OverlayValidationSchedule.reconnectDeadline =
+                startedAt + std::chrono::seconds(reconnectAfter);
+        }
+        validationTimerId = SetTimer(nullptr, 0, 500u, OverlayValidationTimerProc);
+    }
     g_Overlay.Run(V2::Visuals::DrawFrame);
 #ifdef UNLEASHED_OBSERVATION_ONLY
     if (observeTimerId != 0) KillTimer(nullptr, observeTimerId);
 #endif
-    if (runTimerId != 0) KillTimer(nullptr, runTimerId);
-    if (reconnectTimerId != 0) KillTimer(nullptr, reconnectTimerId);
+    if (validationTimerId != 0) KillTimer(nullptr, validationTimerId);
 
     // ---------------------------------------------------------------
     // Cleanup  --  Run() calls Shutdown() internally, so we just tidy up

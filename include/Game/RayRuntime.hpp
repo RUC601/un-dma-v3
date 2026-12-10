@@ -89,4 +89,26 @@ EmbreeSyncAction SyncEmbreeMapState(bool connected,
                                     const std::string& mapGeometryRoot = {},
                                     std::string* outError = nullptr);
 
+struct SimTraceStats {
+    uint64_t traces = 0;
+    uint64_t coldPageReads = 0;
+    uint64_t warmCacheHits = 0;
+    uint64_t timeouts = 0;
+    uint64_t occludedCount = 0;
+    uint64_t clearCount = 0;
+    uint32_t lastLatencyUs = 0;
+    uint32_t maxLatencyUs = 0;
+};
+
+struct ProbeStatus {
+    bool active = false;
+    bool bound = false;
+    uint64_t sceneEpoch = 0;
+    uint64_t levelContext = 0;
+    uint64_t mapId = 0;
+};
+
+SimTraceStats SimTraceStatsSnapshot() noexcept;
+ProbeStatus ProbeStatusSnapshot() noexcept;
+
 }  // namespace OW::RayRuntime

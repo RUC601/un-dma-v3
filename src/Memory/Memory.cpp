@@ -193,7 +193,7 @@ namespace {
 
 Memory::~Memory()
 {
-	if (vHandle)
+	if (vHandle || DMA_INITIALIZED.load(std::memory_order_acquire) || m_simClient.IsInitialized())
 		CloseDma();
 }
 
@@ -212,6 +212,7 @@ const char* Memory::GetDeviceTypeName(DmaDeviceType deviceType) const
     case DmaDeviceType::FT2232H: return "ft2232h";
     case DmaDeviceType::HVSAVEDSTATE: return "hvsavedstate";
     case DmaDeviceType::FILE_DUMP: return "file";
+    case DmaDeviceType::SIMDMA: return "simdma";
     default: return "unknown";
     }
 }
@@ -456,6 +457,21 @@ bool Memory::InitDma(DmaDeviceType deviceType, bool memMap, bool debug)
     m_deviceConfig.type = deviceType;
     m_deviceConfig.device = m_deviceString;
 
+    if (IsSimDma()) {
+        LOG("[INFO] DMA subsystem initialization started with device=simdma (%s).\n",
+            m_deviceString.c_str());
+        if (!m_simClient.Init(m_deviceConfig)) {
+            LOG("[ERROR] SimDMA initialization failed.\n");
+            return false;
+        }
+        DMA_INITIALIZED.store(true, std::memory_order_release);
+        m_sessionAccess.Open();
+        m_admission.Open(true);
+        LOG("[INFO] DMA subsystem initialized: source=simdma target=%s profile=%s static=0; target attachment remains separate.\n",
+            m_deviceConfig.simTarget.c_str(), m_deviceConfig.simProfile.c_str());
+        return true;
+    }
+
     if (IsStaticSource()) {
         const auto file = m_deviceType == DmaDeviceType::HVSAVEDSTATE ? m_deviceString.substr(15) : m_deviceString;
         std::error_code error;
@@ -619,6 +635,66 @@ bool Memory::AttachToProcess(const std::string& process_name, bool applyCr3Fix)
 	};
 
 	const std::string target_name = to_lower(process_name);
+	if (IsSimDma())
+	{
+		if (PROCESS_INITIALIZED && to_lower(current_process.process_name) == target_name &&
+			m_simClient.CheckAttachedAlive())
+		{
+			if (!applyCr3Fix || m_simClient.FixCr3())
+				return true;
+
+			LOG("[INFO] Re-attaching %s (simdma) because CR3 check failed.\n",
+				process_name.c_str());
+		}
+
+		PROCESS_INITIALIZED = false;
+		m_currentPid.store(0, std::memory_order_release);
+		current_process = {};
+		m_simClient.Detach();
+
+		const DWORD simPid = m_simClient.GetPidFromName(process_name);
+		if (!simPid)
+			return false;
+
+		uint64_t simBase = 0;
+		uint32_t simSize = 0;
+		uint64_t simGen = 0;
+		if (!m_simClient.Attach(simPid, simBase, simSize, simGen))
+			return false;
+
+		current_process.PID = static_cast<int>(simPid);
+		current_process.process_name = process_name;
+		current_process.base_address = static_cast<size_t>(simBase);
+		current_process.base_size = static_cast<size_t>(simSize);
+		current_process.created = simGen;
+		m_currentPid.store(current_process.PID, std::memory_order_release);
+
+		if (applyCr3Fix)
+		{
+			if (!FixCr3())
+				LOG("[WARN] CR3 remediation was not confirmed for %s.\n", process_name.c_str());
+			else
+				LOG("[INFO] CR3 remediation completed for %s.\n", process_name.c_str());
+		}
+
+		if (m_cancelPending.load(std::memory_order_acquire))
+		{
+			m_simClient.Detach();
+			m_currentPid.store(0, std::memory_order_release);
+			current_process = {};
+			return false;
+		}
+
+		LOG("[INFO] Target process attached (simdma).\n");
+		LOG("[INFO] Process: %s\n", process_name.c_str());
+		LOG("[INFO] PID: %i\n", current_process.PID);
+		LOG("[INFO] Base address: 0x%llx\n", static_cast<unsigned long long>(current_process.base_address));
+		LOG("[INFO] Image size: 0x%llx\n", static_cast<unsigned long long>(current_process.base_size));
+
+		PROCESS_INITIALIZED = true;
+		return true;
+	}
+
 	if (PROCESS_INITIALIZED && to_lower(current_process.process_name) == target_name)
 	{
 		if (applyCr3Fix && this->vHandle)
@@ -714,6 +790,7 @@ void Memory::DetachProcess()
 	PROCESS_INITIALIZED = false;
 	m_currentPid.store(0, std::memory_order_release);
 	current_process = {};
+	m_simClient.Detach();
 }
 
 /* ------------------------------------------------------------------ */
@@ -741,6 +818,10 @@ void Memory::CloseDmaDrainedLocked()
 		VMMDLL_Close(vHandle);
 		vHandle = nullptr;
 	}
+	if (m_simClient.IsInitialized())
+	{
+		m_simClient.Close();
+	}
 	m_cr3PluginsInitialized = false;
 	m_processLayout = {};
 	m_systemEprocess = m_systemCreated = 0;
@@ -755,6 +836,7 @@ void Memory::CloseDma()
 	}
 	std::lock_guard<std::mutex> lifecycleLock(m_sessionLifecycleMutex);
 	DMA_INITIALIZED.store(false, std::memory_order_release);
+	m_simClient.NotifyCancel();
 	// Close BOTH session and admission gates BEFORE waiting on any active lease/ticket,
 	// so no caller can observe admissionOpen==true while CloseDma is draining.
 	m_sessionAccess.CloseAdmission();
@@ -786,7 +868,7 @@ bool Memory::ExecuteDrainedLifecycleImpl(const char* reason,
 		const Memory* self;
 		bool reopen;
 		~ReopenGuard() {
-			if (reopen && self->DMA_INITIALIZED.load(std::memory_order_acquire) && self->vHandle != nullptr) {
+			if (reopen && self->DMA_INITIALIZED.load(std::memory_order_acquire) && (self->vHandle != nullptr || self->IsSimDma())) {
 				self->m_sessionAccess.Open();
 				self->m_admission.Open(false);
 			}
@@ -870,7 +952,18 @@ bool Memory::InitializeProcessMonitor()
 
 bool Memory::RefreshProcessMetadataDrainedLocked(const char* reason) const
 {
-	if (!vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+	{
+		const auto start = std::chrono::steady_clock::now();
+		const bool ok = m_simClient.RefreshMetadata();
+		LOG("[INFO] Process metadata refresh (simdma): reason=%s ok=%d elapsed_ms=%.3f\n",
+			reason ? reason : "unspecified", ok,
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		return ok;
+	}
+	if (!vHandle)
 		return false;
 	const auto start = std::chrono::steady_clock::now();
 	const bool ok = VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_ALL, 1) != FALSE;
@@ -884,7 +977,7 @@ bool Memory::RefreshProcessMetadata(const char* reason) const
 {
 	if (IsCurrentThreadInDrainedLifecycle())
 		return RefreshProcessMetadataDrainedLocked(reason);
-	if (!DMA_INITIALIZED.load(std::memory_order_acquire) || !vHandle ||
+	if (!DMA_INITIALIZED.load(std::memory_order_acquire) || (!vHandle && !IsSimDma()) ||
 		m_cancelPending.load(std::memory_order_acquire))
 		return false;
 	return ExecuteDrainedLifecycleImpl(
@@ -904,7 +997,11 @@ bool Memory::CheckSessionHealth() const
 		return false;
 	std::lock_guard<std::mutex> healthLock(m_healthMaintenanceMutex);
 	if (IsCurrentThreadInDrainedLifecycle()) {
-		if (!vHandle || !m_systemEprocess || m_cancelPending.load(std::memory_order_acquire))
+		if (m_cancelPending.load(std::memory_order_acquire))
+			return false;
+		if (IsSimDma())
+			return m_simClient.CheckSessionHealth();
+		if (!vHandle || !m_systemEprocess)
 			return false;
 		if (!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1) ||
 			!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1))
@@ -918,8 +1015,11 @@ bool Memory::CheckSessionHealth() const
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || !m_systemEprocess ||
-		m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+		return m_simClient.CheckSessionHealth();
+	if (!vHandle || !m_systemEprocess)
 		return false;
 	if (!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_MEM_PARTIAL, 1) ||
 		!VMMDLL_ConfigSet(vHandle, VMMDLL_OPT_REFRESH_FREQ_TLB_PARTIAL, 1))
@@ -936,7 +1036,14 @@ bool Memory::CheckAttachedProcessAlive() const
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+	{
+		std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
+		return PROCESS_INITIALIZED.load() && m_simClient.CheckAttachedAlive();
+	}
+	if (!vHandle)
 		return false;
 	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
 	ProcessLifetime::Sample sample;
@@ -949,7 +1056,7 @@ bool Memory::CheckAttachedImageReadable() const
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
 		return false;
 	uint64_t base = 0;
 	DWORD pid = 0;
@@ -961,6 +1068,13 @@ bool Memory::CheckAttachedImageReadable() const
 		pid = current_process.PID;
 	}
 	IMAGE_DOS_HEADER dos{};
+	if (IsSimDma())
+	{
+		const bool ok = m_simClient.Read(base, &dos, sizeof(dos), m_cancelPending, false);
+		return ok && dos.e_magic == IMAGE_DOS_SIGNATURE;
+	}
+	if (!vHandle)
+		return false;
 	DWORD actual = 0;
 	const bool ok = VMMDLL_MemReadEx(
 		vHandle,
@@ -980,9 +1094,11 @@ bool Memory::CheckAttachedImageReadable() const
 DWORD Memory::GetPidFromName(const std::string& process_name)
 {
 	auto session = AcquireSession();
-	if (!session)
+	if (!session || m_cancelPending.load(std::memory_order_acquire))
 		return 0;
-	if (!vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (IsSimDma())
+		return m_simClient.GetPidFromName(process_name);
+	if (!vHandle)
 		return 0;
 	DWORD pid = 0;
 	VMMDLL_PidGetFromName(this->vHandle, (LPSTR)process_name.c_str(), &pid);
@@ -1098,7 +1214,20 @@ DWORD Memory::GetPidFromName(const std::string& process_name)
 std::vector<int> Memory::GetPidListFromName(const std::string& name)
 {
 	auto session = AcquireSession();
-	if (!session || !vHandle)
+	if (!session || m_cancelPending.load(std::memory_order_acquire))
+		return {};
+	if (IsSimDma())
+	{
+		const std::string lowerName = ToLower(name);
+		if (!lowerName.empty() && std::string("overwatch.exe").find(lowerName) != std::string::npos)
+		{
+			const DWORD pid = m_simClient.GetPidFromName("Overwatch.exe");
+			if (pid != 0)
+				return { static_cast<int>(pid) };
+		}
+		return {};
+	}
+	if (!vHandle)
 		return {};
 	PVMMDLL_PROCESS_INFORMATION process_info = NULL;
 	DWORD total_processes = 0;
@@ -1131,6 +1260,8 @@ bool Memory::SnapshotThreads(std::vector<ThreadSnapshot>& out) const
 #if defined(UNLEASHED_DMA_SESSION_SELFTEST)
 	return false;
 #else
+	if (IsSimDma())
+		return false;
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Ray);
 	auto admission = AcquireAdmission();
@@ -1327,6 +1458,8 @@ bool Memory::CaptureRaySetupSeed(uint64_t context, uint64_t imageBase, uint32_t 
 	int timeoutMs, RaySetupSeed& out, const float* startHint, float startRadius) const
 {
 	out = RaySetupSeed{};
+	if (IsSimDma())
+		return false;
 	if (!context || !imageBase || !imageSize)
 		return false;
 	const uint64_t startEpoch = AdmissionEpoch();
@@ -1352,11 +1485,26 @@ bool Memory::CaptureRaySetupSeed(uint64_t context, uint64_t imageBase, uint32_t 
 Memory::ProcessLookupResult Memory::FindProcessByNamePrefix(const std::string& namePrefix)
 {
 	auto session = AcquireSession();
-	if (!session || !vHandle)
+	if (!session || m_cancelPending.load(std::memory_order_acquire))
 		return {};
 	ProcessLookupResult result = {};
 	if (namePrefix.empty())
 		return result;
+	if (IsSimDma())
+	{
+		if (StartsWithNoCase("Overwatch.exe", namePrefix))
+		{
+			const DWORD pid = m_simClient.GetPidFromName("Overwatch.exe");
+			if (pid != 0)
+			{
+				result.pid = pid;
+				result.name = "Overwatch.exe";
+			}
+		}
+		return result;
+	}
+	if (!vHandle)
+		return {};
 
 	PVMMDLL_PROCESS_INFORMATION process_info = NULL;
 	DWORD total_processes = 0;
@@ -1394,7 +1542,16 @@ Memory::ProcessLookupResult Memory::FindProcessByNamePrefix(const std::string& n
 std::vector<std::string> Memory::GetModuleList(const std::string& process_name)
 {
 	auto session = AcquireSession();
-	if (!session || !vHandle)
+	if (!session)
+		return {};
+	if (IsSimDma())
+	{
+		std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
+		if (!PROCESS_INITIALIZED.load())
+			return {};
+		return { current_process.process_name.empty() ? "Overwatch.exe" : current_process.process_name };
+	}
+	if (!vHandle)
 		return {};
 	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
 	std::vector<std::string> list = {};
@@ -1450,7 +1607,28 @@ VMMDLL_PROCESS_INFORMATION Memory::GetProcessInformation()
 size_t Memory::GetBaseDaddy(std::string module_name)
 {
 	auto session = AcquireSession();
-	if (!session || !vHandle)
+	if (!session)
+		return 0;
+	if (IsSimDma())
+	{
+		std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
+		const std::string lower = ToLower(module_name);
+		const std::string procLower = ToLower(current_process.process_name);
+		if (lower == "overwatch.exe" || lower == "overwatch" || (!procLower.empty() && lower == procLower))
+		{
+			const size_t base = current_process.base_address
+				? current_process.base_address
+				: static_cast<size_t>(m_simClient.AttachedImageBase());
+			if (base)
+			{
+				LOG("[INFO] Base address resolved (simdma) for %s at 0x%p.\n",
+					module_name.c_str(), reinterpret_cast<void*>(base));
+			}
+			return base;
+		}
+		return 0;
+	}
+	if (!vHandle)
 		return 0;
 	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
 	ULONG64 base = VMMDLL_ProcessGetModuleBaseU(this->vHandle,
@@ -1481,7 +1659,28 @@ size_t Memory::GetBaseDaddy(std::string module_name)
 size_t Memory::GetBaseSize(std::string module_name)
 {
 	auto session = AcquireSession();
-	if (!session || !vHandle)
+	if (!session)
+		return 0;
+	if (IsSimDma())
+	{
+		std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
+		const std::string lower = ToLower(module_name);
+		const std::string procLower = ToLower(current_process.process_name);
+		if (lower == "overwatch.exe" || lower == "overwatch" || (!procLower.empty() && lower == procLower))
+		{
+			const size_t size = current_process.base_size
+				? current_process.base_size
+				: static_cast<size_t>(m_simClient.AttachedImageSize());
+			if (size)
+			{
+				LOG("[INFO] Image size resolved (simdma) for %s at 0x%llx.\n",
+					module_name.c_str(), static_cast<unsigned long long>(size));
+			}
+			return size;
+		}
+		return 0;
+	}
+	if (!vHandle)
 		return 0;
 	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
 	std::wstring str(module_name.begin(), module_name.end());
@@ -1517,6 +1716,13 @@ bool Memory::FixCr3()
 
 bool Memory::FixCr3DrainedLocked()
 {
+	if (m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+	{
+		std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
+		return m_simClient.FixCr3();
+	}
 	if (!vHandle)
 		return false;
 	std::lock_guard<std::recursive_mutex> processLock(m_processInfoMutex);
@@ -1794,7 +2000,7 @@ bool Memory::DumpMemory(uintptr_t address, std::string path)
 uint64_t Memory::FindSignature(const char* signature, uint64_t range_start,
 	uint64_t range_end, int PID)
 {
-	if (!DMA_INITIALIZED.load(std::memory_order_acquire) || !vHandle ||
+	if (!DMA_INITIALIZED.load(std::memory_order_acquire) ||
 		m_cancelPending.load(std::memory_order_acquire))
 		return 0;
 	if (!signature || signature[0] == '\0' || range_start >= range_end)
@@ -1802,6 +2008,18 @@ uint64_t Memory::FindSignature(const char* signature, uint64_t range_start,
 
 	if (PID == 0)
 		PID = m_currentPid.load(std::memory_order_acquire);
+
+	if (IsSimDma())
+	{
+		auto session = AcquireSession();
+		if (!session || m_cancelPending.load(std::memory_order_acquire))
+			return 0;
+		if (PID != 0 && PID != m_currentPid.load(std::memory_order_acquire))
+			return 0;
+		return m_simClient.FindSignature(signature, range_start, range_end, m_cancelPending);
+	}
+	if (!vHandle)
+		return 0;
 
 	const uint64_t startEpoch = m_admission.Epoch();
 	constexpr size_t kMaxSignatureChunkBytes = 32 * 1024;
@@ -1858,6 +2076,29 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 	{
 		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
 		return false;
+	}
+
+	if (IsSimDma())
+	{
+		auto session = AcquireSession();
+		auto admission = AcquireAdmission();
+		const auto start = std::chrono::steady_clock::now();
+		if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		{
+			admission.Release();
+			Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+			return false;
+		}
+		RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::DirectRead, address);
+		const bool success = m_simClient.Read(static_cast<uint64_t>(address), buffer, size, m_cancelPending, false);
+		admission.Release();
+		activity.Result(success);
+		const auto elapsed = std::chrono::steady_clock::now() - start;
+		const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+		if (elapsedUs >= 2000) RuntimeTrace::Emit(RuntimeTrace::SlowRead, elapsedUs, address, size,
+			static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()), nullptr, 0);
+		Diagnostics::RecordDmaRead(success, elapsed);
+		return success;
 	}
 
 	const bool chunkSerializedCold =
@@ -1944,10 +2185,58 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size) const
 	return success;
 }
 
+bool Memory::ReadForRay(uintptr_t address, void* buffer, size_t size) const
+{
+	if (!IsSimDma())
+		return Read(address, buffer, size);
+
+	if (!buffer || !size || size > MAXDWORD || m_cancelPending.load(std::memory_order_acquire))
+	{
+		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+		return false;
+	}
+	auto session = AcquireSession();
+	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Ray);
+	auto admission = AcquireAdmission();
+	const auto start = std::chrono::steady_clock::now();
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+	{
+		admission.Release();
+		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+		return false;
+	}
+
+	RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::DirectRead, address);
+	const bool success = m_simClient.Read(static_cast<uint64_t>(address), buffer, size, m_cancelPending, true);
+	admission.Release();
+	activity.Result(success);
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+	if (elapsedUs >= 2000) RuntimeTrace::Emit(RuntimeTrace::SlowRead, elapsedUs, address, size,
+		static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()), nullptr, 0);
+	Diagnostics::RecordDmaRead(success, elapsed);
+	return success;
+}
+
 bool Memory::ReadFreshExact(uintptr_t address, void* buffer, size_t size) const
 {
 	if (!buffer || !size || size > MAXDWORD || m_cancelPending.load(std::memory_order_acquire))
 		return false;
+
+	if (IsSimDma())
+	{
+		auto session = AcquireSession();
+		auto admission = AcquireAdmission();
+		const auto start = std::chrono::steady_clock::now();
+		if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+			return false;
+		RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::FreshRead, address);
+		const bool success = m_simClient.Read(static_cast<uint64_t>(address), buffer, size, m_cancelPending, false);
+		admission.Release();
+		activity.Result(success);
+		Diagnostics::RecordDmaRead(success, std::chrono::steady_clock::now() - start);
+		return success;
+	}
 
 	const bool chunkSerializedCold =
 		size > kMaxSerializedColdChunkBytes &&
@@ -2007,6 +2296,33 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size, int pid) const
 	{
 		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
 		return false;
+	}
+
+	if (IsSimDma())
+	{
+		auto session = AcquireSession();
+		auto admission = AcquireAdmission();
+		const auto start = std::chrono::steady_clock::now();
+		if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		{
+			admission.Release();
+			Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+			return false;
+		}
+		if (pid != 0 && pid != m_currentPid.load(std::memory_order_acquire))
+		{
+			admission.Release();
+			Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
+			return false;
+		}
+		const bool success = m_simClient.Read(static_cast<uint64_t>(address), buffer, size, m_cancelPending, false);
+		admission.Release();
+		const auto elapsed = std::chrono::steady_clock::now() - start;
+		const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+		if (elapsedUs >= 2000) RuntimeTrace::Emit(RuntimeTrace::SlowRead, elapsedUs, address, size,
+			static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()), nullptr, 0);
+		Diagnostics::RecordDmaRead(success, elapsed);
+		return success;
 	}
 
 	const bool chunkSerializedCold =
@@ -2103,7 +2419,11 @@ bool Memory::Write(uintptr_t address, const void* buffer, size_t size) const
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+		return m_simClient.Write(static_cast<uint64_t>(address), buffer, size, m_cancelPending);
+	if (!vHandle)
 		return false;
 
 	if (!VMMDLL_MemWrite(this->vHandle, m_currentPid.load(std::memory_order_acquire), address,
@@ -2127,7 +2447,15 @@ bool Memory::Write(uintptr_t address, const void* buffer, size_t size, int pid) 
 	auto session = AcquireSession();
 	V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
 	auto admission = AcquireAdmission();
-	if (!session || !admission || !vHandle || m_cancelPending.load(std::memory_order_acquire))
+	if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+		return false;
+	if (IsSimDma())
+	{
+		if (pid != 0 && pid != m_currentPid.load(std::memory_order_acquire))
+			return false;
+		return m_simClient.Write(static_cast<uint64_t>(address), buffer, size, m_cancelPending);
+	}
+	if (!vHandle)
 		return false;
 
 	if (!VMMDLL_MemWrite(this->vHandle, pid, address,
@@ -2157,6 +2485,20 @@ bool Memory::PrefetchPages(const std::vector<uint64_t>& pageAddresses, int pid) 
 	{
 		Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
 		return false;
+	}
+
+	if (IsSimDma())
+	{
+		auto session = AcquireSession();
+		auto admission = AcquireAdmission();
+		if (!session || !admission || m_cancelPending.load(std::memory_order_acquire))
+			return false;
+		const auto start = std::chrono::steady_clock::now();
+		const bool ok = (pid == m_currentPid.load(std::memory_order_acquire)) &&
+			m_simClient.CheckAttachedAlive();
+		admission.Release();
+		Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+		return ok;
 	}
 
 	const bool chunkSerializedCold =
@@ -2234,8 +2576,18 @@ VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle() const
 VMMDLL_SCATTER_HANDLE Memory::CreateScatterHandle(int pid) const
 {
     auto session=AcquireSession();
-    if(!session || !vHandle || m_cancelPending.load(std::memory_order_acquire))return nullptr;
+    if(!session || m_cancelPending.load(std::memory_order_acquire))return nullptr;
     auto state=std::make_shared<ScatterState>();
+    if(IsSimDma()) {
+        if(!m_simClient.IsInitialized() || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen)return nullptr;
+        state->simMode=true;
+        std::lock_guard<std::mutex> lock(m_scatterMutex);
+        if(m_nextScatterToken==0)return nullptr;
+        const auto token=reinterpret_cast<VMMDLL_SCATTER_HANDLE>(m_nextScatterToken++);
+        m_scatterHandles.emplace(token,std::move(state));
+        return token;
+    }
+    if(!vHandle)return nullptr;
     RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::ScatterCreate);
     state->native=VMMDLL_Scatter_Initialize(vHandle,pid,VMMDLL_FLAG_NOCACHE);
     activity.Result(state->native!=nullptr);
@@ -2259,6 +2611,8 @@ void Memory::CloseScatterHandle(VMMDLL_SCATTER_HANDLE handle)
         state=it->second;m_scatterHandles.erase(it);
     }
     std::lock_guard<std::mutex> callLock(state->mutex);
+    state->closed=true;
+    state->simRequests.clear();
     if(state->native)VMMDLL_Scatter_CloseHandle(std::exchange(state->native,nullptr));
 }
 
@@ -2277,7 +2631,13 @@ bool Memory::AddScatterReadRequest(VMMDLL_SCATTER_HANDLE handle,uint64_t address
     std::lock_guard<std::mutex> callLock(state->mutex);
     const auto waited=RuntimeTrace::NowUs()-started;
     if(waited>=1000)RuntimeTrace::Emit(RuntimeTrace::ReadWait,waited,reinterpret_cast<uint64_t>(handle));
-    if(!state->native || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen)return false;
+    if(state->closed || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen)return false;
+    if(state->simMode) {
+        if(!buffer || size==0 || size>MAXDWORD)return false;
+        state->simRequests.push_back(SimDmaClient::ScatterReq{ address, buffer, size, bytesRead });
+        return true;
+    }
+    if(!state->native)return false;
     return VMMDLL_Scatter_PrepareEx(state->native,address,size,static_cast<PBYTE>(buffer),bytesRead)!=FALSE;
 }
 
@@ -2293,7 +2653,35 @@ bool Memory::ExecuteReadScatter(VMMDLL_SCATTER_HANDLE handle,int pid)
     std::lock_guard<std::mutex> callLock(state->mutex);
     const auto waited=RuntimeTrace::NowUs()-started;
     if(waited>=1000)RuntimeTrace::Emit(RuntimeTrace::ReadWait,waited,reinterpret_cast<uint64_t>(handle));
-    if(!state->native || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen)return false;
+    if(state->simMode) {
+        std::vector<SimDmaClient::ScatterReq> batch;
+        batch.swap(state->simRequests); // Auto-clear unconditionally after execute/abort.
+        if(state->closed || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen) {
+            for(const auto& req : batch) if(req.bytesRead)*req.bytesRead=0;
+            admission.Release();
+            Diagnostics::RecordDmaRead(false,std::chrono::steady_clock::duration::zero());
+            return false;
+        }
+        if(pid==0)pid=m_currentPid.load(std::memory_order_acquire);
+        if(pid!=0 && pid!=m_currentPid.load(std::memory_order_acquire)) {
+            for(const auto& req : batch) if(req.bytesRead)*req.bytesRead=0;
+            admission.Release();
+            Diagnostics::RecordDmaRead(false,std::chrono::steady_clock::duration::zero());
+            return false;
+        }
+        const auto start=std::chrono::steady_clock::now();
+        const bool executeOk=[&] {
+            RuntimeTrace::SdkSpan activity(RuntimeTrace::SdkPhase::ScatterExecute,reinterpret_cast<uint64_t>(handle));
+            const bool ok=m_simClient.ExecuteScatter(batch,m_cancelPending);activity.Result(ok);return ok;
+        }();
+        admission.Release();
+        const auto elapsed=std::chrono::steady_clock::now()-start;
+        const auto elapsedUs=std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+        if(elapsedUs>=2000)RuntimeTrace::Emit(RuntimeTrace::SlowRead,elapsedUs,0,0,static_cast<uint64_t>(Diagnostics::ScopedDmaCallsite::Current()),nullptr,0);
+        Diagnostics::RecordDmaRead(executeOk,elapsed);
+        return executeOk;
+    }
+    if(state->closed || !state->native || m_cancelPending.load(std::memory_order_acquire) || !SessionActivity().admissionOpen)return false;
     const auto native=state->native;
     if(pid==0)pid=m_currentPid.load(std::memory_order_acquire);
     const auto start=std::chrono::steady_clock::now();
@@ -2321,13 +2709,17 @@ bool Memory::ClearScatterHandle(VMMDLL_SCATTER_HANDLE handle, int pid)
     // Allow clearing even when m_cancelPending is true so callers can safely release stack
     // pointers before unwinding; session lease + scatter handle table protect handle lifetime.
     auto session = AcquireSession();
-    if (!session || !vHandle || !handle)
+    if (!session || !handle)
         return false;
     auto state = FindScatterHandle(handle);
     if (!state)
         return false;
     std::lock_guard<std::mutex> callLock(state->mutex);
-    if (!state->native)
+    if (state->simMode) {
+        state->simRequests.clear();
+        return true;
+    }
+    if (!vHandle || !state->native)
         return false;
     if (pid == 0)
         pid = m_currentPid.load(std::memory_order_acquire);

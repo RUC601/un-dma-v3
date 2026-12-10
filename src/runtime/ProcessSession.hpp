@@ -1,7 +1,9 @@
 #pragma once
+#include <string>
 namespace V2::Runtime {
 // 本模块独占连接/采集线程。启动提交与最终退出共享生命周期门；
 // 排空完成前调用方不得关闭 DMA。重连复用同一排空路径。
+void SetDmaConfigPath(const std::string& path);
 void StartProcessConnectionThread();
 void StopProcessConnectionThread();
 void DrainProcessRuntimeWorkers(const char* reason);

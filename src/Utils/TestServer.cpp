@@ -35,13 +35,20 @@
 #include "Game/GameData.hpp"
 #include "Game/HeroPerks.hpp"
 #include "Game/Overwatch.hpp"
+#include "Game/BarrierGeometry.hpp"
+#include "Game/RayRuntime.hpp"
+#include "Game/WorldObjectIds.hpp"
+#include "Game/map/MapReader.hpp"
 #include "Game/entities/EntityWorkers.hpp"
 #include "Game/profiles/LayoutProbe.hpp"
 #include "Game/profiles/ProfileState.hpp"
+#include "Game/snapshots/SnapshotAccess.hpp"
 #include "Game/Target.hpp"
 #include "Game/ExtrapolationRuntime.hpp"
 #include "Game/SimulationClock.hpp"
 #include "Memory/DmaAdmission.hpp"
+#include "Memory/Memory.h"
+#include "SimDmaProtocol.hpp"
 #include "Utils/Config.hpp"
 #include "Utils/Diagnostics.hpp"
 #include "Utils/ProcessConnection.hpp"
@@ -2951,6 +2958,475 @@ std::string BuildExtrapolationJson()
     return out.str();
 }
 
+void AppendVec3ArrayOrNull(std::ostringstream& out, const OW::Vector3& value)
+{
+    if (!IsFiniteVector(value)) {
+        out << "null";
+        return;
+    }
+    out << '[';
+    AppendNumberOrNull(out, value.X);
+    out << ',';
+    AppendNumberOrNull(out, value.Y);
+    out << ',';
+    AppendNumberOrNull(out, value.Z);
+    out << ']';
+}
+
+const char* SimDmaFormName(OW::SkeletonSemantics::Form form)
+{
+    switch (form) {
+    case OW::SkeletonSemantics::Form::Standard: return "standard";
+    case OW::SkeletonSemantics::Form::DvaMech: return "mech";
+    case OW::SkeletonSemantics::Form::DvaPilot: return "baby";
+    default: return "";
+    }
+}
+
+std::atomic<uint64_t> g_simDmaRayCursor{ 0 };
+
+std::string BuildSimDmaJson()
+{
+    const uint64_t qpcUs = ecs_sim::QueryQpcUs();
+    const uint64_t nowSteadyUs = RuntimeTrace::NowUs();
+    const uint64_t nowMs = TimestampMs();
+    const uint32_t nowTick = GetTickCount();
+
+    const auto frame = OW::SnapshotFrame();
+    const Diagnostics::StatusSnapshot diag = Diagnostics::Snapshot();
+    const OW::MapData::Snapshot mapSnap = V2::Maps::Snapshot();
+    const OW::RayRuntime::ProbeStatus probeStatus = OW::RayRuntime::ProbeStatusSnapshot();
+    const OW::RayRuntime::SimTraceStats traceStats = OW::RayRuntime::SimTraceStatsSnapshot();
+    const auto embreeSnap = OW::RayRuntime::SnapshotEmbreeScene();
+    const OW::TargetingDetail::TargetLockRuntime targetLock =
+        OW::TargetingDetail::SnapshotTargetLockRuntime();
+    const OW::TargetCandidate lastCandidate =
+        OW::TargetingDetail::SnapshotLastTargetCandidate();
+
+    const uint64_t connEpoch = OW::ProcessConnection::ConnectionEpoch();
+    const uint64_t sceneGen = OW::EntitySceneGeneration();
+    const int connectedPid = OW::ProcessConnection::ConnectedPid();
+    const bool isSimDma = mem.IsSimDma();
+    const SimDmaClient* simClient = isSimDma ? mem.SimClient() : nullptr;
+    const ecs_sim::SimBusStatsSnapshot busStats =
+        simClient ? simClient->SnapshotBusStats() : ecs_sim::SimBusStatsSnapshot{};
+    const char* busProfileName =
+        simClient ? simClient->ActiveProfile().name : "live";
+
+    static const std::vector<OW::c_entity> kEmptyEntities{};
+    static const std::vector<OW::hpanddy> kEmptyDynamic{};
+    const OW::c_entity local = frame ? frame->local : OW::c_entity{};
+    const std::vector<OW::c_entity>& frameEntities = frame ? frame->entities : kEmptyEntities;
+    const std::vector<OW::hpanddy>& frameDynamic = frame ? frame->dynamic : kEmptyDynamic;
+
+    bool isFfa = (local.team_known && (local.team_key & (1u << 0x1B)) != 0u);
+    if (!isFfa) {
+        for (const auto& entity : frameEntities) {
+            if (entity.team_known && (entity.team_key & (1u << 0x1B)) != 0u) {
+                isFfa = true;
+                break;
+            }
+        }
+    }
+
+    const uint64_t activeMapId =
+        OW::MapData::ValidId(mapSnap.id) ? mapSnap.id : probeStatus.mapId;
+    const uint64_t rayMapId = probeStatus.mapId ? probeStatus.mapId : activeMapId;
+
+    OW::Vector3 camStart{};
+    bool camStartValid = false;
+    if (frame) {
+        const auto camLoc = frame->camera.get_location();
+        const OW::Vector3 candidateCam(camLoc.x, camLoc.y, camLoc.z);
+        if (IsFiniteVector(candidateCam) &&
+            (candidateCam.X != 0.0f || candidateCam.Y != 0.0f || candidateCam.Z != 0.0f)) {
+            camStart = candidateCam;
+            camStartValid = true;
+        }
+    }
+    if (!camStartValid && local.address != 0 && IsFiniteVector(local.pos)) {
+        camStart = OW::Vector3(local.pos.X, local.pos.Y + 1.65f, local.pos.Z);
+        camStartValid = true;
+    }
+
+    std::vector<const OW::c_entity*> players;
+    players.reserve(frameEntities.size() + 1);
+    bool localInList = false;
+    for (const auto& entity : frameEntities) {
+        if (entity.address == 0 && entity.LinkParent == 0 && entity.match_id == 0)
+            continue;
+        const bool isLocal =
+            (local.address != 0 && entity.address == local.address) ||
+            (local.match_id != 0 && entity.match_id == local.match_id && entity.AngleBase != 0);
+        if (isLocal)
+            localInList = true;
+        players.push_back(&entity);
+    }
+    if (!localInList && local.address != 0) {
+        players.push_back(&local);
+    }
+
+    struct PlayerRayInfo {
+        bool hasVerdict = false;
+        bool visible = false;
+        bool needSubmit = false;
+        OW::EngineTrace::RayQueryBroker::Query query{};
+    };
+    std::vector<PlayerRayInfo> playerRays(players.size());
+    const bool canQueryRay =
+        isSimDma && camStartValid && probeStatus.active && probeStatus.bound &&
+        probeStatus.sceneEpoch != 0 && diag.processAttached;
+    if (canQueryRay) {
+        for (size_t i = 0; i < players.size(); ++i) {
+            const OW::c_entity& entity = *players[i];
+            const bool isLocal =
+                (local.address != 0 && entity.address == local.address) ||
+                (local.match_id != 0 && entity.match_id == local.match_id && entity.AngleBase != 0);
+            const bool alive = EntityFreshAndAlive(entity) && !entity.is_dead &&
+                (sceneGen == 0 || entity.scene_generation == sceneGen);
+            if (isLocal || !alive || !IsFiniteVector(entity.pos))
+                continue;
+
+            OW::Vector3 targetPt(entity.pos.X, entity.pos.Y + 1.25f, entity.pos.Z);
+            if (IsFiniteVector(entity.chest_pos) &&
+                (entity.chest_pos.X != 0.0f || entity.chest_pos.Y != 0.0f || entity.chest_pos.Z != 0.0f)) {
+                targetPt = entity.chest_pos;
+            }
+
+            OW::EngineTrace::Request req{};
+            req.start = { camStart.X, camStart.Y, camStart.Z };
+            req.end = { targetPt.X, targetPt.Y, targetPt.Z };
+            req.sceneEpoch = probeStatus.sceneEpoch;
+
+            const uint64_t eKey = EntityKey(entity);
+            const uint64_t queryFrame = frame ? frame->sequence : 0;
+            const auto cached = OW::RayRuntime::Broker().Latest(
+                req, (std::numeric_limits<uint64_t>::max)(), entity.connection_epoch,
+                probeStatus.sceneEpoch, eKey, entity.actor_generation, -1, 300, 2.0f);
+            if (cached.has_value()) {
+                if (cached->world == OW::RayDecisionStatus::Clear) {
+                    playerRays[i].hasVerdict = true;
+                    playerRays[i].visible = true;
+                } else if (cached->world == OW::RayDecisionStatus::Occluded) {
+                    playerRays[i].hasVerdict = true;
+                    playerRays[i].visible = false;
+                }
+                if (cached->ageMs >= 80u ||
+                    (cached->world != OW::RayDecisionStatus::Clear &&
+                     cached->world != OW::RayDecisionStatus::Occluded)) {
+                    playerRays[i].needSubmit = true;
+                }
+            } else {
+                playerRays[i].needSubmit = true;
+            }
+
+            if (playerRays[i].needSubmit) {
+                auto& q = playerRays[i].query;
+                q.request = req;
+                q.frame = queryFrame;
+                q.connectionEpoch = entity.connection_epoch;
+                q.sceneEpoch = probeStatus.sceneEpoch;
+                q.entityKey = eKey;
+                q.actorGeneration = entity.actor_generation;
+                q.boneId = -1;
+                q.sampleTick = nowTick;
+            }
+        }
+
+        const size_t playerCount = players.size();
+        if (playerCount > 0) {
+            constexpr size_t kMaxSubmitsPerPoll = 4;
+            const size_t startOffset =
+                static_cast<size_t>(g_simDmaRayCursor.fetch_add(kMaxSubmitsPerPoll, std::memory_order_relaxed)) %
+                playerCount;
+            size_t submitted = 0;
+            for (size_t step = 0; step < playerCount && submitted < kMaxSubmitsPerPoll; ++step) {
+                const size_t idx = (startOffset + step) % playerCount;
+                if (playerRays[idx].needSubmit) {
+                    OW::RayRuntime::Broker().Submit(std::move(playerRays[idx].query));
+                    ++submitted;
+                }
+            }
+        }
+    }
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "{\"ok\":true"
+        << ",\"schema_version\":" << kSchemaVersion
+        << ",\"qpc_us\":" << qpcUs
+        << ",\"timestamp_ms\":" << nowMs;
+
+    out << ",\"session\":{"
+        << "\"dma_ready\":" << (diag.dmaReady ? "true" : "false")
+        << ",\"process_attached\":" << (diag.processAttached ? "true" : "false")
+        << ",\"target_pid\":" << (connectedPid > 0 ? connectedPid : 0)
+        << ",\"connection_epoch\":" << connEpoch
+        << ",\"scene_generation\":" << sceneGen
+        << ",\"profile\":";
+    AppendJsonString(out, busProfileName ? busProfileName : "live");
+    out << ",\"runtime_profile\":";
+    AppendJsonString(out, OW::offset::Active().name);
+    out << ",\"map_id\":";
+    AppendHexString(out, activeMapId);
+    out << ",\"mode\":";
+    AppendJsonString(out, isFfa ? "ffa8" : "");
+    out << ",\"is_ffa\":" << (isFfa ? "true" : "false")
+        << '}';
+
+    out << ",\"bus\":{"
+        << "\"total_reads\":" << busStats.totalReads
+        << ",\"total_scatters\":" << busStats.totalScatters
+        << ",\"total_writes\":" << busStats.totalWrites
+        << ",\"total_bytes\":" << busStats.totalBytes
+        << ",\"unique_pages_4k\":" << busStats.uniquePages4k
+        << ",\"total_bus_busy_us\":" << busStats.totalBusBusyUs
+        << ",\"total_queue_wait_us\":" << busStats.totalQueueWaitUs
+        << ",\"max_queue_wait_us\":" << busStats.maxQueueWaitUs
+        << ",\"ray_ops\":" << busStats.rayOps
+        << ",\"ray_bus_wait_us\":" << busStats.rayBusWaitUs
+        << ",\"ray_pages_4k\":" << busStats.rayPages4k
+        << ",\"fault_injected_count\":" << busStats.faultInjectedCount
+        << ",\"cancelled_ops\":" << busStats.cancelledOps
+        << '}';
+
+    const bool embreeLoaded = embreeSnap && embreeSnap->Valid();
+    out << ",\"trace\":{"
+        << "\"bound\":" << (probeStatus.bound ? "true" : "false")
+        << ",\"scene_epoch\":" << probeStatus.sceneEpoch
+        << ",\"level_context\":";
+    AppendHexString(out, probeStatus.levelContext);
+    out << ",\"map_id\":";
+    AppendHexString(out, rayMapId);
+    out << ",\"traces\":" << traceStats.traces
+        << ",\"cold_page_reads\":" << traceStats.coldPageReads
+        << ",\"warm_cache_hits\":" << traceStats.warmCacheHits
+        << ",\"timeouts\":" << traceStats.timeouts
+        << ",\"occluded_count\":" << traceStats.occludedCount
+        << ",\"clear_count\":" << traceStats.clearCount
+        << ",\"last_latency_us\":" << traceStats.lastLatencyUs
+        << ",\"max_latency_us\":" << traceStats.maxLatencyUs
+        << ",\"embree_loaded\":" << (embreeLoaded ? "true" : "false")
+        << ",\"embree_map_index\":";
+    AppendHexString(out, embreeLoaded ? embreeSnap->Metadata().mapIndex : 0u);
+    out << ",\"embree_triangles\":" << (embreeLoaded ? embreeSnap->Metadata().triangleCount : 0u)
+        << ",\"embree_map_name\":";
+    AppendJsonString(out, embreeLoaded ? embreeSnap->Metadata().mapName : "");
+    out << '}';
+
+    double lastFullScanDurationMs = diag.entityPipelineScan.getOwEntitiesMs;
+    if (lastFullScanDurationMs <= 0.0) {
+        const auto& sd = diag.entityScanDetail;
+        lastFullScanDurationMs =
+            sd.scanRootMs +
+            sd.scanListReadMs +
+            sd.scanSlotWalkMs +
+            sd.scanRecordBuildMs +
+            sd.scanMatchLinkMs +
+            sd.scanCnTargetMapMs +
+            sd.scanCnSelfValidationMs +
+            sd.scanComponentOnlyValidationMs +
+            sd.scanDynamicPairMs +
+            sd.scanFinalizeMs;
+    }
+    size_t noiseSlotsEmptyCount = diag.entityPipelineScan.topologyCandidateCount;
+    if (noiseSlotsEmptyCount == 0 && diag.entityScanDetail.records > 0) {
+        const size_t totalRecs = diag.entityScanDetail.records;
+        const size_t matchedPairs = diag.entityScanDetail.totalPairs;
+        noiseSlotsEmptyCount = totalRecs > matchedPairs ? (totalRecs - matchedPairs) : 0;
+    }
+
+    out << ",\"pipeline\":{"
+        << "\"hot_read_hz\":";
+    AppendNumberOrNull(out, static_cast<float>(diag.entityProcessHz));
+    out << ",\"entity_process_hz\":";
+    AppendNumberOrNull(out, static_cast<float>(diag.entityProcessHz));
+    out << ",\"entity_publish_hz\":";
+    AppendNumberOrNull(out, static_cast<float>(diag.entityPublish.hz));
+    out << ",\"entity_scan_hz\":";
+    AppendNumberOrNull(out, static_cast<float>(diag.entityScanHz));
+    out << ",\"last_full_scan_duration_ms\":";
+    AppendNumberOrNull(out, static_cast<float>(lastFullScanDurationMs));
+    out << ",\"ray_active\":" << (probeStatus.active ? "true" : "false")
+        << ",\"ray_bound\":" << (probeStatus.bound ? "true" : "false")
+        << ",\"ray_level_context\":";
+    AppendHexString(out, probeStatus.levelContext);
+    out << ",\"ray_map_id\":";
+    AppendHexString(out, rayMapId);
+    out << ",\"ray_queries_total\":" << traceStats.traces
+        << ",\"killcam_rejected_count\":"
+        << diag.entityPipelineProcess.lifecycle.staleSceneRejectedCount
+        << ",\"retired_body_rejected_count\":"
+        << diag.entityPipelineProcess.lifecycle.entityRecordExpiredCount
+        << ",\"noise_slots_empty_count\":"
+        << noiseSlotsEmptyCount
+        << '}';
+
+    const bool localAlive = local.address != 0 && EntityFreshAndAlive(local) && !local.is_dead &&
+        (sceneGen == 0 || local.scene_generation == sceneGen);
+    out << ",\"local\":{"
+        << "\"address\":";
+    AppendHexString(out, local.address);
+    out << ",\"actor_parent\":";
+    AppendHexString(out, local.address);
+    out << ",\"link_parent\":";
+    AppendHexString(out, local.LinkParent);
+    out << ",\"match_id\":" << local.match_id
+        << ",\"hero_id\":";
+    AppendHexString(out, local.HeroID);
+    out << ",\"hero_name\":";
+    AppendJsonString(out, HeroName(local.HeroID, local.LinkBase));
+    out << ",\"team\":";
+    AppendHexString(out, local.team_key);
+    out << ",\"team_flags\":";
+    AppendHexString(out, local.team_key);
+    out << ",\"pos\":";
+    AppendVec3ArrayOrNull(out, local.pos);
+    out << ",\"alive\":" << (localAlive ? "true" : "false")
+        << ",\"weapon_charge_known\":" << (local.hero_skill_signals.weaponChargeKnown ? "true" : "false")
+        << ",\"weapon_charge\":";
+    AppendNumberOrNull(out, local.hero_skill_signals.weaponCharge);
+    out << '}';
+
+    out << ",\"players\":[";
+    for (size_t i = 0; i < players.size(); ++i) {
+        if (i != 0)
+            out << ',';
+        const OW::c_entity& entity = *players[i];
+        const bool isLocal =
+            (local.address != 0 && entity.address == local.address) ||
+            (local.match_id != 0 && entity.match_id == local.match_id && entity.AngleBase != 0);
+        const bool alive = EntityFreshAndAlive(entity) && !entity.is_dead &&
+            (sceneGen == 0 || entity.scene_generation == sceneGen);
+        const bool isEnemy = !isLocal &&
+            (entity.Team || (entity.team_known && local.team_known && !entity.SameTeamAs(local)));
+        const bool targetable = isEnemy && alive && !entity.SameTeamAs(local);
+        const int skelBones = SkeletonValidCount(entity);
+        const bool skelValid = skelBones > 0;
+        const size_t hitboxCount = entity.native_hitboxes.shapes.size();
+        const bool hitboxValid = hitboxCount > 0;
+        uint64_t sampleQpcUs = 0;
+        if (entity.sample_time_us != 0 && nowSteadyUs >= entity.sample_time_us) {
+            const uint64_t ageUs = nowSteadyUs - entity.sample_time_us;
+            if (ageUs <= 5'000'000ULL && qpcUs >= ageUs)
+                sampleQpcUs = qpcUs - ageUs;
+        }
+
+        out << "{\"key\":";
+        AppendHexString(out, EntityKey(entity));
+        out << ",\"match_id\":" << entity.match_id
+            << ",\"address\":";
+        AppendHexString(out, entity.address);
+        out << ",\"actor_parent\":";
+        AppendHexString(out, entity.address);
+        out << ",\"link_parent\":";
+        AppendHexString(out, entity.LinkParent);
+        out << ",\"name\":";
+        AppendJsonString(out, entity.battletag);
+        out << ",\"hero_id\":";
+        AppendHexString(out, entity.HeroID);
+        out << ",\"hero_name\":";
+        AppendJsonString(out, HeroName(entity.HeroID, entity.LinkBase));
+        out << ",\"form\":";
+        AppendJsonString(out, SimDmaFormName(entity.skeleton_form));
+        out << ",\"team\":";
+        AppendHexString(out, entity.team_key);
+        out << ",\"team_flags\":";
+        AppendHexString(out, entity.team_key);
+        out << ",\"is_local\":" << (isLocal ? "true" : "false")
+            << ",\"is_enemy\":" << (isEnemy ? "true" : "false")
+            << ",\"targetable\":" << (targetable ? "true" : "false")
+            << ",\"alive\":" << (alive ? "true" : "false")
+            << ",\"health\":";
+        AppendNumberOrNull(out, entity.PlayerHealth);
+        out << ",\"hp\":";
+        AppendNumberOrNull(out, entity.PlayerHealth);
+        out << ",\"max_hp\":";
+        AppendNumberOrNull(out, entity.PlayerHealthMax);
+        out << ",\"pos\":";
+        AppendVec3ArrayOrNull(out, entity.pos);
+        out << ",\"head\":";
+        AppendVec3ArrayOrNull(out, entity.head_pos);
+        out << ",\"vel\":";
+        AppendVec3ArrayOrNull(out, entity.velocity);
+        out << ",\"visible\":" << (entity.Vis ? "true" : "false")
+            << ",\"ray_visible\":";
+        if (playerRays[i].hasVerdict)
+            out << (playerRays[i].visible ? "true" : "false");
+        else
+            out << "null";
+        out << ",\"skeleton_valid\":" << (skelValid ? "true" : "false")
+            << ",\"skeleton_bone_count\":" << skelBones
+            << ",\"hitbox_valid\":" << (hitboxValid ? "true" : "false")
+            << ",\"native_hitbox_count\":" << hitboxCount;
+        if (sampleQpcUs != 0)
+            out << ",\"sample_qpc_us\":" << sampleQpcUs;
+        out << '}';
+    }
+    out << ']';
+
+    out << ",\"world_objects\":[";
+    bool firstObj = true;
+    for (const auto& obj : frameDynamic) {
+        const int typeIdx = V2::WorldObjects::ObjectIndex(obj.entityid);
+        if (typeIdx < 0)
+            continue;
+        if (sceneGen != 0 && obj.scene_generation != sceneGen)
+            continue;
+        if (obj.position_tick_ms == 0 || static_cast<uint32_t>(nowTick - obj.position_tick_ms) > 10000u)
+            continue;
+        if (!firstObj)
+            out << ',';
+        firstObj = false;
+        const auto& objType = V2::WorldObjects::kObjects[static_cast<size_t>(typeIdx)];
+        const OW::Vector3 objPos(obj.POS.x, obj.POS.y, obj.POS.z);
+        out << "{\"pool_id\":";
+        AppendHexString(out, V2::WorldObjects::NormalizeId(obj.entityid));
+        out << ",\"name\":";
+        AppendJsonString(out, objType.name);
+        out << ",\"parent\":";
+        AppendHexString(out, obj.object_parent);
+        out << ",\"pos\":";
+        AppendVec3ArrayOrNull(out, objPos);
+        out << '}';
+    }
+    out << ']';
+
+    OW::BarrierGeometry::PreparedEnemyBarriers preparedBarriers{};
+    preparedBarriers.Prepare(local, frameEntities, frameDynamic, nowTick, sceneGen);
+    out << ",\"enemy_barriers_count\":" << preparedBarriers.Count();
+
+    const auto selectedTarget = FindTargetEntity(frameEntities, targetLock);
+    const OW::c_entity* targetEntity =
+        selectedTarget ? &selectedTarget->second
+                       : (lastCandidate.valid ? &lastCandidate.entitySnapshot : nullptr);
+    const bool worldOccluded = lastCandidate.valid &&
+        lastCandidate.ray.world == OW::RayDecisionStatus::Occluded;
+    const bool actorHit = lastCandidate.valid &&
+        lastCandidate.ray.actor == OW::RayDecisionStatus::Hit;
+    const float rayFraction = worldOccluded ? 0.0f : 1.0f;
+    const uint64_t raySceneEpoch =
+        (lastCandidate.valid && lastCandidate.ray.sceneEpoch != 0)
+            ? lastCandidate.ray.sceneEpoch
+            : probeStatus.sceneEpoch;
+
+    out << ",\"target\":{"
+        << "\"address\":";
+    AppendHexOrNull(out, targetEntity ? targetEntity->address : 0);
+    out << ",\"match_id\":" << (targetEntity ? targetEntity->match_id : 0u)
+        << ",\"hero_id\":";
+    AppendHexOrNull(out, targetEntity ? targetEntity->HeroID : 0);
+    out << ",\"ray_verdict\":{"
+        << "\"world\":" << (worldOccluded ? "true" : "false")
+        << ",\"actor\":" << (actorHit ? "true" : "false")
+        << ",\"fraction\":";
+    AppendNumberOrNull(out, rayFraction);
+    out << ",\"scene_epoch\":" << raySceneEpoch
+        << "}}}";
+
+    return out.str();
+}
+
 std::string BuildJsonForTarget(const RequestTarget& target, int& statusCode)
 {
     statusCode = 200;
@@ -2966,6 +3442,8 @@ std::string BuildJsonForTarget(const RequestTarget& target, int& statusCode)
         return BuildHealthJson();
     if (target.path == "/api/diagnostics")
         return BuildDiagnosticsJson();
+    if (target.path == "/api/simdma")
+        return BuildSimDmaJson();
     if (target.path == "/api/local")
         return BuildLocalJson();
     if (target.path == "/api/entities")

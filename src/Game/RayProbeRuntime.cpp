@@ -1,6 +1,7 @@
 #include "Game/RayRuntime.hpp"
 
 #include "Game/Decrypt.hpp"
+#include "Game/EngineTrace/SimTraceBackend.hpp"
 #include "Game/EngineTrace/VisionProbe.hpp"
 #include "Game/Offsets.hpp"
 #include "Game/RaySceneChain.hpp"
@@ -82,6 +83,55 @@ private:
     EngineTrace::VisionProbe& probe_;
 };
 
+class IRayProbeOwner {
+public:
+    virtual ~IRayProbeOwner() = default;
+    virtual bool Started() const = 0;
+    virtual uint64_t Context() const = 0;
+    virtual bool Healthy() const = 0;
+    virtual EngineTrace::IBackend* Backend() = 0;
+    virtual uint64_t MapId() const { return 0; }
+    virtual const char* ModeName() const = 0;
+};
+
+class VisionProbeOwner final : public IRayProbeOwner {
+public:
+    VisionProbeOwner(EngineTrace::VisionProbe::Config config,
+                     EngineTrace::UnicornBackend::Reader reader,
+                     uint64_t base,
+                     uint32_t imageSize,
+                     uint64_t teb)
+        : probe_(std::make_unique<EngineTrace::VisionProbe>(
+              std::move(config), std::move(reader), base, imageSize, teb)),
+          backend_(std::make_unique<VisionProbeBackend>(*probe_)) {}
+
+    bool Started() const override { return probe_ && probe_->Started(); }
+    uint64_t Context() const override { return probe_ ? probe_->Context() : 0; }
+    bool Healthy() const override { return probe_ && probe_->Healthy(); }
+    EngineTrace::IBackend* Backend() override { return backend_.get(); }
+    const char* ModeName() const override { return "unicorn-vision"; }
+
+private:
+    std::unique_ptr<EngineTrace::VisionProbe> probe_;
+    std::unique_ptr<VisionProbeBackend> backend_;
+};
+
+class SimTraceOwner final : public IRayProbeOwner {
+public:
+    explicit SimTraceOwner(EngineTrace::SimTraceBackend::Config config)
+        : backend_(std::make_unique<EngineTrace::SimTraceBackend>(std::move(config))) {}
+
+    bool Started() const override { return backend_ && backend_->Started(); }
+    uint64_t Context() const override { return backend_ ? backend_->Context() : 0; }
+    bool Healthy() const override { return backend_ && backend_->Healthy(); }
+    EngineTrace::IBackend* Backend() override { return backend_.get(); }
+    uint64_t MapId() const override { return backend_ ? backend_->BoundMapId() : 0; }
+    const char* ModeName() const override { return "sim-trace"; }
+
+private:
+    std::unique_ptr<EngineTrace::SimTraceBackend> backend_;
+};
+
 struct ProbeRuntime {
     ~ProbeRuntime() {
         stopping.store(true, std::memory_order_release);
@@ -93,21 +143,29 @@ struct ProbeRuntime {
     std::atomic<bool> running{false};
     std::atomic<bool> stopping{false};
 
-    std::unique_ptr<EngineTrace::VisionProbe> probe;
-    std::unique_ptr<VisionProbeBackend> backend;
+    std::unique_ptr<IRayProbeOwner> owner;
     EngineTrace::Service service;
+    EngineTrace::SimTraceStats simTraceStats{};
     bool attached = false;
+    bool attachedSimDma = false;
     uint64_t attachedBase = 0;
     uint64_t attachedEntryRva = 0;
     offset::RuntimeProfile attachedProfile = offset::RuntimeProfile::Cn;
     uint64_t sceneEpoch = 0;
     uint64_t lastBindAttemptMs = 0;
 
+    std::atomic<bool> publishedBound{false};
     std::atomic<uint64_t> publishedEpoch{0};
     std::atomic<uint64_t> publishedContext{0};
+    std::atomic<uint64_t> publishedMapId{0};
+    std::atomic<uint64_t> publishedSetup1e8{0};
     std::atomic<uint64_t> rebinds{0};
     std::atomic<int> configuredEngines{kDefaultProbeEngines};
     std::atomic<uint64_t> embreeUnloadGen{0};
+
+    bool syntheticEmbreeLoaded = false;
+    uint32_t syntheticEmbreeMapIndex = 0;
+    uint64_t syntheticEmbreeGeneration = 0;
 };
 
 ProbeRuntime& Runtime() {
@@ -121,13 +179,15 @@ void AdvanceScene(const char* reason) {
     ProbeRuntime& runtime = Runtime();
     const uint64_t epoch = ++runtime.sceneEpoch;
     runtime.lastBindAttemptMs = NowMs();
-    const uint64_t context = runtime.probe ? runtime.probe->Context() : 0;
+    const uint64_t context = runtime.owner ? runtime.owner->Context() : 0;
+    const char* modeName = runtime.owner ? runtime.owner->ModeName() : "none";
+    runtime.publishedBound.store(false, std::memory_order_release);
     runtime.publishedEpoch.store(epoch, std::memory_order_release);
     runtime.publishedContext.store(context, std::memory_order_release);
     ++runtime.rebinds;
     Diagnostics::Info(
-        "[RAY-PROBE] scene_epoch=%llu reason=%s previous_context=0x%llX entry_rva=0x%llX engines=%d",
-        static_cast<unsigned long long>(epoch), reason,
+        "[RAY-PROBE] scene_epoch=%llu reason=%s mode=%s previous_context=0x%llX entry_rva=0x%llX engines=%d",
+        static_cast<unsigned long long>(epoch), reason, modeName,
         static_cast<unsigned long long>(context),
         static_cast<unsigned long long>(offset::Active().rayEntryRva),
         runtime.configuredEngines.load(std::memory_order_acquire));
@@ -137,19 +197,25 @@ void AdvanceScene(const char* reason) {
 void DetachProbe(const char* reason = nullptr) {
     ProbeRuntime& runtime = Runtime();
     if (!runtime.attached) {
+        runtime.publishedBound.store(false, std::memory_order_release);
         runtime.publishedEpoch.store(0, std::memory_order_release);
         runtime.publishedContext.store(0, std::memory_order_release);
+        runtime.publishedMapId.store(0, std::memory_order_release);
+        runtime.publishedSetup1e8.store(0, std::memory_order_release);
         return;
     }
+    runtime.publishedBound.store(false, std::memory_order_release);
     runtime.publishedEpoch.store(0, std::memory_order_release);
     runtime.publishedContext.store(0, std::memory_order_release);
+    runtime.publishedMapId.store(0, std::memory_order_release);
+    runtime.publishedSetup1e8.store(0, std::memory_order_release);
     // Broker first: it stops accepting requests and drains the one in flight, so the
     // probe cannot be destroyed under a running Trace.
     RayRuntime::Detach();
-    runtime.service.SetBackend(nullptr);  // ReleaseScene -> probe.Stop()
+    runtime.service.SetBackend(nullptr);  // ReleaseScene -> owner stop
     runtime.attached = false;
-    runtime.backend.reset();
-    runtime.probe.reset();
+    runtime.attachedSimDma = false;
+    runtime.owner.reset();
     runtime.attachedBase = 0;
     runtime.attachedEntryRva = 0;
     Broker().SetScene(0);
@@ -168,86 +234,157 @@ bool AttachProbe() {
     uint64_t context = 0;
     if (!TryGetRayContext(context)) return false;
 
+    const bool simDma = mem.IsSimDma();
+
     // Static scene chain: context + 0x220 -> sub60 -> setup + 0x1E8. This replaces the
     // one-time stack seed; +0x1E8 is the only game object the synthetic setup needs.
     RayScene::Chain chain;
     const auto decode = offsets.raySceneDecode == offset::RaySceneDecode::World155284
         ? RayScene::Decode::World155284
         : RayScene::Decode::CnNexon;
-    const auto read = [](uint64_t address, void* buffer, size_t size) {
+    const auto read = [simDma](uint64_t address, void* buffer, size_t size) {
         V2::Memory::DmaAdmissionController::ScopedContext rayScope(V2::Memory::DmaReadClass::Ray);
-        return mem.Read(address, buffer, size);
+        return simDma ? mem.ReadForRay(address, buffer, size)
+                      : mem.Read(address, buffer, size);
     };
     if (!RayScene::Resolve(context, SDK->dwGameBase, decode,
             offsets.raySceneSub60VtableRva, read, chain))
         return false;
 
-    EngineTrace::VisionProbe::Config config;
-    config.processName = "Overwatch.exe";
-    config.entryRva = offsets.rayEntryRva;
-    config.mask = offsets.rayMask;
-    config.context = context;  // re-resolved by Start() if this copy goes stale
-    config.filterObject = chain.setup1e8;
-    // One filter entry excludes the local player's own body; without it a camera-origin
-    // ray can hit self at fraction 0. Refresh the parent per trace so a hero swap does not
-    // leave a stale entity pointer behind.
-    const auto local = OW::SnapshotLocalEntity();
-    config.filterCount = local.address ? 1 : 0;
-    config.filterItems[0] = local.address;
-    config.filterItemResolver = [] {
-        const auto current = OW::SnapshotLocalEntity();
-        return current.address;
-    };
-    // +0x1F8 is a writable scratch pointer, not a game object; the backend substitutes a
-    // zeroed workspace page. +0x40 stays zero.
-    config.sceneObject2 = 0;
-    config.localObject = 0;
-    config.auxCallback = 0;
-    const int engines = ResolveConfiguredProbeEngines();
-    runtime.configuredEngines.store(engines, std::memory_order_release);
-    config.engines = engines;
-    // Normal Overwatch world raycasts finish in ~2k-20k instructions (~1-3 ms). Cap at 250k
-    // so a degenerate ray or stale cached heap page aborts in ~15-25 ms instead of stalling
-    // all 6 engines for ~5 seconds and turning every Aim/Trigger ray Stale.
-    config.instructionLimit = 250'000;
-    config.timeoutUs = 0;  // instructionLimit is the only bound; no 15 ms timer floor
-    config.refreshTouchedPages = false;  // static world pages stay cached for the scene
-    config.skipCodeHook = true;  // native instructionLimit + unmapped-fetch hook remain active
-    config.resolveContext = [](uint64_t& resolved) { return TryGetRayContext(resolved); };
+    std::unique_ptr<IRayProbeOwner> owner;
+    bool skipCodeHook = true;
+    if (simDma) {
+        EngineTrace::SimTraceBackend::Config simConfig{};
+        simConfig.context = context;
+        simConfig.setup1e8 = chain.setup1e8;
+        simConfig.imageBase = SDK->dwGameBase;
+        simConfig.imageSize = offsets.imageSize;
+        simConfig.defaultBudgetMs = 80;
+        simConfig.resolveContext = [](uint64_t& resolved) { return TryGetRayContext(resolved); };
+        simConfig.filterItemResolver = [] {
+            const auto current = OW::SnapshotLocalEntity();
+            return current.address;
+        };
+        simConfig.reader = [](uint64_t address, void* buffer, size_t size) {
+            return mem.ReadForRay(address, buffer, size);
+        };
+        simConfig.sharedStats = &runtime.simTraceStats;
+        simConfig.onBindChanged = [&runtime](bool bound, uint64_t ctx, uint64_t mapId) {
+            if (bound) {
+                runtime.publishedContext.store(ctx, std::memory_order_release);
+                runtime.publishedMapId.store(mapId, std::memory_order_release);
+                runtime.publishedBound.store(true, std::memory_order_release);
+            } else {
+                runtime.publishedBound.store(false, std::memory_order_release);
+                runtime.publishedMapId.store(0, std::memory_order_release);
+            }
+        };
+        owner = std::make_unique<SimTraceOwner>(std::move(simConfig));
+    } else {
+        EngineTrace::VisionProbe::Config config;
+        config.processName = "Overwatch.exe";
+        config.entryRva = offsets.rayEntryRva;
+        config.mask = offsets.rayMask;
+        config.context = context;  // re-resolved by Start() if this copy goes stale
+        config.filterObject = chain.setup1e8;
+        // One filter entry excludes the local player's own body; without it a camera-origin
+        // ray can hit self at fraction 0. Refresh the parent per trace so a hero swap does not
+        // leave a stale entity pointer behind.
+        const auto local = OW::SnapshotLocalEntity();
+        config.filterCount = local.address ? 1 : 0;
+        config.filterItems[0] = local.address;
+        config.filterItemResolver = [] {
+            const auto current = OW::SnapshotLocalEntity();
+            return current.address;
+        };
+        // +0x1F8 is a writable scratch pointer, not a game object; the backend substitutes a
+        // zeroed workspace page. +0x40 stays zero.
+        config.sceneObject2 = 0;
+        config.localObject = 0;
+        config.auxCallback = 0;
+        const int engines = ResolveConfiguredProbeEngines();
+        runtime.configuredEngines.store(engines, std::memory_order_release);
+        config.engines = engines;
+        // Normal Overwatch world raycasts finish in ~2k-20k instructions (~1-3 ms). Cap at 250k
+        // so a degenerate ray or stale cached heap page aborts in ~15-25 ms instead of stalling
+        // all 6 engines for ~5 seconds and turning every Aim/Trigger ray Stale.
+        config.instructionLimit = 250'000;
+        config.timeoutUs = 0;  // instructionLimit is the only bound; no 15 ms timer floor
+        config.refreshTouchedPages = false;  // static world pages stay cached for the scene
+        config.skipCodeHook = true;  // native instructionLimit + unmapped-fetch hook remain active
+        skipCodeHook = config.skipCodeHook;
+        config.resolveContext = [](uint64_t& resolved) { return TryGetRayContext(resolved); };
 
-    auto probe = std::make_unique<EngineTrace::VisionProbe>(
-        config,
-        [](uint64_t address, void* buffer, size_t size) {
-            V2::Memory::DmaAdmissionController::ScopedContext rayScope(V2::Memory::DmaReadClass::Ray);
-            return mem.Read(address, buffer, size);
-        },
-        SDK->dwGameBase, offsets.imageSize, 0);
-    auto backend = std::make_unique<VisionProbeBackend>(*probe);
+        owner = std::make_unique<VisionProbeOwner>(
+            std::move(config),
+            [](uint64_t address, void* buffer, size_t size) {
+                V2::Memory::DmaAdmissionController::ScopedContext rayScope(V2::Memory::DmaReadClass::Ray);
+                return mem.Read(address, buffer, size);
+            },
+            SDK->dwGameBase, offsets.imageSize, 0);
+    }
 
-    runtime.probe = std::move(probe);
-    runtime.backend = std::move(backend);
-    runtime.service.SetBackend(runtime.backend.get());
+    runtime.owner = std::move(owner);
+    runtime.service.SetBackend(runtime.owner->Backend());
     RayRuntime::Attach(&runtime.service);
     runtime.attached = true;
+    runtime.attachedSimDma = simDma;
     runtime.attachedBase = SDK->dwGameBase;
     runtime.attachedEntryRva = offsets.rayEntryRva;
     runtime.attachedProfile = offset::ActiveProfile();
     runtime.publishedContext.store(context, std::memory_order_release);
+    runtime.publishedSetup1e8.store(chain.setup1e8, std::memory_order_release);
     Diagnostics::Info(
-        "[RAY-PROBE] attached pid=%d base=0x%llX image=0x%X profile=%s entry_rva=0x%llX mask=0x%llX world_mask=0x%llX skip_code_hook=%d context=0x%llX chain_raw220=0x%llX chain_sub60=0x%llX chain_1e8=0x%llX setup_1f8=scratch setup_1a0=0",
+        "[RAY-PROBE] attached mode=%s pid=%d base=0x%llX image=0x%X profile=%s entry_rva=0x%llX mask=0x%llX world_mask=0x%llX skip_code_hook=%d context=0x%llX chain_raw220=0x%llX chain_sub60=0x%llX chain_1e8=0x%llX setup_1f8=scratch setup_1a0=0",
+        runtime.owner->ModeName(),
         static_cast<int>(ProcessConnection::ConnectedPid()),
         static_cast<unsigned long long>(SDK->dwGameBase),
         static_cast<unsigned int>(offsets.imageSize), offsets.name,
         static_cast<unsigned long long>(offsets.rayEntryRva),
         static_cast<unsigned long long>(offsets.rayMask),
         static_cast<unsigned long long>(RayRuntime::WorldRayMask()),
-        config.skipCodeHook ? 1 : 0,
+        skipCodeHook ? 1 : 0,
         static_cast<unsigned long long>(context),
         static_cast<unsigned long long>(chain.raw220),
         static_cast<unsigned long long>(chain.sub60),
         static_cast<unsigned long long>(chain.setup1e8));
     AdvanceScene("attach");
     return true;
+}
+
+void BuildTrianglesFromSimAabbs(const ecs_sim::SimColliderSceneHeader& hdr,
+                                std::vector<Vector3>& outVertices,
+                                std::vector<uint32_t>& outIndices) {
+    outVertices.clear();
+    outIndices.clear();
+    const uint32_t count = (std::min)(hdr.obstacleCount, ecs_sim::kMaxSimColliderObstacles);
+    outVertices.reserve(static_cast<size_t>(count) * 8u);
+    outIndices.reserve(static_cast<size_t>(count) * 36u);
+    static constexpr uint32_t kBoxTris[36] = {
+        0, 1, 2, 0, 2, 3,  // -Z
+        4, 6, 5, 4, 7, 6,  // +Z
+        0, 4, 5, 0, 5, 1,  // -Y
+        3, 2, 6, 3, 6, 7,  // +Y
+        0, 3, 7, 0, 7, 4,  // -X
+        1, 5, 6, 1, 6, 2,  // +X
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& b = hdr.obstacles[i];
+        if ((b.flags & ecs_sim::kColliderFlagEnabled) == 0u) continue;
+        if (b.maxX <= b.minX || b.maxY <= b.minY || b.maxZ <= b.minZ) continue;
+        const uint32_t base = static_cast<uint32_t>(outVertices.size());
+        outVertices.push_back(Vector3(b.minX, b.minY, b.minZ));
+        outVertices.push_back(Vector3(b.maxX, b.minY, b.minZ));
+        outVertices.push_back(Vector3(b.maxX, b.maxY, b.minZ));
+        outVertices.push_back(Vector3(b.minX, b.maxY, b.minZ));
+        outVertices.push_back(Vector3(b.minX, b.minY, b.maxZ));
+        outVertices.push_back(Vector3(b.maxX, b.minY, b.maxZ));
+        outVertices.push_back(Vector3(b.maxX, b.maxY, b.maxZ));
+        outVertices.push_back(Vector3(b.minX, b.maxY, b.maxZ));
+        for (uint32_t idx : kBoxTris) {
+            outIndices.push_back(base + idx);
+        }
+    }
 }
 
 void SyncEmbreeMapForWatchTick(ProbeRuntime& runtime) {
@@ -259,6 +396,65 @@ void SyncEmbreeMapForWatchTick(ProbeRuntime& runtime) {
         const auto mapSnap = V2::Maps::Snapshot();
         if (OW::MapData::ValidId(mapSnap.id)) {
             mapId = mapSnap.id;
+        }
+    }
+
+    if (!connected || !useEmbree) {
+        runtime.syntheticEmbreeLoaded = false;
+        runtime.syntheticEmbreeMapIndex = 0;
+        runtime.syntheticEmbreeGeneration = 0;
+    } else if (mem.IsSimDma()) {
+        const uint64_t setup1e8 = runtime.publishedSetup1e8.load(std::memory_order_acquire);
+        ecs_sim::SimColliderSceneHeader hdr{};
+        if (setup1e8 != 0 &&
+            mem.ReadForRay(static_cast<uintptr_t>(setup1e8), &hdr, sizeof(hdr)) &&
+            hdr.magic == ecs_sim::kColliderSceneMagic &&
+            hdr.version == ecs_sim::kColliderSceneVersion &&
+            hdr.obstacleCount > 0) {
+            const uint32_t mapIndex = static_cast<uint32_t>((mapId ? mapId : hdr.mapId) & 0xFFFFFFu);
+            if (runtime.syntheticEmbreeLoaded &&
+                runtime.syntheticEmbreeMapIndex == mapIndex &&
+                runtime.syntheticEmbreeGeneration == hdr.generation &&
+                EmbreeScene().IsLoaded()) {
+                return;
+            }
+            std::vector<Vector3> verts;
+            std::vector<uint32_t> indices;
+            BuildTrianglesFromSimAabbs(hdr, verts, indices);
+            if (!indices.empty()) {
+                const uint64_t unloadGenBefore = runtime.embreeUnloadGen.load(std::memory_order_acquire);
+                std::string synthErr;
+                bool cancelled = false;
+                if (EmbreeScene().LoadFromTriangles(verts, indices, mapIndex, "sim_synthetic_arena", &synthErr, &cancelled)) {
+                    const bool stillConnected =
+                        ProcessConnection::IsConnected() && SDK->dwGameBase != 0 && SDK->IsInitialized();
+                    if (runtime.stopping.load(std::memory_order_acquire) ||
+                        runtime.embreeUnloadGen.load(std::memory_order_acquire) != unloadGenBefore ||
+                        !stillConnected || !UI::Preferences::ActiveUsesEmbree()) {
+                        UnloadEmbreeMap();
+                        runtime.syntheticEmbreeLoaded = false;
+                        return;
+                    }
+                    runtime.syntheticEmbreeLoaded = true;
+                    runtime.syntheticEmbreeMapIndex = mapIndex;
+                    runtime.syntheticEmbreeGeneration = hdr.generation;
+                    Diagnostics::Info(
+                        "[EMBREE-MAP] loaded synthetic SimDMA arena map=0x%04X gen=%llu obstacles=%u tris=%zu",
+                        mapIndex,
+                        static_cast<unsigned long long>(hdr.generation),
+                        hdr.obstacleCount,
+                        indices.size() / 3u);
+                } else if (!cancelled) {
+                    Diagnostics::Warn("[EMBREE-MAP] synthetic SimDMA arena load failed: %s", synthErr.c_str());
+                }
+                return;
+            }
+        } else if (runtime.syntheticEmbreeLoaded) {
+            // Transitioned from synthetic AABB arena to a real .tri-backed map (obstacleCount == 0).
+            runtime.syntheticEmbreeLoaded = false;
+            runtime.syntheticEmbreeMapIndex = 0;
+            runtime.syntheticEmbreeGeneration = 0;
+            UnloadEmbreeMap();
         }
     }
 
@@ -321,8 +517,9 @@ void WatchThread() {
             } else if (runtime.attached &&
                        (runtime.attachedBase != SDK->dwGameBase ||
                         runtime.attachedEntryRva != offsets.rayEntryRva ||
-                        runtime.attachedProfile != offset::ActiveProfile())) {
-                Diagnostics::Info("[RAY-PROBE] process image/profile changed; rebuilding probe");
+                        runtime.attachedProfile != offset::ActiveProfile() ||
+                        runtime.attachedSimDma != mem.IsSimDma())) {
+                Diagnostics::Info("[RAY-PROBE] process image/profile/transport changed; rebuilding probe");
                 DetachProbe();
             } else if (!runtime.attached) {
                 if (!AttachProbe() && !attachFailureLogged) {
@@ -333,13 +530,17 @@ void WatchThread() {
                 }
             } else {
                 attachFailureLogged = false;
-                const bool started = runtime.probe && runtime.probe->Started();
-                const uint64_t boundContext = runtime.probe ? runtime.probe->Context() : 0;
-                const bool healthy = started && runtime.probe->Healthy();
+                const bool started = runtime.owner && runtime.owner->Started();
+                const uint64_t boundContext = runtime.owner ? runtime.owner->Context() : 0;
+                const bool healthy = started && runtime.owner->Healthy();
                 if (!started) {
+                    runtime.publishedBound.store(false, std::memory_order_release);
                     if (NowMs() - runtime.lastBindAttemptMs >= kBindRetryMs)
                         AdvanceScene("bind_retry");
                 } else {
+                    runtime.publishedContext.store(boundContext, std::memory_order_release);
+                    runtime.publishedMapId.store(runtime.owner->MapId(), std::memory_order_release);
+                    runtime.publishedBound.store(true, std::memory_order_release);
                     uint64_t resolved = 0;
                     const bool resolvedOk = TryGetRayContext(resolved);
                     const uint32_t errWaves = Broker().ConsecutiveErrorWaves();
@@ -390,8 +591,12 @@ void StartProbe() {
     runtime.stopping.store(false, std::memory_order_release);
     runtime.sceneEpoch = 0;
     runtime.lastBindAttemptMs = 0;
+    runtime.simTraceStats.Reset();
+    runtime.publishedBound.store(false, std::memory_order_release);
     runtime.publishedEpoch.store(0, std::memory_order_release);
     runtime.publishedContext.store(0, std::memory_order_release);
+    runtime.publishedMapId.store(0, std::memory_order_release);
+    runtime.publishedSetup1e8.store(0, std::memory_order_release);
     const int engines = ResolveConfiguredProbeEngines();
     runtime.configuredEngines.store(engines, std::memory_order_release);
     runtime.worker = std::thread(WatchThread);
@@ -435,6 +640,31 @@ uint64_t SceneEpoch() noexcept {
 
 int ProbeEngineCount() noexcept {
     return Runtime().configuredEngines.load(std::memory_order_acquire);
+}
+
+SimTraceStats SimTraceStatsSnapshot() noexcept {
+    const auto snap = Runtime().simTraceStats.Snapshot();
+    SimTraceStats out{};
+    out.traces = snap.traces;
+    out.coldPageReads = snap.coldPageReads;
+    out.warmCacheHits = snap.warmCacheHits;
+    out.timeouts = snap.timeouts;
+    out.occludedCount = snap.occludedCount;
+    out.clearCount = snap.clearCount;
+    out.lastLatencyUs = snap.lastLatencyUs;
+    out.maxLatencyUs = snap.maxLatencyUs;
+    return out;
+}
+
+ProbeStatus ProbeStatusSnapshot() noexcept {
+    const auto& runtime = Runtime();
+    ProbeStatus status{};
+    status.active = HasAttachedService();
+    status.bound = runtime.publishedBound.load(std::memory_order_acquire);
+    status.sceneEpoch = runtime.publishedEpoch.load(std::memory_order_acquire);
+    status.levelContext = runtime.publishedContext.load(std::memory_order_acquire);
+    status.mapId = runtime.publishedMapId.load(std::memory_order_acquire);
+    return status;
 }
 
 }  // namespace OW::RayRuntime

@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <istream>
@@ -9,7 +11,7 @@
 #include <string>
 
 enum class DmaDeviceType {
-    FTD3XX = 0, FTD3XXWU, RAWTCP, HVSAVEDSTATE, DRIVER, RAWUDP, FT2232H, FILE_DUMP
+    FTD3XX = 0, FTD3XXWU, RAWTCP, HVSAVEDSTATE, DRIVER, RAWUDP, FT2232H, FILE_DUMP, SIMDMA
 };
 
 // Device strings follow LeechCore's device_fpga.c and LeechCore-plugins.
@@ -28,8 +30,17 @@ struct DmaDeviceConfig {
     DmaDeviceType type = DmaDeviceType::FTD3XX;
     std::string device = "fpga://algo=0";
     int memoryMap = -1;
+    std::string simTarget = "DEFAULT";
+    std::string simProfile = "fpga_35t";
+    bool hasSimRttUs = false;
+    uint64_t simRttUs = 0;
+    bool hasSimPageUs = false;
+    uint64_t simPageUs = 0;
+    bool hasSimBwMbps = false;
+    double simBwMbps = 0.0;
     bool IsStatic() const { return type == DmaDeviceType::HVSAVEDSTATE || type == DmaDeviceType::FILE_DUMP; }
-    bool IsFpga() const { return !IsStatic() && type != DmaDeviceType::RAWTCP; }
+    bool IsSimDma() const { return type == DmaDeviceType::SIMDMA; }
+    bool IsFpga() const { return !IsStatic() && !IsSimDma() && type != DmaDeviceType::RAWTCP; }
     static std::filesystem::path Utf8Path(const std::string& value) {
         return std::filesystem::path(std::u8string(value.begin(), value.end()));
     }
@@ -47,6 +58,23 @@ struct DmaDeviceConfig {
     static bool Number(const std::string& value, unsigned maximum, unsigned& number) {
         const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
         return !value.empty() && result.ec == std::errc{} && result.ptr == value.data() + value.size() && number <= maximum;
+    }
+    static bool Number64(const std::string& value, uint64_t maximum, uint64_t& number) {
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+        return !value.empty() && result.ec == std::errc{} && result.ptr == value.data() + value.size() && number <= maximum;
+    }
+    static bool PositiveDouble(const std::string& value, double maximum, double& number) {
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+        return !value.empty() && result.ec == std::errc{} && result.ptr == value.data() + value.size() &&
+            std::isfinite(number) && number > 0.0 && number <= maximum;
+    }
+    static bool NormalizeSimProfile(const std::string& raw, std::string& normalized) {
+        const auto lower = Lower(Trim(raw));
+        if (lower == "fpga_35t" || lower == "35t") { normalized = "fpga_35t"; return true; }
+        if (lower == "fpga_75t" || lower == "75t") { normalized = "fpga_75t"; return true; }
+        if (lower == "rawtcp_slow" || lower == "rawtcp" || lower == "slow") { normalized = "rawtcp_slow"; return true; }
+        if (lower == "fast_ci" || lower == "ci" || lower == "fast") { normalized = "fast_ci"; return true; }
+        return false;
     }
     static bool IPv4(const std::string& text) {
         size_t start = 0;
@@ -101,6 +129,7 @@ struct DmaDeviceConfig {
         else if (name == "ft2232h") candidate.type = DmaDeviceType::FT2232H;
         else if (name == "hvsavedstate") candidate.type = DmaDeviceType::HVSAVEDSTATE;
         else if (name == "file") candidate.type = DmaDeviceType::FILE_DUMP;
+        else if (name == "simdma") candidate.type = DmaDeviceType::SIMDMA;
         else return fail("unknown device: " + name);
 
         std::map<std::string, unsigned> fpgaOptions;
@@ -110,6 +139,37 @@ struct DmaDeviceConfig {
             if (key == "memory_map") {
                 if (!Number(value, 1, number)) return fail("memory_map must be 0 or 1");
                 candidate.memoryMap = int(number); continue;
+            }
+            if (key == "sim_target" || key == "sim_profile" ||
+                key == "sim_rtt_us" || key == "sim_page_us" || key == "sim_bw_mbps") {
+                if (!candidate.IsSimDma()) return fail("unsupported key for this source: " + key);
+                if (key == "sim_target") {
+                    if (value.empty() || value.find('\0') != std::string::npos)
+                        return fail("sim_target must not be empty");
+                    candidate.simTarget = value;
+                } else if (key == "sim_profile") {
+                    if (!NormalizeSimProfile(value, candidate.simProfile))
+                        return fail("invalid sim_profile: " + value);
+                } else if (key == "sim_rtt_us") {
+                    uint64_t parsed = 0;
+                    if (!Number64(value, 10000000ULL, parsed))
+                        return fail("invalid sim_rtt_us: " + value);
+                    candidate.hasSimRttUs = true;
+                    candidate.simRttUs = parsed;
+                } else if (key == "sim_page_us") {
+                    uint64_t parsed = 0;
+                    if (!Number64(value, 1000000ULL, parsed))
+                        return fail("invalid sim_page_us: " + value);
+                    candidate.hasSimPageUs = true;
+                    candidate.simPageUs = parsed;
+                } else if (key == "sim_bw_mbps") {
+                    double parsed = 0.0;
+                    if (!PositiveDouble(value, 1000000.0, parsed))
+                        return fail("invalid sim_bw_mbps: " + value);
+                    candidate.hasSimBwMbps = true;
+                    candidate.simBwMbps = parsed;
+                }
+                continue;
             }
             if (!candidate.IsFpga()) return fail("unsupported key for this source: " + key);
             const unsigned maximum = key == "algo" ? 4 : key == "devindex" ? 15 :
@@ -129,6 +189,12 @@ struct DmaDeviceConfig {
                 return fail("hvsavedstate requires a .vmrs file");
             const auto utf8 = path.generic_u8string();
             candidate.device = (candidate.type == DmaDeviceType::HVSAVEDSTATE ? "hvsavedstate://" : "") + std::string(utf8.begin(), utf8.end());
+        } else if (candidate.IsSimDma()) {
+            if (values.count("file") || values.count("host")) return fail("simdma does not accept file= or host=");
+            candidate.device = "simdma://" + candidate.simTarget + "?profile=" + candidate.simProfile;
+            if (candidate.hasSimRttUs) candidate.device += "&rtt_us=" + std::to_string(candidate.simRttUs);
+            if (candidate.hasSimPageUs) candidate.device += "&page_us=" + std::to_string(candidate.simPageUs);
+            if (candidate.hasSimBwMbps) candidate.device += "&bw_mbps=" + std::to_string(candidate.simBwMbps);
         } else {
             if (values.count("file")) return fail("file= only applies to file/hvsavedstate");
             if (candidate.type == DmaDeviceType::RAWTCP || candidate.type == DmaDeviceType::RAWUDP) {

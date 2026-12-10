@@ -15,6 +15,7 @@
 #include "Memory/DmaSessionAccess.hpp"
 #include "Memory/ProcessLifetime.hpp"
 #include "Memory/DmaDeviceConfig.hpp"
+#include "Memory/SimDmaClient.hpp"
 #include <TlHelp32.h>
 #include "leechcore.h"
 #include "vmmdll.h"
@@ -51,6 +52,9 @@ private:
 	struct ScatterState {
 		std::mutex mutex;
 		VMMDLL_SCATTER_HANDLE native = nullptr;
+		bool simMode = false;
+		bool closed = false;
+		std::vector<SimDmaClient::ScatterReq> simRequests;
 		~ScatterState() { if (native) VMMDLL_Scatter_CloseHandle(native); }
 	};
 	mutable std::unordered_map<VMMDLL_SCATTER_HANDLE, std::shared_ptr<ScatterState>> m_scatterHandles;
@@ -76,6 +80,7 @@ private:
 	DmaDeviceType m_deviceType = DmaDeviceType::FTD3XX;
 	DmaDeviceConfig m_deviceConfig;
 	std::string m_deviceString = "fpga://algo=0";
+	SimDmaClient m_simClient;
 
 	bool EnsureRuntimeLibrariesLoaded();
 	bool DumpMemoryMap(const std::string& outputPath, bool debug = false);
@@ -108,6 +113,9 @@ public:
 	DmaDeviceType GetDmaDeviceType() const { return m_deviceType; }
 	const std::string& GetDmaDeviceString() const { return m_deviceString; }
 	bool IsStaticSource() const { return m_deviceConfig.IsStatic(); }
+	bool IsSimDma() const { return m_deviceConfig.IsSimDma(); }
+	const SimDmaClient* SimClient() const { return IsSimDma() ? &m_simClient : nullptr; }
+	SimDmaClient* SimClient() { return IsSimDma() ? &m_simClient : nullptr; }
 	bool InitDma(DmaDeviceType deviceType, bool memMap = true, bool debug = false);
 	bool InitDma(bool memMap = true, bool debug = false);
 	bool AttachToProcess(const std::string& process_name, bool applyCr3Fix = true);
@@ -143,6 +151,7 @@ public:
 	void CancelPendingOperations() {
 		m_cancelPending.store(true, std::memory_order_release);
 		m_admission.NotifyWaiters();
+		m_simClient.NotifyCancel();
 	}
 	void ResetPendingOperations() { m_cancelPending.store(false, std::memory_order_release); }
 
@@ -213,6 +222,7 @@ public:
 
 	// -- Direct read (raw) --
 	bool Read(uintptr_t address, void* buffer, size_t size) const;
+	bool ReadForRay(uintptr_t address, void* buffer, size_t size) const;
 	bool ReadFreshExact(uintptr_t address, void* buffer, size_t size) const;
 	bool Read(uintptr_t address, void* buffer, size_t size, int pid) const;
 

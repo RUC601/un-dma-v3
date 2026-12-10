@@ -50,6 +50,8 @@ namespace KeyState {
     inline constexpr uint64_t kSampleMaxAgeMs = 100;
     inline constexpr unsigned kReadFailuresBeforeResolve = 5;
     inline constexpr uint64_t kResolverRetryBackoffMs = 5000;
+    inline constexpr uint64_t kSimResolverRetryBackoffMs = 250;
+    inline constexpr uint64_t kSimKeyStateSentinelAddr = 0x53494D4B45595354ULL; // "SIMKEYST"
     inline std::atomic<unsigned> consecutiveReadFailures{ 0 };
     inline std::atomic<uint64_t> nextResolveAttemptMs{ 0 };
     inline std::atomic<bool> running{ false };
@@ -369,6 +371,8 @@ namespace KeyState {
 
     inline DWORD QueryTargetRegistryWindowsBuild()
     {
+        if (mem.IsSimDma())
+            return 0;
         auto session = mem.AcquireSession();
         if (!session || !mem.vHandle)
             return 0;
@@ -400,6 +404,8 @@ namespace KeyState {
 
     inline DWORD QueryWindowsBuild()
     {
+        if (mem.IsSimDma())
+            return 0;
         auto session = mem.AcquireSession();
         if (!session || !mem.vHandle)
             return 0;
@@ -444,6 +450,8 @@ namespace KeyState {
     inline bool FindKeyboardProxyProcesses(std::vector<KeyboardProxyProcess>& proxies)
     {
         proxies.clear();
+        if (mem.IsSimDma())
+            return false;
         auto session = mem.AcquireSession();
         if (!session || !mem.vHandle)
             return false;
@@ -527,6 +535,8 @@ namespace KeyState {
         void* buffer,
         size_t size)
     {
+        if (mem.IsSimDma())
+            return false;
         if (!buffer || size == 0 || size > MAXDWORD) {
             Diagnostics::RecordDmaRead(false, std::chrono::steady_clock::duration::zero());
             return false;
@@ -668,6 +678,8 @@ namespace KeyState {
 
     inline uint64_t ResolveKernelModuleBaseForPid(DWORD pid, const std::string& moduleName)
     {
+        if (mem.IsSimDma())
+            return 0;
         auto session = mem.AcquireSession();
         if (!session || !mem.vHandle || moduleName.empty())
             return 0;
@@ -723,8 +735,10 @@ namespace KeyState {
 
     inline bool ResolveKernelModuleInfoForPid(DWORD pid, const std::string& moduleName, KernelModuleInfo& info)
     {
-        auto session = mem.AcquireSession();
         info = {};
+        if (mem.IsSimDma())
+            return false;
+        auto session = mem.AcquireSession();
         if (!session || !mem.vHandle || moduleName.empty())
             return false;
 
@@ -836,6 +850,9 @@ namespace KeyState {
         const KernelModuleInfo& module,
         std::vector<uint8_t>& image)
     {
+        image.clear();
+        if (mem.IsSimDma())
+            return false;
         const DWORD effectivePid = EffectiveReadPid(pid, useKernelMemory);
         const DWORD flags = useKernelMemory ? kKeyStateReadFlags : kResolverProcessReadFlags;
 
@@ -2202,6 +2219,8 @@ namespace KeyState {
 
     inline uint64_t ResolveGafAsyncKeyStateAddress()
     {
+        if (mem.IsSimDma())
+            return 0;
         auto session = mem.AcquireSession();
         if (!session || !mem.vHandle)
             return 0;
@@ -2296,22 +2315,16 @@ namespace KeyState {
         return 0;
     }
 
-    inline bool Initialize()
+    inline KeyStateBitmap PackVirtualKeysToBitmap(const uint8_t rawKeys[256])
     {
-        auto session = mem.AcquireSession();
-        if (!session || !mem.vHandle) {
-            initialized.store(false, std::memory_order_release);
-            sampleAvailable.store(false, std::memory_order_release);
-            return false;
+        KeyStateBitmap bitmap{};
+        if (!rawKeys)
+            return bitmap;
+        for (size_t vk = 0; vk < 256; ++vk) {
+            if (rawKeys[vk] != 0)
+                bitmap[vk / 4] |= static_cast<uint8_t>(1u << ((vk % 4) * 2));
         }
-
-        if (gafAsyncKeyStateAddr.load(std::memory_order_acquire) == 0)
-            gafAsyncKeyStateAddr.store(ResolveGafAsyncKeyStateAddress(), std::memory_order_release);
-
-        // A candidate address permits sampling; semantic confidence is diagnostic.
-        const bool ok = gafAsyncKeyStateAddr.load(std::memory_order_acquire) != 0;
-        initialized.store(ok, std::memory_order_release);
-        return ok;
+        return bitmap;
     }
 
     inline void PublishKeyStateSample(const KeyStateBitmap& latest, bool readOk, DWORD actual,
@@ -2339,15 +2352,103 @@ namespace KeyState {
                    kReadFailuresBeforeResolve) {
             initialized.store(false, std::memory_order_release);
             gafAsyncKeyStateAddr.store(0, std::memory_order_release);
-            nextResolveAttemptMs.store(readCompletedAtMs + kResolverRetryBackoffMs,
+            const uint64_t backoffMs = mem.IsSimDma() ? kSimResolverRetryBackoffMs : kResolverRetryBackoffMs;
+            nextResolveAttemptMs.store(readCompletedAtMs + backoffMs,
                                        std::memory_order_release);
             consecutiveReadFailures.store(0, std::memory_order_release);
         }
         sampleAvailable.store(usable, std::memory_order_release);
     }
 
+    inline bool InitializeSimKeyState()
+    {
+        auto session = mem.AcquireSession();
+        const SimDmaClient* sim = mem.SimClient();
+        if (!session || !sim || !sim->IsInitialized()) {
+            initialized.store(false, std::memory_order_release);
+            sampleAvailable.store(false, std::memory_order_release);
+            return false;
+        }
+
+        uint8_t rawKeys[256]{};
+        const auto start = std::chrono::steady_clock::now();
+        const uint64_t readStartedAtMs = GetTickCount64();
+        const bool ok = sim->ReadVirtualKeys(rawKeys);
+        const uint64_t readCompletedAtMs = GetTickCount64();
+        if (!ok) {
+            initialized.store(false, std::memory_order_release);
+            sampleAvailable.store(false, std::memory_order_release);
+            SetResolverDiagnosticText("SimDMA", "simdma", "sim_keystate_waiting", "shm", "virtualKeyState");
+            return false;
+        }
+
+        keyStateByteCount.store(kKeyStateByteCount, std::memory_order_release);
+        keyStateReadUsesKernelMemory.store(false, std::memory_order_release);
+        gafAsyncKeyStateAddr.store(kSimKeyStateSentinelAddr, std::memory_order_release);
+        initialized.store(true, std::memory_order_release);
+        SetResolverDiagnosticText("SimDMA", "simdma", "sim_keystate", "shm", "virtualKeyState");
+        SetResolverFailureDetails("");
+
+        const KeyStateBitmap latest = PackVirtualKeysToBitmap(rawKeys);
+        Diagnostics::RecordDmaRead(true, std::chrono::steady_clock::now() - start);
+        PublishKeyStateSample(latest, true, static_cast<DWORD>(latest.size()),
+                              readStartedAtMs, readCompletedAtMs, kSimKeyStateSentinelAddr);
+        return true;
+    }
+
+    inline void UpdateSimKeyStates()
+    {
+        auto session = mem.AcquireSession();
+        const SimDmaClient* sim = mem.SimClient();
+        if (!session || !sim || !sim->IsInitialized()) {
+            sampleAvailable.store(false, std::memory_order_release);
+            return;
+        }
+        const uint64_t address = gafAsyncKeyStateAddr.load(std::memory_order_acquire);
+        if (address != kSimKeyStateSentinelAddr || !initialized.load(std::memory_order_acquire)) {
+            sampleAvailable.store(false, std::memory_order_release);
+            return;
+        }
+
+        uint8_t rawKeys[256]{};
+        const auto start = std::chrono::steady_clock::now();
+        const uint64_t readStartedAtMs = GetTickCount64();
+        const bool ok = sim->ReadVirtualKeys(rawKeys);
+        const uint64_t readCompletedAtMs = GetTickCount64();
+        Diagnostics::RecordDmaRead(ok, std::chrono::steady_clock::now() - start);
+        const KeyStateBitmap latest = ok ? PackVirtualKeysToBitmap(rawKeys) : KeyStateBitmap{};
+        PublishKeyStateSample(latest, ok, ok ? static_cast<DWORD>(latest.size()) : 0u,
+                              readStartedAtMs, readCompletedAtMs, kSimKeyStateSentinelAddr);
+    }
+
+    inline bool Initialize()
+    {
+        if (mem.IsSimDma())
+            return InitializeSimKeyState();
+
+        auto session = mem.AcquireSession();
+        if (!session || !mem.vHandle) {
+            initialized.store(false, std::memory_order_release);
+            sampleAvailable.store(false, std::memory_order_release);
+            return false;
+        }
+
+        if (gafAsyncKeyStateAddr.load(std::memory_order_acquire) == 0)
+            gafAsyncKeyStateAddr.store(ResolveGafAsyncKeyStateAddress(), std::memory_order_release);
+
+        // A candidate address permits sampling; semantic confidence is diagnostic.
+        const bool ok = gafAsyncKeyStateAddr.load(std::memory_order_acquire) != 0;
+        initialized.store(ok, std::memory_order_release);
+        return ok;
+    }
+
     inline void UpdateKeyStates()
     {
+        if (mem.IsSimDma()) {
+            UpdateSimKeyStates();
+            return;
+        }
+
         auto session = mem.AcquireSession();
         V2::Memory::DmaAdmissionController::ScopedContext scope(V2::Memory::DmaReadClass::Control);
         auto admission = mem.AcquireAdmission();
@@ -2463,7 +2564,8 @@ namespace KeyState {
                 const uint64_t now = GetTickCount64();
                 if (now >= nextResolveAttemptMs.load(std::memory_order_acquire)) {
                     Initialize();
-                    nextResolveAttemptMs.store(now + kResolverRetryBackoffMs,
+                    const uint64_t backoffMs = mem.IsSimDma() ? kSimResolverRetryBackoffMs : kResolverRetryBackoffMs;
+                    nextResolveAttemptMs.store(now + backoffMs,
                                                std::memory_order_release);
                 }
             }

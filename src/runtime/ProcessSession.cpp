@@ -35,6 +35,38 @@ std::atomic<bool> g_ProcessConnectionThreadRunning{false};
 WorkerGroup g_Workers;
 std::thread g_ProcessConnectionThread;
 std::mutex g_ProcessConnectionMutex;
+std::mutex g_DmaConfigPathMutex;
+std::string g_DmaConfigPath;
+
+    static std::string GetDmaConfigPath()
+    {
+        std::lock_guard<std::mutex> lock(g_DmaConfigPathMutex);
+        return g_DmaConfigPath;
+    }
+
+    static void SyncSimHostInteraction(DWORD tick)
+    {
+        if (!mem.IsSimDma() || !OW::ProcessConnection::IsConnected())
+            return;
+        const SimDmaClient* client = mem.SimClient();
+        if (!client)
+            return;
+        ecs_sim::HostInteractionShm shm{};
+        if (!client->ReadHostInteraction(shm))
+            return;
+        V2::HostInteraction::Sample sample{};
+        sample.source =
+            (shm.source == static_cast<uint32_t>(ecs_sim::HostInteractionSource::VerifiedHost))
+                ? V2::HostInteraction::Source::VerifiedHost
+                : V2::HostInteraction::Source::Unavailable;
+        sample.connectionEpoch = OW::ProcessConnection::ConnectionEpoch();
+        sample.tick = tick ? tick : 1u;
+        sample.chatKnown = shm.chatKnown != 0;
+        sample.chatOpen = shm.chatOpen != 0;
+        sample.focusKnown = shm.focusKnown != 0;
+        sample.gameFocused = shm.gameFocused != 0;
+        V2::HostInteraction::Publish(sample);
+    }
 
     void EmergencyStopMicroTickPacerAndHumanizer() noexcept
     {
@@ -117,9 +149,23 @@ std::mutex g_ProcessConnectionMutex;
     static void HeroSkillRuntimeThread()
     {
         bool disconnectHandled = false;
+        DWORD lastSimHostSyncTick = 0;
+        uint64_t lastSimHostSyncEpoch = 0;
 
         while (OW::RuntimeWorkersRunning()) {
             const DWORD tick = GetTickCount();
+            if (mem.IsSimDma() && OW::ProcessConnection::IsConnected()) {
+                const uint64_t epoch = OW::ProcessConnection::ConnectionEpoch();
+                if (lastSimHostSyncTick == 0 || epoch != lastSimHostSyncEpoch ||
+                    static_cast<DWORD>(tick - lastSimHostSyncTick) >= 50) {
+                    SyncSimHostInteraction(tick);
+                    lastSimHostSyncTick = tick ? tick : 1u;
+                    lastSimHostSyncEpoch = epoch;
+                }
+            } else {
+                lastSimHostSyncTick = 0;
+                lastSimHostSyncEpoch = 0;
+            }
             const auto policy=V2::HeroSettings::Snapshot();
             const auto host=V2::HostInteraction::published.load(std::memory_order_acquire);
             const bool paused=V2::HostInteraction::ShouldPause(*host,policy->display.pauseOnChat,policy->display.pauseOnFocusLoss,OW::ProcessConnection::ConnectionEpoch(),tick);
@@ -353,7 +399,7 @@ static DmaDeviceRecovery::Result RebuildDmaDeviceSession(bool manualRequest)
         void CloseDevice() { mem.CloseDma(); }
         bool InitializeDevice() {
             ResumeConnectionOperations();
-            if (Stopping() || !mem.LoadDmaDeviceConfig())
+            if (Stopping() || !mem.LoadDmaDeviceConfig(GetDmaConfigPath()))
                 return false;
             // A replacement host/device must not inherit the physical map
             // cached against the local computer's boot time.
@@ -567,6 +613,7 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
         static_cast<unsigned long long>(OW::SDK->dwGameBase));
 
     RunDmaPeHeaderProbe();
+    SyncSimHostInteraction(GetTickCount());
 
     if(!StartBackgroundThreads()) {
         MarkProcessDisconnected("Worker startup failed; retrying");
@@ -575,6 +622,11 @@ static bool TryConnectTargetProcess(bool forceReconnect, bool manualRequest)
     return true;
 }
 
+void SetDmaConfigPath(const std::string& path)
+{
+    std::lock_guard<std::mutex> lock(g_DmaConfigPathMutex);
+    g_DmaConfigPath = path;
+}
 static void HandlePendingRenderBackendAction()
 {
     V2::Profiles::RenderBackendAction action{};
@@ -712,7 +764,7 @@ void StartProcessConnectionThread()
                 }
                 if (manualRequest || scanDue) {
                     OW::ProcessConnection::SetStatus(false, true, 0, 0, "Connecting DMA device...");
-                    const bool configReady = mem.LoadDmaDeviceConfig();
+                    const bool configReady = mem.LoadDmaDeviceConfig(GetDmaConfigPath());
                     const bool ready = configReady && !OW::RuntimeShutdownRequested() &&
                         mem.InitDma(false);
                     Diagnostics::SetDmaReady(ready);
@@ -732,6 +784,10 @@ void StartProcessConnectionThread()
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
                 continue;
+            }
+
+            if (OW::ProcessConnection::IsConnected() && mem.IsSimDma()) {
+                SyncSimHostInteraction(now);
             }
 
             if (manualRequest) {
