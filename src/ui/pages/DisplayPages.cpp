@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "Features/UI.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/WorkspaceShell.hpp"
 #include "ui/SlotSelector.hpp"
 #include "ui/Text.hpp"
@@ -77,9 +78,140 @@ bool StyleDetails(Style& style,Element element) {
 }
 constexpr float kEspDetailsWidth = 26.0f;
 
+// Refined color swatch pill — UI::ColorPicker owns its spring scale, hover soft shadow, and hairline ring.
+bool AppleColorSwatch(const char* id, ImVec4& color, const std::function<void()>& details = {}) {
+    return UI::ColorPicker(id, color, details);
+}
+
+bool DrawDetailsDotsButton(const char* id, const char* tooltip) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float w = kEspDetailsWidth;
+    const float h = ControlHeight();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const ImGuiID btnId = ImGui::GetItemID();
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+
+    auto& springs = UI::Apple::Springs();
+    const float hovT = springs.StepReducedMotionAware(
+        btnId ^ 0xB101u, hovered ? 1.0f : 0.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Color);
+    const float pressScale = springs.StepReducedMotionAware(
+        btnId ^ 0xB102u, held ? 0.95f : 1.0f, UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    ImVec2 bMin = rMin;
+    ImVec2 bMax = rMax;
+    const ImVec2 center((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f);
+    UI::Apple::ScaleRectFromAnchor(bMin, bMax, center, pressScale);
+
+    auto* dl = ImGui::GetWindowDrawList();
+    UI::Apple::DrawGlassSurface(
+        dl, bMin, bMax, kRadiusControl * scale,
+        held ? kColControlHot : UI::Apple::LerpColorU32(kColControl, kColControlHover, hovT),
+        kColSpecularSubtle,
+        UI::Apple::LerpColorU32(kColHairline, kColHairlineStrong, hovT),
+        0.25f * hovT);
+
+    // Three crisp antialiased horizontal dots
+    const float dotR = 1.4f * scale;
+    const float spacing = 4.5f * scale;
+    const ImU32 dotCol = UI::Apple::LerpColorU32(kColTextMuted, kColText, hovT);
+    for (int i = -1; i <= 1; ++i) {
+        dl->AddCircleFilled(ImVec2(center.x + static_cast<float>(i) * spacing, center.y), dotR, dotCol, 12);
+    }
+
+    if (tooltip && *tooltip)
+        ImGui::SetItemTooltip("%s", tooltip);
+    return clicked;
+}
+
+bool BeginAppleDetailsPopup(const char* popupId, const char* title) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const ImGuiID popKey = ImGui::GetID(popupId);
+    const bool isOpen = ImGui::IsPopupOpen(popupId);
+    if (!isOpen) {
+        UI::Apple::Springs().Snap(popKey ^ 0xC101u, 0.0f);
+        UI::Apple::Springs().Snap(popKey ^ 0xC102u, UI::Apple::Context().reducedMotion ? 1.0f : 0.96f);
+    }
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * scale, 12.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const bool opened = ImGui::BeginPopup(popupId, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar(2);
+    if (!opened)
+        return false;
+
+    const float popAlpha = UI::Apple::Springs().StepFromReducedMotionAware(
+        popKey ^ 0xC101u, 0.0f, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Opacity);
+    const float popScale = UI::Apple::Springs().StepFromReducedMotionAware(
+        popKey ^ 0xC102u, 0.96f, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, (std::max)(0.05f, popAlpha));
+
+    const ImVec2 winPos = ImGui::GetWindowPos();
+    const ImVec2 winSize = ImGui::GetWindowSize();
+    ImVec2 cardMin = winPos;
+    ImVec2 cardMax(winPos.x + winSize.x, winPos.y + winSize.y);
+    const ImVec2 anchor(cardMin.x + winSize.x * 0.5f, cardMin.y + 12.0f * scale);
+    UI::Apple::ScaleRectFromAnchor(cardMin, cardMax, anchor, popScale);
+
+    auto* dl = ImGui::GetWindowDrawList();
+    const float r = kRadiusPopup * scale;
+    dl->PushClipRectFullScreen();
+    UI::Apple::DrawSoftShadow(dl, cardMin, cardMax, r, 2.0f, popAlpha);
+    UI::Apple::DrawGlassSurface(dl, cardMin, cardMax, r,
+                                UI::Apple::WithAlpha(kColPopoverBg, popAlpha),
+                                UI::Apple::WithAlpha(kColSpecularTop, popAlpha),
+                                UI::Apple::WithAlpha(kColHairlineStrong, popAlpha), 0.0f);
+    dl->PopClipRect();
+
+    if (title && *title) {
+        ImFont* hdrFont = ResolveFont(gFontBodyBold);
+        const float hdrFs = ImGui::GetFontSize();
+        const ImVec2 tPos = ImGui::GetCursorScreenPos();
+        const ImVec2 tSz = hdrFont->CalcTextSizeA(hdrFs, FLT_MAX, 0.0f, title);
+        dl->AddText(hdrFont, hdrFs, tPos, UI::Apple::WithAlpha(kColTextVibrant, popAlpha), title);
+        const float lineW = (std::max)(tSz.x, ImGui::GetContentRegionAvail().x);
+        dl->AddLine(
+            ImVec2(tPos.x, tPos.y + tSz.y + 5.0f * scale),
+            ImVec2(tPos.x + lineW, tPos.y + tSz.y + 5.0f * scale),
+            UI::Apple::WithAlpha(kColRowDivider, popAlpha), 1.0f);
+        ImGui::Dummy(ImVec2(tSz.x, tSz.y + 9.0f * scale));
+    }
+    return true;
+}
+
+void DrawChildCardBackdrop(ImDrawList* dl, ImVec2 wp, ImVec2 ws, float radius) {
+    if (!dl || ws.x <= 4.0f || ws.y <= 4.0f)
+        return;
+    ImGuiWindow* curWin = ImGui::GetCurrentWindow();
+    ImGuiWindow* parentWin = curWin ? curWin->ParentWindow : nullptr;
+    if (parentWin) {
+        constexpr float kShadowPad = 12.0f;
+        if (wp.y + ws.y + kShadowPad < parentWin->ClipRect.Min.y ||
+            wp.y - kShadowPad > parentWin->ClipRect.Max.y ||
+            wp.x + ws.x + kShadowPad < parentWin->ClipRect.Min.x ||
+            wp.x - kShadowPad > parentWin->ClipRect.Max.x) {
+            return;
+        }
+        dl->PushClipRect(parentWin->ClipRect.Min, parentWin->ClipRect.Max, false);
+    }
+    UI::Apple::DrawGlassSurface(
+        dl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+        radius, kColCardBg, kColSpecularTop, kColHairline, 0.45f);
+    if (parentWin)
+        dl->PopClipRect();
+}
+
+void EndAppleDetailsPopup() {
+    ImGui::PopStyleVar();
+    ImGui::EndPopup();
+}
+
 void EspSettingRow(const char* label) {
-    const float scale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
-    const float controls = ToggleWidth() + 4.0f * UI::kColorSwatchWidth + kEspDetailsWidth
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float controls = ToggleWidth() + 4.0f * (UI::kColorSwatchWidth * scale) + kEspDetailsWidth
         + ImGui::GetStyle().ItemSpacing.x * 5.0f;
     const float width = ImGui::GetContentRegionAvail().x;
     const float labelWidth = (std::min)(kDefaultLabelWidth, (std::max)(64.0f, std::floor((width - controls) / scale)));
@@ -92,22 +224,21 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
     bool changed=UICheckbox("##enabled",&enabled);
     auto& style=settings.elements[index];
     const bool zh = OW::Config::uiLanguage == 1;
-    ImGui::SameLine();changed|=UI::ColorPicker("visible",style.visible);
+    ImGui::SameLine();changed|=AppleColorSwatch("visible",style.visible);
     ImGui::SetItemTooltip("%s",zh?"可见敌人":"Visible Enemy");
-    ImGui::SameLine();changed|=UI::ColorPicker("hidden",style.hidden);
+    ImGui::SameLine();changed|=AppleColorSwatch("hidden",style.hidden);
     ImGui::SetItemTooltip("%s",zh?"不可见敌人":"Invisible Enemy");
-    ImGui::SameLine();changed|=UI::ColorPicker("target",style.target);
+    ImGui::SameLine();changed|=AppleColorSwatch("target",style.target);
     ImGui::SetItemTooltip("%s",L("Target"));
-    ImGui::SameLine();changed|=UI::ColorPicker("ally",style.ally);
+    ImGui::SameLine();changed|=AppleColorSwatch("ally",style.ally);
     ImGui::SetItemTooltip("%s",L("Ally"));
-    const std::string detailsLabel=std::string("...##")+V2::VisualSettings::kElementNames[index];
-    ImGui::SameLine();if(ImGui::Button(detailsLabel.c_str(),ImVec2(kEspDetailsWidth,ControlHeight())))ImGui::OpenPopup("##details");
-    ImGui::SetItemTooltip("%s",OW::Config::uiLanguage==1?"更多设置":"More settings");
+    const std::string detailsLabel=std::string("##dots_")+V2::VisualSettings::kElementNames[index];
+    ImGui::SameLine();
+    if(DrawDetailsDotsButton(detailsLabel.c_str(), zh ? "更多设置" : "More settings"))
+        ImGui::OpenPopup("##details");
     const char* typeLabel=element==Element::Box?"Box Type":element==Element::Name?"Name Type":nullptr;
     if(typeLabel&&UI::Search::Pending()&&UI::Search::requested==typeLabel)ImGui::OpenPopup("##details");
-    if(ImGui::BeginPopup("##details")){
-        ImGui::TextUnformatted(L(V2::VisualSettings::kElementNames[index]));
-        ImGui::Spacing();
+    if(BeginAppleDetailsPopup("##details", L(V2::VisualSettings::kElementNames[index]))){
         if(typeLabel){
             UI::Search::Anchor(typeLabel);
             const char* boxes[]={"Corner","Rectangle","Filled"};
@@ -118,7 +249,6 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
                 element==Element::Box?&settings.boxType:&settings.nameType,element==Element::Box?boxes:names,3);
         }
         if(element==Element::Health){
-            const bool zh=OW::Config::uiLanguage==1;
             const char* styles[]={zh?"1 · ED 侧边细条":"1 · ED side line",zh?"2 · 框上方横条":"2 · Above box",zh?"3 · 游戏分类血条":"3 · Game resource pools"};
             int healthStyle=settings.healthBarStyle-1;
             SettingRow(zh?"血条样式":"Health Bar Style", 92.0f);
@@ -126,7 +256,6 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
             if(UISelect("##healthBarStyle",&healthStyle,styles,3)){settings.healthBarStyle=healthStyle+1;changed=true;}
         }
         if(element==Element::Offscreen){
-            const bool zh=OW::Config::uiLanguage==1;
             auto& ind=settings.indicator;
             const char* orbits[]={zh?"中心圆环":"Center ring",zh?"矩形贴边":"Screen edge"};
             SettingRow(zh?"轨道样式":"Orbit", 92.0f);
@@ -153,7 +282,7 @@ bool ElementRow(Settings& settings,Element element,bool& enabled) {
             }
         }
         changed|=StyleDetails(style,element);
-        ImGui::EndPopup();
+        EndAppleDetailsPopup();
     }
     ImGui::PopID();return changed;
 }
@@ -164,21 +293,21 @@ bool CustomStyleRow(const char* label,const char* id,Style& style,bool& enabled,
     EspSettingRow(label);
     bool changed=UICheckbox("##enabled",&enabled);
     if (stateColors) {
-        ImGui::SameLine();changed|=UI::ColorPicker("visible",style.visible);
+        ImGui::SameLine();changed|=AppleColorSwatch("visible",style.visible);
         ImGui::SetItemTooltip("%s",zh?"可见敌人":"Visible Enemy");
-        ImGui::SameLine();changed|=UI::ColorPicker("hidden",style.hidden);
+        ImGui::SameLine();changed|=AppleColorSwatch("hidden",style.hidden);
         ImGui::SetItemTooltip("%s",zh?"不可见敌人":"Invisible Enemy");
-        ImGui::SameLine();changed|=UI::ColorPicker("target",style.target);
+        ImGui::SameLine();changed|=AppleColorSwatch("target",style.target);
         ImGui::SetItemTooltip("%s",L("Target"));
-        ImGui::SameLine();changed|=UI::ColorPicker("ally",style.ally);
+        ImGui::SameLine();changed|=AppleColorSwatch("ally",style.ally);
         ImGui::SetItemTooltip("%s",L("Ally"));
     }
-    ImGui::SameLine();if(ImGui::Button("...##details",ImVec2(kEspDetailsWidth,ControlHeight())))ImGui::OpenPopup("##details");
-    ImGui::SetItemTooltip("%s",zh?"更多设置":"More settings");
-    if(ImGui::BeginPopup("##details")) {
-        ImGui::TextUnformatted(L(label));ImGui::Spacing();
+    ImGui::SameLine();
+    if(DrawDetailsDotsButton("##detailsBtn", zh ? "更多设置" : "More settings"))
+        ImGui::OpenPopup("##details");
+    if(BeginAppleDetailsPopup("##details", L(label))) {
         changed|=StyleDetails(style,showThickness ? Element::Hitbox : Element::Count);
-        ImGui::EndPopup();
+        EndAppleDetailsPopup();
     }
     ImGui::PopID();return changed;
 }
@@ -199,22 +328,22 @@ void HitboxControls(Settings& settings, bool& changed) {
                                   ImVec4& fillVis, ImVec4& fillHid, ImVec4& fillAlly) {
             ImGui::PushID(id);
             EspSettingRow(name);
-            changed |= UI::ColorPicker("wv", wireVis);
+            changed |= AppleColorSwatch("wv", wireVis);
             ImGui::SetItemTooltip("%s", zh ? "线框 · 可见敌人" : "Wireframe · Visible Enemy");
             ImGui::SameLine();
-            changed |= UI::ColorPicker("wh", wireHid);
+            changed |= AppleColorSwatch("wh", wireHid);
             ImGui::SetItemTooltip("%s", zh ? "线框 · 不可见敌人" : "Wireframe · Invisible Enemy");
             ImGui::SameLine();
-            changed |= UI::ColorPicker("wa", wireAlly);
+            changed |= AppleColorSwatch("wa", wireAlly);
             ImGui::SetItemTooltip("%s", zh ? "线框 · 队友" : "Wireframe · Ally");
             ImGui::SameLine(0.0f, 14.0f);
-            changed |= UI::ColorPicker("fv", fillVis);
+            changed |= AppleColorSwatch("fv", fillVis);
             ImGui::SetItemTooltip("%s", zh ? "填充 · 可见敌人" : "Fill · Visible Enemy");
             ImGui::SameLine();
-            changed |= UI::ColorPicker("fh", fillHid);
+            changed |= AppleColorSwatch("fh", fillHid);
             ImGui::SetItemTooltip("%s", zh ? "填充 · 不可见敌人" : "Fill · Invisible Enemy");
             ImGui::SameLine();
-            changed |= UI::ColorPicker("fa", fillAlly);
+            changed |= AppleColorSwatch("fa", fillAlly);
             ImGui::SetItemTooltip("%s", zh ? "填充 · 队友" : "Fill · Ally");
             ImGui::PopID();
         };
@@ -241,16 +370,16 @@ bool CrosshairRow(Settings& settings,bool& enabled) {
     ImGui::PushID("crosshair");
     EspSettingRow("Crosshair");
     changed|=UICheckbox("##enabled",&enabled);
-    ImGui::SameLine();if(ImGui::Button("...##details",ImVec2(kEspDetailsWidth,ControlHeight())))ImGui::OpenPopup("##details");
-    ImGui::SetItemTooltip("%s",zh?"调整样式、颜色、间隙、粗细、旋转和轮廓":"Adjust style, color, gap, thickness, rotation and outline");
-    if(ImGui::BeginPopup("##details")) {
-        const float popupScale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
+    ImGui::SameLine();
+    if(DrawDetailsDotsButton("##detailsBtn", zh ? "调整样式、颜色、间隙、粗细、旋转和轮廓" : "Adjust style, color, gap, thickness, rotation and outline"))
+        ImGui::OpenPopup("##details");
+    if(BeginAppleDetailsPopup("##details", zh ? "准星样式" : "Crosshair style")) {
+        const float popupScale = (std::max)(0.85f, ImGui::GetFontSize() / 15.0f);
         ImGui::Dummy(ImVec2(310.0f * popupScale, 0.0f));
-        ImGui::TextUnformatted(zh?"准星样式":"Crosshair style");ImGui::Spacing();
         constexpr float kCrossLabel = 108.0f;
         SettingRow(zh?"样式":"Style", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISelect("##popupStyle",&crosshair.style,styles,int(V2::VisualSettings::CrosshairStyle::Count),false);
-        SettingRow(zh?"颜色":"Color", kCrossLabel);changed|=UI::ColorPicker("##popupColor",crosshair.color);
-        SettingRow(zh?"轮廓颜色":"Outline color", kCrossLabel);changed|=UI::ColorPicker("##outlineColor",crosshair.outlineColor);
+        SettingRow(zh?"颜色":"Color", kCrossLabel);changed|=AppleColorSwatch("##popupColor",crosshair.color);
+        SettingRow(zh?"轮廓颜色":"Outline color", kCrossLabel);changed|=AppleColorSwatch("##outlineColor",crosshair.outlineColor);
         SettingRow(zh?"显示轮廓":"Show outline", kCrossLabel);changed|=UICheckbox("##outline",&crosshair.outline);
         SettingRow(zh?"整体尺寸":"Size", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##size",&crosshair.size,2,80,Number(0," px"));
         SettingRow(zh?"线条粗细":"Thickness", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##thickness",&crosshair.thickness,.5f,8,Number(1," px"));
@@ -260,7 +389,7 @@ bool CrosshairRow(Settings& settings,bool& enabled) {
         SettingRow(zh?"轮廓粗细":"Outline thickness", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##outlineThickness",&crosshair.outlineThickness,0,6,Number(1," px"));
         SettingRow("X", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetX",&crosshair.offsetX,-300,300,Number(0," px"));
         SettingRow("Y", kCrossLabel);ImGui::SetNextItemWidth(-FLT_MIN);changed|=UISlider("##offsetY",&crosshair.offsetY,-300,300,Number(0," px"));
-        ImGui::EndPopup();
+        EndAppleDetailsPopup();
     }
     ImGui::PopID();
     return changed;
@@ -280,13 +409,13 @@ void OutlineControls() {
     bool paletteChanged=false;
     SettingRow("Game Outlines");UICheckbox("##gameOutlines",&OW::Config::gameOutlines);
     SettingTooltip(OW::Config::uiLanguage == 1 ? "仅更改游戏原生轮廓颜色，遮挡由游戏处理。" : "Changes native outline colors only; the game handles occlusion.");
-    ImGui::SameLine();paletteChanged|=UI::ColorPicker("outlineVisible",OW::Config::enargb);
+    ImGui::SameLine();paletteChanged|=AppleColorSwatch("outlineVisible",OW::Config::enargb);
     ImGui::SetItemTooltip("%s",L("Visible"));
-    ImGui::SameLine();paletteChanged|=UI::ColorPicker("outlineHidden",OW::Config::invisnenargb);
+    ImGui::SameLine();paletteChanged|=AppleColorSwatch("outlineHidden",OW::Config::invisnenargb);
     ImGui::SetItemTooltip("%s",L("Hidden"));
     SettingRow(OW::Config::uiLanguage==1?"选中目标改色":"Selected target color");
     UICheckbox("##outlineTargetEnabled",&OW::Config::gameOutlineTargetColor);
-    ImGui::SameLine();paletteChanged|=UI::ColorPicker("outlineTarget",OW::Config::outlineTargetColor);
+    ImGui::SameLine();paletteChanged|=AppleColorSwatch("outlineTarget",OW::Config::outlineTargetColor);
     ImGui::SetItemTooltip("%s",L("Target"));
     const bool contourCaptureEnabled=V2::Vision::GetService().GetSettings().enabled;
     ImGui::BeginDisabled(contourCaptureEnabled);
@@ -357,35 +486,145 @@ void OutlineControls() {
 #endif
 }
 void Card(const char* title,const std::function<void()>& content) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     ImGui::PushID(title);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,10);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(12,10));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,kColPanelSoft);
-    ImGui::BeginChild("Card",ImVec2(0,0),ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysAutoResize|ImGuiChildFlags_AlwaysUseWindowPadding,
-        ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
-    if(UI::Search::Pending())ImGui::SetNextItemOpen(true);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * scale, 10.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
+    ImGui::BeginChild("Card", ImVec2(0, 0),
+        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_AlwaysUseWindowPadding,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+    const ImVec2 winPos = ImGui::GetWindowPos();
+    const ImVec2 winSize = ImGui::GetWindowSize();
+    auto* dl = ImGui::GetWindowDrawList();
+    DrawChildCardBackdrop(dl, winPos, winSize, kRadiusCard * scale);
+
     UI::Search::Anchor(title);
-    if(ImGui::CollapsingHeader(L(title),ImGuiTreeNodeFlags_DefaultOpen))content();
-    ImGui::EndChild();ImGui::PopStyleColor();ImGui::PopStyleVar(2);ImGui::Spacing();ImGui::PopID();
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    const ImGuiID openKey = ImGui::GetID("##cardOpen");
+    bool open = storage->GetInt(openKey, 1) != 0;
+    if (UI::Search::Pending())
+        open = true;
+
+    const float hdrW = (std::max)(80.0f, ImGui::GetContentRegionAvail().x);
+    const float hdrH = 24.0f * scale;
+    const bool toggled = ImGui::InvisibleButton("##cardHdr", ImVec2(hdrW, hdrH));
+    if (toggled) {
+        open = !open;
+        storage->SetInt(openKey, open ? 1 : 0);
+    }
+    const ImGuiID hdrId = ImGui::GetItemID();
+    const bool hdrHov = ImGui::IsItemHovered();
+    const ImVec2 hMin = ImGui::GetItemRectMin();
+    const ImVec2 hMax = ImGui::GetItemRectMax();
+    const float rotT = UI::Apple::Springs().StepReducedMotionAware(
+        hdrId ^ 0xD101u, open ? 1.0f : 0.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Spatial);
+    const float hovT = UI::Apple::Springs().StepReducedMotionAware(
+        hdrId ^ 0xD102u, hdrHov ? 1.0f : 0.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Color);
+
+    const float angle = rotT * (UI::Apple::kPi * 0.5f);
+    const float ca = std::cos(angle);
+    const float sa = std::sin(angle);
+    const ImVec2 chevC(hMin.x + 6.0f * scale, (hMin.y + hMax.y) * 0.5f);
+    const float arm = 3.5f * scale;
+    auto rotPt = [&](float lx, float ly) {
+        return ImVec2(chevC.x + lx * ca - ly * sa, chevC.y + lx * sa + ly * ca);
+    };
+    const ImVec2 pts[3] = { rotPt(-arm * 0.42f, -arm), rotPt(arm * 0.58f, 0.0f), rotPt(-arm * 0.42f, arm) };
+    dl->AddPolyline(pts, 3,
+                    open ? kColAccent : UI::Apple::LerpColorU32(kColTextDim, kColTextMuted, hovT),
+                    ImDrawFlags_None, 1.6f * scale);
+
+    ImFont* secFont = ResolveFont(gFontSection);
+    const float secFs = 15.0f * scale;
+    const char* localizedTitle = L(title);
+    const ImVec2 tSz = UI::Apple::CalcTrackedTextSize(secFont, secFs, localizedTitle, UI::Apple::kTrackingSection);
+    UI::Apple::DrawTrackedText(
+        dl, secFont, secFs,
+        ImVec2(hMin.x + 18.0f * scale, (hMin.y + hMax.y - tSz.y) * 0.5f),
+        kColTextVibrant, localizedTitle, UI::Apple::kTrackingSection);
+
+    if (open) {
+        dl->AddLine(
+            ImVec2(hMin.x, hMax.y + 3.0f * scale),
+            ImVec2(hMax.x, hMax.y + 3.0f * scale),
+            kColRowDivider, 1.0f);
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * scale));
+        content();
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * scale));
+    ImGui::PopID();
 }
 void Preview(const Settings& settings) {
     static bool visible=true;
-    SettingRow(OW::Config::uiLanguage == 1 ? "可见状态预览" : "Visible state");
-    UICheckbox(L("Visible"),&visible);
-    ImGui::SameLine(0, 8);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%s",L("Example"));
+    const bool zh = OW::Config::uiLanguage == 1;
+    const float uiScale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    SettingRow(zh ? "可见状态预览" : "Visible state");
+    UICheckbox("##previewVisible",&visible);
+    SettingTooltip(zh ? "开启预览可见敌人样式，关闭预览遮挡敌人样式。"
+                      : "ON previews visible enemy styling; OFF previews occluded enemy styling.");
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * uiScale));
     const ImVec2 p=ImGui::GetCursorScreenPos();
     const float width=ImGui::GetContentRegionAvail().x;
-    ImGui::Dummy(ImVec2(width,320));
+    const float stageH = 320.0f;
+    ImGui::Dummy(ImVec2(width, stageH));
     auto* draw=ImGui::GetWindowDrawList();
-    const float cx=p.x+width*.5f,top=p.y+62,bottom=p.y+260,left=cx-48,right=cx+48;
+    const ImVec2 stageMax(p.x + width, p.y + stageH);
+    const float stageRounding = kRadiusCard * uiScale;
+
+    // Apple Tier-2 elevated dark tactical glass viewport stage (keeps ESP neon colors crisp in both Dark & Light themes)
+    const ImU32 stageBg = UI::Theme::IsLightTheme()
+        ? IM_COL32(22, 26, 36, 245)
+        : IM_COL32(13, 15, 22, 242);
+    UI::Apple::DrawGlassSurface(
+        draw, p, stageMax, stageRounding,
+        stageBg, kColSpecularTop, kColHairlineStrong, 0.80f);
+
+    draw->PushClipRect(ImVec2(p.x + 1.0f, p.y + 1.0f), ImVec2(stageMax.x - 1.0f, stageMax.y - 1.0f), true);
+
+    // Subtle tactical viewport grid & center crosshair guides
+    const float gridStep = 28.0f * uiScale;
+    const ImU32 gridCol = IM_COL32(255, 255, 255, 11);
+    const float cx=p.x+width*.5f, top=p.y+62, bottom=p.y+260, left=cx-48, right=cx+48;
+    const float cy = p.y + stageH * 0.5f;
+    for (float gx = cx; gx < stageMax.x; gx += gridStep)
+        draw->AddLine(ImVec2(gx, p.y), ImVec2(gx, stageMax.y), gridCol, 1.0f);
+    for (float gx = cx - gridStep; gx > p.x; gx -= gridStep)
+        draw->AddLine(ImVec2(gx, p.y), ImVec2(gx, stageMax.y), gridCol, 1.0f);
+    for (float gy = cy; gy < stageMax.y; gy += gridStep)
+        draw->AddLine(ImVec2(p.x, gy), ImVec2(stageMax.x, gy), gridCol, 1.0f);
+    for (float gy = cy - gridStep; gy > p.y; gy -= gridStep)
+        draw->AddLine(ImVec2(p.x, gy), ImVec2(stageMax.x, gy), gridCol, 1.0f);
+
+    const ImU32 axisCol = IM_COL32(255, 255, 255, 22);
+    draw->AddLine(ImVec2(cx, p.y + 10.0f), ImVec2(cx, stageMax.y - 10.0f), axisCol, 1.0f);
+    draw->AddLine(ImVec2(p.x + 10.0f, cy), ImVec2(stageMax.x - 10.0f, cy), axisCol, 1.0f);
+
+    // Corner viewport calibration ticks
+    const ImU32 tickCol = IM_COL32(255, 255, 255, 36);
+    const float tickLen = 10.0f * uiScale;
+    const float tickPad = 10.0f * uiScale;
+    for (int sx = 0; sx < 2; ++sx) {
+        for (int sy = 0; sy < 2; ++sy) {
+            const float x0 = sx ? (stageMax.x - tickPad) : (p.x + tickPad);
+            const float y0 = sy ? (stageMax.y - tickPad) : (p.y + tickPad);
+            draw->AddLine(ImVec2(x0, y0), ImVec2(x0 + (sx ? -tickLen : tickLen), y0), tickCol, 1.0f);
+            draw->AddLine(ImVec2(x0, y0), ImVec2(x0, y0 + (sy ? -tickLen : tickLen)), tickCol, 1.0f);
+        }
+    }
+
     auto style=[&](Element e)->const Style&{return settings.elements[int(e)];};
     auto position=[&](Element e,float x,float y){return ImVec2(x+style(e).offsetX,y+style(e).offsetY);};
     auto color=[&](Element e){return ImGui::ColorConvertFloat4ToU32(V2::VisualSettings::Color(style(e),true,visible));};
     const float scale=settings.dynamicFont?1.6f:1.f;
     auto text=[&](Element e,float x,float y,const char* value){auto* font=ImGui::GetFont();const float size=style(e).size*scale;const float w=font->CalcTextSizeA(size,FLT_MAX,0,value).x;draw->AddText(font,size,position(e,x-w*.5f,y),color(e),value);};
-    const ImU32 silhouette=IM_COL32(111,116,132,55);
+    const ImU32 silhouette=IM_COL32(138,146,168,68);
     draw->AddCircleFilled(ImVec2(cx,top+30),12,silhouette,24);
     const std::pair<ImVec2,ImVec2> bones[]={{{cx,top+46},{cx,bottom-65}},{{cx,top+65},{left+4,top+115}},{{cx,top+65},{right-4,top+115}},{{cx,bottom-65},{left+8,bottom}},{{cx,bottom-65},{right-8,bottom}}};
     for(const auto& bone:bones)draw->AddLine(bone.first,bone.second,silhouette,8);
@@ -480,6 +719,103 @@ void Preview(const Settings& settings) {
         }
     }
     if(OW::Config::crosscircle){const auto& crosshair=settings.crosshair;DrawCrosshairPreview(draw,ImVec2(cx+crosshair.offsetX,top+100+crosshair.offsetY),crosshair);}
+
+    draw->PopClipRect();
+}
+
+void RadarPreview(const Settings& settings) {
+    const auto& radar = settings.radar;
+    const float uiScale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float stageH = 148.0f * uiScale;
+    ImGui::Dummy(ImVec2(width, stageH));
+
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 stageMax(p.x + width, p.y + stageH);
+    const float rounding = kRadiusCard * uiScale;
+
+    const ImU32 stageBg = UI::Theme::IsLightTheme()
+        ? IM_COL32(22, 26, 36, 245)
+        : IM_COL32(13, 15, 22, 242);
+    UI::Apple::DrawGlassSurface(
+        draw, p, stageMax, rounding,
+        stageBg, kColSpecularTop, kColHairlineStrong, 0.75f);
+
+    draw->PushClipRect(ImVec2(p.x + 1.0f, p.y + 1.0f), ImVec2(stageMax.x - 1.0f, stageMax.y - 1.0f), true);
+
+    const ImVec2 center(p.x + width * 0.5f, p.y + stageH * 0.5f);
+    const float discR = (std::min)(width * 0.36f, stageH * 0.41f);
+    const float bgAlpha = std::clamp(radar.backgroundAlpha, 0.0f, 1.0f);
+    const float activeDim = OW::Config::radar ? 1.0f : 0.35f;
+
+    // Subtle background grid
+    const float gridStep = 24.0f * uiScale;
+    const ImU32 gridCol = IM_COL32(255, 255, 255, 10);
+    for (float gx = center.x; gx < stageMax.x; gx += gridStep)
+        draw->AddLine(ImVec2(gx, p.y), ImVec2(gx, stageMax.y), gridCol, 1.0f);
+    for (float gx = center.x - gridStep; gx > p.x; gx -= gridStep)
+        draw->AddLine(ImVec2(gx, p.y), ImVec2(gx, stageMax.y), gridCol, 1.0f);
+    for (float gy = center.y; gy < stageMax.y; gy += gridStep)
+        draw->AddLine(ImVec2(p.x, gy), ImVec2(stageMax.x, gy), gridCol, 1.0f);
+    for (float gy = center.y - gridStep; gy > p.y; gy -= gridStep)
+        draw->AddLine(ImVec2(p.x, gy), ImVec2(stageMax.x, gy), gridCol, 1.0f);
+
+    // Radar disc fill reflecting live backgroundAlpha
+    draw->AddCircleFilled(center, discR, IM_COL32(8, 10, 15, static_cast<int>(bgAlpha * 215.0f * activeDim)), 48);
+
+    // Concentric range rings + crisp crosshair axes
+    const ImU32 ringCol = IM_COL32(255, 255, 255, static_cast<int>(28.0f * activeDim));
+    draw->AddCircle(center, discR * 0.35f, ringCol, 36, 1.0f);
+    draw->AddCircle(center, discR * 0.68f, ringCol, 42, 1.0f);
+    draw->AddCircle(center, discR, IM_COL32(255, 255, 255, static_cast<int>(64.0f * activeDim)), 48, 1.2f);
+    draw->AddLine(ImVec2(center.x - discR, center.y), ImVec2(center.x + discR, center.y), ringCol, 1.0f);
+    draw->AddLine(ImVec2(center.x, center.y - discR), ImVec2(center.x, center.y + discR), ringCol, 1.0f);
+
+    // Optional FOV cone lines
+    if (OW::Config::radarline) {
+        const float halfFov = 0.68f;
+        const ImVec2 fL(center.x - std::sin(halfFov) * discR, center.y - std::cos(halfFov) * discR);
+        const ImVec2 fR(center.x + std::sin(halfFov) * discR, center.y - std::cos(halfFov) * discR);
+        draw->AddTriangleFilled(center, fL, fR, IM_COL32(255, 255, 255, static_cast<int>(18.0f * activeDim)));
+        const ImU32 coneLine = IM_COL32(255, 255, 255, static_cast<int>(62.0f * activeDim));
+        draw->AddLine(center, fL, coneLine, 1.0f);
+        draw->AddLine(center, fR, coneLine, 1.0f);
+    }
+
+    // Center player chevron
+    const float chSz = 5.5f * uiScale;
+    const ImVec2 pTip(center.x, center.y - chSz);
+    const ImVec2 pL(center.x - chSz * 0.72f, center.y + chSz * 0.62f);
+    const ImVec2 pR(center.x + chSz * 0.72f, center.y + chSz * 0.62f);
+    draw->AddTriangleFilled(pTip, pL, pR, IM_COL32(245, 248, 255, static_cast<int>(240.0f * activeDim)));
+
+    // Sample enemy / ally markers reflecting live markerSize & colors
+    const float blipR = std::clamp(radar.markerSize * 0.32f * uiScale, 2.5f * uiScale, 9.5f * uiScale);
+    const ImU32 enemyCol = UI::Apple::WithAlpha(ImGui::ColorConvertFloat4ToU32(radar.enemy), activeDim);
+    const ImU32 allyCol  = UI::Apple::WithAlpha(ImGui::ColorConvertFloat4ToU32(radar.ally), activeDim);
+    const ImVec2 enemySamples[3] = {
+        ImVec2(center.x + discR * 0.34f, center.y - discR * 0.50f),
+        ImVec2(center.x - discR * 0.44f, center.y - discR * 0.28f),
+        ImVec2(center.x + discR * 0.56f, center.y + discR * 0.16f)
+    };
+    for (const ImVec2& pt : enemySamples) {
+        draw->AddCircleFilled(pt, blipR + 1.4f, IM_COL32(0, 0, 0, static_cast<int>(140.0f * activeDim)), 18);
+        draw->AddCircleFilled(pt, blipR, enemyCol, 18);
+    }
+    if (radar.allies) {
+        const ImVec2 allySamples[2] = {
+            ImVec2(center.x - discR * 0.28f, center.y + discR * 0.46f),
+            ImVec2(center.x + discR * 0.22f, center.y + discR * 0.52f)
+        };
+        for (const ImVec2& pt : allySamples) {
+            draw->AddCircleFilled(pt, blipR + 1.2f, IM_COL32(0, 0, 0, static_cast<int>(125.0f * activeDim)), 18);
+            draw->AddCircleFilled(pt, blipR, allyCol, 18);
+        }
+    }
+
+    draw->PopClipRect();
+    ImGui::Dummy(ImVec2(0.0f, 5.0f * uiScale));
 }
 
 }
@@ -487,9 +823,11 @@ void UI::VisualsPage() {
     auto settings=V2::HeroSettings::Snapshot()->display;
     bool changed=false;
     const float width=ImGui::GetContentRegionAvail().x;
-    const bool columns=width>=650*(std::max)(1.f,ImGui::GetFontSize()/15.f);
+    const bool columns=width>=650*(std::max)(0.85f,ImGui::GetFontSize()/15.f);
     const float height=(std::max)(200.f,ImGui::GetContentRegionAvail().y);
-    ImGui::BeginChild("VisualsLeft",ImVec2(columns?(width-16)*.5f:0,columns?height:0),columns?ImGuiChildFlags_None:ImGuiChildFlags_AutoResizeY);
+    const float leftW = columns ? (width - 16.0f) * 0.5f : width;
+    const ImVec2 leftOrigin = ImGui::GetCursorScreenPos();
+    ImGui::BeginChild("VisualsLeft",ImVec2(columns?leftW:0,columns?height:0),columns?ImGuiChildFlags_None:ImGuiChildFlags_AutoResizeY);
     Card("Players",[&]{
         SettingRow(L("Enabled"));changed|=UICheckbox("##playersEnabled",&settings.enabled);
         SettingRow(L("Draw Enemy"));changed|=UICheckbox("##enemies",&settings.enemies);
@@ -544,7 +882,7 @@ void UI::VisualsPage() {
                 if(objectType.group!=category)continue;
                 ImGui::PushID(i);SettingRow(L(objectType.name));
                 ImGui::BeginDisabled(objectType.id==0||(enabled&&!*enabled));
-                changed|=UICheckbox("##object",&world.types[i]);ImGui::SameLine();changed|=UI::ColorPicker("color",world.colors[i]);ImGui::EndDisabled();
+                changed|=UICheckbox("##object",&world.types[i]);ImGui::SameLine();changed|=AppleColorSwatch("color",world.colors[i]);ImGui::EndDisabled();
                 ImGui::SetItemTooltip("%s",objectType.id==0?L("Identity unavailable"):L("Candidate identification; live verification required"));
                 ImGui::PopID();
             }
@@ -554,11 +892,22 @@ void UI::VisualsPage() {
         group("Deployables",V2::WorldObjects::Group::Deployable,&world.deployables);
         group("Projectiles",V2::WorldObjects::Group::Projectile,&world.projectiles);
     });
+    const float leftScrollY = ImGui::GetScrollY();
+    const float leftScrollMaxY = ImGui::GetScrollMaxY();
     ImGui::EndChild();
+    if (columns) {
+        UI::Apple::DrawScrollEdgeFades(
+            ImGui::GetWindowDrawList(),
+            leftOrigin, ImVec2(leftOrigin.x + leftW, leftOrigin.y + height),
+            kColCanvasBg, leftScrollY, leftScrollMaxY, 22.0f);
+    }
     if(columns)ImGui::SameLine(0,16);
+    const ImVec2 rightOrigin = ImGui::GetCursorScreenPos();
+    const float rightAvailW = ImGui::GetContentRegionAvail().x;
     ImGui::BeginChild("VisualsRight",ImVec2(0,columns?height:0),columns?ImGuiChildFlags_None:ImGuiChildFlags_AutoResizeY);
     Card("Appearance preview",[&]{Preview(settings);});
     Card("Radar",[&]{auto& radar=settings.radar;
+        RadarPreview(settings);
         SettingRow("Enabled");UICheckbox("##radarEnabled",&OW::Config::radar);
         auto slider=[&](const char* label,const char* id,float& value,float low,float high,const char* unit){SettingRow(label);PushControlWidth();changed|=UISlider(id,&value,low,high,Number(1,unit));ImGui::PopItemWidth();};
         slider("Size","##radarRadius",radar.radius,40,600," px");slider("Display distance","##radarRange",radar.rangeM,5,500," m");
@@ -584,7 +933,9 @@ void UI::VisualsPage() {
         const float autoScale = OW::OverlayStatus::ResolutionScale(static_cast<float>(canvasW), static_cast<float>(canvasH));
         SettingRow(zh ? "分辨率自适应" : "Resolution scale");
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%.2fx (%dx%d · 1080p)", autoScale, canvasW, canvasH);
+        ImGui::PushFont(ResolveFont(gFontMono));
+        ImGui::TextDisabled("%.2fx (%dx%d)", autoScale, canvasW, canvasH);
+        ImGui::PopFont();
         SettingTooltip(zh ? "HUD 与视觉元素按当前画布分辨率相对 1920x1080 自动缩放，下方缩放滑条在此基础上微调。"
                           : "HUD and overlay elements automatically scale from the 1920x1080 baseline to match the active canvas resolution; sliders below multiply on top.");
         auto placement=[](const char* id,float& x,float& y,float* scale){ImGui::PushID(id);bool edited=false;
@@ -600,7 +951,15 @@ void UI::VisualsPage() {
         SettingRow("Behavior and Slots");UICheckbox("##slotStatus",&OW::Config::showSlotStatus);
         changed|=placement("slots",OW::Config::slotPosX,OW::Config::slotPosY,nullptr);
     });
+    const float rightScrollY = ImGui::GetScrollY();
+    const float rightScrollMaxY = ImGui::GetScrollMaxY();
     ImGui::EndChild();
+    if (columns) {
+        UI::Apple::DrawScrollEdgeFades(
+            ImGui::GetWindowDrawList(),
+            rightOrigin, ImVec2(rightOrigin.x + rightAvailW, rightOrigin.y + height),
+            kColCanvasBg, rightScrollY, rightScrollMaxY, 22.0f);
+    }
     if(changed)V2::HeroSettings::SetDisplay(std::move(settings));
 }
 static void DrawFovRingCard(OW::Config::FovRingSlotKind kind,
@@ -614,24 +973,35 @@ static void DrawFovRingCard(OW::Config::FovRingSlotKind kind,
     bool changed = false;
     ImGui::PushID(static_cast<int>(kind) * 100 + slotIndex);
 
+    const float cardScale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     char slotLabel[32] = {};
     std::snprintf(slotLabel, sizeof(slotLabel), L("Slot %d"), slotIndex + 1);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,10.f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(14,12));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,kColPanelSoft);
-    ImGui::BeginChild("RingCard",ImVec2(0,0),
-        ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysAutoResize|ImGuiChildFlags_AlwaysUseWindowPadding,
-        ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * cardScale, 12.0f * cardScale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
+    ImGui::BeginChild("RingCard", ImVec2(0, 0),
+        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_AlwaysUseWindowPadding,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        auto* dl = ImGui::GetWindowDrawList();
+        DrawChildCardBackdrop(dl, wp, ws, kRadiusCard * cardScale);
+    }
+
+    ImGui::PushFont(ResolveFont(gFontBodyBold));
     ImGui::TextUnformatted(slotLabel);
-    ImGui::SameLine();
-    const ImVec4 stateColor = ImGui::ColorConvertU32ToFloat4(slotEnabled ? kColTextMuted : kColTextDim);
+    ImGui::PopFont();
+    ImGui::SameLine(0.0f, 6.0f * cardScale);
     if (!slotEnabled) {
-        ImGui::TextColored(stateColor, "· %s", L("Off"));
+        ImGui::TextDisabled("· %s", L("Off"));
     } else if (dynamicFov) {
-        ImGui::TextColored(stateColor, "· %s", L("Dynamic FOV"));
+        ImGui::TextDisabled("· %s", L("Dynamic FOV"));
     } else {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kColTextMuted),
-                           "· %s %.0f deg", L("Fixed"), OW::Config::ClampFovDeg(slotFovDeg));
+        ImGui::PushFont(ResolveFont(gFontMono));
+        ImGui::TextDisabled("· %s %.0f°", L("Fixed"), OW::Config::ClampFovDeg(slotFovDeg));
+        ImGui::PopFont();
     }
 
     ImGui::Spacing();
@@ -644,7 +1014,7 @@ static void DrawFovRingCard(OW::Config::FovRingSlotKind kind,
         changed |= UICheckbox("##draw", &style.visible);
     }
     ImGui::SameLine(0, 8);
-    changed |= UI::ColorPicker("##color",style.color);
+    changed |= AppleColorSwatch("##color", style.color);
     ImGui::SetItemTooltip("%s",L("Color"));
     SettingRow(L("Thickness"), kRingLabelWidth);
     ImGui::SetNextItemWidth(-FLT_MIN);

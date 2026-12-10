@@ -6,6 +6,7 @@
 #include "ui/WorkspaceShell.hpp"
 #include "ui/SlotSelector.hpp"
 #include "ui/Text.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/Theme.hpp"
 #include "ui/ColorPicker.hpp"
 #include "ui/vision/ContourPanel.hpp"
@@ -943,12 +944,29 @@ static std::string s_configSaveStatus;
 static double s_configSaveStatusUntil = 0.0;
 static double s_configSaveStatusStarted = 0.0;
 static bool s_configSaveFailed = false;
+static bool s_hasUnsavedChanges = false;
+
+static float ScaledFontPx(ImFont* font, float fallbackBasePx) noexcept {
+    const auto& style = ImGui::GetStyle();
+    const float globalScale = (std::max)(0.5f, style.FontScaleMain * style.FontScaleDpi);
+    const float base = (font && font->LegacySize > 0.0f) ? font->LegacySize : fallbackBasePx;
+    return base * globalScale;
+}
+
+static bool IsSavingStatusText(const char* text) noexcept {
+    if (!text) return false;
+    return std::strstr(text, "保存中") != nullptr ||
+           std::strstr(text, "正在保存") != nullptr ||
+           std::strstr(text, "Saving") != nullptr;
+}
 
 static void SetPersistenceStatusWithError(bool saved, const char* successText, const std::string& errorText) {
     s_configSaveFailed = !saved;
     s_configSaveStatus = saved ? std::string(successText) : errorText;
     s_configSaveStatusStarted = ImGui::GetTime();
     s_configSaveStatusUntil = saved ? s_configSaveStatusStarted + 4.0 : 0.0;
+    if (saved && !IsSavingStatusText(successText))
+        s_hasUnsavedChanges = false;
 }
 
 void SetPersistenceStatus(bool saved, const char* successText) {
@@ -991,7 +1009,7 @@ void UI::AutoSave(bool flush) {
 using namespace UI::Theme;
 static ImGuiID s_preNewFrameInitHook = 0;
 static ID3D11ShaderResourceView* s_logoTexture = nullptr;
-static constexpr int kLogoTextureSize = 32;
+static constexpr int kLogoTextureSize = 128;
 static float s_measuredBodyHeightByPage[kMeasuredPageCount] = {};
 static UI::MenuClientSize s_desiredMenuClientSize{ kShellWidth, 680.0f };
 
@@ -1034,19 +1052,6 @@ static ImU32 MixColor(ImU32 from, ImU32 to, float t) {
         a.z + (b.z - a.z) * t,
         a.w + (b.w - a.w) * t
     ));
-}
-
-static float VisualTransition(ImGuiID id, bool enabled, float speed = 16.0f) {
-    BOOL animations = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-    if (!animations || UI::Preferences::values.reducedMotion) return enabled ? 1.0f : 0.0f;
-    ImGuiStorage* storage = ImGui::GetStateStorage();
-    float current = storage->GetFloat(id, enabled ? 1.0f : 0.0f);
-    float target = enabled ? 1.0f : 0.0f;
-    float step = ImClamp(ImGui::GetIO().DeltaTime * speed, 0.0f, 1.0f);
-    current += (target - current) * step;
-    storage->SetFloat(id, current);
-    return current;
 }
 
 int ClampHeroSelectionIndex(int index) {
@@ -1293,28 +1298,70 @@ static void DrawPresetSummary(const HeroOption& hero,
 static bool HeroBrowserTile(const HeroOption& hero, const ImVec2& size,
                             bool selected, const char* assignedTo = nullptr, const bool* alertEnabled = nullptr) {
     ImGui::BeginDisabled(assignedTo != nullptr);
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool pressed = ImGui::InvisibleButton(HeroScopeName(hero), size, ImGuiButtonFlags_EnableNav);
+    const ImGuiID tileId = ImGui::GetItemID();
     const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+
+    auto& springs = UI::Apple::Springs();
+    const float tileScale = springs.StepReducedMotionAware(
+        tileId ^ 0xB701u,
+        active ? 0.96f : (hovered ? 1.035f : 1.0f),
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    ImVec2 rMin = pos;
+    ImVec2 rMax(pos.x + size.x, pos.y + size.y);
+    const ImVec2 center((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f);
+    UI::Apple::ScaleRectFromAnchor(rMin, rMax, center, tileScale);
+
     auto* draw = ImGui::GetWindowDrawList();
-    const ImVec2 end(pos.x + size.x, pos.y + size.y);
-    draw->AddRectFilled(pos, end, ImGui::GetColorU32(selected ? kColAccentDark : hovered ? kColControlHover : kColControl), kControlRounding);
-    draw->AddRect(pos, end, ImGui::GetColorU32(selected ? kColAccent : kColStroke), kControlRounding, 0, selected ? 2.0f : 1.0f);
-    const float iconSize = 42.0f;
-    const ImVec2 iconMin(pos.x + (size.x - iconSize) * .5f, pos.y + 7.0f);
-    if (auto* avatar = HeroAvatarForOption(hero))
-        draw->AddImage(reinterpret_cast<ImTextureID>(avatar), iconMin,
-            ImVec2(iconMin.x + iconSize, iconMin.y + iconSize), ImVec2(0,0), ImVec2(1,1),
-            alertEnabled && !*alertEnabled ? ImGui::GetColorU32(ImVec4(.72f,.72f,.72f,.43f)) : ImGui::GetColorU32(ImGuiCol_Text));
-    else
-        draw->AddText(ImVec2(iconMin.x + 12, iconMin.y + 10), ImGui::GetColorU32(kColText), hero.heroId ? "?" : L("All"));
-    const auto textSize = ImGui::CalcTextSize(HeroScopeName(hero), nullptr, false, size.x - 8.0f);
+    const float round = UI::Theme::kRadiusNavPill * scale;
+    const ImU32 fillTarget = selected
+        ? UI::Apple::LerpColorU32(kColNavSelected, kColAccent, UI::Apple::Context().isLightTheme ? 0.12f : 0.18f)
+        : (hovered ? kColControlHover : kColControl);
+    const ImU32 fillCol = springs.StepColorU32(tileId ^ 0xB702u, fillTarget, 0.13f);
+    const ImU32 borderCol = springs.StepColorU32(
+        tileId ^ 0xB703u,
+        selected ? kColAccent : (hovered ? kColHairlineStrong : kColHairline), 0.13f);
+
+    UI::Apple::DrawGlassSurface(
+        draw, rMin, rMax, round, fillCol,
+        selected || hovered ? kColSpecularSubtle : 0,
+        borderCol, hovered ? 0.55f : 0.0f);
+    if (selected) {
+        draw->AddRect(rMin, rMax, kColAccent, round, 0, 1.6f);
+    }
+
+    const float curW = rMax.x - rMin.x;
+    const float iconSize = 42.0f * tileScale;
+    const ImVec2 iconMin(rMin.x + (curW - iconSize) * 0.5f, rMin.y + 7.0f * tileScale);
+    const ImVec2 iconMax(iconMin.x + iconSize, iconMin.y + iconSize);
+    if (auto* avatar = HeroAvatarForOption(hero)) {
+        draw->AddImageRounded(reinterpret_cast<ImTextureID>(avatar), iconMin, iconMax,
+            ImVec2(0, 0), ImVec2(1, 1),
+            alertEnabled && !*alertEnabled ? IM_COL32(184, 184, 184, 110) : IM_COL32_WHITE,
+            UI::Theme::kRadiusControl * scale);
+    } else {
+        draw->AddRectFilled(iconMin, iconMax, kColPanelSoft, UI::Theme::kRadiusControl * scale);
+        const char* glyph = hero.heroId ? "?" : L("All");
+        const ImVec2 gsz = ImGui::CalcTextSize(glyph);
+        draw->AddText(ImVec2(iconMin.x + (iconSize - gsz.x) * 0.5f, iconMin.y + (iconSize - gsz.y) * 0.5f),
+                      kColTextVibrant, glyph);
+    }
+
+    const auto textSize = ImGui::CalcTextSize(HeroScopeName(hero), nullptr, false, curW - 8.0f);
     draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-        ImVec2(pos.x + (std::max)(4.0f, (size.x - textSize.x) * .5f), pos.y + 55.0f),
-        ImGui::GetColorU32(kColText), HeroScopeName(hero), nullptr, size.x - 8.0f);
-    if (selected)
-        ImGui::RenderCheckMark(draw, ImVec2(end.x - 17, pos.y + 5), ImGui::GetColorU32(kColText), 11.0f);
-    ImGui::RenderNavCursor(ImRect(pos, end), ImGui::GetItemID());
+        ImVec2(rMin.x + (std::max)(4.0f, (curW - textSize.x) * 0.5f), rMin.y + 54.0f * tileScale),
+        selected ? kColTextVibrant : kColText, HeroScopeName(hero), nullptr, curW - 8.0f);
+
+    if (selected) {
+        const ImVec2 badge(rMax.x - 11.0f * scale, rMin.y + 11.0f * scale);
+        draw->AddCircleFilled(badge, 7.5f * scale, kColAccent, 20);
+        ImGui::RenderCheckMark(draw, ImVec2(badge.x - 4.2f * scale, badge.y - 4.2f * scale), kColTextOnAccent, 8.5f * scale);
+    }
+    ImGui::RenderNavCursor(ImRect(pos, ImVec2(pos.x + size.x, pos.y + size.y)), tileId);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || ImGui::IsItemFocused()) {
         if (assignedTo) ImGui::SetTooltip("%s\n%s: %s", HeroScopeName(hero), L("Assigned to"), assignedTo);
         else if (alertEnabled) ImGui::SetTooltip("%s\n%s", HeroScopeName(hero), L(*alertEnabled ? "On" : "Off"));
@@ -1383,6 +1430,54 @@ static void HeroBrowserSearch(char (&search)[128]) {
     ImGui::InputText("##heroSearch", search, sizeof(search));
 }
 
+static bool BeginHeroBrowserGlassPopup(const char* popupId) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    auto& springs = UI::Apple::Springs();
+    const ImGuiID animId = ImHashStr(popupId) ^ 0x4B90u;
+    if (!ImGui::IsPopupOpen(popupId, ImGuiPopupFlags_None)) {
+        springs.Snap(animId ^ 0x1u, 0.95f);
+        springs.Snap(animId ^ 0x2u, 0.0f);
+    }
+    HeroBrowserSize();
+    const float popRound = UI::Theme::kRadiusPopup * scale;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * scale, 13.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, popRound);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+    const bool open = ImGui::BeginPopup(popupId);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+    if (!open) return false;
+
+    const float matS = springs.StepReducedMotionAware(
+        animId ^ 0x1u, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Scale);
+    const float alpha = springs.StepReducedMotionAware(
+        animId ^ 0x2u, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Opacity);
+
+    const ImVec2 pPos = ImGui::GetWindowPos();
+    const ImVec2 pSz = ImGui::GetWindowSize();
+    ImVec2 gMin = pPos;
+    ImVec2 gMax(pPos.x + pSz.x, pPos.y + pSz.y);
+    UI::Apple::ScaleRectFromAnchor(gMin, gMax, ImVec2(pPos.x + pSz.x * 0.5f, pPos.y + pSz.y * 0.5f), matS);
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRectFullScreen();
+    UI::Apple::DrawGlassSurface(
+        dl, gMin, gMax, popRound,
+        UI::Apple::WithAlpha(kColPopoverBg, alpha),
+        UI::Apple::WithAlpha(kColSpecularTop, alpha),
+        UI::Apple::WithAlpha(kColHairlineStrong, alpha),
+        2.8f * alpha);
+    dl->PopClipRect();
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    return true;
+}
+
+static void EndHeroBrowserGlassPopup() {
+    ImGui::PopStyleVar();
+    ImGui::EndPopup();
+}
+
 bool UIAlertHeroSelect(const char* id, uint64_t& heroId, const std::function<bool(uint64_t)>& enabled) {
     const bool zh = OW::Config::uiLanguage == OW::Config::kUiLanguageChineseSimplified;
     const auto* hero = FindHeroOptionById(heroId);
@@ -1400,24 +1495,22 @@ bool UIAlertHeroSelect(const char* id, uint64_t& heroId, const std::function<boo
     if (ImGui::Button(label.c_str(), ImVec2(0, ControlHeight())))
         ImGui::OpenPopup("##alertHeroBrowser");
     SettingTooltip(zh ? "亮色：已开启预警规则　淡色：未开启" : "Bright: alerts enabled   Dim: alerts off");
-    HeroBrowserSize();
-    if (!ImGui::BeginPopup("##alertHeroBrowser")) return false;
+    if (!BeginHeroBrowserGlassPopup("##alertHeroBrowser")) return false;
     static char search[128]{};
     HeroBrowserSearch(search);
     const bool changed = HeroBrowserGrid(search, false, ControlHeight() + 8,
         [&](const HeroOption& item) { return item.heroId == heroId; },
         [](const HeroOption&) -> const char* { return nullptr; },
-        [&](int index) { heroId = kHeroOptions[index].heroId; ImGui::CloseCurrentPopup(); },
+        [&](int index) { heroId = kHeroOptions[index].heroId; s_hasUnsavedChanges = true; ImGui::CloseCurrentPopup(); },
         enabled);
     if (ImGui::Button(L("Done"))) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
+    EndHeroBrowserGlassPopup();
     return changed;
 }
 
 static bool TypePickerPanel(int selectedIndex, bool includeCurrent,
                             const std::function<void(int)>& selectHero) {
-    HeroBrowserSize();
-    if (!ImGui::BeginPopup("TypePickerPopup")) return false;
+    if (!BeginHeroBrowserGlassPopup("TypePickerPopup")) return false;
     static char search[128]{};
     ImGui::TextUnformatted(L("Browse all heroes"));
     HeroBrowserSearch(search);
@@ -1426,7 +1519,7 @@ static bool TypePickerPanel(int selectedIndex, bool includeCurrent,
         [](const HeroOption&) -> const char* { return nullptr; },
         [&](int i) { selectHero(i); ImGui::CloseCurrentPopup(); });
     if (ImGui::Button(L("Done"))) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
+    EndHeroBrowserGlassPopup();
     return changed;
 }
 
@@ -1442,19 +1535,38 @@ bool UIHeroMultiSelect(const char* id, std::vector<uint64_t>& heroes,
     const std::string preview = heroes.empty() ? L("Choose target heroes") : std::string(count) + "  " + summary;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const ImVec2 size(ImGui::GetContentRegionAvail().x, ControlHeight());
-    const bool open = ImGui::Button(id, size);
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const bool open = ImGui::InvisibleButton(id, size);
     const ImGuiID itemId = ImGui::GetItemID();
-    ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), ImVec2(pos.x+8,pos.y+5),
-        ImVec2(pos.x+size.x-26,pos.y+size.y), pos.x+size.x-26, preview.c_str(), nullptr, nullptr);
-    ImGui::RenderArrow(ImGui::GetWindowDrawList(), ImVec2(pos.x+size.x-20,pos.y+6), ImGui::GetColorU32(ImGuiCol_Text), ImGuiDir_Down, .8f);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+
+    auto& springs = UI::Apple::Springs();
+    const float btnScale = springs.StepReducedMotionAware(
+        itemId ^ 0x4E01u, active ? 0.985f : 1.0f,
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+    const ImU32 btnBg = springs.StepColorU32(
+        itemId ^ 0x4E02u,
+        active ? kColControlHot : (hovered ? kColControlHover : kColControl), 0.13f);
+    const ImU32 btnBorder = springs.StepColorU32(
+        itemId ^ 0x4E03u, hovered ? kColHairlineStrong : kColHairline, 0.13f);
+
+    ImVec2 rMin = pos;
+    ImVec2 rMax(pos.x + size.x, pos.y + size.y);
+    UI::Apple::ScaleRectFromAnchor(rMin, rMax, ImVec2((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f), btnScale);
+    auto* dl = ImGui::GetWindowDrawList();
+    UI::Apple::DrawGlassSurface(dl, rMin, rMax, UI::Theme::kRadiusControl * scale, btnBg, kColSpecularSubtle, btnBorder, 0.0f);
+    ImGui::RenderTextEllipsis(dl, ImVec2(rMin.x + 10.0f * scale, rMin.y + (size.y - ImGui::GetTextLineHeight()) * 0.5f),
+        ImVec2(rMax.x - 26.0f * scale, rMax.y), rMax.x - 26.0f * scale, preview.c_str(), nullptr, nullptr);
+    ImGui::RenderArrow(dl, ImVec2(rMax.x - 20.0f * scale, rMin.y + (size.y - 12.0f * scale) * 0.5f),
+                       hovered ? kColTextVibrant : kColTextMuted, ImGuiDir_Down, 0.78f);
     if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) ImGui::SetTooltip("%s\n%s", L("Browse all heroes"), summary.c_str());
     ImGuiContext& g = *ImGui::GetCurrentContext();
     IMGUI_TEST_ENGINE_ITEM_INFO(itemId,id,g.LastItemData.StatusFlags);
     ImGui::PushID(id);
     if (open) ImGui::OpenPopup("##targetHeroBrowser");
-    HeroBrowserSize();
     bool changed = false;
-    if (ImGui::BeginPopup("##targetHeroBrowser")) {
+    if (BeginHeroBrowserGlassPopup("##targetHeroBrowser")) {
         static char search[128]{};
         ImGui::TextUnformatted(L("Browse all heroes"));
         HeroBrowserSearch(search);
@@ -1470,15 +1582,16 @@ bool UIHeroMultiSelect(const char* id, std::vector<uint64_t>& heroes,
                 const auto hero = kHeroOptions[i].heroId;
                 if (OW::AimPlan::Contains(heroes, hero)) std::erase(heroes, hero);
                 else heroes.push_back(hero);
+                s_hasUnsavedChanges = true;
             });
         if (ImGui::Button(L("Done"))) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
         ImGui::BeginDisabled(heroes.empty());
-        if (ImGui::Button(L("Clear selection"))) { heroes.clear(); changed = true; }
+        if (ImGui::Button(L("Clear selection"))) { heroes.clear(); changed = true; s_hasUnsavedChanges = true; }
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::Text(L("Selected heroes: %d"), int(heroes.size()));
-        ImGui::EndPopup();
+        EndHeroBrowserGlassPopup();
     }
     ImGui::PopID();
     return changed;
@@ -1621,8 +1734,8 @@ static float RoundToSliderStep(float value, float step) {
 }
 
 // =====================================================================
-// UIGroupBox  --  Opens a group box.  Closes any previously open group
-//                 box (drawing its border lazily via CloseGroupBox).
+// UIGroupBox  --  Tier-2 NeverLose + Apple Card (kRadiusCard = 14px),
+//                 crisp compact padding, 1px specular catch & hairline.
 // =====================================================================
 bool UIGroupBox(const char* title, float minHeightPx, float bottomGapPx) {
     if (g_gbOpen)
@@ -1630,24 +1743,23 @@ bool UIGroupBox(const char* title, float minHeightPx, float bottomGapPx) {
     UI::Search::Anchor(title);
     title = L(title);
 
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     g_gbOpen = true;
     g_gbMinHeight = minHeightPx;
-    g_gbBottomGap = bottomGapPx;
+    g_gbBottomGap = (std::max)(bottomGapPx, 8.0f * scale);
     std::strncpy(g_gbTitle, title, sizeof(g_gbTitle) - 1);
     g_gbTitle[sizeof(g_gbTitle) - 1] = '\0';
 
-    if (s_boldFont)
-        ImGui::PushFont(s_boldFont);
-    ImVec2 textSize = ImGui::CalcTextSize(title);
-    if (s_boldFont)
-        ImGui::PopFont();
+    ImFont* secFont = UI::Theme::ResolveFont(UI::Theme::gFontSection);
+    const float secSize = ScaledFontPx(secFont, 15.5f);
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
     auto* dl = ImGui::GetWindowDrawList();
     g_gbDrawSplitter.Split(dl, 2);
     g_gbDrawSplitter.SetCurrentChannel(dl, 1);
 
-    ImGui::Dummy(ImVec2(0.0f, textSize.y + 8.0f));
+    // Compact, structured breathing room for card header + inset hairline
+    ImGui::Dummy(ImVec2(0.0f, secSize + 15.0f * scale));
 
     g_gbStartPos = pos;
     g_gbWidth    = ImGui::GetContentRegionAvail().x;
@@ -1658,8 +1770,7 @@ bool UIGroupBox(const char* title, float minHeightPx, float bottomGapPx) {
 }
 
 // =====================================================================
-// CloseGroupBox  --  Draws the border and legend of the current group
-//                    box and restores indentation.
+// CloseGroupBox  --  Draws the Tier-2 NeverLose + Apple card frame.
 // =====================================================================
 struct GroupBoxFrame {
     ImVec2 min;
@@ -1668,20 +1779,39 @@ struct GroupBoxFrame {
 };
 
 static void DrawGroupBoxFrame(ImDrawList* draw, const GroupBoxFrame& frame) {
-    draw->AddRectFilled(frame.min, frame.max, kColPanelSoft, kGroupRounding);
-    draw->AddRect(frame.min, frame.max, kColStroke, kGroupRounding);
-    if (s_boldFont)
-        ImGui::PushFont(s_boldFont);
-    const ImVec2 textMin(frame.min.x + kGroupContentIndent, frame.min.y + 4.0f);
-    const ImVec2 textMax(frame.max.x - kControlRightPadding, textMin.y + ImGui::GetFontSize());
-    ImGui::RenderTextEllipsis(draw, textMin, textMax, textMax.x, frame.title.c_str(), nullptr, nullptr);
-    if (s_boldFont)
-        ImGui::PopFont();
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float rounding = UI::Theme::kRadiusCard * scale;
+
+    UI::Apple::DrawGlassSurface(
+        draw, frame.min, frame.max, rounding,
+        kColCardBg, kColSpecularTop, kColHairline, 0.55f);
+
+    ImFont* secFont = UI::Theme::ResolveFont(UI::Theme::gFontSection);
+    const float secSize = ScaledFontPx(secFont, 15.5f);
+    const ImVec2 textMin(frame.min.x + kGroupContentIndent, frame.min.y + 8.0f * scale);
+    const float maxTextX = (std::max)(textMin.x, frame.max.x - kControlRightPadding - 4.0f * scale);
+
+    draw->PushClipRect(ImVec2(textMin.x, frame.min.y), ImVec2(maxTextX, textMin.y + secSize + 3.0f), true);
+    UI::Apple::DrawTrackedText(
+        draw, secFont, secSize, textMin, kColTextVibrant,
+        frame.title.c_str(), UI::Apple::kTrackingSection * scale);
+    draw->PopClipRect();
+
+    // Subtle 1px inset hairline separating the card title from rows
+    const float divY = frame.min.y + secSize + 13.5f * scale;
+    if (divY < frame.max.y - 6.0f) {
+        draw->AddLine(
+            ImVec2(frame.min.x + kGroupContentIndent, divY),
+            ImVec2(frame.max.x - kGroupContentIndent, divY),
+            kColRowDivider, 1.0f);
+    }
 }
 
 static GroupBoxFrame FinishGroupBox(bool drawFrame) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float bottomPad = 10.0f * scale;
     if (g_gbMinHeight > 0.0f) {
-        const float desiredContentEndY = g_gbStartPos.y + g_gbMinHeight - 9.0f;
+        const float desiredContentEndY = g_gbStartPos.y + g_gbMinHeight - bottomPad;
         const float currentY = ImGui::GetCursorScreenPos().y;
         if (currentY < desiredContentEndY)
             ImGui::Dummy(ImVec2(0.0f, desiredContentEndY - currentY));
@@ -1693,7 +1823,7 @@ static GroupBoxFrame FinishGroupBox(bool drawFrame) {
     const GroupBoxFrame frame{
         g_gbStartPos,
         ImVec2(MaxFloat(g_gbStartPos.x + 1.0f, g_gbStartPos.x + g_gbWidth - kGroupBorderClipInset),
-               MaxFloat(ImGui::GetItemRectMax().y + 9.0f, g_gbStartPos.y + g_gbMinHeight)),
+               MaxFloat(ImGui::GetItemRectMax().y + bottomPad, g_gbStartPos.y + g_gbMinHeight)),
         g_gbTitle
     };
     if (drawFrame) {
@@ -1717,7 +1847,8 @@ void CloseGroupBox() {
 }
 
 // =====================================================================
-// UICheckbox  --  compact custom checkbox with premium dark-state styling.
+// UICheckbox  --  Compact NeverLose 30x18 (kRadiusToggle = 9px, 14px thumb)
+//                 with Apple critically damped spring travel & press squish.
 // =====================================================================
 static float g_settingRowCursorY = -1000.0f;
 
@@ -1727,9 +1858,11 @@ bool UICheckbox(const char* label, bool* value) {
 
     ImGuiContext& g    = *GImGui;
     const ImGuiID id   = window->GetID(label);
-    const float sz = ToggleWidth();
+    const float scale  = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float trackW = 30.0f * scale;
+    const float trackH = 18.0f * scale;
     const float height = ControlHeight();
-    const float spacing = g.Style.ItemInnerSpacing.x + 2.0f;
+    const float spacing = g.Style.ItemInnerSpacing.x + 3.0f * scale;
     const bool inSettingRow = std::abs(window->DC.CursorPos.y - g_settingRowCursorY) < 2.0f;
     if (inSettingRow)
         g_settingRowCursorY = -1000.0f;
@@ -1742,30 +1875,77 @@ bool UICheckbox(const char* label, bool* value) {
         : ImVec2(0.0f, 0.0f);
     ImVec2 pos = window->DC.CursorPos;
 
-    ImRect bb(pos, ImVec2(pos.x + sz + (hasVisibleLabel ? spacing + labelSize.x : 0.0f), pos.y + height));
+    ImRect bb(pos, ImVec2(pos.x + trackW + (hasVisibleLabel ? spacing + labelSize.x : 0.0f), pos.y + height));
 
     ImGui::ItemSize(bb, g.Style.FramePadding.y);
     if (!ImGui::ItemAdd(bb, id)) return false;
 
     bool hovered = false, held = false;
     bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
-    if (pressed)
+    if (pressed) {
         *value = !*value;
+        s_hasUnsavedChanges = true;
+    }
     ImGui::RenderNavCursor(bb, id);
     IMGUI_TEST_ENGINE_ITEM_INFO(id, label, g.LastItemData.StatusFlags);
 
-    float hoverT = VisualTransition(id ^ 0x23a7, hovered || held, 18.0f);
-    float checkedT = VisualTransition(id ^ 0x51d3, *value, 18.0f);
-    const float trackHeight=16.f;
-    ImVec2 boxMin(bb.Min.x,bb.Min.y+(height-trackHeight)*.5f);
-    ImVec2 boxMax(boxMin.x+sz,boxMin.y+trackHeight);
-    window->DrawList->AddRectFilled(boxMin,boxMax,MixColor(kColControlHot,kColAccent,checkedT),trackHeight*.5f);
-    const float knobX=boxMin.x+8+(sz-16)*checkedT;
-    window->DrawList->AddCircleFilled(ImVec2(knobX,boxMin.y+8),5.5f,MixColor(kColTextDim,kColText,checkedT),20);
+    const ImVec2 boxMin(bb.Min.x, bb.Min.y + (height - trackH) * 0.5f);
+    const ImVec2 boxMax(boxMin.x + trackW, boxMin.y + trackH);
+    const auto hyst = UI::Apple::UpdateHysteresisPress(id ^ 0x51D9u, bb.Min, bb.Max, hovered || held, 10.0f);
+    const bool visualPress = (held && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) || hyst.pressedVisual;
+
+    auto& springs = UI::Apple::Springs();
+    const float checkedT = springs.StepReducedMotionAware(
+        id ^ 0x51D3u, *value ? 1.0f : 0.0f,
+        UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Spatial);
+    const float squishT = springs.StepReducedMotionAware(
+        id ^ 0x51D4u, visualPress ? 1.0f : 0.0f,
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    const bool isLight = UI::Apple::Context().isLightTheme;
+    const ImU32 offTrack = isLight
+        ? UI::Apple::LerpColorU32(kColControl, kColHairlineStrong, hovered ? 0.42f : 0.30f)
+        : (hovered ? kColControlHot : kColControlHover);
+    const ImU32 onTrack = hovered ? kColAccentHot : kColAccent;
+    const ImU32 trackCol = springs.StepColorU32(id ^ 0x51D5u, *value ? onTrack : offTrack, 0.13f);
+    const ImU32 trackBorder = springs.StepColorU32(
+        id ^ 0x51D6u,
+        *value ? UI::Apple::WithAlpha(kColAccentHot, 0.42f)
+               : (hovered ? kColHairlineStrong : kColHairline),
+        0.13f);
+
+    const float radius = UI::Theme::kRadiusToggle * scale;
+    window->DrawList->AddRectFilled(boxMin, boxMax, trackCol, radius);
+    window->DrawList->AddRect(boxMin, boxMax, trackBorder, radius, 0, UI::Apple::Context().BorderThickness(1.0f));
+
+    // Compact 14px circular thumb with subtle pointer-down horizontal squish
+    const float inset = 2.0f * scale;
+    const float thumbH = trackH - inset * 2.0f;
+    const float stretch = 3.2f * scale * squishT;
+    const float thumbW = thumbH + stretch;
+    const float travel = (std::max)(0.0f, (trackW - inset * 2.0f) - thumbW);
+    const float thumbX = boxMin.x + inset + travel * checkedT;
+    const ImVec2 thMin(thumbX, boxMin.y + inset);
+    const ImVec2 thMax(thumbX + thumbW, boxMax.y - inset);
+    const float thRadius = thumbH * 0.5f;
+
+    window->DrawList->AddRectFilled(
+        ImVec2(thMin.x, thMin.y + 1.1f * scale),
+        ImVec2(thMax.x, thMax.y + 1.4f * scale),
+        IM_COL32(0, 0, 0, isLight ? 40 : 80), thRadius);
+    const ImU32 thumbCol = springs.StepColorU32(
+        id ^ 0x51D8u,
+        (*value || hovered) ? IM_COL32(255, 255, 255, 254)
+                            : (isLight ? IM_COL32(255, 255, 255, 250) : IM_COL32(204, 210, 222, 248)),
+        0.13f);
+    window->DrawList->AddRectFilled(thMin, thMax, thumbCol, thRadius);
+    window->DrawList->AddRect(thMin, thMax, IM_COL32(0, 0, 0, isLight ? 24 : 34), thRadius, 0, 0.75f);
 
     if (hasVisibleLabel) {
-        ImVec2 labelPos(bb.Min.x + sz + spacing, bb.Min.y + (height - labelSize.y) * 0.5f);
-        ImU32 labelCol = MixColor(kColTextMuted, kColText, MaxFloat(hoverT, checkedT * 0.5f));
+        ImVec2 labelPos(bb.Min.x + trackW + spacing, bb.Min.y + (height - labelSize.y) * 0.5f);
+        ImU32 labelCol = springs.StepColorU32(
+            id ^ 0x51D7u,
+            (hovered || visualPress || *value) ? kColTextVibrant : kColTextMuted, 0.13f);
         window->DrawList->AddText(labelPos, labelCol, displayLabel, labelEnd);
     }
 
@@ -1773,7 +1953,9 @@ bool UICheckbox(const char* label, bool* value) {
 }
 
 // =====================================================================
-// UISlider  --  Custom dark track with accent fill and value text.
+// UISlider  --  Sleek NeverLose 3.5px track (kRadiusSlider = 2px) +
+//               11px crisp white thumb (spring hover/drag + rubber-band)
+//               + compact right-aligned kRadiusControl (5px) mono readout.
 // =====================================================================
 void PushControlWidth(float rightPaddingPx) {
     const float width = MaxFloat(1.0f, ImGui::GetContentRegionAvail().x - rightPaddingPx);
@@ -1786,6 +1968,7 @@ bool UISlider(const char* label, float* value, float v_min, float v_max,
     if (window->SkipItems) return false;
 
     const ImGuiID id   = window->GetID(label);
+    const float scale  = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const float height = ControlHeight();
 
     ImVec2 pos  = window->DC.CursorPos;
@@ -1799,12 +1982,29 @@ bool UISlider(const char* label, float* value, float v_min, float v_max,
     ImGui::ItemSize(bb);
     if (!ImGui::ItemAdd(bb, id, nullptr, ImGuiItemFlags_Inputable)) return false;
 
-    // Normalise value to [0,1]
+    char tmp[64];
+    const char* displayText = L(Format(tmp, sizeof(tmp), *value, format));
+    ImFont* monoFont = UI::Theme::ResolveFont(UI::Theme::gFontMono);
+    const float monoPx = ScaledFontPx(monoFont, 12.8f);
+    const ImVec2 valTextSize = monoFont
+        ? monoFont->CalcTextSizeA(monoPx, FLT_MAX, 0.0f, displayText)
+        : ImGui::CalcTextSize(displayText);
+
+    const bool showSeparatePill = width >= 116.0f * scale;
+    const float pillMinW = 48.0f * scale;
+    const float pillMaxW = (std::max)(pillMinW, width * 0.42f);
+    const float pillW = showSeparatePill ? std::clamp(valTextSize.x + 14.0f * scale, pillMinW, pillMaxW) : 0.0f;
+    const float pillGap = showSeparatePill ? 9.0f * scale : 0.0f;
+    const float thumbMargin = 6.5f * scale;
+    const float trackAreaMaxX = showSeparatePill ? (bb.Max.x - pillW - pillGap) : bb.Max.x;
+    const float trackMinX = bb.Min.x + thumbMargin;
+    const float trackMaxX = (std::max)(trackMinX + 4.0f, trackAreaMaxX - thumbMargin);
+    const float trackW = trackMaxX - trackMinX;
+
     float range  = (v_max - v_min);
     float v_norm = (range > 0.0f) ? (*value - v_min) / range : 0.0f;
     v_norm = ImClamp(v_norm, 0.0f, 1.0f);
 
-    // Interaction
     ImGuiContext& g = *GImGui;
     bool hovered = false, held = false;
     bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held,
@@ -1823,6 +2023,7 @@ bool UISlider(const char* label, float* value, float v_min, float v_max,
 
         *value = next;
         valueChanged = true;
+        s_hasUnsavedChanges = true;
     };
 
     auto setFromNorm = [&](float normalized) {
@@ -1839,9 +2040,20 @@ bool UISlider(const char* label, float* value, float v_min, float v_max,
         ImGui::FocusWindow(window);
     }
 
+    float rubberOvershootTarget = 0.0f;
     if (mousePressed || mouseDragging) {
         const ImVec2 mousePos = ImGui::GetMousePos();
-        setFromNorm((mousePos.x - bb.Min.x) / (bb.Max.x - bb.Min.x));
+        const float rawPx = mousePos.x - trackMinX;
+        const float rawNorm = rawPx / trackW;
+        setFromNorm(rawNorm);
+        if (!UI::Apple::Context().reducedMotion) {
+            if (rawPx < 0.0f) {
+                rubberOvershootTarget = UI::Apple::Rubberband(rawPx, 24.0f * scale, 0.55f);
+            } else if (rawPx > trackW) {
+                rubberOvershootTarget = UI::Apple::Rubberband(rawPx - trackW, 24.0f * scale, 0.55f);
+            }
+            rubberOvershootTarget = std::clamp(rubberOvershootTarget, -5.5f * scale, 5.5f * scale);
+        }
     }
 
     const bool keyboardTarget = (ImGui::IsItemFocused() || hovered || g.ActiveId == id) &&
@@ -1879,34 +2091,88 @@ bool UISlider(const char* label, float* value, float v_min, float v_max,
 
     v_norm = (range > 0.0f) ? (*value - v_min) / range : 0.0f;
     v_norm = ImClamp(v_norm, 0.0f, 1.0f);
-
-    float hoverT = VisualTransition(id ^ 0x6f47, hovered || held || ImGui::IsItemFocused(), 18.0f);
-    ImU32 trackCol = MixColor(kColControl, kColControlHover, hoverT);
-    window->DrawList->AddRectFilled(bb.Min, bb.Max, IM_COL32(0x00, 0x00, 0x00, 0x28), kControlRounding);
-    window->DrawList->AddRectFilled(ImVec2(bb.Min.x, bb.Min.y + 1.0f),
-                                    bb.Max, trackCol, kControlRounding);
-    window->DrawList->AddRect(bb.Min, bb.Max,
-                              MixColor(kColStrokeDark, kColStroke, hoverT),
-                              kControlRounding, 0, 1.0f);
-    window->DrawList->AddLine(ImVec2(bb.Min.x + 5.0f, bb.Min.y + 1.0f),
-                              ImVec2(bb.Max.x - 5.0f, bb.Min.y + 1.0f),
-                              IM_COL32(0xff, 0xff, 0xff, 0x12), 1.0f);
-
-    float fillW = v_norm * (bb.Max.x - bb.Min.x);
-    if (fillW > 0.0f) {
-        ImVec2 fillMax(bb.Min.x + fillW, bb.Max.y);
-        window->DrawList->AddRectFilled(bb.Min, fillMax, kColAccent, kControlRounding);
+    if (valueChanged) {
+        displayText = L(Format(tmp, sizeof(tmp), *value, format));
     }
 
-    // Value text
-    char tmp[64];
-    const char* displayText = L(Format(tmp, sizeof(tmp), *value, format));
-    ImVec2 textSize = ImGui::CalcTextSize(displayText);
-    ImVec2 textPos(bb.Max.x - textSize.x - 8.0f, bb.Min.y + (height - textSize.y) * 0.5f);
-    window->DrawList->AddText(
-        ImVec2(textPos.x + 1.0f, textPos.y + 1.0f),
-        IM_COL32(0x00, 0x00, 0x00, 0x80), displayText);
-    window->DrawList->AddText(textPos, kColText, displayText);
+    auto& springs = UI::Apple::Springs();
+    const bool interactive = hovered || held || ImGui::IsItemFocused();
+    const float thumbScale = springs.StepReducedMotionAware(
+        id ^ 0x6F48u, held ? 1.18f : (interactive ? 1.09f : 1.0f),
+        UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Scale);
+    const float rubberShift = (mousePressed || mouseDragging)
+        ? (springs.Snap(id ^ 0x6F49u, rubberOvershootTarget), rubberOvershootTarget)
+        : springs.StepReducedMotionAware(id ^ 0x6F49u, 0.0f, UI::Apple::kSpringMomentum, -1.0f, UI::Apple::MotionChannel::Spatial);
+
+    const bool isLight = UI::Apple::Context().isLightTheme;
+    const float trackH = 3.5f * scale;
+    const float midY = bb.Min.y + height * 0.5f;
+    const float stretchL = rubberShift < 0.0f ? rubberShift : 0.0f;
+    const float stretchR = rubberShift > 0.0f ? rubberShift : 0.0f;
+    const ImVec2 tMin(trackMinX + stretchL, midY - trackH * 0.5f);
+    const ImVec2 tMax(trackMaxX + stretchR, midY + trackH * 0.5f);
+    const float trackR = UI::Theme::kRadiusSlider * scale;
+
+    const ImU32 trackBase = isLight
+        ? UI::Apple::LerpColorU32(kColControl, kColHairlineStrong, interactive ? 0.40f : 0.30f)
+        : (interactive ? kColControlHover : kColControl);
+    const ImU32 trackCol = springs.StepColorU32(id ^ 0x6F4Au, trackBase, 0.12f);
+
+    window->DrawList->AddRectFilled(tMin, tMax, trackCol, trackR);
+
+    const float thumbX = trackMinX + v_norm * trackW + rubberShift * 0.72f;
+    const ImU32 fillCol = springs.StepColorU32(id ^ 0x6F4Bu, held ? kColAccentHot : kColAccent, 0.12f);
+    if (thumbX > tMin.x + 1.0f) {
+        const ImVec2 fMax((std::min)(tMax.x, thumbX), tMax.y);
+        window->DrawList->AddRectFilled(tMin, fMax, fillCol, trackR);
+    }
+
+    // Crisp 11px (r=5.5) white circular thumb with subtle shadow
+    const float thumbR = 5.5f * scale * thumbScale;
+    const ImVec2 thumbCenter(std::clamp(thumbX, tMin.x, tMax.x), midY);
+    if (held) {
+        window->DrawList->AddCircleFilled(thumbCenter, thumbR + 3.0f * scale, kColAccentGlow, 28);
+    }
+    window->DrawList->AddCircleFilled(ImVec2(thumbCenter.x, thumbCenter.y + 1.2f * scale),
+                                      thumbR + 0.4f, IM_COL32(0, 0, 0, isLight ? 44 : 92), 28);
+    window->DrawList->AddCircleFilled(thumbCenter, thumbR, IM_COL32(255, 255, 255, 255), 28);
+    window->DrawList->AddCircle(thumbCenter, thumbR,
+                                held ? kColAccent : (isLight ? kColHairlineStrong : IM_COL32(0, 0, 0, 44)),
+                                28, held ? 1.4f : 0.9f);
+
+    // Compact NeverLose kRadiusControl (5px) mono value box
+    if (showSeparatePill) {
+        const float pillH = (std::min)(height, 22.0f * scale);
+        const ImVec2 pMin(bb.Max.x - pillW, midY - pillH * 0.5f);
+        const ImVec2 pMax(bb.Max.x, midY + pillH * 0.5f);
+        const ImU32 pillBg = springs.StepColorU32(
+            id ^ 0x6F4Cu,
+            held ? kColControlHover : (hovered ? kColCardBgHover : kColControl),
+            0.12f);
+        const ImU32 pillBorder = springs.StepColorU32(
+            id ^ 0x6F4Du,
+            held ? UI::Apple::WithAlpha(kColAccent, 0.72f) : (hovered ? kColHairlineStrong : kColHairline),
+            0.12f);
+        UI::Apple::DrawGlassSurface(window->DrawList, pMin, pMax, UI::Theme::kRadiusControl * scale,
+                                    pillBg, kColSpecularSubtle, pillBorder, 0.0f);
+
+        const ImVec2 curValSize = monoFont
+            ? monoFont->CalcTextSizeA(monoPx, FLT_MAX, 0.0f, displayText)
+            : ImGui::CalcTextSize(displayText);
+        const ImVec2 valPos(
+            pMax.x - (std::min)(pillW - 8.0f * scale, curValSize.x) - 6.0f * scale,
+            midY - curValSize.y * 0.5f);
+        window->DrawList->PushClipRect(ImVec2(pMin.x + 3.0f, pMin.y), ImVec2(pMax.x - 3.0f, pMax.y), true);
+        window->DrawList->AddText(monoFont ? monoFont : ImGui::GetFont(), monoPx, valPos,
+                                  interactive ? kColTextVibrant : kColText, displayText);
+        window->DrawList->PopClipRect();
+    } else {
+        const ImVec2 curValSize = monoFont
+            ? monoFont->CalcTextSizeA(monoPx, FLT_MAX, 0.0f, displayText)
+            : ImGui::CalcTextSize(displayText);
+        const ImVec2 textPos(bb.Max.x - curValSize.x - 6.0f, midY - curValSize.y * 0.5f);
+        window->DrawList->AddText(monoFont ? monoFont : ImGui::GetFont(), monoPx, textPos, kColText, displayText);
+    }
 
     if (valueChanged)
         ImGui::MarkItemEdited(id);
@@ -1933,20 +2199,37 @@ bool UISlider(const char* label, int* value, float v_min, float v_max,
 }
 
 // =====================================================================
-// UISelect  --  Custom-styled dropdown using ImGui BeginCombo.
-//               Dropdown items get a red #e41143 background on hover/active.
+// UISelect  --  Apple rounded combo with glass popup & specular edge.
 // =====================================================================
 static bool BeginControlCombo(const char* label, const char* preview) {
     const auto& style = ImGui::GetStyle();
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const float paddingY = (ControlHeight() - ImGui::GetTextLineHeight()) * 0.5f;
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, paddingY));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kControlRounding);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, UI::Theme::kRadiusControl * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, UI::Apple::Context().BorderThickness(1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, UI::Theme::kRadiusPopup * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, UI::Apple::Context().BorderThickness(1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * scale, 8.0f * scale));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, kColPopoverBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, kColHairlineStrong);
     [[maybe_unused]] const ImGuiID id = ImGui::GetID(label);
     ImGuiContext& g = *ImGui::GetCurrentContext();
     const bool open = ImGui::BeginCombo(label, preview, ImGuiComboFlags_HeightLargest);
     IMGUI_TEST_ENGINE_ITEM_INFO(id, label, g.LastItemData.StatusFlags);
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(6);
+    if (open) {
+        auto* popDraw = ImGui::GetWindowDrawList();
+        const ImVec2 pPos = ImGui::GetWindowPos();
+        const ImVec2 pSz = ImGui::GetWindowSize();
+        const float inset = 11.0f * scale;
+        if (pSz.x > inset * 2.0f) {
+            popDraw->AddLine(ImVec2(pPos.x + inset, pPos.y + 0.5f),
+                             ImVec2(pPos.x + pSz.x - inset, pPos.y + 0.5f),
+                             kColSpecularTop, 1.0f);
+        }
+    }
     return open;
 }
 
@@ -1957,14 +2240,16 @@ bool UISelect(const char* label, int* current, const char* const items[], int it
     const char* preview = translateItems ? L(items[*current]) : items[*current];
     bool changed = false;
     if (BeginControlCombo(label, preview)) {
+        const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
         for (int i = 0; i < itemCount; i++) {
             const bool isSelected = (*current == i);
             std::string optionLabel = translateItems ? L(items[i]) : items[i];
             optionLabel += "###option";
             ImGui::PushID(i);
-            if (ImGui::Selectable(optionLabel.c_str(), isSelected)) {
+            if (ImGui::Selectable(optionLabel.c_str(), isSelected, 0, ImVec2(0.0f, 24.0f * scale))) {
                 *current = i;
                 changed = true;
+                s_hasUnsavedChanges = true;
             }
             if (isSelected)
                 ImGui::SetItemDefaultFocus();
@@ -2038,16 +2323,60 @@ bool UI::UIKeyBinding(const char* id,
         : KeyBindingLabel(*value, storage);
     bool changed = false;
 
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const float width = MaxFloat(1.0f, (std::min)(ImGui::CalcItemWidth(), ImGui::GetContentRegionAvail().x));
+    const float height = ControlHeight();
     const std::string buttonLabel = bindingLabel + "###" + id;
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kControlRounding);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    if (ImGui::Button(buttonLabel.c_str(), ImVec2(width, ControlHeight()))) {
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton(buttonLabel.c_str(), ImVec2(width, height));
+    const ImGuiID itemId = ImGui::GetItemID();
+    const bool hovered = !disabled && ImGui::IsItemHovered();
+    const bool active = !disabled && ImGui::IsItemActive();
+
+    auto& springs = UI::Apple::Springs();
+    const float pressScale = springs.StepReducedMotionAware(
+        itemId ^ 0x4B01u, active ? 0.97f : 1.0f,
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    const ImU32 targetBg = disabled
+        ? UI::Apple::WithAlpha(kColControl, 0.50f)
+        : (capturing ? kColAccentSoft : (active ? kColControlHot : (hovered ? kColControlHover : kColControl)));
+    const ImU32 targetBorder = capturing
+        ? kColAccent
+        : (hovered ? kColHairlineStrong : kColHairline);
+    const ImU32 bgCol = springs.StepColorU32(itemId ^ 0x4B02u, targetBg, 0.13f);
+    const ImU32 borderCol = springs.StepColorU32(itemId ^ 0x4B03u, targetBorder, 0.13f);
+
+    ImVec2 rMin = pos;
+    ImVec2 rMax(pos.x + width, pos.y + height);
+    UI::Apple::ScaleRectFromAnchor(rMin, rMax, ImVec2((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f), pressScale);
+    auto* dl = ImGui::GetWindowDrawList();
+    const float keyRound = UI::Theme::kRadiusControl * scale;
+    if (capturing) {
+        dl->AddRect(ImVec2(rMin.x - 1.5f, rMin.y - 1.5f), ImVec2(rMax.x + 1.5f, rMax.y + 1.5f),
+                    kColAccentGlow, keyRound + 1.5f, 0, 2.0f);
+    }
+    UI::Apple::DrawGlassSurface(dl, rMin, rMax, keyRound, bgCol,
+                                disabled ? 0 : kColSpecularSubtle, borderCol, 0.0f);
+
+    ImFont* keyFont = capturing ? UI::Theme::ResolveFont(UI::Theme::gFontBodyBold)
+                                : UI::Theme::ResolveFont(UI::Theme::gFontMono);
+    const float keyFs = ScaledFontPx(keyFont, capturing ? 14.5f : 13.5f);
+    const ImVec2 txtSz = (keyFont ? keyFont : ImGui::GetFont())->CalcTextSizeA(keyFs, FLT_MAX, 0.0f, bindingLabel.c_str());
+    const float padX = 10.0f * scale;
+    const float curW = rMax.x - rMin.x;
+    const float txtX = (txtSz.x + padX * 2.0f <= curW) ? (rMin.x + (curW - txtSz.x) * 0.5f) : (rMin.x + padX);
+    const ImU32 txtCol = disabled ? kColTextDim : (capturing ? kColAccent : (hovered ? kColTextVibrant : kColText));
+    dl->PushClipRect(ImVec2(rMin.x + 4.0f, rMin.y), ImVec2(rMax.x - 4.0f, rMax.y), true);
+    dl->AddText(keyFont ? keyFont : ImGui::GetFont(), keyFs,
+                ImVec2(txtX, rMin.y + (rMax.y - rMin.y - txtSz.y) * 0.5f), txtCol, bindingLabel.c_str());
+    dl->PopClipRect();
+
+    if (clicked) {
         g_keyBindingCaptureId = bindingId;
         g_keyBindingCaptureArmed = false;
     }
-    ImGui::PopStyleVar(2);
-    if (ImGui::CalcTextSize(bindingLabel.c_str()).x + 2.0f * ImGui::GetStyle().FramePadding.x > width)
+    if (txtSz.x + padX * 2.0f > width)
         ImGui::SetItemTooltip("%s", bindingLabel.c_str());
 
     if (!disabled && g_keyBindingCaptureId == bindingId) {
@@ -2069,6 +2398,7 @@ bool UI::UIKeyBinding(const char* id,
                 if (*value != captured) {
                     *value = captured;
                     changed = true;
+                    s_hasUnsavedChanges = true;
                 }
                 UIKeyBindingCancelCapture();
                 break;
@@ -2245,16 +2575,13 @@ void UIDisabledSelect(const char* label, const char* previewText) {
     if (!ImGui::ItemAdd(bb, id))
         return;
 
-    const ImU32 frameCol = MixColor(kColPanelSoft, kColControl, 0.45f);
-    window->DrawList->AddRectFilled(bb.Min, bb.Max, IM_COL32(0x00, 0x00, 0x00, 0x2E), kControlRounding);
-    window->DrawList->AddRectFilled(ImVec2(bb.Min.x, bb.Min.y + 1.0f), bb.Max,
-                                    frameCol, kControlRounding);
-    window->DrawList->AddRect(bb.Min, bb.Max,
-                              MixColor(kColStrokeDark, kColStroke, 0.25f),
-                              kControlRounding, 0, 1.0f);
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const ImU32 frameCol = UI::Apple::WithAlpha(kColControl, 0.52f);
+    UI::Apple::DrawGlassSurface(window->DrawList, bb.Min, bb.Max, UI::Theme::kRadiusControl * scale,
+                                frameCol, 0, UI::Apple::WithAlpha(kColHairline, 0.72f), 0.0f);
 
     const ImVec2 textSize = ImGui::CalcTextSize(previewText);
-    const ImVec2 textPos(bb.Min.x + 8.0f, bb.Min.y + (height - textSize.y) * 0.5f);
+    const ImVec2 textPos(bb.Min.x + 10.0f * scale, bb.Min.y + (height - textSize.y) * 0.5f);
     ImGui::PushClipRect(bb.Min, bb.Max, true);
     window->DrawList->AddText(textPos, kColTextDim, previewText);
     ImGui::PopClipRect();
@@ -2345,66 +2672,86 @@ bool UIPredictionAlgorithmSelect(const char* label, int* algorithm) {
 }
 
 // =====================================================================
-// UISegmented  --  Row of buttons, active one gets accent background.
-//                  Returns the new active index (or old if unchanged).
+// UISegmented  --  Apple segmented pill control with spring-sliding active pill.
 // =====================================================================
 static int UISegmented(const char* items[], int itemCount, int active) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (itemCount <= 0) return active;
 
-    float width  = ImGui::GetContentRegionAvail().x;
-    float height = (itemCount <= 5) ? 21.0f : 17.0f;
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float width  = ImGui::GetContentRegionAvail().x;
+    const float height = (itemCount <= 5) ? (25.0f * scale) : (21.0f * scale);
+    const float pad = 2.0f * scale;
+    const float round = UI::Theme::kRadiusNavPill * scale;
+    const float segRound = UI::Theme::kRadiusControl * scale;
 
-    ImVec2 pos = window->DC.CursorPos;
+    const ImVec2 pos = window->DC.CursorPos;
+    const ImVec2 end(pos.x + width, pos.y + height);
+    auto* draw = window->DrawList;
+    auto& springs = UI::Apple::Springs();
 
-    window->DrawList->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height),
-                                    kColControl, kControlRounding);
-    window->DrawList->AddRect(pos, ImVec2(pos.x + width, pos.y + height),
-                              kColStrokeDark, kControlRounding, 0, 1.0f);
+    ImDrawListSplitter splitter;
+    splitter.Split(draw, 2);
+    splitter.SetCurrentChannel(draw, 0);
+    draw->AddRectFilled(pos, end, kColControl, round);
+    draw->AddRect(pos, end, kColHairline, round, 0, UI::Apple::Context().BorderThickness(1.0f));
 
-    float segW = width / itemCount;
-    int   result = active;
+    const float innerW = (std::max)(1.0f, width - pad * 2.0f);
+    const float segW = innerW / static_cast<float>(itemCount);
+    int result = active;
 
+    splitter.SetCurrentChannel(draw, 1);
     for (int i = 0; i < itemCount; i++) {
-        ImVec2 segMin(pos.x + i * segW, pos.y);
-        ImVec2 segMax(pos.x + (i + 1) * segW, pos.y + height);
+        const ImVec2 segMin(pos.x + pad + i * segW, pos.y + pad);
+        const ImVec2 segMax(segMin.x + segW, end.y - pad);
 
         ImGui::SetCursorScreenPos(segMin);
         ImGui::PushID(i);
-        ImGui::InvisibleButton("##seg", ImVec2(segW, height));
-        bool hovered = ImGui::IsItemHovered();
+        ImGui::InvisibleButton("##seg", ImVec2(segW, segMax.y - segMin.y));
+        const ImGuiID segId = ImGui::GetItemID();
+        const bool hovered = ImGui::IsItemHovered();
         if (ImGui::IsItemClicked())
             result = i;
         ImGui::PopID();
 
-        float hoverT = VisualTransition(window->GetID(items[i]) ^ 0x7791, hovered, 16.0f);
-        if (hovered && i != active) {
-            window->DrawList->AddRectFilled(ImVec2(segMin.x + 1.0f, segMin.y + 1.0f),
-                                            ImVec2(segMax.x - 1.0f, segMax.y - 1.0f),
-                                            MixColor(IM_COL32(0x00, 0x00, 0x00, 0x00),
-                                                     kColControlHover, hoverT),
-                                            kControlRounding);
-        }
-        if (i == active) {
-            window->DrawList->AddRectFilled(ImVec2(segMin.x + 1.0f, segMin.y + 1.0f),
-                                            ImVec2(segMax.x - 1.0f, segMax.y - 1.0f),
-                                            kColAccent, kControlRounding);
-            window->DrawList->AddLine(ImVec2(segMin.x + 5.0f, segMin.y + 1.0f),
-                                      ImVec2(segMax.x - 5.0f, segMin.y + 1.0f),
-                                      IM_COL32(0xff, 0xff, 0xff, 0x28), 1.0f);
+        const ImU32 hoverBg = springs.StepColorU32(
+            segId ^ 0x7791u,
+            (hovered && i != active) ? UI::Apple::WithAlpha(kColControlHover, 0.72f) : 0, 0.12f);
+        if (i != active && (hoverBg & IM_COL32_A_MASK) > 2) {
+            splitter.SetCurrentChannel(draw, 0);
+            draw->AddRectFilled(segMin, segMax, hoverBg, segRound);
+            splitter.SetCurrentChannel(draw, 1);
         }
 
         const char* txt = items[i];
-        ImVec2 tsz = ImGui::CalcTextSize(txt);
-        ImVec2 txtPos(segMin.x + (segW - tsz.x) * 0.5f,
-                      segMin.y + (height - tsz.y) * 0.5f);
-        ImU32 txtCol = (i == active)
-            ? IM_COL32(0xff, 0xff, 0xff, 0xFF)
-            : MixColor(kColTextMuted, kColText, hoverT);
-        window->DrawList->AddText(txtPos, txtCol, txt);
+        ImFont* f = (i == active) ? UI::Theme::ResolveFont(UI::Theme::gFontBodyBold)
+                                  : UI::Theme::ResolveFont(UI::Theme::gFontBody);
+        const float fs = ScaledFontPx(f, 14.5f);
+        const ImVec2 tsz = (f ? f : ImGui::GetFont())->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt);
+        const ImVec2 txtPos(segMin.x + (segW - tsz.x) * 0.5f,
+                            segMin.y + (segMax.y - segMin.y - tsz.y) * 0.5f);
+        const ImU32 txtCol = springs.StepColorU32(
+            segId ^ 0x7792u,
+            (i == active) ? kColTextOnAccent : (hovered ? kColTextVibrant : kColTextMuted), 0.13f);
+        draw->AddText(f ? f : ImGui::GetFont(), fs, txtPos, txtCol, txt);
     }
 
-    ImGui::Dummy(ImVec2(0.0f, height + 8.0f));
+    const int clampedActive = ImClamp(active, 0, itemCount - 1);
+    const ImGuiID pillXId = window->GetID("##AppleSegPillX") ^ static_cast<ImGuiID>(itemCount * 2654435761u);
+    const float animLocalX = springs.StepReducedMotionAware(
+        pillXId, pad + clampedActive * segW,
+        UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Spatial);
+    splitter.SetCurrentChannel(draw, 0);
+    UI::Apple::DrawGlassSurface(
+        draw,
+        ImVec2(pos.x + animLocalX, pos.y + pad),
+        ImVec2(pos.x + animLocalX + segW, end.y - pad),
+        segRound,
+        kColAccent, IM_COL32(255, 255, 255, 72), IM_COL32(255, 255, 255, 42), 0.45f);
+    splitter.Merge(draw);
 
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::Dummy(ImVec2(width, height + 6.0f * scale));
     return result;
 }
 
@@ -2534,18 +2881,21 @@ bool UIActionSlotEnabledCheckbox(ActionSlotKind kind,
 }
 
 bool UIColorEdit(const char* label, ImVec4* value, float labelWidthPx) {
-    SettingRow(label,labelWidthPx);
-    return UI::ColorPicker(label,*value);
+    SettingRow(label, labelWidthPx);
+    const bool changed = UI::ColorPicker(label, *value);
+    if (changed)
+        s_hasUnsavedChanges = true;
+    return changed;
 }
 
 // =====================================================================
-// DrawDivider  --  Thin separator line matching React .divider
+// DrawDivider  --  Refined hairline separator (light & dark adaptive)
 // =====================================================================
 static void DrawDivider() {
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float width = ImGui::GetContentRegionAvail().x;
     ImGui::GetWindowDrawList()->AddLine(
-        pos, ImVec2(pos.x + width, pos.y), IM_COL32(0x08, 0x09, 0x0b, 0xB8));
+        pos, ImVec2(pos.x + width, pos.y), kColRowDivider, 1.0f);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
 }
 
@@ -2729,55 +3079,286 @@ void DrawRuntimeReadinessDetails() {
 
 static void DrawHeroStrip(int selectedIndex, bool includeCurrent,
                           const std::function<void(int)>& selectHero) {
-    const float browseSize = ControlHeight() + 6;
-    const float stripWidth = (std::max)(1.0f, ImGui::GetContentRegionAvail().x - browseSize - 8);
-    ImGui::BeginChild("HeroStrip", ImVec2(stripWidth, 82), false,
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float cardW = 50.0f * scale;
+    const float cardH = 56.0f * scale;
+    const float cardGap = 7.0f * scale;
+    const float stripH = cardH + 18.0f * scale;
+    const float browseSize = (std::max)(ControlHeight() + 6.0f * scale, 34.0f * scale);
+    const float stripWidth = (std::max)(1.0f, ImGui::GetContentRegionAvail().x - browseSize - 8.0f * scale);
+    auto& springs = UI::Apple::Springs();
+
+    // Per-strip momentum & rubber-band scroll physics (§4, §6, §9)
+    struct HeroStripPhysics {
+        float targetScrollX = 0.0f;
+        float velocityX = 0.0f;
+        float rubberX = 0.0f;
+        bool initialized = false;
+    };
+    static std::unordered_map<ImGuiID, HeroStripPhysics> s_stripPhysics;
+
+    const ImGuiID stripKey = ImGui::GetID("##AppleHeroStripPhys");
+    auto& phys = s_stripPhysics[stripKey];
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f * scale, 6.0f * scale));
+    ImGui::BeginChild("HeroStrip", ImVec2(stripWidth, stripH), ImGuiChildFlags_AlwaysUseWindowPadding,
         ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    auto* stripState = ImGui::GetStateStorage();
-    const ImGuiID lastSelectionId = ImGui::GetID("##lastHero");
-    const int lastSelection = stripState->GetInt(lastSelectionId, -1);
-    const ImGuiID wheelOwner = ImGui::GetID("##heroWheel");
-    if (ImGui::IsWindowHovered()) {
-        // Reserve both wheel axes for this strip so the settings page stays still.
-        ImGui::SetKeyOwner(ImGuiKey_MouseWheelY, wheelOwner);
-        ImGui::SetKeyOwner(ImGuiKey_MouseWheelX, wheelOwner);
-        const auto& io = ImGui::GetIO();
-        if (!io.KeyCtrl && (io.MouseWheel != 0 || io.MouseWheelH != 0))
-            ImGui::SetScrollX(ImGui::GetScrollX() - (io.MouseWheel + io.MouseWheelH) * 120.0f);
-    }
-    const int firstHero = includeCurrent ? 0 : 1;
-    for (int i = firstHero; i < IM_ARRAYSIZE(kHeroOptions); ++i) {
-        if (i != firstHero) ImGui::SameLine(0, 8);
-        const auto& hero = kHeroOptions[i];
-        ImGui::PushID(i);
-        const bool selected = selectedIndex == i;
-        const auto pos = ImGui::GetCursorScreenPos();
-        if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(kColAccentDark));
-        if (ImGui::Button("##hero", ImVec2(52,58))) selectHero(i);
-        if (selected) ImGui::PopStyleColor();
+    {
+        auto* stripState = ImGui::GetStateStorage();
+        const ImGuiID lastSelectionId = ImGui::GetID("##lastHero");
+        const int lastSelection = stripState->GetInt(lastSelectionId, -1);
+        const ImGuiID wheelOwner = ImGui::GetID("##heroWheel");
+
+        const int firstHero = includeCurrent ? 0 : 1;
+        const int heroCount = (std::max)(0, IM_ARRAYSIZE(kHeroOptions) - firstHero);
+        const ImVec2 stripWinSize = ImGui::GetWindowSize();
+        const float estContentW = heroCount > 0
+            ? (static_cast<float>(heroCount) * cardW + static_cast<float>(heroCount - 1) * cardGap + 8.0f * scale)
+            : 0.0f;
+        const float estScrollMaxX = (std::max)(0.0f, estContentW - stripWinSize.x);
+        const float scrollMaxX = (std::max)((std::max)(0.0f, ImGui::GetScrollMaxX()), estScrollMaxX);
+        const float currentScrollX = ImGui::GetScrollX();
+        if (!phys.initialized) {
+            phys.targetScrollX = currentScrollX;
+            phys.initialized = true;
+        }
+        // Sync if user dragged the scrollbar directly (snap spring too so it never fights the thumb drag)
+        if (std::fabs(currentScrollX - std::clamp(phys.targetScrollX, 0.0f, scrollMaxX)) > 2.0f &&
+            std::fabs(phys.velocityX) < 1.0f && ImGui::IsMouseDown(0)) {
+            phys.targetScrollX = currentScrollX;
+            springs.Snap(stripKey ^ 0x4503u, currentScrollX);
+        }
+
+        const float dt = UI::Apple::ResolveFrameDt(-1.0f);
+        bool wheeled = false;
+        if (ImGui::IsWindowHovered()) {
+            // Reserve both wheel axes for this strip so the settings page stays still.
+            ImGui::SetKeyOwner(ImGuiKey_MouseWheelY, wheelOwner);
+            ImGui::SetKeyOwner(ImGuiKey_MouseWheelX, wheelOwner);
+            const auto& io = ImGui::GetIO();
+            if (!io.KeyCtrl && (io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f)) {
+                const float impulse = -(io.MouseWheel + io.MouseWheelH) * 145.0f * scale;
+                phys.targetScrollX += impulse;
+                phys.velocityX = impulse * 4.5f;
+                wheeled = true;
+            }
+        }
+
+        // Rubber-band overshoot past [0, scrollMaxX] & spring bounce back (§9)
+        if (phys.targetScrollX < 0.0f) {
+            phys.rubberX = UI::Apple::Rubberband(-phys.targetScrollX, 42.0f * scale, 0.55f);
+            springs.Snap(stripKey ^ 0x4502u, phys.rubberX);
+            if (!wheeled) {
+                phys.targetScrollX = springs.StepReducedMotionAware(
+                    stripKey ^ 0x4501u, 0.0f, UI::Apple::kSpringMomentum, dt, UI::Apple::MotionChannel::Spatial);
+            } else {
+                springs.Snap(stripKey ^ 0x4501u, phys.targetScrollX);
+            }
+        } else if (phys.targetScrollX > scrollMaxX) {
+            phys.rubberX = -UI::Apple::Rubberband(phys.targetScrollX - scrollMaxX, 42.0f * scale, 0.55f);
+            springs.Snap(stripKey ^ 0x4502u, phys.rubberX);
+            if (!wheeled) {
+                phys.targetScrollX = springs.StepReducedMotionAware(
+                    stripKey ^ 0x4501u, scrollMaxX, UI::Apple::kSpringMomentum, dt, UI::Apple::MotionChannel::Spatial);
+            } else {
+                springs.Snap(stripKey ^ 0x4501u, phys.targetScrollX);
+            }
+        } else {
+            phys.rubberX = springs.StepReducedMotionAware(
+                stripKey ^ 0x4502u, 0.0f, UI::Apple::kSpringSnappy, dt, UI::Apple::MotionChannel::Spatial);
+            springs.Snap(stripKey ^ 0x4501u, phys.targetScrollX);
+        }
+
+        if (UI::Apple::Context().reducedMotion) {
+            phys.targetScrollX = std::clamp(phys.targetScrollX, 0.0f, scrollMaxX);
+            phys.rubberX = 0.0f;
+            ImGui::SetScrollX(phys.targetScrollX);
+        } else {
+            const float clampedTarget = std::clamp(phys.targetScrollX, 0.0f, scrollMaxX);
+            const float nextScroll = springs.Step(stripKey ^ 0x4503u, clampedTarget, UI::Apple::kSpringSnappy, dt);
+            ImGui::SetScrollX(nextScroll);
+        }
+        phys.velocityX *= std::exp(-8.0f * dt);
+
         auto* draw = ImGui::GetWindowDrawList();
-        if (auto* avatar = HeroAvatarForOption(hero))
-            draw->AddImage(reinterpret_cast<ImTextureID>(avatar), ImVec2(pos.x+4,pos.y+4), ImVec2(pos.x+48,pos.y+48));
-        else draw->AddText(ImVec2(pos.x+6,pos.y+18), kColText, hero.heroId ? "?" : L("All"));
-        if (selected) draw->AddRectFilled(ImVec2(pos.x+4,pos.y+53), ImVec2(pos.x+48,pos.y+56), kColAccent);
-        if (selected && lastSelection != i) ImGui::SetScrollHereX(.5f);
-        ImGui::SetItemTooltip("%s\n%s", HeroScopeName(hero), L("Scroll the mouse wheel to browse heroes."));
-        ImGui::PopID();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winSize = ImGui::GetWindowSize();
+        const float curScroll = ImGui::GetScrollX();
+
+        // 2-channel splitter so the spring-animated active selection frame + glow smoothly glides behind/around cards
+        ImDrawListSplitter stripSplit;
+        stripSplit.Split(draw, 2);
+        stripSplit.SetCurrentChannel(draw, 1);
+
+        bool foundSelected = false;
+        float selectedLocalX = 0.0f;
+        float selectedPosY = winPos.y + 6.0f * scale;
+
+        for (int i = firstHero; i < IM_ARRAYSIZE(kHeroOptions); ++i) {
+            if (i != firstHero) ImGui::SameLine(0.0f, cardGap);
+            const auto& hero = kHeroOptions[i];
+            ImGui::PushID(i);
+            const bool selected = (selectedIndex == i);
+            const ImVec2 basePos = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##hero", ImVec2(cardW, cardH)))
+                selectHero(i);
+            const ImGuiID tileId = ImGui::GetItemID();
+            const bool hovered = ImGui::IsItemHovered();
+            const bool active = ImGui::IsItemActive();
+
+            if (selected) {
+                foundSelected = true;
+                selectedLocalX = (basePos.x - winPos.x) + curScroll;
+                selectedPosY = basePos.y;
+                if (lastSelection != i) {
+                    const float desiredCenter = selectedLocalX - (winSize.x - cardW) * 0.5f;
+                    phys.targetScrollX = std::clamp(desiredCenter, 0.0f, scrollMaxX);
+                    if (lastSelection < 0 || UI::Apple::Context().reducedMotion) {
+                        springs.Snap(stripKey ^ 0x4503u, phys.targetScrollX);
+                        ImGui::SetScrollX(phys.targetScrollX);
+                    }
+                }
+            }
+
+            const float cardScale = springs.StepReducedMotionAware(
+                tileId ^ 0x4E10u,
+                active ? 0.96f : (hovered ? 1.035f : 1.0f),
+                UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+            ImVec2 rMin(basePos.x + phys.rubberX, basePos.y);
+            ImVec2 rMax(rMin.x + cardW, rMin.y + cardH);
+            const ImVec2 center((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f);
+            UI::Apple::ScaleRectFromAnchor(rMin, rMax, center, cardScale);
+
+            const float round = UI::Theme::kRadiusNavPill * scale;
+            const ImU32 bgCol = springs.StepColorU32(
+                tileId ^ 0x4E11u,
+                selected ? kColNavSelected : (hovered ? kColCardBgHover : kColCardBg),
+                0.12f);
+            const ImU32 borderCol = springs.StepColorU32(
+                tileId ^ 0x4E12u,
+                selected ? UI::Apple::WithAlpha(kColAccent, 0.72f)
+                         : (hovered ? kColHairlineStrong : kColHairline),
+                0.12f);
+
+            UI::Apple::DrawGlassSurface(
+                draw, rMin, rMax, round, bgCol,
+                (hovered || selected) ? kColSpecularSubtle : 0,
+                borderCol, hovered ? 0.55f : 0.0f);
+
+            const float inset = 3.5f * scale * cardScale;
+            const float avSize = (rMax.x - rMin.x) - inset * 2.0f;
+            const ImVec2 avMin(rMin.x + inset, rMin.y + inset);
+            const ImVec2 avMax(avMin.x + avSize, avMin.y + avSize);
+            if (auto* avatar = HeroAvatarForOption(hero)) {
+                draw->AddImageRounded(reinterpret_cast<ImTextureID>(avatar), avMin, avMax,
+                                      ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, UI::Theme::kRadiusControl * scale);
+            } else {
+                draw->AddRectFilled(avMin, avMax, kColControl, UI::Theme::kRadiusControl * scale);
+                const char* txt = hero.heroId ? "?" : L("All");
+                ImFont* f = UI::Theme::ResolveFont(UI::Theme::gFontBodyBold);
+                const float fs = ScaledFontPx(f, 14.0f);
+                const ImVec2 tsz = (f ? f : ImGui::GetFont())->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt);
+                draw->AddText(f ? f : ImGui::GetFont(), fs,
+                              ImVec2(avMin.x + (avSize - tsz.x) * 0.5f, avMin.y + (avSize - tsz.y) * 0.5f),
+                              selected ? kColTextVibrant : kColText, txt);
+            }
+
+            if (selected) {
+                const float dotW = 12.0f * scale;
+                const float dotH = 2.4f * scale;
+                draw->AddRectFilled(
+                    ImVec2(center.x - dotW * 0.5f, rMax.y - dotH - 2.0f * scale),
+                    ImVec2(center.x + dotW * 0.5f, rMax.y - 2.0f * scale),
+                    kColAccent, dotH * 0.5f);
+            }
+
+            ImGui::SetItemTooltip("%s\n%s", HeroScopeName(hero), L("Scroll the mouse wheel to browse heroes."));
+            ImGui::PopID();
+        }
+
+        // Restrained spring-gliding active selection ring on channel 0
+        if (foundSelected) {
+            const float animLocalX = springs.StepReducedMotionAware(
+                stripKey ^ 0x4E20u, selectedLocalX,
+                UI::Apple::kSpringSnappy, dt, UI::Apple::MotionChannel::Spatial);
+            const float frameX = winPos.x + animLocalX - curScroll + phys.rubberX;
+            const ImVec2 fMin(frameX - 1.5f * scale, selectedPosY - 1.5f * scale);
+            const ImVec2 fMax(frameX + cardW + 1.5f * scale, selectedPosY + cardH + 1.5f * scale);
+            stripSplit.SetCurrentChannel(draw, 0);
+            draw->AddRect(fMin, fMax, kColAccent, (UI::Theme::kRadiusNavPill + 1.5f) * scale, 0, 1.6f);
+        }
+
+        stripSplit.Merge(draw);
+
+        // Smooth left & right horizontal scroll-edge fade masks into Tier-1 canvas (§12)
+        if (scrollMaxX > 1.0f) {
+            const float fadeW = 28.0f * scale;
+            const ImU32 solid = UI::Apple::SetAlpha(kColCanvasBg, 245);
+            const ImU32 clear = UI::Apple::SetAlpha(kColCanvasBg, 0);
+            const float leftFactor = std::clamp(curScroll / 16.0f, 0.0f, 1.0f);
+            if (leftFactor > 0.01f) {
+                const ImU32 lCol = UI::Apple::WithAlpha(solid, leftFactor);
+                draw->AddRectFilledMultiColor(
+                    winPos, ImVec2(winPos.x + fadeW, winPos.y + winSize.y - 8.0f * scale),
+                    lCol, clear, clear, lCol);
+            }
+            const float rightFactor = std::clamp((scrollMaxX - curScroll) / 16.0f, 0.0f, 1.0f);
+            if (rightFactor > 0.01f) {
+                const ImU32 rCol = UI::Apple::WithAlpha(solid, rightFactor);
+                draw->AddRectFilledMultiColor(
+                    ImVec2(winPos.x + winSize.x - fadeW, winPos.y),
+                    ImVec2(winPos.x + winSize.x, winPos.y + winSize.y - 8.0f * scale),
+                    clear, rCol, rCol, clear);
+            }
+        }
+
+        if (winSize.x > 1.0f)
+            stripState->SetInt(lastSelectionId, selectedIndex);
     }
-    stripState->SetInt(lastSelectionId, selectedIndex);
     ImGui::EndChild();
-    ImGui::SameLine(0, 8);
-    const auto pos = ImGui::GetCursorScreenPos();
-    if (ImGui::Button("##browseHeroes", ImVec2(browseSize,browseSize))) ImGui::OpenPopup("TypePickerPopup");
+    ImGui::PopStyleVar();
+
+    ImGui::SameLine(0.0f, 10.0f * scale);
+    const ImVec2 browsePos = ImGui::GetCursorScreenPos();
+    const ImVec2 alignedPos(browsePos.x, browsePos.y + (cardH - browseSize) * 0.5f + 6.0f * scale);
+    ImGui::SetCursorScreenPos(alignedPos);
+    if (ImGui::InvisibleButton("##browseHeroes", ImVec2(browseSize, browseSize)))
+        ImGui::OpenPopup("TypePickerPopup");
+    const ImGuiID browseId = ImGui::GetItemID();
+    const bool bHovered = ImGui::IsItemHovered();
+    const bool bActive = ImGui::IsItemActive();
+
+    const float bScale = springs.StepReducedMotionAware(
+        browseId ^ 0x4B10u, bActive ? 0.94f : (bHovered ? 1.04f : 1.0f),
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+    const ImU32 bFill = springs.StepColorU32(
+        browseId ^ 0x4B11u, bActive ? kColControlHot : (bHovered ? kColCardBgHover : kColCardBg), 0.13f);
+    const ImU32 bBorder = springs.StepColorU32(
+        browseId ^ 0x4B12u, bHovered ? kColHairlineStrong : kColHairline, 0.13f);
+    const ImU32 bGlyph = springs.StepColorU32(
+        browseId ^ 0x4B13u, bHovered ? kColAccent : kColTextMuted, 0.13f);
+
+    ImVec2 bMin = alignedPos;
+    ImVec2 bMax(alignedPos.x + browseSize, alignedPos.y + browseSize);
+    UI::Apple::ScaleRectFromAnchor(bMin, bMax, ImVec2((bMin.x + bMax.x) * 0.5f, (bMin.y + bMax.y) * 0.5f), bScale);
     auto* draw = ImGui::GetWindowDrawList();
-    const float origin = (browseSize - 16) * .5f;
-    for (int y=0;y<2;++y) for (int x=0;x<2;++x) {
-        const ImVec2 p(pos.x+origin+x*9, pos.y+origin+y*9);
-        draw->AddRect(p,ImVec2(p.x+6,p.y+6),kColTextMuted,1);
+    UI::Apple::DrawGlassSurface(draw, bMin, bMax, UI::Theme::kRadiusNavPill * scale, bFill, kColSpecularSubtle, bBorder, bHovered ? 0.45f : 0.0f);
+
+    const float gSpan = 15.0f * scale * bScale;
+    const float gCell = 6.0f * scale * bScale;
+    const float gStep = gSpan - gCell;
+    const float gx0 = (bMin.x + bMax.x - gSpan) * 0.5f;
+    const float gy0 = (bMin.y + bMax.y - gSpan) * 0.5f;
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            const ImVec2 p(gx0 + x * gStep, gy0 + y * gStep);
+            draw->AddRect(p, ImVec2(p.x + gCell, p.y + gCell), bGlyph, 1.8f * scale, 0, 1.35f * scale);
+        }
     }
     ImGuiContext& g = *ImGui::GetCurrentContext();
-    IMGUI_TEST_ENGINE_ITEM_INFO(ImGui::GetItemID(),"Browse all heroes",g.LastItemData.StatusFlags);
-    ImGui::SetItemTooltip("%s",L("Browse all heroes"));
+    IMGUI_TEST_ENGINE_ITEM_INFO(browseId, "Browse all heroes", g.LastItemData.StatusFlags);
+    ImGui::SetItemTooltip("%s", L("Browse all heroes"));
     TypePickerPanel(selectedIndex, includeCurrent, selectHero);
 }
 
@@ -2801,7 +3382,7 @@ struct HeroContextToolbarLayout {
 
 static HeroContextToolbarLayout MeasureHeroContextToolbar(float height) {
     HeroContextToolbarLayout layout;
-    const float scale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const uint64_t heroId = DetectedLocalHeroId();
     const std::string detectedName = HeroDisplayNameForId(heroId);
     layout.heroName = L(detectedName.c_str());
@@ -2812,10 +3393,14 @@ static HeroContextToolbarLayout MeasureHeroContextToolbar(float height) {
     layout.followLabel = zh ? "跟随" : "Follow";
 
     const float padL = 7.0f * scale;
-    const float padR = 10.0f * scale;
-    const float avatarBox = height - 10.0f * scale;
-    const float switchW = 28.0f * scale;
-    const float nameW = ImGui::CalcTextSize(layout.heroName.c_str()).x;
+    const float padR = 9.0f * scale;
+    const float avatarBox = height - 9.0f * scale;
+    const float switchW = 30.0f * scale;
+    ImFont* nameFont = UI::Theme::ResolveFont(UI::Theme::gFontBodyBold);
+    const float namePx = ScaledFontPx(nameFont, 14.5f);
+    const float nameW = nameFont
+        ? nameFont->CalcTextSizeA(namePx, FLT_MAX, 0.0f, layout.heroName.c_str()).x
+        : ImGui::CalcTextSize(layout.heroName.c_str()).x;
     const float followW = ImGui::CalcTextSize(layout.followLabel.c_str()).x;
     layout.pillWidth = padL + avatarBox + 8.0f * scale + nameW + 10.0f * scale + 1.0f +
                        10.0f * scale + followW + 8.0f * scale + switchW + padR;
@@ -2824,14 +3409,16 @@ static HeroContextToolbarLayout MeasureHeroContextToolbar(float height) {
 
 static void DrawHeroContextToolbar(float height, bool /*stacked*/) {
     const auto layout = MeasureHeroContextToolbar(height);
-    const float scale = (std::max)(1.0f, ImGui::GetFontSize() / 15.0f);
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
     const bool following = UI::state.followDetectedHero;
     const bool zh = OW::Config::uiLanguage == OW::Config::kUiLanguageChineseSimplified;
 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const ImVec2 size(layout.pillWidth, height);
     const bool pressed = ImGui::InvisibleButton("###FollowCurrentHero", size);
+    const ImGuiID pillId = ImGui::GetItemID();
     const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
     if (pressed) {
         UI::state.followDetectedHero = !following;
         if (UI::state.followDetectedHero) {
@@ -2839,34 +3426,47 @@ static void DrawHeroContextToolbar(float height, bool /*stacked*/) {
             SyncSelectedTypeWithDetectedHero();
         }
     }
+    const bool followingNow = UI::state.followDetectedHero;
     ImGui::SetItemTooltip("%s: %s\n%s",
         L("Current"), layout.heroName.c_str(),
         zh ? "点击切换是否自动跟随当前对局英雄" : "Click to toggle auto-following the active in-game hero");
 
-    auto* draw = ImGui::GetWindowDrawList();
-    const ImVec2 end(pos.x + size.x, pos.y + size.y);
-    const float rounding = 8.0f * scale;
-    const ImVec4 acc = ImGui::ColorConvertU32ToFloat4(kColAccent);
-    const ImU32 bgCol = following
-        ? ImGui::ColorConvertFloat4ToU32(ImVec4(acc.x, acc.y, acc.z, hovered ? 0.17f : 0.11f))
-        : (hovered ? kColControlHover : kColControl);
-    const ImU32 borderCol = following
-        ? ImGui::ColorConvertFloat4ToU32(ImVec4(acc.x, acc.y, acc.z, hovered ? 0.72f : 0.52f))
-        : kColStroke;
-    draw->AddRectFilled(pos, end, bgCol, rounding);
-    draw->AddRect(pos, end, borderCol, rounding, 0, 1.0f);
+    auto& springs = UI::Apple::Springs();
+    const float pressScale = springs.StepReducedMotionAware(
+        pillId ^ 0x4C01u, active ? 0.975f : 1.0f,
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
 
-    float x = pos.x + 7.0f * scale;
-    const float avatarBox = height - 10.0f * scale;
-    const ImVec2 avMin(x, pos.y + (height - avatarBox) * 0.5f);
+    const bool isLight = UI::Apple::Context().isLightTheme;
+    const ImU32 targetBg = followingNow
+        ? UI::Apple::LerpColorU32(kColCardBg, kColNavSelected, hovered ? 0.85f : 0.45f)
+        : (hovered ? kColControlHover : kColCardBg);
+    const ImU32 targetBorder = followingNow
+        ? UI::Apple::LerpColorU32(kColHairline, kColAccent, hovered ? 0.58f : 0.38f)
+        : (hovered ? kColHairlineStrong : kColHairline);
+    const ImU32 bgCol = springs.StepColorU32(pillId ^ 0x4C02u, targetBg, 0.13f);
+    const ImU32 borderCol = springs.StepColorU32(pillId ^ 0x4C03u, targetBorder, 0.13f);
+
+    ImVec2 rMin = pos;
+    ImVec2 rMax(pos.x + size.x, pos.y + size.y);
+    UI::Apple::ScaleRectFromAnchor(rMin, rMax, ImVec2((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f), pressScale);
+
+    auto* draw = ImGui::GetWindowDrawList();
+    const float rounding = UI::Theme::kRadiusNavPill * scale;
+    UI::Apple::DrawGlassSurface(draw, rMin, rMax, rounding, bgCol, kColSpecularSubtle, borderCol, hovered ? 0.35f : 0.0f);
+
+    const float curH = rMax.y - rMin.y;
+    const float midY = (rMin.y + rMax.y) * 0.5f;
+    float x = rMin.x + 7.0f * scale;
+    const float avatarBox = (std::max)(16.0f, curH - 9.0f * scale);
+    const ImVec2 avMin(x, midY - avatarBox * 0.5f);
     const ImVec2 avMax(avMin.x + avatarBox, avMin.y + avatarBox);
     if (layout.avatar) {
         draw->AddImageRounded(reinterpret_cast<ImTextureID>(layout.avatar), avMin, avMax,
-            ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 5.0f * scale);
-        draw->AddRect(avMin, avMax, IM_COL32(255, 255, 255, 34), 5.0f * scale);
+            ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, UI::Theme::kRadiusControl * scale);
+        draw->AddRect(avMin, avMax, kColHairlineStrong, UI::Theme::kRadiusControl * scale, 0, 1.0f);
     } else {
-        draw->AddRectFilled(avMin, avMax, kColPanel, 5.0f * scale);
-        draw->AddRect(avMin, avMax, kColStroke, 5.0f * scale);
+        draw->AddRectFilled(avMin, avMax, kColControl, UI::Theme::kRadiusControl * scale);
+        draw->AddRect(avMin, avMax, kColHairline, UI::Theme::kRadiusControl * scale);
         const char* badge = layout.detected ? "•" : "?";
         const ImVec2 bsz = ImGui::CalcTextSize(badge);
         draw->AddText(ImVec2(avMin.x + (avatarBox - bsz.x) * 0.5f, avMin.y + (avatarBox - bsz.y) * 0.5f),
@@ -2874,29 +3474,57 @@ static void DrawHeroContextToolbar(float height, bool /*stacked*/) {
     }
     x += avatarBox + 8.0f * scale;
 
-    const ImVec2 nameSize = ImGui::CalcTextSize(layout.heroName.c_str());
-    draw->AddText(ImVec2(x, pos.y + (height - nameSize.y) * 0.5f),
-                  layout.detected ? kColText : kColTextDim, layout.heroName.c_str());
+    ImFont* nameFont = UI::Theme::ResolveFont(UI::Theme::gFontBodyBold);
+    const float namePx = ScaledFontPx(nameFont, 14.5f);
+    const ImVec2 nameSize = nameFont
+        ? nameFont->CalcTextSizeA(namePx, FLT_MAX, 0.0f, layout.heroName.c_str())
+        : ImGui::CalcTextSize(layout.heroName.c_str());
+    draw->AddText(nameFont ? nameFont : ImGui::GetFont(), namePx,
+                  ImVec2(x, midY - nameSize.y * 0.5f),
+                  layout.detected ? kColTextVibrant : kColTextDim, layout.heroName.c_str());
     x += nameSize.x + 10.0f * scale;
 
-    draw->AddLine(ImVec2(x, pos.y + 8.0f * scale), ImVec2(x, end.y - 8.0f * scale), kColStroke, 1.0f);
+    draw->AddLine(ImVec2(x, rMin.y + 7.0f * scale), ImVec2(x, rMax.y - 7.0f * scale), kColRowDivider, 1.0f);
     x += 11.0f * scale;
 
     const ImVec2 flSize = ImGui::CalcTextSize(layout.followLabel.c_str());
-    draw->AddText(ImVec2(x, pos.y + (height - flSize.y) * 0.5f),
-                  following ? kColTextMuted : kColTextDim, layout.followLabel.c_str());
+    draw->AddText(ImVec2(x, midY - flSize.y * 0.5f),
+                  followingNow ? kColText : kColTextDim, layout.followLabel.c_str());
     x += flSize.x + 8.0f * scale;
 
-    const float switchW = 28.0f * scale;
-    const float switchH = 16.0f * scale;
-    const ImVec2 swMin(x, pos.y + (height - switchH) * 0.5f);
+    // Compact NeverLose 30x18 (kRadiusToggle = 9px) Apple spring toggle
+    const float switchW = 30.0f * scale;
+    const float switchH = 18.0f * scale;
+    const ImVec2 swMin(x, midY - switchH * 0.5f);
     const ImVec2 swMax(swMin.x + switchW, swMin.y + switchH);
-    const ImU32 trackCol = following ? kColAccent : IM_COL32(62, 66, 76, 220);
-    draw->AddRectFilled(swMin, swMax, trackCol, switchH * 0.5f);
-    draw->AddRect(swMin, swMax, IM_COL32(255, 255, 255, following ? 55 : 28), switchH * 0.5f);
-    const float knobR = (switchH - 4.0f * scale) * 0.5f;
-    const float knobX = following ? (swMax.x - 2.0f * scale - knobR) : (swMin.x + 2.0f * scale + knobR);
-    draw->AddCircleFilled(ImVec2(knobX, swMin.y + switchH * 0.5f), knobR, IM_COL32_WHITE, 20);
+
+    const float swT = springs.StepReducedMotionAware(
+        pillId ^ 0x4C04u, followingNow ? 1.0f : 0.0f,
+        UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Spatial);
+    const float swSquish = springs.StepReducedMotionAware(
+        pillId ^ 0x4C05u, active ? 1.0f : 0.0f,
+        UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+    const ImU32 offTrack = isLight
+        ? UI::Apple::LerpColorU32(kColControl, kColHairlineStrong, 0.35f)
+        : kColControlHover;
+    const ImU32 trackCol = springs.StepColorU32(pillId ^ 0x4C06u, followingNow ? kColAccent : offTrack, 0.13f);
+    const float swR = UI::Theme::kRadiusToggle * scale;
+    draw->AddRectFilled(swMin, swMax, trackCol, swR);
+    draw->AddRect(swMin, swMax, followingNow ? UI::Apple::WithAlpha(kColAccentHot, 0.42f) : kColHairline, swR);
+
+    const float swInset = 2.0f * scale;
+    const float thumbH = switchH - swInset * 2.0f;
+    const float thumbW = thumbH + 3.0f * scale * swSquish;
+    const float travel = (std::max)(0.0f, (switchW - swInset * 2.0f) - thumbW);
+    const float thumbX = swMin.x + swInset + travel * swT;
+    draw->AddRectFilled(
+        ImVec2(thumbX, swMin.y + swInset + 1.0f * scale),
+        ImVec2(thumbX + thumbW, swMax.y - swInset + 1.2f * scale),
+        IM_COL32(0, 0, 0, isLight ? 40 : 78), thumbH * 0.5f);
+    draw->AddRectFilled(
+        ImVec2(thumbX, swMin.y + swInset),
+        ImVec2(thumbX + thumbW, swMax.y - swInset),
+        IM_COL32_WHITE, thumbH * 0.5f);
 }
 
 struct VisibilityStatusSummary {
@@ -2912,7 +3540,7 @@ static VisibilityStatusSummary BuildVisibilityStatusSummary(bool zh) {
     if (mode == static_cast<int>(UI::Preferences::VisibilityMode::Lite)) {
         out.shortLabel = zh ? "实体" : "Lite";
         out.detail = zh ? "仅实体 Vis · 零额外开销" : "Entity Vis only · zero overhead";
-        out.dotColor = IM_COL32(108, 214, 150, 255);
+        out.dotColor = kColSuccess;
         return out;
     }
     if (mode == static_cast<int>(UI::Preferences::VisibilityMode::Vision)) {
@@ -2924,18 +3552,18 @@ static VisibilityStatusSummary BuildVisibilityStatusSummary(bool zh) {
                             capStatus.state == V2::Vision::ServiceState::Starting;
         if (!capSettings.enabled || capStatus.state == V2::Vision::ServiceState::Stopped) {
             out.detail = zh ? "采集已停止 · 未收到画面" : "Capture stopped · no frames";
-            out.dotColor = IM_COL32(246, 179, 71, 255);
+            out.dotColor = kColWarning;
         } else if (capStatus.state == V2::Vision::ServiceState::Faulted) {
             out.detail = zh ? "采集失败 · 请检查设备" : "Capture faulted · check device";
-            out.dotColor = IM_COL32(242, 92, 110, 255);
+            out.dotColor = kColDanger;
         } else if (capStatus.state == V2::Vision::ServiceState::Starting || !capFrame) {
             out.detail = zh ? "采集连接中 · 等待画面" : "Capture starting · waiting";
-            out.dotColor = IM_COL32(246, 179, 71, 255);
+            out.dotColor = kColWarning;
         } else {
             char buf[96]{};
             std::snprintf(buf, sizeof(buf), zh ? "采集中 %.0f fps · Aim & Trigger" : "Capture %.0f fps · Aim & Trigger", capStatus.fps);
             out.detail = buf;
-            out.dotColor = IM_COL32(108, 214, 150, 255);
+            out.dotColor = kColSuccess;
         }
         return out;
     }
@@ -2946,16 +3574,16 @@ static VisibilityStatusSummary BuildVisibilityStatusSummary(bool zh) {
         const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
         if (embreeLoaded && serviceBound && sceneEpoch != 0) {
             out.detail = zh ? "Embree 静态 + UniCore 动态就绪" : "Embree static + UniCore dynamic ready";
-            out.dotColor = IM_COL32(108, 214, 150, 255);
+            out.dotColor = kColSuccess;
         } else if (embreeLoaded) {
             out.detail = zh ? "Embree 静态就绪 · 动态待绑定" : "Embree static ready · dynamic pending";
-            out.dotColor = IM_COL32(108, 214, 150, 255);
+            out.dotColor = kColSuccess;
         } else if (serviceBound && sceneEpoch != 0) {
             out.detail = zh ? "等待地图 .tri · UniCore 回退中" : "Waiting map .tri · UniCore fallback";
-            out.dotColor = IM_COL32(246, 179, 71, 255);
+            out.dotColor = kColWarning;
         } else {
             out.detail = zh ? "等待进局加载 Embree / UniCore" : "Waiting for Embree map / UniCore";
-            out.dotColor = IM_COL32(246, 179, 71, 255);
+            out.dotColor = kColWarning;
         }
         return out;
     }
@@ -2964,13 +3592,13 @@ static VisibilityStatusSummary BuildVisibilityStatusSummary(bool zh) {
     const uint64_t sceneEpoch = OW::RayRuntime::SceneEpoch();
     if (!serviceBound) {
         out.detail = zh ? "UniCore 服务未附着" : "UniCore service not attached";
-        out.dotColor = IM_COL32(242, 92, 110, 255);
+        out.dotColor = kColDanger;
     } else if (sceneEpoch == 0) {
         out.detail = zh ? "等待进局建立射线场景" : "Waiting for match ray scene";
-        out.dotColor = IM_COL32(246, 179, 71, 255);
+        out.dotColor = kColWarning;
     } else {
         out.detail = zh ? "6 引擎就绪 · 场景已绑定" : "6-engine ready · scene bound";
-        out.dotColor = IM_COL32(108, 214, 150, 255);
+        out.dotColor = kColSuccess;
     }
     return out;
 }
@@ -2984,56 +3612,79 @@ static void DrawNeverloseAccountPopup(
     bool zh)
 {
     auto* draw = ImGui::GetWindowDrawList();
+    auto& springs = UI::Apple::Springs();
     const float availW = ImGui::GetContentRegionAvail().x;
-    const float rowH = (std::max)(30.0f * scale, ImGui::GetFontSize() + 14.0f * scale);
+    const float rowH = (std::max)(31.0f * scale, ImGui::GetFontSize() + 14.0f * scale);
     const auto& username = V2::Launcher::username;
     const char* name = username.empty() ? "—" : username.c_str();
-    const ImU32 connColor = model.connected ? IM_COL32(108, 214, 150, 255) : IM_COL32(242, 92, 110, 255);
+    const ImU32 connColor = model.connected ? kColSuccess : kColDanger;
 
-    // ---- Header: compact avatar + username + Till: Lifetime + read-only region/version ----
+    ImFont* boldFont = UI::Theme::ResolveFont(UI::Theme::gFontBodyBold);
+    ImFont* capFont = UI::Theme::ResolveFont(UI::Theme::gFontCaption);
+    const float boldPx = ScaledFontPx(boldFont, 14.5f);
+    const float capPx = ScaledFontPx(capFont, 12.0f);
+
+    // ---- Identity Header: crisp avatar ring + bold username + Copy pill + semantic status ----
     {
         const ImVec2 hp = ImGui::GetCursorScreenPos();
-        const float av = 38.0f * scale;
+        const float av = 40.0f * scale;
         const ImVec2 avCenter(hp.x + 2.0f * scale + av * 0.5f, hp.y + av * 0.5f + 2.0f * scale);
         draw->AddCircleFilled(avCenter, av * 0.5f, kColControl, 28);
-        draw->AddCircle(avCenter, av * 0.5f, kColStroke, 28, 1.0f);
-        draw->AddCircleFilled(ImVec2(avCenter.x, avCenter.y - 4.5f * scale), 5.0f * scale, kColTextDim, 20);
-        draw->PathLineTo(ImVec2(avCenter.x - 9.0f * scale, avCenter.y + 8.5f * scale));
-        draw->PathBezierCubicCurveTo(ImVec2(avCenter.x - 8.2f * scale, avCenter.y + 0.5f * scale),
-            ImVec2(avCenter.x + 8.2f * scale, avCenter.y + 0.5f * scale),
-            ImVec2(avCenter.x + 9.0f * scale, avCenter.y + 8.5f * scale));
-        draw->PathBezierCubicCurveTo(ImVec2(avCenter.x + 4.5f * scale, avCenter.y + 11.2f * scale),
-            ImVec2(avCenter.x - 4.5f * scale, avCenter.y + 11.2f * scale),
-            ImVec2(avCenter.x - 9.0f * scale, avCenter.y + 8.5f * scale));
+        draw->AddCircle(avCenter, av * 0.5f, kColHairlineStrong, 28, 1.0f);
+        draw->AddCircleFilled(ImVec2(avCenter.x, avCenter.y - 4.6f * scale), 5.1f * scale, kColTextDim, 20);
+        draw->PathLineTo(ImVec2(avCenter.x - 9.2f * scale, avCenter.y + 8.7f * scale));
+        draw->PathBezierCubicCurveTo(ImVec2(avCenter.x - 8.4f * scale, avCenter.y + 0.5f * scale),
+            ImVec2(avCenter.x + 8.4f * scale, avCenter.y + 0.5f * scale),
+            ImVec2(avCenter.x + 9.2f * scale, avCenter.y + 8.7f * scale));
+        draw->PathBezierCubicCurveTo(ImVec2(avCenter.x + 4.6f * scale, avCenter.y + 11.4f * scale),
+            ImVec2(avCenter.x - 4.6f * scale, avCenter.y + 11.4f * scale),
+            ImVec2(avCenter.x - 9.2f * scale, avCenter.y + 8.7f * scale));
         draw->PathFillConvex(kColTextDim);
 
-        const float textX = hp.x + av + 11.0f * scale;
-        const float smallFs = ImGui::GetFontSize() * 0.82f;
+        const float textX = hp.x + av + 12.0f * scale;
         const char* copyTxt = zh ? "复制" : "Copy";
-        const float copyW = ImGui::CalcTextSize(copyTxt).x + 12.0f * scale;
-        const float copyH = ImGui::GetFontSize() + 4.0f * scale;
-        const float nameMaxX = hp.x + availW - copyW - 4.0f * scale;
+        const ImVec2 copyTxtSz = (capFont ? capFont : ImGui::GetFont())->CalcTextSizeA(capPx, FLT_MAX, 0.0f, copyTxt);
+        const float copyW = copyTxtSz.x + 14.0f * scale;
+        const float copyH = capPx + 8.0f * scale;
+        const float nameMaxX = hp.x + availW - copyW - 6.0f * scale;
 
-        draw->PushClipRect(ImVec2(textX, hp.y), ImVec2((std::max)(textX, nameMaxX), hp.y + 52.0f * scale), true);
-        draw->AddText(ImVec2(textX, hp.y), kColText, name);
-        draw->PopClipRect();
+        if (nameMaxX > textX) {
+            draw->PushClipRect(ImVec2(textX, hp.y), ImVec2(nameMaxX, hp.y + 52.0f * scale), true);
+            draw->AddText(boldFont ? boldFont : ImGui::GetFont(), boldPx, ImVec2(textX, hp.y), kColTextVibrant, name);
+            draw->PopClipRect();
+        }
 
-        ImGui::SetCursorScreenPos(ImVec2(hp.x + availW - copyW, hp.y - 1.0f * scale));
+        // Tactile pill Copy button
+        const ImVec2 copyPos(hp.x + availW - copyW, hp.y - 1.0f * scale);
+        ImGui::SetCursorScreenPos(copyPos);
         ImGui::BeginDisabled(username.empty());
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * scale, 1.0f * scale));
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColControlHover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColControlHot);
-        if (ImGui::Button(copyTxt, ImVec2(copyW, copyH))) {
+        if (ImGui::InvisibleButton("##copyUserId", ImVec2(copyW, copyH))) {
             ImGui::SetClipboardText(username.c_str());
             SetPersistenceStatus(true, zh ? "已复制用户 ID" : "Copied user ID");
         }
-        ImGui::PopStyleColor(3);
-        ImGui::PopStyleVar();
+        const ImGuiID copyId = ImGui::GetItemID();
+        const bool cHov = !username.empty() && ImGui::IsItemHovered();
+        const bool cAct = !username.empty() && ImGui::IsItemActive();
         ImGui::EndDisabled();
 
-        const float subY1 = hp.y + ImGui::GetFontSize() + 1.5f * scale;
-        draw->AddText(ImGui::GetFont(), smallFs, ImVec2(textX, subY1), kColTextDim, "Till: Lifetime");
+        const float cScale = springs.StepReducedMotionAware(
+            copyId ^ 0xC001u, cAct ? 0.94f : 1.0f,
+            UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+        const ImU32 cBg = springs.StepColorU32(
+            copyId ^ 0xC002u,
+            cAct ? kColControlHot : (cHov ? kColControlHover : UI::Apple::WithAlpha(kColControl, 0.72f)), 0.12f);
+        ImVec2 cMin = copyPos;
+        ImVec2 cMax(copyPos.x + copyW, copyPos.y + copyH);
+        UI::Apple::ScaleRectFromAnchor(cMin, cMax, ImVec2((cMin.x + cMax.x) * 0.5f, (cMin.y + cMax.y) * 0.5f), cScale);
+        UI::Apple::DrawGlassSurface(draw, cMin, cMax, UI::Theme::kRadiusControl * scale, cBg, kColSpecularSubtle,
+                                    cHov ? kColHairlineStrong : kColHairline, 0.0f);
+        draw->AddText(capFont ? capFont : ImGui::GetFont(), capPx,
+                      ImVec2(cMin.x + (cMax.x - cMin.x - copyTxtSz.x) * 0.5f,
+                             cMin.y + (cMax.y - cMin.y - copyTxtSz.y) * 0.5f),
+                      username.empty() ? kColTextDim : (cHov ? kColTextVibrant : kColTextMuted), copyTxt);
+
+        const float subY1 = hp.y + boldPx + 2.0f * scale;
+        draw->AddText(capFont ? capFont : ImGui::GetFont(), capPx, ImVec2(textX, subY1), kColTextDim, "Till: Lifetime");
 
         std::string connLine;
         if (model.connected && !model.region.empty()) {
@@ -3049,24 +3700,26 @@ static void DrawNeverloseAccountPopup(
         } else {
             connLine = zh ? "未连接" : "Disconnected";
         }
-        const float subY2 = subY1 + smallFs + 2.0f * scale;
-        draw->AddCircleFilled(ImVec2(textX + 3.2f * scale, subY2 + smallFs * 0.52f), 3.0f * scale, connColor, 16);
-        draw->PushClipRect(ImVec2(textX + 9.0f * scale, subY2 - 2.0f), ImVec2(hp.x + availW, subY2 + smallFs + 4.0f), true);
-        draw->AddText(ImGui::GetFont(), smallFs, ImVec2(textX + 9.5f * scale, subY2), connColor, connLine.c_str());
+        const float subY2 = subY1 + capPx + 2.5f * scale;
+        draw->AddCircleFilled(ImVec2(textX + 3.2f * scale, subY2 + capPx * 0.52f), 3.0f * scale, connColor, 16);
+        draw->PushClipRect(ImVec2(textX + 9.0f * scale, subY2 - 2.0f), ImVec2(hp.x + availW, subY2 + capPx + 4.0f), true);
+        draw->AddText(capFont ? capFont : ImGui::GetFont(), capPx, ImVec2(textX + 9.5f * scale, subY2), connColor, connLine.c_str());
         draw->PopClipRect();
 
-        ImGui::SetCursorScreenPos(ImVec2(hp.x, (std::max)(hp.y + av + 6.0f * scale, subY2 + smallFs + 6.0f * scale)));
+        ImGui::SetCursorScreenPos(ImVec2(hp.x, (std::max)(hp.y + av + 7.0f * scale, subY2 + capPx + 7.0f * scale)));
         if (model.connected) {
             ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y));
-            ImGui::Dummy(ImVec2(availW - copyW - 4.0f * scale, (std::max)(av + 4.0f * scale, subY2 + smallFs - hp.y + 4.0f * scale)));
+            ImGui::Dummy(ImVec2(availW - copyW - 4.0f * scale, (std::max)(av + 5.0f * scale, subY2 + capPx - hp.y + 5.0f * scale)));
             ImGui::SetItemTooltip("%s", connLine.c_str());
         } else {
             ImGui::Dummy(ImVec2(0, 0));
         }
     }
 
-    ImGui::Separator();
     ImGui::Spacing();
+    draw->AddLine(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y),
+                  ImVec2(ImGui::GetCursorScreenPos().x + availW, ImGui::GetCursorScreenPos().y), kColRowDivider, 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 5.0f * scale));
 
     auto placeSubPopup = [&](float rowScreenY, float subWidth, float estHeight) {
         const auto* vp = ImGui::GetMainViewport();
@@ -3097,26 +3750,46 @@ static void DrawNeverloseAccountPopup(
         const ImVec2 rp = ImGui::GetCursorScreenPos();
         if (outRowY) *outRowY = rp.y;
         const bool clicked = ImGui::InvisibleButton(id, ImVec2(availW, rowH));
+        const ImGuiID rowId = ImGui::GetItemID();
         const bool hovered = ImGui::IsItemHovered();
-        const ImVec2 rend(rp.x + availW, rp.y + rowH);
-        if (hovered || activeSub) {
-            const ImU32 hoverBg = danger ? IM_COL32(242, 92, 110, 38) : kColControlHover;
-            draw->AddRectFilled(rp, rend, hoverBg, 6.0f * scale);
+        const bool active = ImGui::IsItemActive();
+
+        const float pressScale = springs.StepReducedMotionAware(
+            rowId ^ 0xA001u, active ? 0.985f : 1.0f,
+            UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+        const ImU32 targetBg = (hovered || activeSub)
+            ? (danger ? kColDangerSoft : kColControlHover)
+            : 0;
+        const ImU32 bgCol = springs.StepColorU32(rowId ^ 0xA002u, targetBg, 0.12f);
+
+        ImVec2 rMin = rp;
+        ImVec2 rMax(rp.x + availW, rp.y + rowH);
+        UI::Apple::ScaleRectFromAnchor(rMin, rMax, ImVec2((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f), pressScale);
+
+        if ((bgCol & IM_COL32_A_MASK) > 2) {
+            draw->AddRectFilled(rMin, rMax, bgCol, UI::Theme::kRadiusPopupRow * scale);
         }
-        const ImU32 fgCol = danger
-            ? (hovered ? IM_COL32(255, 146, 158, 255) : kColTextMuted)
-            : ((hovered || activeSub) ? kColText : kColTextMuted);
-        const ImU32 iconCol = danger
-            ? (hovered ? IM_COL32(255, 146, 158, 255) : kColTextDim)
-            : ((hovered || activeSub) ? kColAccent : kColTextDim);
-        const float cy = rp.y + rowH * 0.5f;
-        if (drawGlyph) drawGlyph(draw, ImVec2(rp.x + 12.0f * scale, cy), iconCol);
-        const float textX = rp.x + 28.0f * scale;
-        float rightCursor = rend.x - 8.0f * scale;
+
+        const ImU32 fgCol = springs.StepColorU32(
+            rowId ^ 0xA003u,
+            danger ? (hovered ? kColDanger : UI::Apple::LerpColorU32(kColDanger, kColTextMuted, 0.35f))
+                   : ((hovered || activeSub) ? kColTextVibrant : kColText),
+            0.12f);
+        const ImU32 iconCol = springs.StepColorU32(
+            rowId ^ 0xA004u,
+            danger ? kColDanger
+                   : ((hovered || activeSub) ? kColAccent : kColTextDim),
+            0.12f);
+
+        const float cy = (rMin.y + rMax.y) * 0.5f;
+        if (drawGlyph) drawGlyph(draw, ImVec2(rMin.x + 13.0f * scale, cy), iconCol);
+        const float textX = rMin.x + 30.0f * scale;
+        float rightCursor = rMax.x - 9.0f * scale;
         if (hasChevron) {
             const float cx = rightCursor - 3.0f * scale;
-            draw->AddLine(ImVec2(cx - 2.2f * scale, cy - 3.5f * scale), ImVec2(cx + 1.2f * scale, cy), kColTextDim, 1.3f * scale);
-            draw->AddLine(ImVec2(cx + 1.2f * scale, cy), ImVec2(cx - 2.2f * scale, cy + 3.5f * scale), kColTextDim, 1.3f * scale);
+            const ImU32 chCol = (hovered || activeSub) ? kColTextVibrant : kColTextDim;
+            draw->AddLine(ImVec2(cx - 2.2f * scale, cy - 3.5f * scale), ImVec2(cx + 1.2f * scale, cy), chCol, 1.35f * scale);
+            draw->AddLine(ImVec2(cx + 1.2f * scale, cy), ImVec2(cx - 2.2f * scale, cy + 3.5f * scale), chCol, 1.35f * scale);
             rightCursor = cx - 8.0f * scale;
         }
         if (drawExtraRight) {
@@ -3124,13 +3797,12 @@ static void DrawNeverloseAccountPopup(
             rightCursor -= 18.0f * scale;
         }
         if (valueText && *valueText) {
-            const float smallFs = ImGui::GetFontSize() * 0.86f;
             const float maxValW = (std::max)(40.0f * scale, availW * 0.42f);
-            const ImVec2 vsz = ImGui::GetFont()->CalcTextSizeA(smallFs, FLT_MAX, 0.f, valueText);
+            const ImVec2 vsz = (capFont ? capFont : ImGui::GetFont())->CalcTextSizeA(capPx, FLT_MAX, 0.0f, valueText);
             const float vw = (std::min)(vsz.x, maxValW);
             const float vx = rightCursor - vw;
-            draw->PushClipRect(ImVec2(vx, rp.y), ImVec2(rightCursor, rend.y), true);
-            draw->AddText(ImGui::GetFont(), smallFs, ImVec2(vx, cy - smallFs * 0.5f), kColTextDim, valueText);
+            draw->PushClipRect(ImVec2(vx, rMin.y), ImVec2(rightCursor, rMax.y), true);
+            draw->AddText(capFont ? capFont : ImGui::GetFont(), capPx, ImVec2(vx, cy - capPx * 0.5f), kColTextDim, valueText);
             draw->PopClipRect();
             rightCursor = vx - 5.0f * scale;
             if (hasDot) {
@@ -3138,25 +3810,51 @@ static void DrawNeverloseAccountPopup(
                 rightCursor -= 9.0f * scale;
             }
         }
-        draw->PushClipRect(ImVec2(textX, rp.y), ImVec2((std::max)(textX, rightCursor - 4.0f * scale), rend.y), true);
+        draw->PushClipRect(ImVec2(textX, rMin.y), ImVec2((std::max)(textX, rightCursor - 4.0f * scale), rMax.y), true);
         draw->AddText(ImVec2(textX, cy - ImGui::GetFontSize() * 0.5f), fgCol, label);
         draw->PopClipRect();
         return clicked;
     };
 
-    auto openSubStyle = [&]() {
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f * scale, 9.0f * scale));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, kColPanel);
-        ImGui::PushStyleColor(ImGuiCol_Border, kColStroke);
-    };
-    auto closeSubStyle = [&]() {
+    auto beginGlassSubPopup = [&](const char* popName, ImGuiID animKey, float& outAlpha) -> bool {
+        const bool isOpen = ImGui::IsPopupOpen(popName, ImGuiPopupFlags_None);
+        if (!isOpen) {
+            springs.Snap(animKey ^ 0x1u, 0.95f);
+            springs.Snap(animKey ^ 0x2u, 0.0f);
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 10.0f * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, UI::Theme::kRadiusPopup * scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+        const bool opened = ImGui::BeginPopup(popName, ImGuiWindowFlags_NoMove);
         ImGui::PopStyleColor(2);
         ImGui::PopStyleVar(3);
+        if (!opened)
+            return false;
+        const float matS = springs.StepReducedMotionAware(
+            animKey ^ 0x1u, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Scale);
+        outAlpha = springs.StepReducedMotionAware(
+            animKey ^ 0x2u, 1.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Opacity);
+        const ImVec2 pPos = ImGui::GetWindowPos();
+        const ImVec2 pSz = ImGui::GetWindowSize();
+        ImVec2 gMin = pPos;
+        ImVec2 gMax(pPos.x + pSz.x, pPos.y + pSz.y);
+        UI::Apple::ScaleRectFromAnchor(gMin, gMax, ImVec2(pPos.x, pPos.y + pSz.y * 0.5f), matS);
+        auto* subDraw = ImGui::GetWindowDrawList();
+        subDraw->PushClipRectFullScreen();
+        UI::Apple::DrawGlassSurface(
+            subDraw, gMin, gMax, UI::Theme::kRadiusPopup * scale,
+            UI::Apple::WithAlpha(kColPopoverBg, outAlpha),
+            UI::Apple::WithAlpha(kColSpecularTop, outAlpha),
+            UI::Apple::WithAlpha(kColHairlineStrong, outAlpha),
+            2.4f * outAlpha);
+        subDraw->PopClipRect();
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, outAlpha);
+        return true;
     };
 
-    // 1. Visibility mode (Lite / Vision / Ray)
+    // 1. Visibility mode (Lite / Vision / Ray / Hybrid)
     {
         const auto vis = BuildVisibilityStatusSummary(zh);
         float rowY = 0.0f;
@@ -3164,17 +3862,17 @@ static void DrawNeverloseAccountPopup(
         if (drawMenuRow("##rowVisMode", zh ? "可见性模式" : "Visibility", vis.shortLabel,
                         true, vis.dotColor, true, subOpen, false,
                         [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
-                            d->AddCircle(c, 5.2f * scale, col, 20, 1.3f);
+                            d->AddCircle(c, 5.2f * scale, col, 20, 1.35f);
                             d->AddCircleFilled(c, 2.0f * scale, col, 12);
                         }, &rowY)) {
             ImGui::OpenPopup("##SubVisMode");
         }
-        const float subW = 168.0f * scale;
+        const float subW = 176.0f * scale;
         const bool isVision = UI::Preferences::ActiveVisibilityMode() == static_cast<int>(UI::Preferences::VisibilityMode::Vision);
-        placeSubPopup(rowY, subW, (isVision ? 236.0f : 178.0f) * scale);
-        openSubStyle();
+        placeSubPopup(rowY, subW, (isVision ? 242.0f : 182.0f) * scale);
         ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopup("##SubVisMode", ImGuiWindowFlags_NoMove)) {
+        float subAlpha = 1.0f;
+        if (beginGlassSubPopup("##SubVisMode", ImHashStr("##AppleSubVis"), subAlpha)) {
             const int curMode = UI::Preferences::ActiveVisibilityMode();
             const char* labels[] = {
                 zh ? "实体" : "Lite",
@@ -3185,12 +3883,15 @@ static void DrawNeverloseAccountPopup(
             for (int m = 0; m < 4; ++m) {
                 ImGui::PushID(m);
                 const bool sel = (curMode == m);
-                if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(labels[m], sel, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 27.0f * scale))) {
+                if (sel) {
+                    ImGui::PushStyleColor(ImGuiCol_Header, kColAccent);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColTextOnAccent);
+                }
+                if (ImGui::Selectable(labels[m], sel, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 28.0f * scale))) {
                     UI::Preferences::SetActiveVisibilityMode(m);
                     SetPersistenceStatus(UI::Preferences::Save(), T(UiText::SavedAllChanges));
                 }
-                if (sel) ImGui::PopStyleColor();
+                if (sel) ImGui::PopStyleColor(2);
                 ImGui::PopID();
             }
             ImGui::Spacing();
@@ -3200,20 +3901,20 @@ static void DrawNeverloseAccountPopup(
             const ImVec2 pillMin = ImGui::GetCursorScreenPos();
             const ImVec2 pillMax(pillMin.x + pillW, pillMin.y + pillH);
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(pillMin, pillMax, IM_COL32(255, 255, 255, 10), 6.0f * scale);
-            dl->AddRect(pillMin, pillMax, IM_COL32(255, 255, 255, 22), 6.0f * scale, 0, 1.0f);
-            const float statusFs = ImGui::GetFontSize() * 0.82f;
+            UI::Apple::DrawGlassSurface(dl, pillMin, pillMax, UI::Theme::kRadiusControl * scale,
+                                        UI::Apple::WithAlpha(kColControl, 0.65f * subAlpha),
+                                        0, UI::Apple::WithAlpha(kColHairline, subAlpha), 0.0f);
             const float dotR = 3.0f * scale;
             const float gap = 6.0f * scale;
-            const ImVec2 txtSize = ImGui::GetFont()->CalcTextSizeA(statusFs, pillW - 20.0f * scale, 0.0f, latest.detail.c_str());
+            const ImVec2 txtSize = (capFont ? capFont : ImGui::GetFont())->CalcTextSizeA(capPx, pillW - 20.0f * scale, 0.0f, latest.detail.c_str());
             const float totalW = (std::min)(pillW - 12.0f * scale, dotR * 2.0f + gap + txtSize.x);
             const float startX = pillMin.x + (pillW - totalW) * 0.5f;
             const float midY = (pillMin.y + pillMax.y) * 0.5f;
-            dl->AddCircleFilled(ImVec2(startX + dotR, midY), dotR, latest.dotColor, 16);
+            dl->AddCircleFilled(ImVec2(startX + dotR, midY), dotR, UI::Apple::WithAlpha(latest.dotColor, subAlpha), 16);
             dl->PushClipRect(ImVec2(pillMin.x + 6.0f * scale, pillMin.y), ImVec2(pillMax.x - 6.0f * scale, pillMax.y), true);
-            dl->AddText(ImGui::GetFont(), statusFs,
-                        ImVec2(startX + dotR * 2.0f + gap, midY - statusFs * 0.5f),
-                        kColTextMuted, latest.detail.c_str());
+            dl->AddText(capFont ? capFont : ImGui::GetFont(), capPx,
+                        ImVec2(startX + dotR * 2.0f + gap, midY - capPx * 0.5f),
+                        UI::Apple::WithAlpha(kColTextMuted, subAlpha), latest.detail.c_str());
             dl->PopClipRect();
             ImGui::Dummy(ImVec2(pillW, pillH));
             if (ImGui::IsItemHovered() && txtSize.x > pillW - 22.0f * scale)
@@ -3223,7 +3924,7 @@ static void DrawNeverloseAccountPopup(
                 ImGui::Separator();
                 ImGui::Spacing();
                 if (!latest.captureActive) {
-                    if (ImGui::Selectable(zh ? "启动采集卡" : "Start capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 25.0f * scale))) {
+                    if (ImGui::Selectable(zh ? "启动采集卡" : "Start capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 26.0f * scale))) {
                         auto cfg = V2::Vision::GetService().GetSettings();
                         cfg.enabled = true;
                         V2::Vision::GetService().Configure(cfg);
@@ -3232,11 +3933,11 @@ static void DrawNeverloseAccountPopup(
                         else
                             SetPersistenceStatus(true, zh ? "采集卡已启动" : "Capture started");
                     }
-                    if (ImGui::Selectable(zh ? "采集设置..." : "Capture settings...", false, 0, ImVec2(0, 25.0f * scale))) {
+                    if (ImGui::Selectable(zh ? "采集设置..." : "Capture settings...", false, 0, ImVec2(0, 26.0f * scale))) {
                         if (navigateToPage) navigateToPage(14);
                         ImGui::CloseCurrentPopup();
                     }
-                } else if (ImGui::Selectable(zh ? "停止采集卡" : "Stop capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 25.0f * scale))) {
+                } else if (ImGui::Selectable(zh ? "停止采集卡" : "Stop capture", false, ImGuiSelectableFlags_DontClosePopups, ImVec2(0, 26.0f * scale))) {
                     V2::Vision::GetService().Stop();
                     auto cfg = V2::Vision::GetService().GetSettings();
                     cfg.enabled = false;
@@ -3245,10 +3946,10 @@ static void DrawNeverloseAccountPopup(
                     SetPersistenceStatus(true, zh ? "已停止采集卡" : "Capture stopped");
                 }
             }
+            ImGui::PopStyleVar();
             ImGui::EndPopup();
         }
         ImGui::PopStyleVar();
-        closeSubStyle();
     }
 
     // 2. Active Config Profile
@@ -3260,37 +3961,40 @@ static void DrawNeverloseAccountPopup(
                         [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
                             for (int i = -1; i <= 1; ++i)
                                 d->AddLine(ImVec2(c.x - 5.0f * scale, c.y + i * 3.5f * scale),
-                                           ImVec2(c.x + 5.0f * scale, c.y + i * 3.5f * scale), col, 1.3f);
+                                           ImVec2(c.x + 5.0f * scale, c.y + i * 3.5f * scale), col, 1.35f);
                         }, &rowY)) {
             ImGui::OpenPopup("##SubProfile");
         }
         const std::vector<std::string> profiles = EnumerateConfigProfiles();
-        float maxNameW = 104.0f * scale;
+        float maxNameW = 110.0f * scale;
         for (const std::string& p : profiles)
-            maxNameW = (std::max)(maxNameW, ImGui::CalcTextSize(p.c_str()).x + 36.0f * scale);
-        const float subW = (std::clamp)(maxNameW, 136.0f * scale, 224.0f * scale);
-        const float estH = (std::clamp)(static_cast<float>(profiles.size()) * 31.0f * scale + 18.0f * scale,
-                                        48.0f * scale, 240.0f * scale);
+            maxNameW = (std::max)(maxNameW, ImGui::CalcTextSize(p.c_str()).x + 38.0f * scale);
+        const float subW = (std::clamp)(maxNameW, 140.0f * scale, 228.0f * scale);
+        const float estH = (std::clamp)(static_cast<float>(profiles.size()) * 31.0f * scale + 20.0f * scale,
+                                        48.0f * scale, 244.0f * scale);
         placeSubPopup(rowY, subW, estH);
-        openSubStyle();
         ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopup("##SubProfile", ImGuiWindowFlags_NoMove)) {
+        float subAlpha = 1.0f;
+        if (beginGlassSubPopup("##SubProfile", ImHashStr("##AppleSubProf"), subAlpha)) {
             static char profileBuf[kConfigProfileNameBufferSize] = "";
             for (const std::string& p : profiles) {
                 const bool sel = (p == OW::Config::configFileName);
-                if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(p.c_str(), sel, 0, ImVec2(0, 27.0f * scale))) {
+                if (sel) {
+                    ImGui::PushStyleColor(ImGuiCol_Header, kColAccent);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColTextOnAccent);
+                }
+                if (ImGui::Selectable(p.c_str(), sel, 0, ImVec2(0, 28.0f * scale))) {
                     if (SelectConfigProfile(p.c_str(), profileBuf))
                         SetPersistenceStatus(PersistLastConfigProfile(), T(UiText::SavedAllChanges));
                     else
                         SetPersistenceStatus(false, "");
                 }
-                if (sel) ImGui::PopStyleColor();
+                if (sel) ImGui::PopStyleColor(2);
             }
+            ImGui::PopStyleVar();
             ImGui::EndPopup();
         }
         ImGui::PopStyleVar();
-        closeSubStyle();
     }
 
     // 3. Overlay Mode (Dual-PC / Single-PC)
@@ -3304,15 +4008,15 @@ static void DrawNeverloseAccountPopup(
                         false, 0, true, subOpen, false,
                         [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
                             d->AddRect(ImVec2(c.x - 5.5f * scale, c.y - 4.2f * scale),
-                                       ImVec2(c.x + 5.5f * scale, c.y + 4.2f * scale), col, 1.5f, 0, 1.3f);
+                                       ImVec2(c.x + 5.5f * scale, c.y + 4.2f * scale), col, 1.8f, 0, 1.35f);
                         }, &rowY)) {
             ImGui::OpenPopup("##SubOverlayMode");
         }
-        const float subW = 104.0f * scale;
-        placeSubPopup(rowY, subW, 82.0f * scale);
-        openSubStyle();
+        const float subW = 112.0f * scale;
+        placeSubPopup(rowY, subW, 84.0f * scale);
         ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopup("##SubOverlayMode", ImGuiWindowFlags_NoMove)) {
+        float subAlpha = 1.0f;
+        if (beginGlassSubPopup("##SubOverlayMode", ImHashStr("##AppleSubMode"), subAlpha)) {
             const char* modes[] = {
                 zh ? "双机模式" : "Dual-PC",
                 zh ? "单机模式" : "Single-PC"
@@ -3320,33 +4024,37 @@ static void DrawNeverloseAccountPopup(
             const int cur = OW::Config::overlayTransparentBackground ? 1 : 0;
             for (int m = 0; m < 2; ++m) {
                 const bool sel = (cur == m);
-                if (sel) ImGui::PushStyleColor(ImGuiCol_Header, kColAccentDark);
-                if (ImGui::Selectable(modes[m], sel, 0, ImVec2(0, 26.0f * scale))) {
+                if (sel) {
+                    ImGui::PushStyleColor(ImGuiCol_Header, kColAccent);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColTextOnAccent);
+                }
+                if (ImGui::Selectable(modes[m], sel, 0, ImVec2(0, 27.0f * scale))) {
                     const bool transparentBg = (m == 1);
                     if (!g_Overlay.SetCanvasTransparentBackground(transparentBg))
                         OW::Config::overlayTransparentBackground = g_Overlay.IsCanvasTransparentBackground();
                     else
                         OW::Config::overlayTransparentBackground = transparentBg;
                 }
-                if (sel) ImGui::PopStyleColor();
+                if (sel) ImGui::PopStyleColor(2);
             }
+            ImGui::PopStyleVar();
             ImGui::EndPopup();
         }
         ImGui::PopStyleVar();
-        closeSubStyle();
     }
 
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    draw->AddLine(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y),
+                  ImVec2(ImGui::GetCursorScreenPos().x + availW, ImGui::GetCursorScreenPos().y), kColRowDivider, 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 5.0f * scale));
 
-    // Bottom quiet action rows (no DryRun, no region picker)
+    // Bottom quiet action rows
     const bool recoveryBusy = OW::ProcessConnection::IsRecoveryBusy();
     ImGui::BeginDisabled(recoveryBusy);
     if (drawMenuRow("##actRefresh", zh ? "刷新缓存" : "Refresh caches", nullptr, false, 0, false, false, false,
                     [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
                         d->PathArcTo(c, 4.8f * scale, 0.4f, 5.4f, 16);
-                        d->PathStroke(col, 0, 1.3f);
+                        d->PathStroke(col, 0, 1.35f);
                     })) {
         StopFirePatternRecorder();
         OW::ProcessConnection::RequestCacheRefresh();
@@ -3362,7 +4070,7 @@ static void DrawNeverloseAccountPopup(
                             {c.x + 3.5f * scale, c.y - 0.8f * scale},
                             {c.x - 0.2f * scale, c.y - 0.8f * scale},
                         };
-                        d->AddPolyline(pts, 6, col, ImDrawFlags_Closed, 1.2f);
+                        d->AddPolyline(pts, 6, col, ImDrawFlags_Closed, 1.25f);
                     })) {
         OW::ProcessConnection::RequestReconnect();
         ImGui::CloseCurrentPopup();
@@ -3380,8 +4088,8 @@ static void DrawNeverloseAccountPopup(
     if (drawMenuRow("##actExit", zh ? "退出 UNLEASHED" : "Exit UNLEASHED", nullptr, false, 0, false, false, true,
                     [scale](ImDrawList* d, ImVec2 c, ImU32 col) {
                         d->PathArcTo(c, 4.8f * scale, -IM_PI * 0.25f, IM_PI * 1.25f, 16);
-                        d->PathStroke(col, 0, 1.3f);
-                        d->AddLine(ImVec2(c.x, c.y - 5.8f * scale), ImVec2(c.x, c.y - 0.8f * scale), col, 1.4f);
+                        d->PathStroke(col, 0, 1.35f);
+                        d->AddLine(ImVec2(c.x, c.y - 5.8f * scale), ImVec2(c.x, c.y - 0.8f * scale), col, 1.45f);
                     })) {
         g_Overlay.RequestExit();
         ImGui::CloseCurrentPopup();
@@ -3394,8 +4102,6 @@ static void DrawEditingContext() {
     const bool heroPage = UI::state.activeTab == UI::TAB_AIMING || UI::state.activeTab == UI::TAB_ALERT || UI::state.activeTab == UI::TAB_KEYS ||
         (UI::state.activeTab == UI::TAB_THEME && UI::state.themeSubTab == 1);
     if (!heroPage) {
-        ImGui::TextDisabled("%s", L("Shared settings"));
-        ImGui::Spacing();
         return;
     }
     CurrentHeroOption();
@@ -3412,15 +4118,14 @@ static void DrawEditingContext() {
     if (ringPage) {
         source = L("Shared settings");
         description = L("Shared ring styles; hero selects the preview schemes.");
-    }
-    else if (hero.heroId == 0) source = L("Current runtime settings");
-    else if (ghostPage) {
+    } else if (hero.heroId == 0) {
+        source = L("Current runtime settings");
+    } else if (ghostPage) {
         const bool present = OW::Config::HasHeroGhostPreset(hero.heroId);
         source = present ? L("Hero-specific scheme") : L("Current runtime settings");
         if (!present)
             description = L("Uses current settings until an independent scheme is saved.");
-    }
-    else if (slotPage) {
+    } else if (slotPage) {
         OW::Config::HeroSlotPreset slot{};
         const bool present = UI::state.aimingSubTab == 0
             ? OW::Config::TryGetHeroAimSlot(hero.heroId, UI::state.aimHeroSegActive, slot)
@@ -3496,8 +4201,10 @@ void UI::Render() {
     const auto visSummary = BuildVisibilityStatusSummary(chinese);
     model.visibilityShort = visSummary.shortLabel;
     model.visibilityDotColor = visSummary.dotColor;
+    model.hasUnsavedChanges = s_hasUnsavedChanges;
     model.brandIcon = reinterpret_cast<ImTextureID>(s_logoTexture);
-    const float toolbarH = (std::max)(32.0f * (std::max)(1.0f, ImGui::GetFontSize() / 15.0f), ImGui::GetFrameHeight());
+    const float uiScaleFactor = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float toolbarH = (std::max)(30.0f * uiScaleFactor, ImGui::GetFrameHeight() + 1.0f * uiScaleFactor);
     const auto toolbar = MeasureHeroContextToolbar(toolbarH);
     model.headerWidth = toolbar.pillWidth;
     model.headerColumnWidth = toolbar.pillWidth;

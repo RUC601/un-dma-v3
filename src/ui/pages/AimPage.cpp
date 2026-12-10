@@ -2,6 +2,7 @@
 #include <shellapi.h>
 
 #include "Features/UI.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/WorkspaceShell.hpp"
 #include "ui/SlotSelector.hpp"
 #include "ui/Text.hpp"
@@ -53,6 +54,84 @@ using namespace UI::ValueFormat;
 #include "ui/BehaviorPresetModal.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 using namespace UI::Theme;
+
+namespace {
+
+void DrawAimDisclosureBar(bool& expanded, bool zh) {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    const float availW = (std::max)(180.0f, ImGui::GetContentRegionAvail().x);
+    const float barH = 36.0f * scale;
+
+    const bool clicked = ImGui::InvisibleButton("##aimAdvancedDisclosure", ImVec2(availW, barH));
+    if (clicked)
+        expanded = !expanded;
+
+    const ImGuiID barId = ImGui::GetItemID();
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+
+    auto& springs = UI::Apple::Springs();
+    const float rotT = springs.StepReducedMotionAware(
+        barId ^ 0x3101u, expanded ? 1.0f : 0.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Spatial);
+    const float hovT = springs.StepReducedMotionAware(
+        barId ^ 0x3102u, hovered ? 1.0f : 0.0f, UI::Apple::kSpringSnappy, -1.0f, UI::Apple::MotionChannel::Color);
+    const float pressScale = springs.StepReducedMotionAware(
+        barId ^ 0x3103u, held ? 0.99f : 1.0f, UI::Apple::kSpringPress, -1.0f, UI::Apple::MotionChannel::Scale);
+
+    ImVec2 bMin = rMin;
+    ImVec2 bMax = rMax;
+    const ImVec2 center((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f);
+    UI::Apple::ScaleRectFromAnchor(bMin, bMax, center, pressScale);
+
+    auto* dl = ImGui::GetWindowDrawList();
+    const ImU32 restFill = expanded ? kColNavSelected : kColCardBg;
+    const ImU32 fillCol = held ? kColControlHot : UI::Apple::LerpColorU32(restFill, kColCardBgHover, hovT);
+    const ImU32 borderCol = UI::Apple::LerpColorU32(kColHairline, kColHairlineStrong, expanded ? 0.65f : hovT);
+
+    UI::Apple::DrawGlassSurface(
+        dl, bMin, bMax, kRadiusCard * scale, fillCol,
+        kColSpecularTop, borderCol, 0.35f);
+
+    // Crisp rotating vector chevron (0° right -> 90° down)
+    const float angle = rotT * (UI::Apple::kPi * 0.5f);
+    const float ca = std::cos(angle);
+    const float sa = std::sin(angle);
+    const ImVec2 chevC(bMin.x + 16.0f * scale, center.y);
+    const float arm = 3.8f * scale;
+    auto rotPt = [&](float lx, float ly) {
+        return ImVec2(chevC.x + lx * ca - ly * sa, chevC.y + lx * sa + ly * ca);
+    };
+    const ImVec2 chevPts[3] = {
+        rotPt(-arm * 0.42f, -arm),
+        rotPt(arm * 0.58f, 0.0f),
+        rotPt(-arm * 0.42f, arm)
+    };
+    const ImU32 chevCol = expanded
+        ? kColAccent
+        : UI::Apple::LerpColorU32(kColTextMuted, kColText, hovT);
+    dl->AddPolyline(chevPts, 3, chevCol, ImDrawFlags_None, 1.7f * scale);
+
+    ImFont* titleFont = ResolveFont(gFontBodyBold);
+    const float titleFs = ImGui::GetFontSize();
+    const char* titleText = L("Advanced Options");
+    const ImVec2 titleSz = titleFont->CalcTextSizeA(titleFs, FLT_MAX, 0.0f, titleText);
+    dl->AddText(
+        titleFont, titleFs,
+        ImVec2(bMin.x + 30.0f * scale, center.y - titleSz.y * 0.5f),
+        kColTextVibrant, titleText);
+
+    if (hovered) {
+        ImGui::SetTooltip("%s", zh
+            ? "展开/收起：FOV 与预判入框、目标切换、排序策略、英雄例外"
+            : "Toggle: FOV & prediction entry, target switching, ranking, hero overrides");
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
+}
+
+} // namespace
 
 void UI::AimbotPage() {
     state.selectedTypeIndex = ClampHeroSelectionIndex(state.selectedTypeIndex);
@@ -178,7 +257,7 @@ void UI::AimbotPage() {
                 if (captureMessage) {
                     SettingRow(zh ? "采集状态" : "Capture status");
                     ImGui::AlignTextToFramePadding();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.64f, 0.25f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColWarning);
                     ImGui::TextWrapped("%s", captureMessage);
                     ImGui::PopStyleColor();
                 }
@@ -232,10 +311,12 @@ void UI::AimbotPage() {
         SettingRow(L("Fast Target Limit"));
         PushControlWidth();
         presetChanged |= UISlider("##aimMaxTargetSpeed", &activePreset.maxTargetSpeedMps,
-                                  0.0f, 100.0f, AtOrBelow("Unlimited", 0, Number(1, " m/s")));
+                                  0.0f, 100.0f, AtOrBelow(OW::Config::uiLanguage == 1 ? "无限制" : "Unlimited", 0, Number(1, " m/s")));
         ImGui::PopItemWidth();
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("0 means unlimited. Faster targets stay out of the Basic candidate set.");
+            ImGui::SetTooltip("%s", OW::Config::uiLanguage == 1
+                ? "0 表示不限制；移动速度超过该阈值的目标不进入基础候选集。"
+                : "0 means unlimited. Faster targets stay out of the Basic candidate set.");
         presetChanged |= UI::AimPlanEditor::HealthLimits(activePreset);
         if (selectedHero->heroId == 0 ||
             OW::HeroSupportsWeaponCharge(selectedHero->heroId, activePreset.trigger.action)) {
@@ -274,7 +355,11 @@ void UI::AimbotPage() {
                     SettingRow(zh ? "当前蓄力" : "Live Charge");
                     ImGui::AlignTextToFramePadding();
                     if (liveCharge >= 0.0f) {
-                        ImGui::TextColored(ImVec4(0.32f, 0.92f, 0.56f, 1.0f), "%.0f %%", liveCharge);
+                        ImGui::PushFont(ResolveFont(gFontMono));
+                        ImGui::PushStyleColor(ImGuiCol_Text, kColSuccess);
+                        ImGui::Text("%.0f %%", liveCharge);
+                        ImGui::PopStyleColor();
+                        ImGui::PopFont();
                     } else {
                         ImGui::TextDisabled("%s", zh ? "待读取" : "N/A");
                     }
@@ -287,6 +372,14 @@ void UI::AimbotPage() {
                                                  UI::kBehaviorMaskAll)) {
             OW::Config::ProjectBehaviorPresetToHeroPreset(activePreset);
             presetChanged = true;
+        }
+        {
+            const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+            ImGui::Dummy(ImVec2(0.0f, 2.0f * scale));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float w = (std::max)(40.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
+            ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + w, p.y), kColRowDivider, 1.0f);
+            ImGui::Dummy(ImVec2(0.0f, 2.0f * scale));
         }
 
         SettingRow(L("Skeleton"));
@@ -361,9 +454,30 @@ void UI::AimbotPage() {
         }
     });
 
-    ImGui::SetNextItemOpen(state.aimAdvanced, ImGuiCond_Always);
-    state.aimAdvanced = ImGui::CollapsingHeader(L("Advanced Options"));
-    if (state.aimAdvanced) {
+    const bool zhPage = OW::Config::uiLanguage == 1;
+    DrawAimDisclosureBar(state.aimAdvanced, zhPage);
+    const ImGuiID advRevealId = ImGui::GetID("##aimAdvRevealAlpha");
+    const float advOpenT = UI::Apple::Springs().StepFromReducedMotionAware(
+        advRevealId,
+        state.aimAdvanced ? 1.0f : 0.0f,
+        state.aimAdvanced ? 1.0f : 0.0f,
+        UI::Apple::kSpringDefault,
+        -1.0f,
+        UI::Apple::MotionChannel::Opacity);
+
+    static float s_aimAdvMeasuredHeight = 0.0f;
+    if (advOpenT > 0.015f) {
+        const bool animatingHeight = !UI::Apple::Context().reducedMotion &&
+                                     advOpenT < 0.985f &&
+                                     s_aimAdvMeasuredHeight > 20.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (std::clamp)(advOpenT, 0.0f, 1.0f));
+        if (animatingHeight) {
+            ImGui::BeginChild("##aimAdvRevealClip",
+                              ImVec2(0.0f, (std::max)(1.0f, s_aimAdvMeasuredHeight * advOpenT)),
+                              ImGuiChildFlags_None,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoInputs);
+        }
+        const float contentStartY = ImGui::GetCursorPosY();
         UIGroupPair("FOV & Prediction Entry", [&]() {
             const char* const kFovModeLabels[] = { L("Fixed"), L("Dynamic Preset") };
             const bool hasDynamicPresets = !OW::Config::Read_dynamicFovPresets().empty();
@@ -443,7 +557,7 @@ void UI::AimbotPage() {
                     const bool zh = OW::Config::uiLanguage == 1;
                     SettingRow(zh ? "提示" : "Notice");
                     ImGui::AlignTextToFramePadding();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.64f, 0.25f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColWarning);
                     ImGui::TextWrapped("%s", hint);
                     ImGui::PopStyleColor();
                     if (!hasDynamicPresets) {
@@ -561,10 +675,33 @@ void UI::AimbotPage() {
         });
         ImGui::SetNextWindowSizeConstraints(ImVec2(300,180),ImVec2(ImGui::GetMainViewport()->WorkSize.x-24,ImGui::GetMainViewport()->WorkSize.y-24));
         ImGui::SetNextWindowSize(ImVec2(680,650),ImGuiCond_FirstUseEver);
-        if(ImGui::BeginPopup("##ExceptionEditor",ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        const bool exceptionPopupOpen = ImGui::BeginPopup("##ExceptionEditor", ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+        ImGui::PopStyleVar(2);
+        if (exceptionPopupOpen) {
+            const float exScale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+            auto* exDl = ImGui::GetWindowDrawList();
+            const ImVec2 exMin = ImGui::GetWindowPos();
+            const ImVec2 exMax(exMin.x + ImGui::GetWindowSize().x, exMin.y + ImGui::GetWindowSize().y);
+            exDl->PushClipRectFullScreen();
+            UI::Apple::DrawSoftShadow(exDl, exMin, exMax, kRadiusPopup * exScale, 2.0f);
+            UI::Apple::DrawGlassSurface(exDl, exMin, exMax, kRadiusPopup * exScale,
+                                        kColPopoverBg, kColSpecularTop, kColHairlineStrong, 0.0f);
+            exDl->PopClipRect();
             presetChanged|=UI::AimPlanEditor::Editor(activePreset);
             ImGui::EndPopup();
         }
+
+        if (!animatingHeight && state.aimAdvanced) {
+            const float measured = ImGui::GetCursorPosY() - contentStartY;
+            if (measured > 20.0f)
+                s_aimAdvMeasuredHeight = measured;
+        }
+        if (animatingHeight) {
+            ImGui::EndChild();
+        }
+        ImGui::PopStyleVar();
     }
 
     if (selectedHero->heroId == 0) {

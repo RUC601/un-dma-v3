@@ -52,10 +52,19 @@ inline void Poll(){
    total=s.HasMember("total")&&s["total"].IsUint64()?s["total"].GetUint64():0;
   }
  }
- static int language=-1;static bool glass=true;
- if(language!=UI::Preferences::values.language||glass!=UI::Preferences::values.loginGlass){
+ static int language=-1;static bool glass=true,reducedMotion=false,reducedTransparency=false,highContrast=false;
+ if(language!=UI::Preferences::values.language||glass!=UI::Preferences::values.loginGlass||
+    reducedMotion!=UI::Preferences::values.reducedMotion||
+    reducedTransparency!=UI::Preferences::values.reducedTransparency||
+    highContrast!=UI::Preferences::values.highContrast){
   language=UI::Preferences::values.language;glass=UI::Preferences::values.loginGlass;
-  char message[128];std::snprintf(message,sizeof(message),"{\"event\":\"preferences\",\"language\":%d,\"loginGlass\":%s}",language,glass?"true":"false");Send(message);
+  reducedMotion=UI::Preferences::values.reducedMotion;
+  reducedTransparency=UI::Preferences::values.reducedTransparency;
+  highContrast=UI::Preferences::values.highContrast;
+  char message[256];std::snprintf(message,sizeof(message),
+   "{\"event\":\"preferences\",\"language\":%d,\"loginGlass\":%s,\"reducedMotion\":%s,\"reducedTransparency\":%s,\"highContrast\":%s}",
+   language,glass?"true":"false",reducedMotion?"true":"false",reducedTransparency?"true":"false",highContrast?"true":"false");
+  Send(message);
  }
 }
 }

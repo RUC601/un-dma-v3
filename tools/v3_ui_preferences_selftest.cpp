@@ -1,5 +1,6 @@
 #include "config/UiPreferences.hpp"
 #include "config/RayBackendMigration.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/Search.hpp"
 #include "ui/Theme.hpp"
 
@@ -531,6 +532,94 @@ bool TestSanitizeBaseDarkColor() {
     return true;
 }
 
+bool TestLightThemeAndAccessibilityAndSpringPhysics() {
+    // 1. Built-in light preset (apple_frost) stays light when editing accent/base and persists across Save/Load.
+    if (!RemovePrefsFile()) return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!UI::Preferences::ApplyThemePreset("apple_frost")) return false;
+    if (!UI::Preferences::IsActiveThemeLight()) return false;
+
+    // Simulating accent edit in SettingsPages: clears activeThemeId, must remain light.
+    UI::Preferences::values.accent = ImVec4(0.95f, 0.20f, 0.45f, 1.0f);
+    UI::Preferences::values.activeThemeId.clear();
+    UI::Preferences::values.customAccent = true;
+    if (!UI::Preferences::IsActiveThemeLight()) return false;
+
+    // Accessibility + UI scale round-trip + clamping.
+    UI::Preferences::values.reducedMotion = true;
+    UI::Preferences::values.reducedTransparency = true;
+    UI::Preferences::values.highContrast = true;
+    UI::Preferences::values.uiScale = 1.25f;
+    if (!UI::Preferences::Save()) return false;
+
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!UI::Preferences::IsActiveThemeLight()) return false;
+    if (!UI::Preferences::values.reducedMotion ||
+        !UI::Preferences::values.reducedTransparency ||
+        !UI::Preferences::values.highContrast ||
+        !Near(UI::Preferences::values.uiScale, 1.25f))
+        return false;
+
+    // Saving custom preset from light mode preserves isLight across Save/Load.
+    const std::string lightCustomId = UI::Preferences::AddCustomThemePreset(
+        "Snow Custom", UI::Preferences::values.baseDark, UI::Preferences::values.accent);
+    if (lightCustomId.empty() || !UI::Preferences::IsActiveThemeLight()) return false;
+    if (!UI::Preferences::Save()) return false;
+
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (UI::Preferences::values.activeThemeId != lightCustomId) return false;
+    if (!UI::Preferences::IsActiveThemeLight()) return false;
+
+    // Switching back to a dark built-in flips IsActiveThemeLight() back to false.
+    if (!UI::Preferences::ApplyThemePreset("apple_obsidian")) return false;
+    if (UI::Preferences::IsActiveThemeLight()) return false;
+
+    // Out-of-range uiScale in JSON is clamped to [kMinUiScale, kMaxUiScale].
+    if (!WriteTextFile(PrefsPath(), R"({"version":4,"uiScale":9.5})")) return false;
+    UI::Preferences::ResetForTesting();
+    if (!UI::Preferences::Load(0)) return false;
+    if (!Near(UI::Preferences::values.uiScale, UI::Preferences::kMaxUiScale)) return false;
+
+    // 2. SanitizeBaseLightColor floor & NaN resilience.
+    const ImVec4 tooDark = UI::Theme::SanitizeBaseLightColor(ImVec4(0.1f, 0.1f, 0.1f, 0.5f));
+    const float tooDarkLum = 0.2126f * tooDark.x + 0.7152f * tooDark.y + 0.0722f * tooDark.z;
+    if (tooDarkLum < 0.859f || !Near(tooDark.w, 1.0f)) return false;
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const ImVec4 nanLight = UI::Theme::SanitizeBaseLightColor(ImVec4(nanVal, -1.0f, 3.0f, nanVal));
+    if (!std::isfinite(nanLight.x) || !std::isfinite(nanLight.y) || !std::isfinite(nanLight.z) || !Near(nanLight.w, 1.0f))
+        return false;
+
+    // 3. Analytical Spring1D frame-rate invariance (1x 16ms vs 16x 1ms) & zero overshoot when critically damped.
+    UI::Apple::Spring1D sCoarse;
+    UI::Apple::Spring1D sFine;
+    sCoarse.Snap(0.0f);
+    sFine.Snap(0.0f);
+    const UI::Apple::SpringParams crit = UI::Apple::kSpringDefault;
+    for (int f = 0; f < 10; ++f) {
+        const float vC = sCoarse.Step(100.0f, crit, 0.016f);
+        float vF = 0.0f;
+        for (int sub = 0; sub < 16; ++sub)
+            vF = sFine.Step(100.0f, crit, 0.001f);
+        if (!Near(vC, vF, 1e-2f)) return false;
+        if (vC < -1e-3f || vC > 100.01f) return false;
+    }
+    // NaN target resilience must not poison spring state.
+    const float beforeNan = sCoarse.value;
+    sCoarse.Step(nanVal, crit, 0.016f);
+    if (!std::isfinite(sCoarse.value) || !Near(sCoarse.value, beforeNan)) return false;
+
+    // Rubberband must be strictly bounded below dimension and antisymmetric.
+    const float rbPos = UI::Apple::Rubberband(500.0f, 40.0f, 0.55f);
+    const float rbNeg = UI::Apple::Rubberband(-500.0f, 40.0f, 0.55f);
+    if (rbPos <= 0.0f || rbPos >= 40.0f || !Near(rbPos, -rbNeg)) return false;
+    if (!Near(UI::Apple::Rubberband(nanVal, 40.0f), 0.0f)) return false;
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -558,6 +647,7 @@ int main() {
     if (!TestAllowMemoryWritePreferenceAndSearchGating()) return Fail("allowMemoryWrite persistence, atomic access, and search gating");
     if (!TestOverlayMonitorPreferenceRoundTrip()) return Fail("overlayMonitorDevice persistence round-trip");
     if (!TestSanitizeBaseDarkColor()) return Fail("UI::Theme::SanitizeBaseDarkColor luminance cap");
+    if (!TestLightThemeAndAccessibilityAndSpringPhysics()) return Fail("light theme, accessibility persistence, and AppleMotion spring physics");
 
     std::cout << "PASS V3UiPreferencesSelfTest: defaults + v1/v2/v3 migration + malformed preservation + customThemes + concurrent mode + allowMemoryWrite + SanitizeBaseDarkColor\n";
     return EXIT_SUCCESS;

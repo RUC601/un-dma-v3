@@ -5,6 +5,7 @@
 #include "features/visuals/RayScene.hpp"
 
 #include "Features/UI.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/WorkspaceShell.hpp"
 #include "ui/SlotSelector.hpp"
 #include "ui/Text.hpp"
@@ -68,6 +69,54 @@ void DrawMiscDynamicFovPage();
 void DrawMiscOutputPage();
 void DrawMiscScreenPage();
 void DrawMiscCapturePage();
+
+namespace {
+
+void DrawQuietStatusText(const char* text,
+                         ImU32 fgCol,
+                         bool mono = false,
+                         bool showDot = false,
+                         ImU32 dotCol = 0) {
+    if (!text || !*text) return;
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    ImFont* font = ResolveFont(mono ? gFontMono : gFontBody);
+    const float fs = mono ? (13.0f * scale) : ImGui::GetFontSize();
+    const ImVec2 txtSz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
+    const float dotR = 2.6f * scale;
+    const float dotSpan = showDot ? (dotR * 2.0f + 6.0f * scale) : 0.0f;
+    const float rowH = ControlHeight();
+    const float maxRowW = (std::max)(dotSpan + 16.0f * scale, ImGui::GetContentRegionAvail().x - kControlRightPadding);
+    const float maxTextW = (std::max)(1.0f, maxRowW - dotSpan);
+    const ImVec2 cur = ImGui::GetCursorScreenPos();
+    auto* dl = ImGui::GetWindowDrawList();
+
+    float tx = cur.x;
+    if (showDot) {
+        const ImU32 dc = (dotCol != 0) ? dotCol : fgCol;
+        dl->AddCircleFilled(ImVec2(tx + dotR, cur.y + rowH * 0.5f), dotR, dc, 14);
+        tx += dotSpan;
+    }
+    const bool truncated = txtSz.x > maxTextW;
+    if (truncated)
+        dl->PushClipRect(ImVec2(tx, cur.y), ImVec2(tx + maxTextW, cur.y + rowH), true);
+    dl->AddText(font, fs, ImVec2(tx, cur.y + (rowH - txtSz.y) * 0.5f), fgCol, text);
+    if (truncated)
+        dl->PopClipRect();
+    ImGui::Dummy(ImVec2((std::min)(maxRowW, dotSpan + txtSz.x), rowH));
+    if (truncated && ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", text);
+}
+
+void DrawSubtleDivider() {
+    const float scale = (std::max)(0.85f, ImGui::GetFontSize() / 14.5f);
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float availW = (std::max)(40.0f, ImGui::GetContentRegionAvail().x - kControlRightPadding);
+    ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + availW, p.y), kColRowDivider, 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
+}
+
+} // namespace
 
 void UI::MiscPage() {
     ImGui::PushID("MiscPage");
@@ -243,30 +292,38 @@ void DrawRenderBackendSelector(const char* idSuffix, bool zh) {
             : "Re-read the active render device type from the game and overwrite any manual override (non-blocking).");
     }
 
-    // Concise status feedback line for non-trivial states (or detail).
+    // Concise quiet status readout for render backend detection.
     const char* statusText = V2::Profiles::RenderBackendStatusText(backendState.status, zh);
-    ImVec4 statusCol(0.62f, 0.65f, 0.70f, 1.0f);
-    if (backendState.status == V2::Profiles::RenderBackendProbeStatus::Detected)
-        statusCol = ImVec4(0.25f, 1.0f, 0.45f, 1.0f);
-    else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ManualApplied ||
-             backendState.status == V2::Profiles::RenderBackendProbeStatus::Reading ||
-             backendState.status == V2::Profiles::RenderBackendProbeStatus::DeviceNotReady)
-        statusCol = ImVec4(1.0f, 0.78f, 0.30f, 1.0f);
-    else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ReadFailed ||
-             backendState.status == V2::Profiles::RenderBackendProbeStatus::UnknownValue ||
-             backendState.status == V2::Profiles::RenderBackendProbeStatus::MatrixMismatch ||
-             backendState.status == V2::Profiles::RenderBackendProbeStatus::IdentityChanged)
-        statusCol = ImVec4(1.0f, 0.45f, 0.35f, 1.0f);
+    ImU32 statusFg = kColTextDim;
+    ImU32 dotCol = 0;
+    bool showDot = false;
+    if (backendState.status == V2::Profiles::RenderBackendProbeStatus::Detected) {
+        statusFg = kColTextMuted;
+        dotCol = kColSuccess;
+        showDot = true;
+    } else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ManualApplied ||
+               backendState.status == V2::Profiles::RenderBackendProbeStatus::Reading ||
+               backendState.status == V2::Profiles::RenderBackendProbeStatus::DeviceNotReady) {
+        statusFg = kColWarning;
+        dotCol = kColWarning;
+        showDot = true;
+    } else if (backendState.status == V2::Profiles::RenderBackendProbeStatus::ReadFailed ||
+               backendState.status == V2::Profiles::RenderBackendProbeStatus::UnknownValue ||
+               backendState.status == V2::Profiles::RenderBackendProbeStatus::MatrixMismatch ||
+               backendState.status == V2::Profiles::RenderBackendProbeStatus::IdentityChanged) {
+        statusFg = kColDanger;
+        dotCol = kColDanger;
+        showDot = true;
+    }
 
     SettingRow(zh ? "探测状态" : "Backend status");
-    ImGui::AlignTextToFramePadding();
-    ImGui::PushStyleColor(ImGuiCol_Text, statusCol);
+    char backendBuf[160]{};
     if (backendState.rawValueValid) {
-        ImGui::TextWrapped("%s (device+0x2C = %u)", statusText, backendState.rawValue);
+        std::snprintf(backendBuf, sizeof(backendBuf), "%s (0x2C=%u)", statusText, backendState.rawValue);
     } else {
-        ImGui::TextWrapped("%s", statusText);
+        std::snprintf(backendBuf, sizeof(backendBuf), "%s", statusText);
     }
-    ImGui::PopStyleColor();
+    DrawQuietStatusText(backendBuf, statusFg, backendState.rawValueValid, showDot, dotCol);
     ImGui::PopID();
 }
 
@@ -306,36 +363,40 @@ void DrawMiscGeneralPage() {
         SettingTooltip(T(UiText::SavePolicyNotice));
 
         const float profileActionButtonWidth = (std::max)(
-            68.0f,
-            (std::max)(ImGui::CalcTextSize(T(UiText::Open)).x, ImGui::CalcTextSize(T(UiText::Create)).x) + 24.0f);
+            76.0f,
+            (std::max)(ImGui::CalcTextSize(T(UiText::Open)).x, ImGui::CalcTextSize(T(UiText::Create)).x) + 26.0f);
+        const float btnGap = ImGui::GetStyle().ItemSpacing.x;
+
         SettingRow(T(UiText::Folder));
         {
             char folderBuffer[MAX_PATH] = {};
             const std::string configDirectory = OW::Config::ConfigDirectoryPath();
             std::snprintf(folderBuffer, sizeof(folderBuffer), "%s", configDirectory.c_str());
-            const float spacing = ImGui::GetStyle().ItemSpacing.x + kControlRightPadding;
             const float folderWidth = MaxFloat(
                 90.0f,
-                ImGui::GetContentRegionAvail().x - profileActionButtonWidth - spacing);
+                ImGui::GetContentRegionAvail().x - profileActionButtonWidth - btnGap - kControlRightPadding);
+            ImGui::PushFont(ResolveFont(gFontMono));
             ImGui::PushItemWidth(folderWidth);
             ImGui::InputText("##configFolder", folderBuffer, IM_ARRAYSIZE(folderBuffer),
                              ImGuiInputTextFlags_ReadOnly);
             ImGui::PopItemWidth();
-            ImGui::SameLine();
+            ImGui::PopFont();
+            ImGui::SameLine(0.0f, btnGap);
             if (ImGui::Button(T(UiText::Open), ImVec2(profileActionButtonWidth, ControlHeight())))
                 ShellExecuteA(nullptr, "open", configDirectory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
 
         SettingRow(T(UiText::NewProfile));
         {
-            const float spacing = ImGui::GetStyle().ItemSpacing.x + kControlRightPadding;
             const float inputWidth = MaxFloat(
                 90.0f,
-                ImGui::GetContentRegionAvail().x - profileActionButtonWidth - spacing);
+                ImGui::GetContentRegionAvail().x - profileActionButtonWidth - btnGap - kControlRightPadding);
             ImGui::PushItemWidth(inputWidth);
-            ImGui::InputText("##newConfigProfile", newProfileName, IM_ARRAYSIZE(newProfileName));
+            ImGui::InputTextWithHint("##newConfigProfile",
+                                     zh ? "输入新配置名称..." : "New profile name...",
+                                     newProfileName, IM_ARRAYSIZE(newProfileName));
             ImGui::PopItemWidth();
-            ImGui::SameLine();
+            ImGui::SameLine(0.0f, btnGap);
             if (ImGui::Button(T(UiText::Create), ImVec2(profileActionButtonWidth, ControlHeight()))) {
                 const std::string normalizedProfile = NormalizeProfileFileName(newProfileName);
                 if (CreateConfigProfileFromCurrent(normalizedProfile) &&
@@ -347,6 +408,9 @@ void DrawMiscGeneralPage() {
                     SetPersistenceStatus(false, "");
                 }
             }
+            SettingTooltip(zh
+                ? "基于当前配置创建新档案并自动切换保存；随时可通过右上角「保存全部改动」手动落盘。"
+                : "Creates a new profile from active settings and switches immediately; use top-right Save All anytime.");
         }
     }, T(UiText::GroupMenu), [&]() {
         SettingRow(T(UiText::Language));
@@ -388,8 +452,14 @@ void DrawMiscGeneralPage() {
             }
         }
         ImGui::PopItemWidth();
+        SettingTooltip(zh
+            ? "支持深色（UN Crimson / Graphite / ED Violet / Apple Obsidian）与浅色（Apple Frost）预设，切换时平滑过渡。"
+            : "Includes Dark (UN Crimson, Graphite, ED Violet, Apple Obsidian) and Light (Apple Frost) presets with smooth transitions.");
 
-        if (UIColorEdit(zh ? "菜单暗底色" : "Base dark color", &preferences.baseDark)) {
+        const bool isLight = UI::Preferences::IsActiveThemeLight();
+        if (UIColorEdit(isLight ? (zh ? "菜单浅底色" : "Base light color")
+                                : (zh ? "菜单暗底色" : "Base dark color"),
+                        &preferences.baseDark)) {
             preferences.baseDark.w = 1.0f;
             preferences.activeThemeId.clear();
             preferences.customAccent = true;
@@ -405,14 +475,18 @@ void DrawMiscGeneralPage() {
             static char newThemeBuf[48] = "";
             const bool full = preferences.customThemes.size() >= UI::Preferences::kMaxCustomThemePresets;
             const char* saveBtnText = zh ? "存为预设" : "Save preset";
-            const float btnW = (std::max)(82.0f, ImGui::CalcTextSize(saveBtnText).x + 20.0f);
+            const float btnGap = ImGui::GetStyle().ItemSpacing.x;
+            const float btnW = (std::max)(84.0f, ImGui::CalcTextSize(saveBtnText).x + 22.0f);
             SettingRow(zh ? "新建外观预设" : "New theme preset");
             ImGui::BeginDisabled(full);
-            const float inputW = MaxFloat(80.0f, ImGui::GetContentRegionAvail().x - btnW - ImGui::GetStyle().ItemSpacing.x - kControlRightPadding);
+            const float inputW = MaxFloat(80.0f, ImGui::GetContentRegionAvail().x - btnW - btnGap - kControlRightPadding);
             ImGui::PushItemWidth(inputW);
-            const bool enterSave = ImGui::InputText("##newThemePresetName", newThemeBuf, sizeof(newThemeBuf), ImGuiInputTextFlags_EnterReturnsTrue);
+            const bool enterSave = ImGui::InputTextWithHint(
+                "##newThemePresetName",
+                zh ? "预设名称..." : "Preset name...",
+                newThemeBuf, sizeof(newThemeBuf), ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::PopItemWidth();
-            ImGui::SameLine();
+            ImGui::SameLine(0.0f, btnGap);
             if ((enterSave || ImGui::Button(saveBtnText, ImVec2(btnW, ControlHeight()))) && !full) {
                 if (!UI::Preferences::AddCustomThemePreset(newThemeBuf, preferences.baseDark, preferences.accent).empty()) {
                     newThemeBuf[0] = '\0';
@@ -429,8 +503,59 @@ void DrawMiscGeneralPage() {
                 }
             }
         }
+
+        // ---- Apple Accessibility Signals (§14) & Live Dynamic Scale (§15) ----
+        DrawSubtleDivider();
+
         SettingRow(zh ? "减少动画" : "Reduce motion");
         preferenceChanged |= UICheckbox("##reduceMotion", &preferences.reducedMotion);
+        SettingTooltip(zh
+            ? "以柔和的透明度淡入淡出替代弹簧位移与缩放动画，减少视觉动效刺激。"
+            : "Replaces spatial springs and scaling with gentle opacity cross-fades.");
+
+        SettingRow(zh ? "降低透明度" : "Reduced transparency");
+        preferenceChanged |= UICheckbox("##reduceTransparency", &preferences.reducedTransparency);
+        SettingTooltip(zh
+            ? "提高面板与浮层背景不透明度，使半透明玻璃材质转为稳重磨砂实底，增强文字辨识度。"
+            : "Raises surface opacity to turn translucent layers into solid frosted backdrops for clarity.");
+
+        SettingRow(zh ? "增强对比度" : "High contrast");
+        preferenceChanged |= UICheckbox("##highContrast", &preferences.highContrast);
+        SettingTooltip(zh
+            ? "采用高对比度实色底板、纯色文字及 1.5px 清晰描边，显著提升界面边界可读性。"
+            : "Uses solid high-contrast surfaces, crisp text contrast, and 1.5px defined borders.");
+
+        {
+            const char* resetLabel = zh ? "重置" : "Reset";
+            const float resetW = (std::max)(58.0f, ImGui::CalcTextSize(resetLabel).x + 20.0f);
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const bool isDefaultScale = std::fabs(preferences.uiScale - 1.0f) < 0.005f;
+            SettingRow(zh ? "界面缩放" : "UI scale");
+            const float sliderW = MaxFloat(88.0f, ImGui::GetContentRegionAvail().x - resetW - gap - kControlRightPadding);
+            ImGui::PushItemWidth(sliderW);
+            float scaleDraft = std::clamp(preferences.uiScale, UI::Preferences::kMinUiScale, UI::Preferences::kMaxUiScale);
+            if (UISlider("##uiScale", &scaleDraft, UI::Preferences::kMinUiScale, UI::Preferences::kMaxUiScale, Number(2, "x"))) {
+                // Quantize gently to 0.05x steps for crisp optical font metrics while dragging smoothly
+                preferences.uiScale = std::clamp(std::round(scaleDraft * 20.0f) / 20.0f,
+                                                 UI::Preferences::kMinUiScale,
+                                                 UI::Preferences::kMaxUiScale);
+                preferenceChanged = true;
+            }
+            ImGui::PopItemWidth();
+            SettingTooltip(zh
+                ? "实时调整全局字体、控件与间距缩放比例（0.85x – 1.35x），适配不同分辨率与观看距离。"
+                : "Live global typography and layout scale (0.85x - 1.35x) for comfortable viewing.");
+            ImGui::SameLine(0.0f, gap);
+            ImGui::BeginDisabled(isDefaultScale);
+            if (ImGui::Button(resetLabel, ImVec2(resetW, ControlHeight()))) {
+                preferences.uiScale = 1.0f;
+                preferenceChanged = true;
+            }
+            ImGui::EndDisabled();
+        }
+
+        DrawSubtleDivider();
+
         SettingRow(zh ? "登录毛玻璃" : "Login glass");
         preferenceChanged |= UICheckbox("##loginGlass", &preferences.loginGlass);
         SettingRow(zh ? "控制台分层" : "Console layers");
@@ -439,7 +564,11 @@ void DrawMiscGeneralPage() {
             UI::Theme::Apply();
             UI::Preferences::Save();
         }
-        if (!UI::Preferences::Error().empty()) ImGui::TextWrapped("%s", UI::Preferences::Error().c_str());
+        if (!UI::Preferences::Error().empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kColDanger);
+            ImGui::TextWrapped("%s", UI::Preferences::Error().c_str());
+            ImGui::PopStyleColor();
+        }
     });
 
     // Pair 2: Overlay & Runtime + Host Mouse Menu Control
@@ -483,8 +612,12 @@ void DrawMiscGeneralPage() {
         ImGui::PopItemWidth();
 
         SettingRow(L("Actual overlay FPS"));
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("%.0f FPS", Diagnostics::RenderFps());
+        {
+            const double fps = Diagnostics::RenderFps();
+            char fpsBuf[32]{};
+            std::snprintf(fpsBuf, sizeof(fpsBuf), "%.0f FPS", fps);
+            DrawQuietStatusText(fpsBuf, fps >= 58.0 ? kColText : kColWarning, true, false);
+        }
 
         {
             static constexpr int kHotRateValues[] = { 150, 200, 240, 300 };
@@ -559,33 +692,30 @@ void DrawMiscGeneralPage() {
 
         const bool connected = OW::ProcessConnection::IsConnected();
         const bool connecting = OW::ProcessConnection::IsConnecting();
-        const ImVec4 statusColor = connected
-            ? ImVec4(0.25f, 1.0f, 0.45f, 1.0f)
-            : connecting
-                ? ImVec4(1.0f, 0.75f, 0.25f, 1.0f)
-                : ImVec4(1.0f, 0.45f, 0.35f, 1.0f);
 
         SettingRow(T(UiText::RuntimeVersion));
-        ImGui::AlignTextToFramePadding();
-        const auto layout = V2::Profiles::Snapshot();
-        const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
-        if (connected && matched) {
-            ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
-            ImGui::Text("%s %s", matched->region, matched->build);
-            ImGui::PopStyleColor();
-        } else {
-            ImGui::TextDisabled("%s", zh ? "未识别" : "Unrecognized");
+        {
+            const auto layout = V2::Profiles::Snapshot();
+            const auto* matched = V2::Profiles::MatchedProfile(layout.detection);
+            if (connected && matched) {
+                char verBuf[96]{};
+                std::snprintf(verBuf, sizeof(verBuf), "%s %s", matched->region, matched->build);
+                DrawQuietStatusText(verBuf, kColTextMuted, true, true, kColSuccess);
+            } else {
+                DrawQuietStatusText(zh ? "未识别" : "Unrecognized", kColTextDim, false, false);
+            }
         }
 
         SettingRow(T(UiText::Process));
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
         if (connected) {
-            ImGui::Text("PID %d", OW::ProcessConnection::ConnectedPid());
+            char pidBuf[48]{};
+            std::snprintf(pidBuf, sizeof(pidBuf), "PID %d", OW::ProcessConnection::ConnectedPid());
+            DrawQuietStatusText(pidBuf, kColTextMuted, true, true, kColSuccess);
+        } else if (connecting) {
+            DrawQuietStatusText(zh ? "连接中..." : "Connecting...", kColWarning, false, true, kColWarning);
         } else {
-            ImGui::TextUnformatted(connecting ? (zh ? "连接中..." : "Connecting...") : (zh ? "未连接" : "Disconnected"));
+            DrawQuietStatusText(zh ? "未连接" : "Disconnected", kColTextDim, false, true, kColDanger);
         }
-        ImGui::PopStyleColor();
 
         DrawRenderBackendSelector("general", zh);
     }, zh ? "主机鼠标控菜单" : "Host mouse menu control", [&]() {
@@ -726,21 +856,25 @@ void DrawMiscGeneralPage() {
 
         const OW::Config::TacticalTelemetryReadout tele = OW::Config::ReadTacticalTelemetryReadout();
         SettingRow(zh ? "基线状态" : "Baseline Status");
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushTextWrapPos(0.0f);
         if (tele.sampleCount == 0u) {
-            ImGui::TextDisabled("%s", zh ? "等待实时采样..." : "Waiting for session samples...");
+            DrawQuietStatusText(zh ? "等待实时采样..." : "Waiting for samples...", kColTextDim, false, false);
         } else if (tele.abruptJumpFlagged) {
-            ImGui::TextColored(ImVec4(1.00f, 0.36f, 0.28f, 1.0f),
-                zh ? "检测到 >5%% 突变 (偏差 %.1f%% · N=%u)" : "Abrupt >5%% Jump Flagged (drift %.1f%% · N=%u)",
+            char driftBuf[96]{};
+            std::snprintf(driftBuf, sizeof(driftBuf),
+                zh ? ">5%% 突变 (偏差 %.1f%% · N=%u)" : "Drift >5%% (%.1f%% · N=%u)",
                 tele.maxBaselineDriftPercent, tele.sampleCount);
+            DrawQuietStatusText(driftBuf, kColDanger, true, true, kColDanger);
         } else {
-            ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f),
-                zh ? "基线正常 (偏差 %.1f%% · N=%u)" : "Baseline Stable (drift %.1f%% · N=%u)",
+            char stableBuf[96]{};
+            std::snprintf(stableBuf, sizeof(stableBuf),
+                zh ? "基线正常 (偏差 %.1f%% · N=%u)" : "Stable (%.1f%% · N=%u)",
                 tele.maxBaselineDriftPercent, tele.sampleCount);
+            DrawQuietStatusText(stableBuf, kColTextMuted, true, true, kColSuccess);
         }
         if (tele.sampleCount > 0u) {
-            ImGui::TextDisabled(
+            ImGui::PushFont(ResolveFont(gFontMono));
+            ImGui::PushStyleColor(ImGuiCol_Text, kColTextDim);
+            ImGui::TextWrapped(
                 "RT %.0f ms | Lock->Head %.0f ms | HS %.1f%% | Peek %u | Air %u/%u",
                 tele.rollingReactionMeanMs,
                 tele.rollingLockToHeadMs,
@@ -748,8 +882,9 @@ void DrawMiscGeneralPage() {
                 tele.shoulderPeekSuppressedCount,
                 tele.airborneHoldCount,
                 tele.airborneApexFlickCount);
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
         }
-        ImGui::PopTextWrapPos();
         if (tacticalChanged)
             OW::Config::ApplyTacticalPolicyConfig(OW::Config::ReadTacticalPolicyConfig());
     });
@@ -1259,8 +1394,11 @@ void DrawMiscScreenPage() {
         const float hudAutoScale = OW::OverlayStatus::ResolutionScale(
             static_cast<float>(localWidth), static_cast<float>(localHeight));
         SettingRow(zh ? "HUD 基准缩放" : "HUD layout scale");
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%.2fx (%dx%d -> 1080p)", hudAutoScale, localWidth, localHeight);
+        {
+            char scaleBuf[64]{};
+            std::snprintf(scaleBuf, sizeof(scaleBuf), "%.2fx (%dx%d -> 1080p)", hudAutoScale, localWidth, localHeight);
+            DrawQuietStatusText(scaleBuf, kColTextDim, true, false);
+        }
         SettingTooltip(zh
             ? "以 1920x1080 为 1.00x 基准，在 2K/4K 画布上自动保持一致的 HUD 与 ESP 排布比例。"
             : "Relative to the 1920x1080 (1.00x) baseline so 2K/4K canvases keep consistent HUD and ESP proportions.");

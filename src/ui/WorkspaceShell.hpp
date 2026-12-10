@@ -23,9 +23,14 @@ struct Model {
     int pid = 0;
     std::string visibilityShort;
     ImU32 visibilityDotColor = IM_COL32(113, 211, 151, 255);
+    bool hasUnsavedChanges = false;
 };
 void Render(Model& model, const std::function<void()>& save,
             const std::function<void(int)>& body,
             const std::function<void(float, bool)>& header = {},
             const std::function<void(ImVec2, ImVec2, float, bool)>& accountPopup = {});
+
+// Live client-pixel hit-test for borderless window dragging (Brand Hero + empty right toolbar).
+bool HasPublishedDragZones() noexcept;
+bool IsPointInDragZone(float clientX, float clientY) noexcept;
 }

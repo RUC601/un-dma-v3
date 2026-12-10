@@ -1,8 +1,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING
 #define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING
+#endif
+#ifdef _WIN32
+#include <Windows.h>
 #endif
 #include "UiPreferences.hpp"
 #include "RayBackendMigration.hpp"
@@ -95,13 +101,29 @@ const char* BuiltinIdForLegacySkin(int skin) {
     if (skin == 2) return "violet";
     return "crimson";
 }
+
+void SeedSystemAccessibilityDefaults() noexcept {
+#ifdef _WIN32
+    BOOL animationsEnabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0) && !animationsEnabled) {
+        values.reducedMotion = true;
+    }
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+        values.highContrast = true;
+    }
+#endif
+}
 } // namespace
 
 const std::vector<ThemePreset>& BuiltinThemePresets() {
     static const std::vector<ThemePreset> kBuiltins{
-        { "crimson",  "UN Crimson", ImVec4(16.f / 255.f, 17.f / 255.f, 21.f / 255.f, 1.f), ImVec4(228.f / 255.f, 17.f / 255.f, 67.f / 255.f, 1.f),  true },
-        { "graphite", "Graphite",   ImVec4(21.f / 255.f, 23.f / 255.f, 25.f / 255.f, 1.f), ImVec4(190.f / 255.f, 200.f / 255.f, 220.f / 255.f, 1.f), true },
-        { "violet",   "ED Violet",  ImVec4(15.f / 255.f, 16.f / 255.f, 19.f / 255.f, 1.f), ImVec4(171.f / 255.f, 147.f / 255.f, 255.f / 255.f, 1.f), true },
+        { "crimson",        "UN Crimson",          ImVec4(17.f / 255.f, 18.f / 255.f, 23.f / 255.f, 1.f),   ImVec4(232.f / 255.f, 29.f / 255.f, 72.f / 255.f, 1.f),   true, false },
+        { "graphite",       "Graphite",            ImVec4(22.f / 255.f, 24.f / 255.f, 28.f / 255.f, 1.f),   ImVec4(158.f / 255.f, 178.f / 255.f, 212.f / 255.f, 1.f), true, false },
+        { "violet",         "ED Violet",           ImVec4(16.f / 255.f, 16.f / 255.f, 22.f / 255.f, 1.f),   ImVec4(175.f / 255.f, 130.f / 255.f, 255.f / 255.f, 1.f), true, false },
+        { "apple_obsidian", "Apple Obsidian",      ImVec4(20.f / 255.f, 20.f / 255.f, 22.f / 255.f, 1.f),   ImVec4(10.f / 255.f, 132.f / 255.f, 255.f / 255.f, 1.f),  true, false },
+        { "apple_frost",    "Apple Frost (Light)", ImVec4(245.f / 255.f, 245.f / 255.f, 247.f / 255.f, 1.f), ImVec4(0.f / 255.f, 122.f / 255.f, 255.f / 255.f, 1.f),   true, true  },
     };
     return kBuiltins;
 }
@@ -115,6 +137,20 @@ const ThemePreset* FindThemePreset(const std::string& id) {
     return nullptr;
 }
 
+bool IsActiveThemeLight() noexcept {
+    if (!values.activeThemeId.empty()) {
+        for (const auto& preset : BuiltinThemePresets()) {
+            if (preset.id == values.activeThemeId)
+                return preset.isLight;
+        }
+        for (const auto& preset : values.customThemes) {
+            if (preset.id == values.activeThemeId)
+                return preset.isLight;
+        }
+    }
+    return values.isLight;
+}
+
 bool ApplyThemePreset(const std::string& id) {
     const ThemePreset* found = FindThemePreset(id);
     if (!found) return false;
@@ -123,6 +159,7 @@ bool ApplyThemePreset(const std::string& id) {
     values.accent = ClampOpaqueColor(found->accent);
     values.skin = found->builtin ? LegacySkinForBuiltinId(found->id) : 0;
     values.customAccent = !found->builtin;
+    values.isLight = found->isLight;
     return true;
 }
 
@@ -148,6 +185,7 @@ std::string AddCustomThemePreset(const std::string& rawName, ImVec4 baseDark, Im
     created.baseDark = ClampOpaqueColor(baseDark);
     created.accent = ClampOpaqueColor(accent);
     created.builtin = false;
+    created.isLight = IsActiveThemeLight();
     values.customThemes.push_back(created);
     ApplyThemePreset(id);
     return id;
@@ -238,7 +276,10 @@ bool Load(int legacyLanguage) {
     SetActiveVisibilityMode(values.visibilityMode);
     SetActiveAllowMemoryWrite(values.allowMemoryWrite);
     std::ifstream file(Path(), std::ios::binary | std::ios::ate);
-    if (!file) return true;
+    if (!file) {
+        SeedSystemAccessibilityDefaults();
+        return true;
+    }
     const auto size = file.tellg();
     if (size < 0 || size > 131072) { error = "Invalid UI preferences file size"; return false; }
     file.seekg(0);
@@ -276,11 +317,18 @@ bool Load(int legacyLanguage) {
     number("windowWidth", values.windowWidth, 720, 3840);
     number("windowHeight", values.windowHeight, 480, 2160);
     boolean("reducedMotion", values.reducedMotion);
+    boolean("reducedTransparency", values.reducedTransparency);
+    boolean("highContrast", values.highContrast);
     boolean("loginGlass", values.loginGlass);
     boolean("consoleLayers", values.consoleLayers);
     boolean("sidebarCollapsed", values.sidebarCollapsed);
     boolean("preventDisplaySleep", values.preventDisplaySleep);
     boolean("allowMemoryWrite", values.allowMemoryWrite);
+    if (doc.HasMember("uiScale") && doc["uiScale"].IsNumber()) {
+        const float parsedScale = doc["uiScale"].GetFloat();
+        if (std::isfinite(parsedScale))
+            values.uiScale = std::clamp(parsedScale, kMinUiScale, kMaxUiScale);
+    }
     SetActiveAllowMemoryWrite(values.allowMemoryWrite);
     if (doc.HasMember("overlayMonitorDevice") && doc["overlayMonitorDevice"].IsString()) {
         values.overlayMonitorDevice = doc["overlayMonitorDevice"].GetString();
@@ -310,6 +358,7 @@ bool Load(int legacyLanguage) {
             preset.id = id;
             preset.name = name;
             preset.builtin = false;
+            preset.isLight = entry.HasMember("isLight") && entry["isLight"].IsBool() && entry["isLight"].GetBool();
             if (!ReadColorArray(entry, "baseDark", preset.baseDark, false) ||
                 !ReadColorArray(entry, "accent", preset.accent, false))
                 continue;
@@ -327,6 +376,9 @@ bool Load(int legacyLanguage) {
         } else if (!ApplyThemePreset(storedId)) {
             values.activeThemeId.clear();
         }
+    }
+    if (values.activeThemeId.empty() && doc.HasMember("isLight") && doc["isLight"].IsBool()) {
+        values.isLight = doc["isLight"].GetBool();
     }
     const bool readBaseDark = ReadColorArray(doc, "baseDark", values.baseDark, false);
     const bool readAccent = ReadColorArray(doc, "accent", values.accent, true);
@@ -363,15 +415,19 @@ bool Save() {
     w.Key("skin"); w.Int(std::clamp(values.skin, 0, 2));
     w.Key("activeThemeId"); w.String(values.activeThemeId.c_str(), static_cast<rapidjson::SizeType>(values.activeThemeId.size()));
     w.Key("reducedMotion"); w.Bool(values.reducedMotion);
+    w.Key("reducedTransparency"); w.Bool(values.reducedTransparency);
+    w.Key("highContrast"); w.Bool(values.highContrast);
     w.Key("loginGlass"); w.Bool(values.loginGlass);
     w.Key("consoleLayers"); w.Bool(values.consoleLayers);
     w.Key("sidebarCollapsed"); w.Bool(values.sidebarCollapsed);
     w.Key("preventDisplaySleep"); w.Bool(values.preventDisplaySleep);
     w.Key("allowMemoryWrite"); w.Bool(values.allowMemoryWrite);
+    w.Key("uiScale"); w.Double(std::clamp(std::isfinite(values.uiScale) ? values.uiScale : 1.0f, kMinUiScale, kMaxUiScale));
     w.Key("overlayMonitorDevice"); w.String(values.overlayMonitorDevice.c_str(), static_cast<rapidjson::SizeType>(values.overlayMonitorDevice.size()));
     w.Key("windowWidth"); w.Int(values.windowWidth);
     w.Key("windowHeight"); w.Int(values.windowHeight);
     w.Key("customAccent"); w.Bool(values.customAccent);
+    w.Key("isLight"); w.Bool(IsActiveThemeLight());
     WriteColorArray(w, "baseDark", values.baseDark);
     WriteColorArray(w, "accent", values.accent);
     w.Key("customThemes");
@@ -382,6 +438,9 @@ bool Save() {
         w.StartObject();
         w.Key("id"); w.String(preset.id.c_str(), static_cast<rapidjson::SizeType>(preset.id.size()));
         w.Key("name"); w.String(preset.name.c_str(), static_cast<rapidjson::SizeType>(preset.name.size()));
+        if (preset.isLight) {
+            w.Key("isLight"); w.Bool(true);
+        }
         WriteColorArray(w, "baseDark", preset.baseDark);
         WriteColorArray(w, "accent", preset.accent);
         w.EndObject();

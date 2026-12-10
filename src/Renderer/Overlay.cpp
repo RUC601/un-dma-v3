@@ -5,7 +5,9 @@
 #include "Renderer/FrameSchedule.hpp"
 #include "Features/UI.hpp"
 #include "ui/vision/ContourPanel.hpp"
+#include "ui/AppleMotion.hpp"
 #include "ui/Theme.hpp"
+#include "ui/WorkspaceShell.hpp"
 #include "config/UiPreferences.hpp"
 #include "Game/HeroSettings.hpp"
 #include <fstream>
@@ -53,11 +55,64 @@ constexpr int kHeaderActionWidth = 364;
 constexpr wchar_t kCanvasClassName[] = L"UNDMAOverlayCanvasDX11";
 constexpr wchar_t kMenuClassName[] = L"UNDMAOverlayMenuDX11";
 constexpr ULONGLONG kCanvasBoundsRefreshMs = 2000;
-constexpr ULONGLONG kMenuRenderIntervalMs = 16;
+constexpr auto kMenuActiveInputHold = std::chrono::milliseconds(450);
 
 ImGuiContext* g_menuContext = nullptr;
 bool g_menuUsingDwmRoundedCorners = false;
+bool g_menuAllowTearing = false;
 ImU32 g_lastMenuDwmBorderColor = 0;
+std::chrono::steady_clock::time_point g_lastMenuInputTime{};
+
+HMONITOR g_cachedMenuMonitor = nullptr;
+int g_cachedMenuRefreshHz = 120;
+std::chrono::steady_clock::time_point g_lastRefreshQueryTime{};
+
+void MarkMenuInputActive() noexcept {
+    g_lastMenuInputTime = std::chrono::steady_clock::now();
+}
+
+int QueryMenuMonitorRefreshHz(HWND hWnd) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    HMONITOR mon = hWnd ? MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (mon && mon == g_cachedMenuMonitor &&
+        g_lastRefreshQueryTime.time_since_epoch().count() != 0 &&
+        (now - g_lastRefreshQueryTime) < std::chrono::seconds(2)) {
+        return g_cachedMenuRefreshHz;
+    }
+    int hz = 120;
+    if (mon) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                hz = static_cast<int>(dm.dmDisplayFrequency);
+            }
+        }
+    }
+    g_cachedMenuMonitor = mon;
+    g_cachedMenuRefreshHz = hz;
+    g_lastRefreshQueryTime = now;
+    return hz;
+}
+
+ImU32 CompositeOverOpaque(ImU32 fg, ImU32 bg) noexcept {
+    const unsigned a = (fg >> IM_COL32_A_SHIFT) & 0xFFu;
+    if (a >= 255u) return fg;
+    const unsigned invA = 255u - a;
+    const unsigned fr = (fg >> IM_COL32_R_SHIFT) & 0xFFu;
+    const unsigned fgG = (fg >> IM_COL32_G_SHIFT) & 0xFFu;
+    const unsigned fb = (fg >> IM_COL32_B_SHIFT) & 0xFFu;
+    const unsigned br = (bg >> IM_COL32_R_SHIFT) & 0xFFu;
+    const unsigned bgG = (bg >> IM_COL32_G_SHIFT) & 0xFFu;
+    const unsigned bb = (bg >> IM_COL32_B_SHIFT) & 0xFFu;
+    const unsigned r = (fr * a + br * invA + 127u) / 255u;
+    const unsigned g = (fgG * a + bgG * invA + 127u) / 255u;
+    const unsigned b = (fb * a + bb * invA + 127u) / 255u;
+    return IM_COL32(r, g, b, 0xFF);
+}
 
 COLORREF ImU32ToColorRef(ImU32 col) noexcept {
     const unsigned r = (col >> IM_COL32_R_SHIFT) & 0xFFu;
@@ -81,19 +136,20 @@ void ApplyMenuFallbackRoundRegion(HWND hWnd) {
     if (w <= 0 || h <= 0)
         return;
     const float dpi = GetDpiForWindow(hWnd) / 96.0f;
-    const int radius = (std::max)(8, static_cast<int>(std::lround(12.0f * dpi)));
+    const int radius = (std::max)(8, static_cast<int>(std::lround(UI::Theme::kRadiusWindow * dpi)));
     HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
     if (rgn && !SetWindowRgn(hWnd, rgn, TRUE))
         DeleteObject(rgn);
 }
 
 void SyncMenuWindowBorderColor(HWND hWnd, ImU32 strokeColor) {
-    if (!hWnd || !g_menuUsingDwmRoundedCorners || strokeColor == g_lastMenuDwmBorderColor)
+    const ImU32 resolved = CompositeOverOpaque(strokeColor, UI::Theme::kColCanvasBg);
+    if (!hWnd || !g_menuUsingDwmRoundedCorners || resolved == g_lastMenuDwmBorderColor)
         return;
     constexpr DWORD kDwmwaBorderColor = 34;
-    const COLORREF border = ImU32ToColorRef(strokeColor);
+    const COLORREF border = ImU32ToColorRef(resolved);
     if (SUCCEEDED(DwmSetWindowAttribute(hWnd, kDwmwaBorderColor, &border, sizeof(border))))
-        g_lastMenuDwmBorderColor = strokeColor;
+        g_lastMenuDwmBorderColor = resolved;
 }
 
 void ApplyMenuWindowCorners(HWND hWnd) {
@@ -303,6 +359,9 @@ bool IsInMenuDragZone(HWND hWnd, POINT cursor) {
     if (cursor.x < 0 || cursor.y < 0 || cursor.x >= rect.right || cursor.y >= rect.bottom)
         return false;
 
+    if (UI::Workspace::HasPublishedDragZones())
+        return UI::Workspace::IsPointInDragZone(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+
     if (cursor.y >= kMenuDragHeight)
         return false;
 
@@ -488,6 +547,11 @@ void InjectRemoteCursorIntoMenu(HWND menuHWnd, int canvasX, int canvasY, UINT ca
         return;
     const float localX = screenX - static_cast<float>(winRect.left);
     const float localY = screenY - static_cast<float>(winRect.top);
+    if (!g_remoteCursorState.hasPos ||
+        std::fabs(localX - g_remoteCursorState.menuX) > 0.25f ||
+        std::fabs(localY - g_remoteCursorState.menuY) > 0.25f) {
+        MarkMenuInputActive();
+    }
     g_remoteCursorState.menuX = localX;
     g_remoteCursorState.menuY = localY;
     g_remoteCursorState.hasPos = true;
@@ -526,6 +590,7 @@ void InjectRemoteCursorIntoMenu(HWND menuHWnd, int canvasX, int canvasY, UINT ca
         if (nextDown[i] != g_remoteCursorState.buttonDown[i]) {
             io.AddMouseButtonEvent(i, nextDown[i]);
             g_remoteCursorState.buttonDown[i] = nextDown[i];
+            MarkMenuInputActive();
         }
     }
 }
@@ -587,7 +652,8 @@ void ConfigureCanvasFont(ImGuiIO& io, std::string* outFontPath = nullptr, std::s
 
 DXGI_SWAP_CHAIN_DESC MakeSwapChainDesc(HWND hWnd, UINT width, UINT height, bool flipModel, bool allowTearing) {
     DXGI_SWAP_CHAIN_DESC desc = {};
-    desc.BufferCount = 2;
+    // Triple buffering on flip-model swapchains prevents DWM queue-full Present(0,0) stalls at high refresh rates.
+    desc.BufferCount = flipModel ? 3 : 2;
     desc.BufferDesc.Width = width;
     desc.BufferDesc.Height = height;
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -699,6 +765,28 @@ LRESULT WINAPI MenuWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(hWnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
         }
+    }
+
+    switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_CHAR:
+        case WM_SIZE:
+        case WM_ACTIVATE:
+            MarkMenuInputActive();
+            break;
+        default:
+            break;
     }
 
     ImGuiContext* previousContext = ImGui::GetCurrentContext();
@@ -815,6 +903,7 @@ void Overlay::Run(std::function<void()> renderCallback) {
         return;
 
     V2::Rendering::FrameSchedule canvasSchedule;
+    V2::Rendering::FrameSchedule menuSchedule;
     FrameWaitTimer frameTimer;
     using StallClock = std::chrono::steady_clock;
     constexpr double kMainLoopStallThresholdMs = 50.0;
@@ -976,10 +1065,21 @@ void Overlay::Run(std::function<void()> renderCallback) {
         const auto tAfterCanvas = StallClock::now();
 
         if (OW::Config::Menu) {
-            const ULONGLONG now = GetTickCount64();
-            if (m_lastMenuRenderMs == 0 ||
-                now - m_lastMenuRenderMs >= kMenuRenderIntervalMs) {
-                m_lastMenuRenderMs = now;
+            const auto menuNow = Clock::now();
+            const int monitorHz = QueryMenuMonitorRefreshHz(m_menuHWnd);
+            const bool recentInput = g_lastMenuInputTime.time_since_epoch().count() != 0 &&
+                (menuNow - g_lastMenuInputTime) < kMenuActiveInputHold;
+            const bool menuAnimating = UI::Apple::Springs().IsAnySpringActive() ||
+                UI::Theme::IsTransitioning() || recentInput || m_lastMenuRenderMs == 0;
+            // Active: 2x oversampled against monitor refresh (180..360 FPS) so every VBlank gets a
+            // fresh spring frame with zero beat-frequency judder; Idle: calm display-matched 60..120 FPS.
+            const int menuTargetFps = menuAnimating
+                ? std::clamp(monitorHz * 2, 180, 360)
+                : std::clamp(monitorHz, 60, 120);
+            menuSchedule.SetLimit(menuTargetFps, menuNow);
+            if (m_lastMenuRenderMs == 0 || menuSchedule.Due(menuNow)) {
+                menuSchedule.FrameStarted(menuNow);
+                m_lastMenuRenderMs = GetTickCount64() | 1ULL;
                 RenderMenu();
             }
         } else {
@@ -1020,10 +1120,8 @@ void Overlay::Run(std::function<void()> renderCallback) {
         if (OW::Config::overlayFrameLimit > 0) {
             // Keep menu, autosave and Home polling responsive even at a very low canvas FPS.
             auto wake = (std::min)(canvasSchedule.Next(), Clock::now() + std::chrono::milliseconds(8));
-            if (OW::Config::Menu && m_lastMenuRenderMs) {
-                const auto elapsed = GetTickCount64() - m_lastMenuRenderMs;
-                const auto menuWait = elapsed < kMenuRenderIntervalMs ? kMenuRenderIntervalMs - elapsed : 0;
-                wake = (std::min)(wake, Clock::now() + std::chrono::milliseconds(menuWait));
+            if (OW::Config::Menu && m_lastMenuRenderMs != 0) {
+                wake = (std::min)(wake, menuSchedule.Next());
             }
             frameTimer.WaitUntil(wake);
         }
@@ -1295,9 +1393,9 @@ bool Overlay::CreateDX11() {
             return false;
     }
 
-    bool menuAllowTearing = false;
-    if (!CreateSwapChainForWindow(m_menuHWnd, m_menuWidth, m_menuHeight, false,
-            &m_menuSwapChain, &m_menuSwapChainFlags, &menuAllowTearing, false))
+    g_menuAllowTearing = false;
+    if (!CreateSwapChainForWindow(m_menuHWnd, m_menuWidth, m_menuHeight, true,
+            &m_menuSwapChain, &m_menuSwapChainFlags, &g_menuAllowTearing, false))
         return false;
 
     return CreateRenderTarget(m_menuSwapChain, &m_menuRenderTargetView);
@@ -1328,6 +1426,7 @@ void Overlay::CleanupDX11() {
     m_canvasSwapChainFlags = 0;
     m_menuSwapChainFlags = 0;
     m_canvasAllowTearing = false;
+    g_menuAllowTearing = false;
     if (m_pContext) {
         m_pContext->Release();
         m_pContext = nullptr;
@@ -2147,9 +2246,15 @@ void Overlay::RenderMenu() {
     if (m_minimizedToTaskbar || !OW::Config::Menu)
         return;
 
-    const float clearColor[4] = { 0.05f, 0.05f, 0.06f, 1.0f };
+    const ImVec4 clearVec = ImGui::ColorConvertU32ToFloat4(UI::Theme::kColCanvasBg);
+    const float clearColor[4] = { clearVec.x, clearVec.y, clearVec.z, 1.0f };
     m_pContext->OMSetRenderTargets(1, &m_menuRenderTargetView, nullptr);
     m_pContext->ClearRenderTargetView(m_menuRenderTargetView, clearColor);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    m_menuSwapChain->Present(0, 0);
+    const UINT menuPresentFlags = g_menuAllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    const HRESULT menuPresentHr = m_menuSwapChain->Present(0, menuPresentFlags);
+    if (menuPresentHr == DXGI_ERROR_INVALID_CALL && menuPresentFlags != 0) {
+        g_menuAllowTearing = false;
+        m_menuSwapChain->Present(0, 0);
+    }
 }
