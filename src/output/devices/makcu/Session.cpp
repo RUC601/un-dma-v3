@@ -35,6 +35,7 @@ void MakcuSession::Reset() {
     lastBurstAfterWriteMs = 0;
     burstPollSuppressStartMs = 0;
     makcuButtonDialect.store(MakcuProtocol::ButtonDialect::Side);
+    axisMaskReady.store(false, std::memory_order_release);
 }
 
 bool MakcuSession::Identity(std::string_view response) const {
@@ -43,7 +44,11 @@ bool MakcuSession::Identity(std::string_view response) const {
 
 bool MakcuSession::OnConnected(SerialChannel& channel) {
     channel.Purge();
-    if (!Identity(QueryLocked(channel, "km.version()\r\n", true))) return false;
+    const auto versionReply = QueryLocked(channel, "km.version()\r\n", true);
+    if (!Identity(versionReply)) return false;
+    if (const auto parsed = MakcuProtocol::ParseFirmwareVersionText(versionReply)) {
+        makcuFirmwareVersion = *parsed;
+    }
     const auto route = QueryLocked(channel, "km.device()\r\n");
     const auto begin = route.find("R:");
     const auto end = route.find(';', begin);
@@ -51,6 +56,10 @@ bool MakcuSession::OnConnected(SerialChannel& channel) {
     keyboardReady = begin != std::string::npos &&
         route.substr(begin, end - begin).find('K') != std::string::npos;
     const bool configured = ConfigureMakcuMonitorLocked(channel, begin != std::string::npos);
+    const bool v4AxisMask = configured && maskReady.load(std::memory_order_acquire) &&
+        makcuFirmwareVersion.has_value() &&
+        MakcuProtocol::SupportsAxisMaskVersion(*makcuFirmwareVersion);
+    axisMaskReady.store(v4AxisMask, std::memory_order_release);
     if (configured) MarkIdentityConfirmed();
     return configured;
 }
@@ -108,6 +117,11 @@ std::string MakcuSession::EncodeMask(int button, bool enabled) const {
     return MakcuProtocol::Mask(button, enabled);
 }
 
+std::string MakcuSession::EncodeAxisMask(int axis, bool enabled) const {
+    if (!SupportsAxisMask()) return {};
+    return MakcuProtocol::AxisMask(axis, enabled);
+}
+
 bool MakcuSession::EncodeMove(int x, int y, int duration, std::string& command) const {
     const bool ok = KmTextSession::EncodeMove(x, y, duration, command);
     if (ok) {
@@ -149,6 +163,19 @@ bool MakcuSession::ConfigureMakcuMonitorLocked(SerialChannel& channel, bool v4Ro
     // Older firmware can send bare bytes that are ambiguous in the text stream.
     if (!channel.Write("km.buttons(0)\r\n")) return false;
     if (v4Route) {
+        // Keep the proven PhysicalButtonsRequest-first wire order so older builds
+        // cannot drop the monitor probe after a rejected FirmwareVersionRequest.
+        auto queryBinaryFirmwareVersion = [&]() -> bool {
+            if (makcuFirmwareVersion)
+                return true;
+            if (!channel.Write(FirmwareVersionRequest)) return false;
+            const auto fwDeadline = GetTickCount64() + kPhysicalSnapshotMaxAgeMs;
+            while (!makcuFirmwareVersion && GetTickCount64() < fwDeadline) {
+                if (!ReadInputLocked(channel, true)) return false;
+                if (!makcuFirmwareVersion) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return true;
+        };
         if (!channel.Write(PhysicalButtonsRequest)) return false;
         const auto deadline = GetTickCount64() + kPhysicalSnapshotMaxAgeMs;
         while (GetTickCount64() < deadline) {
@@ -157,21 +184,15 @@ bool MakcuSession::ConfigureMakcuMonitorLocked(SerialChannel& channel, bool v4Ro
                 if (*makcuPhysicalReply < 32) {
                     makcuBinaryMonitor = true;
                     PublishPhysicalButtons(*makcuPhysicalReply, GetTickCount64());
+                    if (!queryBinaryFirmwareVersion()) return false;
                     return channel.Write("km.buttons(1)\r\n");
                 }
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-    }
-    if (v4Route) {
         // V4.030/031/033 already support the prefixed stream but lack the binary snapshot.
-        if (!channel.Write(FirmwareVersionRequest)) return false;
-        const auto deadline = GetTickCount64() + kPhysicalSnapshotMaxAgeMs;
-        while (!makcuFirmwareVersion && GetTickCount64() < deadline) {
-            if (!ReadInputLocked(channel, true)) return false;
-            if (!makcuFirmwareVersion) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        if (!queryBinaryFirmwareVersion()) return false;
     }
     if (!ReadInputLocked(channel, true)) return false;
     bool complete = false;

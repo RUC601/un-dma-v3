@@ -4,6 +4,7 @@
 #include "output/DeviceRegistry.hpp"
 #include "output/DeviceCompatibility.hpp"
 #include "output/OutputServices.hpp"
+#include "output/devices/kmbox_net/Settings.hpp"
 #include "output/KeyboardReport.hpp"
 #include "output/TimerResolution.hpp"
 #include "Utils/Diagnostics.hpp"
@@ -96,11 +97,31 @@ namespace V2::Output {
         return disabled;
     }
 
+    OutputDeviceCapabilities ActiveCapabilities() {
+        const auto active = ActiveRuntimeSnapshot();
+        if (active.generation == 0 || active.descriptor.backend == OutputRuntimeBackend::None) {
+            OutputDeviceCapabilities disabled{};
+            disabled.move = disabled.buttons = disabled.release = false;
+            disabled.maxDelta = 0;
+            return disabled;
+        }
+        return CapabilitiesFor(active.descriptor);
+    }
+
     bool SupportsKeyboardOutput(const OutputRuntimeDescriptor& descriptor) {
         return CapabilitiesFor(descriptor).keyboard;
     }
     bool SupportsMouseMask(const OutputRuntimeDescriptor& descriptor) {
         return CapabilitiesFor(descriptor).mouseMask;
+    }
+    bool SupportsAxisMask(const OutputRuntimeDescriptor& descriptor) {
+        return CapabilitiesFor(descriptor).axisMask;
+    }
+    bool SupportsPhysicalMotionStream(const OutputRuntimeDescriptor& descriptor) {
+        return CapabilitiesFor(descriptor).physicalMotionStream;
+    }
+    bool SupportsHardwareAxisScale(const OutputRuntimeDescriptor& descriptor) {
+        return CapabilitiesFor(descriptor).hardwareAxisScale;
     }
     bool SupportsTimedMove(const OutputRuntimeDescriptor& descriptor) {
         return CapabilitiesFor(descriptor).timedMove;
@@ -117,11 +138,14 @@ namespace V2::Output {
         OutputRuntimeBackend backend, std::chrono::milliseconds timeout) {
         if (backend == OutputRuntimeBackend::None) return success;
         auto* device = activeDevice_.load();
-        return device ? device->ReleaseAll(timeout) : err_queue_stopped;
+        if (!device) return err_queue_stopped;
+        (void)device->SetPhysicalMotionStreamEnabled(false);
+        return device->ReleaseAll(timeout);
     }
     int OutputProductionBackendOps::Shutdown(
         OutputRuntimeBackend backend, std::chrono::milliseconds timeout) {
         auto* device = activeDevice_.load();
+        if (device) (void)device->SetPhysicalMotionStreamEnabled(false);
         const int status = device ? device->Shutdown(timeout) : success;
         activeDevice_.store(nullptr);
         ReleaseTimerResolution();
@@ -145,13 +169,15 @@ namespace V2::Output {
         if (device) {
             const auto capabilities = device->Capabilities();
             Diagnostics::Info(
-                "[OUTPUT] identity tag=%s confirmed=%d capability_source=%s move=%d buttons=%d keyboard=%d monitor=%d release=%d timed_move=%d",
+                "[OUTPUT] identity tag=%s confirmed=%d capability_source=%s move=%d buttons=%d keyboard=%d monitor=%d release=%d timed_move=%d axis_mask=%d phys_motion=%d hw_axis_scale=%d",
                 capabilities.identityTag ? capabilities.identityTag : "unknown",
                 capabilities.identityConfirmed ? 1 : 0,
                 capabilities.capabilitySource ? capabilities.capabilitySource : "unknown",
                 capabilities.move ? 1 : 0, capabilities.buttons ? 1 : 0,
                 capabilities.keyboard ? 1 : 0, capabilities.physicalMonitor ? 1 : 0,
-                capabilities.release ? 1 : 0, capabilities.timedMove ? 1 : 0);
+                capabilities.release ? 1 : 0, capabilities.timedMove ? 1 : 0,
+                capabilities.axisMask ? 1 : 0, capabilities.physicalMotionStream ? 1 : 0,
+                capabilities.hardwareAxisScale ? 1 : 0);
         }
         return status;
     }
@@ -437,6 +463,95 @@ namespace V2::Output {
     }
     int DispatchMouseMoveForGeneration(std::uint64_t generation, int x, int y, int runtimeMs) {
         return DispatchDevice(generation, [&](IOutputDevice& device) { return device.Move(x, y, runtimeMs); });
+    }
+    int MoveScaledPhysicalPassthrough(int dx, int dy) {
+        if (dx == 0 && dy == 0) return success;
+        if (SuppressOutput(OutputIntent::Normal)) return err_output_suppressed;
+        const int clampedX = std::clamp(dx, -32767, 32767);
+        const int clampedY = std::clamp(dy, -32767, 32767);
+        ScopedKmBoxNetNoCoalesce noCoalesceGuard(true);
+        // Intentionally bypasses IntentEngine::RecordProgramSent / PushMicroTickSent:
+        // scaled physical passthrough represents damped player motion, not program aim output.
+        return DispatchDevice(std::nullopt, [&](IOutputDevice& device) {
+            return device.Move(clampedX, clampedY, 0);
+        });
+    }
+    int MoveScaledPhysicalPassthroughForGeneration(std::uint64_t generation, int dx, int dy) {
+        if (dx == 0 && dy == 0) return success;
+        if (SuppressOutput(OutputIntent::Normal)) return err_output_suppressed;
+        const int clampedX = std::clamp(dx, -32767, 32767);
+        const int clampedY = std::clamp(dy, -32767, 32767);
+        ScopedKmBoxNetNoCoalesce noCoalesceGuard(true);
+        return DispatchDevice(generation, [&](IOutputDevice& device) {
+            return device.Move(clampedX, clampedY, 0);
+        });
+    }
+    bool SetActivePhysicalMotionStreamEnabled(bool enabled) {
+        const auto active = ActiveRuntimeSnapshot();
+        return SetActivePhysicalMotionStreamEnabledForGeneration(active.generation, enabled);
+    }
+    bool SetActivePhysicalMotionStreamEnabledForGeneration(
+        std::uint64_t generation, bool enabled) {
+        if (generation == 0) return false;
+        if (enabled && SuppressOutput(OutputIntent::Normal)) return false;
+        if (!enabled) {
+            // Allow turning the stream off even while output gate is closing for safety,
+            // serialized under reconcileMutex_ against concurrent Reconcile/Shutdown.
+            bool ok = false;
+            const int status = RuntimeController().DispatchCleanupForGeneration(
+                generation, false, [&](const OutputRuntimeAppliedState& active) {
+                    auto* device = ResolveOutputDevice(active.descriptor);
+                    if (!device) return static_cast<int>(err_queue_stopped);
+                    ok = device->SetPhysicalMotionStreamEnabled(false);
+                    return ok ? static_cast<int>(success) : static_cast<int>(err_net_tx);
+                });
+            return status == success && ok;
+        }
+        bool ok = false;
+        const int status = DispatchDevice(generation, [&](IOutputDevice& device) {
+            if (!device.Capabilities().physicalMotionStream) return err_unsupported;
+            ok = device.SetPhysicalMotionStreamEnabled(true);
+            return ok ? success : err_net_tx;
+        });
+        return status == success && ok;
+    }
+    bool DrainActivePhysicalMotion(int& outDx, int& outDy) {
+        const auto active = ActiveRuntimeSnapshot();
+        return DrainActivePhysicalMotionForGeneration(active.generation, outDx, outDy);
+    }
+    bool DrainActivePhysicalMotionForGeneration(
+        std::uint64_t generation, int& outDx, int& outDy) {
+        outDx = 0;
+        outDy = 0;
+        if (generation == 0) return false;
+        const auto active = ActiveRuntimeSnapshot();
+        if (active.generation != generation) return false;
+        auto* device = ResolveOutputDevice(active.descriptor);
+        if (!device || !device->Capabilities().physicalMotionStream) return false;
+        return device->DrainPhysicalMotion(outDx, outDy);
+    }
+    int DispatchPhysicalAxisScaleForGeneration(
+        std::uint64_t generation,
+        float withGain,
+        float againstGain,
+        float dirX,
+        float dirY,
+        int durationMs) {
+        if (generation == 0) return err_queue_stopped;
+        const bool isCancel = durationMs <= 0;
+        if (!isCancel && SuppressOutput(OutputIntent::Normal)) return err_output_suppressed;
+        if (isCancel) {
+            return RuntimeController().DispatchCleanupForGeneration(
+                generation, false, [&](const OutputRuntimeAppliedState& active) {
+                    auto* device = ResolveOutputDevice(active.descriptor);
+                    if (!device) return static_cast<int>(err_queue_stopped);
+                    return device->SetPhysicalAxisScale(1.0f, 1.0f, 0.0f, 0.0f, 0);
+                });
+        }
+        return DispatchDevice(generation, [&](IOutputDevice& device) {
+            if (!device.Capabilities().hardwareAxisScale) return static_cast<int>(err_unsupported);
+            return device.SetPhysicalAxisScale(withGain, againstGain, dirX, dirY, durationMs);
+        });
     }
     int DispatchMouseButton(int button, bool down) {
         if (button < 0 || button > 4) return err_net_cmd;

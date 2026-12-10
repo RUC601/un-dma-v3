@@ -295,10 +295,15 @@ namespace OW
 
         void EndNormalDispatch()
         {
-            normalDispatchState.fetch_and(
+            const unsigned int prev = normalDispatchState.fetch_and(
                 ~kNormalDispatchActive,
-                std::memory_order_release);
-            normalDispatchCv.notify_all();
+                std::memory_order_acq_rel);
+            if ((prev & kTransitionPauseRequested) != 0u) {
+                {
+                    std::lock_guard<std::mutex> lock(normalDispatchWaitMutex);
+                }
+                normalDispatchCv.notify_all();
+            }
         }
 
         void RequestTransitionPauseAndWait()
@@ -485,10 +490,15 @@ namespace OW
                 return true;
             }
 
-            for (const std::string& key : residualKeys) {
-                const auto actionIt = actions.find(key);
-                if (actionIt != actions.end() && actionIt->second.releaseOnly)
-                    QueueReleaseRetryLocked(key, actionIt->second);
+            if (!residualKeys.empty()) {
+                const bool workerReady = EnsureWorkerStartedWhileOperationLocked(lock);
+                if (workerReady) {
+                    for (const std::string& key : residualKeys) {
+                        const auto actionIt = actions.find(key);
+                        if (actionIt != actions.end() && actionIt->second.releaseOnly)
+                            QueueReleaseRetryLocked(key, actionIt->second);
+                    }
+                }
             }
             return false;
         }
@@ -512,6 +522,11 @@ namespace OW
 
         bool Schedule(OutputActionPlan plan)
         {
+            CanonicalizeControls(plan.acquire);
+            for (OutputActionStep& step : plan.steps) {
+                CanonicalizeControls(step.acquire);
+                CanonicalizeControls(step.release);
+            }
             if (plan.key.empty() || plan.acquire.empty() || plan.steps.empty())
                 return false;
             if (!SynchronizeRuntime())
@@ -1079,7 +1094,8 @@ namespace OW
                 }
             } else if (currentAction != actions.end() &&
                        currentAction->second.id == action.id) {
-                QueueReleaseRetryLocked(key, currentAction->second);
+                if (EnsureWorkerStartedWhileOperationLocked(lock))
+                    QueueReleaseRetryLocked(key, currentAction->second);
             }
             FinishOperationLocked();
             return true;

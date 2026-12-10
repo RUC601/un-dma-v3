@@ -79,8 +79,12 @@ namespace V2::Output
     };
 
     OutputDeviceCapabilities CapabilitiesFor(const OutputRuntimeDescriptor& descriptor);
+    OutputDeviceCapabilities ActiveCapabilities();
     bool SupportsKeyboardOutput(const OutputRuntimeDescriptor& descriptor);
     bool SupportsMouseMask(const OutputRuntimeDescriptor& descriptor);
+    bool SupportsAxisMask(const OutputRuntimeDescriptor& descriptor);
+    bool SupportsPhysicalMotionStream(const OutputRuntimeDescriptor& descriptor);
+    bool SupportsHardwareAxisScale(const OutputRuntimeDescriptor& descriptor);
     bool SupportsTimedMove(const OutputRuntimeDescriptor& descriptor);
     PhysicalInputSnapshot ActivePhysicalInput();
 
@@ -192,6 +196,30 @@ namespace V2::Output
         int x,
         int y,
         int runtimeMs = 0);
+    // Protected scaled physical-motion passthrough: explicitly bypasses
+    // IntentEngine::RecordProgramSent / PushMicroTickSent so reinjected player
+    // motion never corrupts human camera-residual tracking.
+    int MoveScaledPhysicalPassthrough(int dx, int dy);
+    int MoveScaledPhysicalPassthroughForGeneration(
+        std::uint64_t expectedGeneration,
+        int dx,
+        int dy);
+    bool SetActivePhysicalMotionStreamEnabled(bool enabled);
+    bool SetActivePhysicalMotionStreamEnabledForGeneration(
+        std::uint64_t expectedGeneration,
+        bool enabled);
+    bool DrainActivePhysicalMotion(int& outDx, int& outDy);
+    bool DrainActivePhysicalMotionForGeneration(
+        std::uint64_t expectedGeneration,
+        int& outDx,
+        int& outDy);
+    int DispatchPhysicalAxisScaleForGeneration(
+        std::uint64_t expectedGeneration,
+        float withGain,
+        float againstGain,
+        float dirX,
+        float dirY,
+        int durationMs);
     int DispatchMouseButton(int button, bool down);
     int DispatchMouseButtonForGeneration(
         std::uint64_t expectedGeneration,

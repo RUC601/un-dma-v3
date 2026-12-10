@@ -30,6 +30,8 @@ public:
         std::shared_ptr<OutputCommandCompletion> completion = {}) override;
     int RecoverMaskTimeout(const std::shared_ptr<OutputCommandCompletion>& timedOut,
         std::shared_ptr<OutputCommandCompletion>& cleanup) override;
+    bool SetPhysicalMotionStreamEnabled(bool enabled) override;
+    bool DrainPhysicalMotion(int& outDx, int& outDy) override;
 };
 
 }

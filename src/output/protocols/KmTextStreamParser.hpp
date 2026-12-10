@@ -9,7 +9,7 @@
 namespace V2::Output {
 
 struct SerialEvent {
-    enum class Kind { Response, Buttons, BinaryFrame, Fault } kind;
+    enum class Kind { Response, Buttons, BinaryFrame, Axes, Fault } kind;
     std::string body;
     uint8_t buttons = 0;
     unsigned frameId = 0;
@@ -26,9 +26,11 @@ struct SerialBinaryFrame {
 class KmTextStreamParser {
     std::string pending_;
     std::vector<SerialBinaryFrame> binaryFrames_;
+    bool parseAxesLines_ = false;
 public:
-    explicit KmTextStreamParser(std::vector<SerialBinaryFrame> binaryFrames = {})
-        : binaryFrames_(std::move(binaryFrames)) {}
+    explicit KmTextStreamParser(std::vector<SerialBinaryFrame> binaryFrames = {},
+                                bool parseAxesLines = false)
+        : binaryFrames_(std::move(binaryFrames)), parseAxesLines_(parseAxesLines) {}
 
     void Reset() { pending_.clear(); }
 
@@ -68,6 +70,55 @@ public:
                 break;
             }
             if (extracted) continue;
+            if (parseAxesLines_) {
+                bool axesExtracted = false;
+                for (size_t at = pending_.find("Axes("); at < binary;
+                     at = pending_.find("Axes(", at + 5)) {
+                    const size_t promptBefore = pending_.find(">>> ");
+                    const bool hasPromptBefore =
+                        promptBefore != std::string::npos && promptBefore < at;
+                    const size_t close = pending_.find(')', at + 5);
+                    if (close == std::string::npos) {
+                        if (pending_.size() - at <= 64) {
+                            if (hasPromptBefore) break;
+                            return events;
+                        }
+                        continue;
+                    }
+                    if (close - at > 64)
+                        continue;
+                    const size_t after = close + 1;
+                    if (after == pending_.size()) {
+                        if (hasPromptBefore) break;
+                        return events;
+                    }
+                    size_t eraseEnd = std::string::npos;
+                    if (pending_[after] == '\n') {
+                        eraseEnd = after + 1;
+                    } else if (pending_[after] == '\r') {
+                        if (after + 1 == pending_.size()) {
+                            if (hasPromptBefore) break;
+                            return events;
+                        }
+                        eraseEnd = (pending_[after + 1] == '\n') ? (after + 2) : (after + 1);
+                    } else if (pending_.compare(after, 4, ">>> ") == 0) {
+                        eraseEnd = after;
+                    } else if (pending_.size() - after < 4 &&
+                               std::string_view(">>> ").starts_with(
+                                   std::string_view(pending_).substr(after))) {
+                        if (hasPromptBefore) break;
+                        return events;
+                    }
+                    if (eraseEnd != std::string::npos) {
+                        events.push_back({SerialEvent::Kind::Axes,
+                            pending_.substr(at, close - at + 1)});
+                        pending_.erase(at, eraseEnd - at);
+                        axesExtracted = true;
+                        break;
+                    }
+                }
+                if (axesExtracted) continue;
+            }
             if (frame) {
                 const auto payload = binary + frame->header.size();
                 if (payload + frame->payloadSize > pending_.size()) break;

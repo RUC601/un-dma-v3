@@ -206,6 +206,7 @@ struct MicroTickPacerStats {
     std::uint64_t dispatchErrors = 0;
     std::uint64_t intentPushed = 0;
     std::uint64_t intentDropped = 0;
+    std::uint64_t autoDisarms = 0;
     std::uint64_t lastTickIntervalUs = 0;
     std::uint64_t maxTickIntervalUs = 0;
 };
@@ -221,6 +222,13 @@ public:
     static constexpr int64_t kTickPeriodUs = 1000;
 
     using StepCallback = std::function<bool(int& outDx, int& outDy, bool& outEmit)>;
+    using EmitObserver = std::function<void(
+        int dx,
+        int dy,
+        std::uint64_t timestampUs,
+        float yawCountsPerRad,
+        float pitchCountsPerRad)>;
+    using AutoDisarmPredicate = std::function<bool()>;
     using DispatchSink = std::function<int(
         int countX,
         int countY,
@@ -269,6 +277,16 @@ public:
     void SetStepCallback(StepCallback callback);
     void ClearStepCallback();
 
+    // Optional lock-free observer notified on every actually dispatched 1kHz (dx, dy) packet
+    // (used to feed KinematicTailController's true dispatched velocity EMA).
+    void SetEmitObserver(EmitObserver observer);
+    void ClearEmitObserver();
+
+    // Optional predicate polled when a tick emits zero counts; when true, disarms the pacer
+    // atomically without racing against concurrent SetArmed(true) calls (fixes SoftFade spin leak).
+    void SetAutoDisarmPredicate(AutoDisarmPredicate predicate);
+    void ClearAutoDisarmPredicate();
+
     // Optional test/offline overrides (when unset, uses production hooks installed by Actions.cpp).
     void SetDispatchSink(DispatchSink sink);
     void SetGatePredicate(GatePredicate predicate);
@@ -282,6 +300,8 @@ public:
 private:
     struct CallbackBundle {
         StepCallback stepCallback{};
+        EmitObserver emitObserver{};
+        AutoDisarmPredicate autoDisarmPredicate{};
         DispatchSink dispatchSink{};
         GatePredicate gatePredicate{};
     };
@@ -305,7 +325,8 @@ private:
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     std::atomic<bool> running_{ false };
-    std::atomic<bool> armed_{ false };
+    // Packed (epoch << 1) | armedBit so AutoDisarm CAS never clobbers a concurrent SetArmed(true).
+    std::atomic<std::uint64_t> armState_{ 0u };
     std::atomic<bool> parked_{ false };
 
     std::atomic<std::uint64_t> expectedGeneration_{ 0 };
@@ -327,6 +348,7 @@ private:
     std::atomic<std::uint64_t> dispatchErrors_{ 0 };
     std::atomic<std::uint64_t> intentPushed_{ 0 };
     std::atomic<std::uint64_t> intentDropped_{ 0 };
+    std::atomic<std::uint64_t> autoDisarms_{ 0 };
     std::atomic<std::uint64_t> lastTickIntervalUs_{ 0 };
     std::atomic<std::uint64_t> maxTickIntervalUs_{ 0 };
 };

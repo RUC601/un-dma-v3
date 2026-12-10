@@ -31,6 +31,8 @@ OutputDeviceCapabilities SerialOutputDevice::Capabilities() const {
     OutputDeviceCapabilities capabilities;
     capabilities.keyboard = transport_.SupportsKeyboard();
     capabilities.mouseMask = transport_.SupportsMask();
+    capabilities.axisMask = transport_.SupportsAxisMask();
+    capabilities.physicalMotionStream = transport_.SupportsPhysicalMotionStream();
     capabilities.timedMove = protocol_->SupportsTimedMove();
     capabilities.physicalMonitor = physicalMonitor_;
     capabilities.identityConfirmed = protocol_->IdentityConfirmed() &&
@@ -80,6 +82,14 @@ int SerialOutputDevice::RecoverMaskTimeout(
     std::shared_ptr<OutputCommandCompletion>& cleanup) {
     cleanup.reset();
     return Mask(0);
+}
+
+bool SerialOutputDevice::SetPhysicalMotionStreamEnabled(bool enabled) {
+    return transport_.SetPhysicalMotionStreamEnabled(enabled);
+}
+
+bool SerialOutputDevice::DrainPhysicalMotion(int& outDx, int& outDy) {
+    return transport_.DrainPhysicalMotion(outDx, outDy);
 }
 
 }

@@ -53,6 +53,9 @@ public:
     uint64_t inputSampledAtMs = 0; // guarded by monitorMutex
     std::atomic<unsigned char> lastLoggedMouseButtons{ 0 };
     std::atomic<DWORD> listenerThreadId{ 0 };
+    std::atomic<bool> physicalMotionStreamActive_{ false };
+    std::atomic<int> pendingPhysDx_{ 0 };
+    std::atomic<int> pendingPhysDy_{ 0 };
 public:
     standard_keyboard_report_t hw_Keyboard;
     standard_mouse_report_t hw_Mouse;
@@ -63,6 +66,9 @@ public:
     void EndMonitor();
     unsigned long long InputPacketCount() const;
     V2::Output::PhysicalInputSnapshot PhysicalInput();
+    bool SetPhysicalMotionStreamEnabled(bool enabled) noexcept;
+    bool DrainPhysicalMotion(int& outDx, int& outDy) noexcept;
+    void AccumulatePhysicalMotionDelta(int dx, int dy) noexcept;
 public:
     bool IsMouseButtonPressed(int vkButton);
     bool GetKeyState(WORD vKey);

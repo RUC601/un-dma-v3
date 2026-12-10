@@ -121,6 +121,10 @@ public:
 
     bool SupportsKeyboard() const { return protocol_.SupportsKeyboard(); }
     bool SupportsMask() const { return protocol_.SupportsMask(); }
+    bool SupportsAxisMask() const { return protocol_.SupportsAxisMask(); }
+    bool SupportsPhysicalMotionStream() const { return protocol_.SupportsPhysicalMotionStream(); }
+    bool SetPhysicalMotionStreamEnabled(bool enabled);
+    bool DrainPhysicalMotion(int& outDx, int& outDy) { return protocol_.DrainPhysicalMotion(outDx, outDy); }
     int MouseButtonCount() const { return protocol_.EncodeButton(4, false).empty() ? 3 : 5; }
     V2::Output::PhysicalInputSnapshot PhysicalInput() const;
     int SendKeyboardReport(unsigned char modifiers, const std::vector<unsigned char>& usages, OutputIntent intent);

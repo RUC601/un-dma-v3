@@ -16,8 +16,10 @@ struct OutputDeviceCapabilities {
     bool physicalMonitor = false;
     bool release = true;
     bool mouseMask = false;
+    bool axisMask = false;             // Supports X/Y physical axis lock (0x20 / 0x40)
+    bool physicalMotionStream = false; // Supports real-time physical motion delta readback
+    bool hardwareAxisScale = false;    // Supports native MCU directional axis scaling (Tier 1 / Medius)
     bool timedMove = false;
-    bool callerMoveSplit = true;
     bool maskTimeoutClosesGate = true;
     bool identityConfirmed = false;
     const char* identityTag = "unconfirmed";
@@ -53,5 +55,26 @@ public:
     virtual int RecoverMaskTimeout(
         const std::shared_ptr<OutputCommandCompletion>& timedOut,
         std::shared_ptr<OutputCommandCompletion>& cleanup) = 0;
+
+    // Optional physical motion readback & Tier 1 hardware axis scaling hooks.
+    // Backends without these capabilities inherit safe no-op defaults.
+    virtual bool SetPhysicalMotionStreamEnabled(bool enabled) {
+        (void)enabled;
+        return false;
+    }
+    virtual bool DrainPhysicalMotion(int& outDx, int& outDy) {
+        outDx = 0;
+        outDy = 0;
+        return false;
+    }
+    virtual int SetPhysicalAxisScale(float withGain, float againstGain,
+                                     float dirX, float dirY, int durationMs) {
+        (void)withGain;
+        (void)againstGain;
+        (void)dirX;
+        (void)dirY;
+        (void)durationMs;
+        return err_unsupported;
+    }
 };
 }

@@ -28,6 +28,9 @@ public:
     virtual bool Heartbeat(SerialChannel& channel, bool suppressed) = 0;
     virtual bool SupportsKeyboard() const = 0;
     virtual bool SupportsMask() const = 0;
+    virtual bool SupportsAxisMask() const { return false; }
+    virtual bool SupportsPhysicalMotionStream() const { return false; }
+    virtual bool IsPhysicalMotionStreamActive() const { return false; }
     virtual bool SupportsTimedMove() const = 0;
     virtual bool IdentityConfirmed() const { return false; }
     virtual const char* IdentityTag() const { return "unconfirmed"; }
@@ -38,6 +41,21 @@ public:
     virtual std::string EncodeButton(int button, bool down) const = 0;
     virtual std::string EncodeKey(unsigned usage, bool down) const = 0;
     virtual std::string EncodeMask(int button, bool enabled) const = 0;
+    virtual std::string EncodeAxisMask(int axis, bool enabled) const {
+        (void)axis;
+        (void)enabled;
+        return {};
+    }
+    virtual std::string EncodePhysicalMotionStream(bool enabled) const {
+        (void)enabled;
+        return {};
+    }
+    virtual void OnPhysicalMotionStreamChanged(bool enabled) { (void)enabled; }
+    virtual bool DrainPhysicalMotion(int& outDx, int& outDy) {
+        outDx = 0;
+        outDy = 0;
+        return false;
+    }
     virtual int ButtonDomain(std::string_view command) const = 0;
     virtual bool IsButtonRelease(std::string_view command) const = 0;
     virtual int FlushInterval(OutputCommandType type) const = 0;

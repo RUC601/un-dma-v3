@@ -34,6 +34,7 @@ namespace OW
         ZaryaPulse,
         GlobalAim,
         Trigger,
+        Ghost,
         Sequence,
         Viewpoint,
         GenjiCombo,

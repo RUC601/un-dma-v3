@@ -12,6 +12,9 @@ constexpr uint64_t kBurstPollHardCapMs = 1000;
 constexpr uint64_t kBurstAfterWriteMinIntervalMs = 8;
 }
 
+FerrumSession::FerrumSession()
+    : KmTextSession({}, /*parseAxesLines=*/true) {}
+
 void FerrumSession::Reset() {
     KmTextSession::Reset();
     buttonPollPending = false;
@@ -23,6 +26,35 @@ void FerrumSession::Reset() {
     lastMouseMoveMs.store(0, std::memory_order_release);
     lastBurstAfterWriteMs = 0;
     burstPollSuppressStartMs = 0;
+    physicalMotionStreamActive_.store(false, std::memory_order_release);
+    pendingPhysDx_.store(0, std::memory_order_release);
+    pendingPhysDy_.store(0, std::memory_order_release);
+}
+
+void FerrumSession::OnAxesLine(std::string_view line) {
+    int dx = 0;
+    int dy = 0;
+    int scroll = 0;
+    if (!FerrumProtocol::ParseAxes(line, dx, dy, scroll))
+        return;
+    if (!physicalMotionStreamActive_.load(std::memory_order_acquire))
+        return;
+    dx = (std::clamp)(dx, -32767, 32767);
+    dy = (std::clamp)(dy, -32767, 32767);
+    const auto saturatingAdd = [](std::atomic<int>& acc, int delta) noexcept {
+        if (delta == 0)
+            return;
+        int cur = acc.load(std::memory_order_acquire);
+        for (;;) {
+            const int64_t sum = static_cast<int64_t>(cur) + static_cast<int64_t>(delta);
+            const int clamped = static_cast<int>(
+                (std::clamp<int64_t>)(sum, -32767LL, 32767LL));
+            if (acc.compare_exchange_weak(cur, clamped, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+    };
+    saturatingAdd(pendingPhysDx_, dx);
+    saturatingAdd(pendingPhysDy_, dy);
 }
 
 bool FerrumSession::Identity(std::string_view response) const {
@@ -112,11 +144,14 @@ bool FerrumSession::EncodeMove(int x, int y, int duration, std::string& command)
 
 bool FerrumSession::AfterWrite(SerialChannel& channel) {
     const uint64_t now = GetTickCount64();
-    if (!buttonPollPending && IsBurstPollSuppressed(now) &&
+    const bool motionStreamActive =
+        physicalMotionStreamActive_.load(std::memory_order_acquire);
+    if (!motionStreamActive && !buttonPollPending && IsBurstPollSuppressed(now) &&
         lastBurstAfterWriteMs != 0 && now >= lastBurstAfterWriteMs &&
         (now - lastBurstAfterWriteMs) < kBurstAfterWriteMinIntervalMs) {
         // Avoid mid-burst per-1ms ClearCommError/ReadFile AfterWrite stalls;
         // async km.buttons(1) callbacks are still drained at least every 8ms.
+        // Bypassed while physicalMotionStreamActive_ is true for 1kHz closed-loop braking.
         return true;
     }
     lastBurstAfterWriteMs = now;
@@ -128,7 +163,8 @@ bool FerrumSession::Poll(SerialChannel& channel, bool running) {
     const auto now = GetTickCount64();
     if (!running || buttonPollPending || buttonPollNeedsSync || now < nextButtonPollMs)
         return true;
-    const bool activeBurst = IsBurstPollSuppressed(now);
+    const bool activeBurst = IsBurstPollSuppressed(now) ||
+        physicalMotionStreamActive_.load(std::memory_order_acquire);
     {
         std::lock_guard lock(snapshotMutex);
         if (physical.available && now - physical.sampledAtMs < kButtonPollIntervalMs)
@@ -174,6 +210,27 @@ bool FerrumSession::Heartbeat(SerialChannel& channel, bool) {
 
 std::string FerrumSession::EncodeMask(int button, bool enabled) const {
     return FerrumProtocol::Mask(button, enabled);
+}
+
+std::string FerrumSession::EncodeAxisMask(int axis, bool enabled) const {
+    return FerrumProtocol::AxisMask(axis, enabled);
+}
+
+std::string FerrumSession::EncodePhysicalMotionStream(bool enabled) const {
+    return FerrumProtocol::AxesStream(enabled);
+}
+
+void FerrumSession::OnPhysicalMotionStreamChanged(bool enabled) {
+    pendingPhysDx_.store(0, std::memory_order_release);
+    pendingPhysDy_.store(0, std::memory_order_release);
+    physicalMotionStreamActive_.store(enabled, std::memory_order_release);
+}
+
+bool FerrumSession::DrainPhysicalMotion(int& outDx, int& outDy) {
+    outDx = pendingPhysDx_.exchange(0, std::memory_order_acq_rel);
+    outDy = pendingPhysDy_.exchange(0, std::memory_order_acq_rel);
+    return physicalMotionStreamActive_.load(std::memory_order_acquire) ||
+        outDx != 0 || outDy != 0;
 }
 
 int FerrumSession::FlushInterval(OutputCommandType type) const {

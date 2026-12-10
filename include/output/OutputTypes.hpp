@@ -127,6 +127,7 @@ enum
     err_queue_stopped = -8988, // Worker stopped before transport
     err_completion_timeout = -8987, // Transport completion wait expired
     err_output_suppressed = -8986,  // Output was suppressed before transport
+    err_unsupported = -8985,        // Feature unsupported by active backend
 };
 
 // USB HID key codes
@@ -364,6 +365,12 @@ enum
 #define BIT7 0X80
 
 namespace V2::Output {
+inline constexpr std::uint32_t kMouseMaskButtonsOnly = 0x1Fu;
+inline constexpr std::uint32_t kMouseMaskAxisX = 0x20u; // BIT5
+inline constexpr std::uint32_t kMouseMaskAxisY = 0x40u; // BIT6
+inline constexpr std::uint32_t kMouseMaskAxesXY = kMouseMaskAxisX | kMouseMaskAxisY;
+inline constexpr std::uint32_t kMouseMaskAll = kMouseMaskButtonsOnly | kMouseMaskAxesXY;
+
 struct PhysicalInputSnapshot {
     bool available = false;
     uint32_t buttons = 0;

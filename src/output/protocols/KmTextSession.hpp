@@ -23,10 +23,12 @@ protected:
     mutable std::mutex snapshotMutex;
     PhysicalInputSnapshot physical;
 
-    explicit KmTextSession(std::vector<SerialBinaryFrame> frames = {})
-        : parser(std::move(frames)) {}
+    explicit KmTextSession(std::vector<SerialBinaryFrame> frames = {},
+                           bool parseAxesLines = false)
+        : parser(std::move(frames), parseAxesLines) {}
     virtual bool Identity(std::string_view response) const = 0;
     virtual void OnBinaryFrame(const SerialEvent& event) {}
+    virtual void OnAxesLine(std::string_view line) { (void)line; }
     virtual bool DrainTextPollForIdentity() const { return false; }
     bool ReadInputLocked(SerialChannel& channel, bool allowDeviceError = false);
     std::string QueryLocked(SerialChannel& channel, const std::string& command,

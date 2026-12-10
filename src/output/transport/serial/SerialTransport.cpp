@@ -19,7 +19,11 @@ namespace
     {
         return type == OutputCommandType::MouseMove ||
             type == OutputCommandType::MouseAutoMove ||
-            type == OutputCommandType::MouseButton || type==OutputCommandType::Keyboard || type==OutputCommandType::MouseMask || type==OutputCommandType::MouseUnmask;
+            type == OutputCommandType::MouseButton ||
+            type == OutputCommandType::Keyboard ||
+            type == OutputCommandType::MouseMask ||
+            type == OutputCommandType::MouseUnmask ||
+            type == OutputCommandType::Serial;
     }
 
     bool IsSerialMouseMoveCommand(OutputCommandType type)
@@ -309,8 +313,15 @@ int SerialTransport::EnqueueCommand(
 
     const bool releaseAllBarrier =
         type == OutputCommandType::SafetyReleaseAll;
+    const bool isMotionStreamDisable =
+        type == OutputCommandType::Serial &&
+        !command.empty() &&
+        protocol_.SupportsPhysicalMotionStream() &&
+        command == protocol_.EncodePhysicalMotionStream(false);
     if (outputIntent == OutputIntent::SafetyRelease &&
-        !releaseAllBarrier && type!=OutputCommandType::Keyboard && type!=OutputCommandType::MouseUnmask &&
+        !releaseAllBarrier && type != OutputCommandType::Keyboard &&
+        type != OutputCommandType::MouseUnmask &&
+        !isMotionStreamDisable &&
         (type != OutputCommandType::MouseButton || !protocol_.IsButtonRelease(command))) {
         CompleteCommand(completion, err_net_cmd);
         return err_net_cmd;
@@ -434,6 +445,22 @@ int SerialTransport::ExecuteSafetyReleaseAll()
                 aggregateStatus = err_net_tx;
             }
         }
+        if (SupportsAxisMask()) {
+            for (int axis = 0; axis < 2; ++axis) {
+                const std::string axisCmd = protocol_.EncodeAxisMask(axis, false);
+                if (!axisCmd.empty() && !SendCommandOnce(axisCmd) &&
+                    aggregateStatus == success) {
+                    aggregateStatus = err_net_tx;
+                }
+            }
+        }
+    }
+    if (SupportsPhysicalMotionStream()) {
+        protocol_.OnPhysicalMotionStreamChanged(false);
+        const std::string stopStream = protocol_.EncodePhysicalMotionStream(false);
+        if (!stopStream.empty()) {
+            (void)SendCommandOnce(stopStream);
+        }
     }
     return aggregateStatus;
 }
@@ -502,7 +529,8 @@ void SerialTransport::QueueWorkerLoop()
         const uint64_t recentMouseMs = lastMouseTxMs_.load(std::memory_order_acquire);
         const bool inMouseBurst = recentMouseMs != 0 && loopNowMs >= recentMouseMs &&
             (loopNowMs - recentMouseMs) < 150;
-        if (!inMouseBurst || lastBurstPollMs == 0 ||
+        const bool motionStreamActive = protocol_.IsPhysicalMotionStreamActive();
+        if (motionStreamActive || !inMouseBurst || lastBurstPollMs == 0 ||
             (loopNowMs >= lastBurstPollMs && (loopNowMs - lastBurstPollMs) >= kBurstPollInputIntervalMs)) {
             PollInput();
             lastBurstPollMs = loopNowMs;
@@ -510,8 +538,11 @@ void SerialTransport::QueueWorkerLoop()
         OutputQueuedSerialCommand command{};
         {
             std::unique_lock<std::mutex> lock(queueMutex);
+            const int waitMs = motionStreamActive
+                ? OutputQueueConfig::MouseMoveFlushIntervalMs
+                : OutputQueueConfig::CommandFlushIntervalMs;
             queueCv.wait_for(lock,
-                std::chrono::milliseconds(OutputQueueConfig::CommandFlushIntervalMs),
+                std::chrono::milliseconds(waitMs),
                 [this]() {
                     return !workerRunning.load(std::memory_order_acquire) || !commandQueue.empty();
                 });
@@ -544,6 +575,11 @@ void SerialTransport::QueueWorkerLoop()
 
         if (command.priority == OutputCommandPriority::Normal &&
             lifecycleState.load(std::memory_order_acquire) != LifecycleState::Running) {
+            if (command.type == OutputCommandType::Serial &&
+                protocol_.SupportsPhysicalMotionStream() &&
+                command.command == protocol_.EncodePhysicalMotionStream(true)) {
+                protocol_.OnPhysicalMotionStreamChanged(false);
+            }
             CompleteCommand(command.completion, err_queue_stopped);
             continue;
         }
@@ -551,6 +587,11 @@ void SerialTransport::QueueWorkerLoop()
         if (IsSerialOutputCommand(command.type) &&
             ShouldSuppressOutputForMenu(
                 V2::Output::OutputSuppressed(), command.outputIntent)) {
+            if (command.type == OutputCommandType::Serial &&
+                protocol_.SupportsPhysicalMotionStream() &&
+                command.command == protocol_.EncodePhysicalMotionStream(true)) {
+                protocol_.OnPhysicalMotionStreamChanged(false);
+            }
             Diagnostics::Aim("serial.queue drop reason=menu_open_suppressed type=%s intent=%s",
                 ToString(command.type),
                 ToString(command.outputIntent));
@@ -853,12 +894,39 @@ int SerialTransport::ExecuteKeyboardReport(const std::vector<unsigned char>& key
     return success;
 }
 
+bool SerialTransport::SetPhysicalMotionStreamEnabled(bool enabled)
+{
+    if (!SupportsPhysicalMotionStream())
+        return false;
+    const std::string command = protocol_.EncodePhysicalMotionStream(enabled);
+    if (command.empty())
+        return false;
+    protocol_.OnPhysicalMotionStreamChanged(enabled);
+    const int status = EnqueueCommand(
+        command,
+        OutputCommandType::Serial,
+        enabled ? OutputIntent::Normal : OutputIntent::SafetyRelease,
+        enabled ? OutputCommandPriority::Normal : OutputCommandPriority::Safety);
+    if (status != success && enabled) {
+        protocol_.OnPhysicalMotionStreamChanged(false);
+        return false;
+    }
+    return status == success;
+}
+
 int SerialTransport::MaskMouse(uint32_t mask,std::shared_ptr<OutputCommandCompletion> completion)
 {
-    if(!SupportsMask() || (mask&~31u)) return err_net_cmd;
+    const uint32_t allowedMask = SupportsAxisMask()
+        ? V2::Output::kMouseMaskAll
+        : V2::Output::kMouseMaskButtonsOnly;
+    if(!SupportsMask() || (mask & ~allowedMask)) return err_net_cmd;
     std::string command;
     for (int button = 0; button < 5; ++button)
         command += protocol_.EncodeMask(button, (mask & (1u << button)) != 0);
+    if (SupportsAxisMask()) {
+        command += protocol_.EncodeAxisMask(0, (mask & V2::Output::kMouseMaskAxisX) != 0);
+        command += protocol_.EncodeAxisMask(1, (mask & V2::Output::kMouseMaskAxisY) != 0);
+    }
     return EnqueueCommand(command,mask?OutputCommandType::MouseMask:OutputCommandType::MouseUnmask,
         mask?OutputIntent::Normal:OutputIntent::SafetyRelease,OutputCommandPriority::Normal,std::move(completion));
 }

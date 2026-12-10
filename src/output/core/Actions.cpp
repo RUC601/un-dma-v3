@@ -204,13 +204,17 @@ namespace OW {
             const auto conversion = Config::ReadOutputConversionSnapshot();
             if (!std::isfinite(conversion.yawCountsPerRadian) || conversion.yawCountsPerRadian <= 0.0f)
                 return false;
-            const float pitchScale = std::clamp(Config::View_aimbotPitchScale(), 0.1f, 3.0f);
-            outYawCountsPerRad = conversion.yawCountsPerRadian;
-            outPitchCountsPerRad =
-                (std::isfinite(conversion.pitchCountsPerRadian) && conversion.pitchCountsPerRadian > 0.0f
-                    ? conversion.pitchCountsPerRadian
-                    : conversion.yawCountsPerRadian) * pitchScale;
-            return true;
+            // Physical counts-per-radian map actual emitted (dx, dy) counts to true camera angular
+            // displacement for IntentEngine and KinematicTailController; include active scoped-zoom
+            // compensation (Widowmaker/Ana/Ashe/Freja ADS) but do NOT multiply by aimbotPitchScale.
+            ResolveEffectiveOutputCountsPerRadian(
+                conversion,
+                SnapshotLocalEntity().HeroID,
+                SnapshotViewMatrix(),
+                outYawCountsPerRad,
+                outPitchCountsPerRad);
+            return std::isfinite(outYawCountsPerRad) && outYawCountsPerRad > 0.0f &&
+                   std::isfinite(outPitchCountsPerRad) && outPitchCountsPerRad > 0.0f;
         }
 
         struct InstallMicroTickProductionHooks {
@@ -280,6 +284,7 @@ namespace OW {
             const auto conversion = Config::ReadOutputConversionSnapshot();
             const float baseCountsPerRadian = conversion.baseYaw;
             const float syncScale = conversion.sensitivityScale;
+            float scopedZoomMult = 1.0f;
             float sensitivity = conversion.yawCountsPerRadian;
             float pitchSensitivity = conversion.pitchCountsPerRadian;
 
@@ -295,6 +300,15 @@ namespace OW {
                 sensitivity = baseCountsPerRadian;
                 pitchSensitivity = sensitivity;
             }
+            if (!std::isfinite(pitchSensitivity) || pitchSensitivity <= 0.0f) {
+                pitchSensitivity = sensitivity;
+            }
+            scopedZoomMult = ResolveScopedZoomCountsMultiplier(
+                conversion,
+                SnapshotLocalEntity().HeroID,
+                SnapshotViewMatrix());
+            sensitivity *= scopedZoomMult;
+            pitchSensitivity *= scopedZoomMult;
 
             static std::atomic<int> calls{0};
             MouseMoveQuantizationState& quantizationState = quantization.state
@@ -304,10 +318,28 @@ namespace OW {
             // delta.X = pitch (vertical), delta.Y = yaw (horizontal).
             // Positive KMBox X drives the measured yaw negative, so yaw correction is inverted here.
             float scaledYaw   = -delta.Y * sensitivity;         // yaw -> horizontal X
-            const float pitchScale = std::clamp(Config::View_aimbotPitchScale(), 0.1f, 3.0f);
+            const float rawPitchScale =
+                (std::isfinite(quantization.pitchScaleOverride) && quantization.pitchScaleOverride > 0.0f)
+                    ? quantization.pitchScaleOverride
+                    : Config::View_aimbotPitchScale();
+            const float pitchScale = std::clamp(rawPitchScale, 0.1f, 3.0f);
             float scaledPitch = delta.X * pitchSensitivity * pitchScale; // pitch -> vertical Y
             const char* conversionModel = "angle-radians";
-            if (quantization.conversionModel == MouseMoveConversionModel::PurePixels) {
+            if (quantization.conversionModel == MouseMoveConversionModel::EdSinePitch) {
+                Vector2 edCounts{};
+                if (ConvertEdSinePitchToCounts(
+                        quantization.currentPitchRad,
+                        delta.X,
+                        delta.Y,
+                        sensitivity,
+                        pitchSensitivity,
+                        pitchScale,
+                        edCounts)) {
+                    scaledYaw = edCounts.X;
+                    scaledPitch = edCounts.Y;
+                    conversionModel = "ed-sine-pitch";
+                }
+            } else if (quantization.conversionModel == MouseMoveConversionModel::PurePixels) {
                 Vector2 pixelCounts{};
                 if (ConvertPurePixelErrorToCounts(
                         quantization.screenErrorPixels,
@@ -325,6 +357,26 @@ namespace OW {
                         quantization.pureCountsPerPixel.Y,
                         conversion.effectiveGameSensitivity);
                 }
+            } else if (quantization.conversionModel == MouseMoveConversionModel::AngleThenPixels) {
+                Vector2 hybridCounts{};
+                bool usedPixels = false;
+                if (ConvertAngleThenPixelsToCounts(
+                        quantization.errorAngleDeg,
+                        quantization.angleThenPixelsWindowDeg,
+                        delta.X,
+                        delta.Y,
+                        sensitivity,
+                        pitchSensitivity,
+                        pitchScale,
+                        quantization.screenErrorPixels,
+                        quantization.pureCountsPerPixel,
+                        conversion.effectiveGameSensitivity,
+                        hybridCounts,
+                        &usedPixels)) {
+                    scaledYaw = hybridCounts.X;
+                    scaledPitch = hybridCounts.Y;
+                    conversionModel = usedPixels ? "angle-then-pixels(px)" : "angle-then-pixels(rad)";
+                }
             }
             const float fallbackScaledYaw =
                 -quantization.fallbackDirectionDelta.Y * sensitivity;
@@ -338,7 +390,11 @@ namespace OW {
                 fallbackScaledYaw,
                 fallbackScaledPitch,
                 quantizationState,
-                quantization.forceNonZero);
+                quantization.forceNonZero,
+                quantization.useQ16Convergence,
+                quantization.remainingErrorCountsX,
+                quantization.remainingErrorCountsY,
+                quantization.nearWindowCounts);
             const int countX = result.countX;
             const int countY = result.countY;
 
@@ -404,117 +460,31 @@ namespace OW {
                 }
             }
 
-            // ---- Micro-split mouse movement ----
-            const int splitBehavior = Config::ClampAimBehaviorIndex(Config::View_aimBehavior());
-            const bool splitConfigured = Config::AimBehaviorMoveSplitEnabled(splitBehavior);
-            // The device reports whether it needs caller-side movement splitting.
-            // Transports that pace and coalesce movement own their scheduling.
-            const bool splitEnabled = splitConfigured &&
-                V2::Output::CapabilitiesFor(applied.descriptor).callerMoveSplit;
-            const int maxCounts = Config::AimBehaviorMoveSplitMaxPixels(splitBehavior);
-            const int delayUs = Config::AimBehaviorMoveSplitDelayUs(splitBehavior);
-            const int absX = std::abs(countX);
-            const int absY = std::abs(countY);
-            const int maxComponent = (std::max)(absX, absY);
-            const int steps = splitEnabled
-                ? (std::max)(1, (maxComponent + maxCounts - 1) / maxCounts)
-                : 1;
-
-            if (steps <= 1) {
-                const int status = EnqueueOutputCountMoveForGeneration(
-                    countX,
-                    countY,
-                    automoveRuntimeMs,
-                    outputRuntime.backendGeneration,
-                    connectionEpoch);
-                result.status = status;
-                result.dispatched = status == success;
-                Diagnostics::Aim("mouse.enqueue transport=%s command=%s counts=(%d,%d) runtimeMs=%d behavior=%d splitConfigured=%d splitApplied=%d status=%d",
-                    OutputTransportName(),
-                    automoveRuntimeMs > 0 ? "automove" : "move",
-                    countX,
-                    countY,
-                    automoveRuntimeMs,
-                    splitBehavior,
-                    splitConfigured ? 1 : 0,
-                    splitEnabled ? 1 : 0,
-                    status);
-                OutputMotionTelemetry::RecordMouseMove(
-                    delta,
-                    countX,
-                    countY,
-                    automoveRuntimeMs,
-                    status,
-                    false,
-                    1);
-            } else {
-                // Split into micro-movements
-                Diagnostics::Aim("mouse.move.split total_counts=(%d,%d) steps=%d max_counts_per_step=%d delay_us=%d runtimeMs=%d command=%s behavior=%d",
-                    countX,
-                    countY,
-                    steps,
-                    maxCounts,
-                    delayUs,
-                    automoveRuntimeMs,
-                    automoveRuntimeMs > 0 ? "automove" : "move",
-                    splitBehavior);
-                int remainingX = countX;
-                int remainingY = countY;
-                int lastStatus = 0;
-                int completedSteps = 0;
-                for (int i = 0; i < steps; i++) {
-                    const int curX = remainingX / (steps - i);
-                    const int curY = remainingY / (steps - i);
-                    remainingX -= curX;
-                    remainingY -= curY;
-
-                    const int status = EnqueueOutputCountMoveForGeneration(
-                        curX,
-                        curY,
-                        automoveRuntimeMs,
-                        outputRuntime.backendGeneration,
-                        connectionEpoch);
-                    lastStatus = status;
-                    Diagnostics::Aim("mouse.enqueue.split transport=%s command=%s step=%d/%d cur=(%d,%d) runtimeMs=%d status=%d",
-                        OutputTransportName(),
-                        automoveRuntimeMs > 0 ? "automove" : "move",
-                        i + 1,
-                        steps,
-                        curX,
-                        curY,
-                        automoveRuntimeMs,
-                        status);
-
-                    if (status != success) {
-                        Diagnostics::Aim(
-                            "mouse.move.split_abort step=%d/%d status=%d expectedGeneration=%llu connectionEpoch=%llu",
-                            i + 1,
-                            steps,
-                            status,
-                            static_cast<unsigned long long>(
-                                outputRuntime.backendGeneration),
-                            static_cast<unsigned long long>(connectionEpoch));
-                        break;
-                    }
-                    ++completedSteps;
-
-                    if (i < steps - 1 && delayUs > 0) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
-                    }
-                }
-                Diagnostics::Aim("mouse.move.split_complete steps=%d total=(%d,%d)",
-                    completedSteps, countX, countY);
-                OutputMotionTelemetry::RecordMouseMove(
-                    delta,
-                    countX,
-                    countY,
-                    automoveRuntimeMs,
-                    lastStatus,
-                    true,
-                    completedSteps);
-                result.status = lastStatus;
-                result.dispatched = completedSteps > 0;
-            }
+            // Direct single-packet dispatch (legacy caller-side MoveSplit removed in Remake).
+            const int status = EnqueueOutputCountMoveForGeneration(
+                countX,
+                countY,
+                automoveRuntimeMs,
+                outputRuntime.backendGeneration,
+                connectionEpoch);
+            result.status = status;
+            result.dispatched = status == success;
+            Diagnostics::Aim("mouse.enqueue transport=%s command=%s counts=(%d,%d) runtimeMs=%d q16=%d status=%d",
+                OutputTransportName(),
+                automoveRuntimeMs > 0 ? "automove" : "move",
+                countX,
+                countY,
+                automoveRuntimeMs,
+                quantization.useQ16Convergence ? 1 : 0,
+                status);
+            OutputMotionTelemetry::RecordMouseMove(
+                delta,
+                countX,
+                countY,
+                automoveRuntimeMs,
+                status,
+                false,
+                1);
             return result;
         }
     }

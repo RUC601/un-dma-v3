@@ -19,11 +19,16 @@ public:
         return MockHardwareMgr.IsInitialized() ? OutputConnectionState::Connected : OutputConnectionState::Disconnected;
     }
     OutputDeviceCapabilities Capabilities() const override {
+        const auto profile = MockHardwareMgr.GetCapabilities();
         OutputDeviceCapabilities value;
         value.identityConfirmed = MockHardwareMgr.IsInitialized();
         value.identityTag = "Mock offline device";
         value.capabilitySource = "offline-mock";
-        value.keyboard = value.mouseMask = value.timedMove = true;
+        value.keyboard = value.timedMove = true;
+        value.mouseMask = profile.mouseMask;
+        value.axisMask = profile.axisMask;
+        value.physicalMotionStream = profile.physicalMotionStream;
+        value.hardwareAxisScale = profile.hardwareAxisScale;
         return value;
     }
     PhysicalInputSnapshot PhysicalInput() override { return MockHardwareMgr.PhysicalInput(); }
@@ -51,6 +56,16 @@ public:
         cleanup.reset();
         return MockHardwareMgr.UnmaskAll();
     }
+    bool SetPhysicalMotionStreamEnabled(bool enabled) override {
+        return MockHardwareMgr.SetPhysicalMotionStreamEnabled(enabled);
+    }
+    bool DrainPhysicalMotion(int& outDx, int& outDy) override {
+        return MockHardwareMgr.DrainPhysicalMotion(outDx, outDy);
+    }
+    int SetPhysicalAxisScale(float withGain, float againstGain,
+                             float dirX, float dirY, int durationMs) override {
+        return MockHardwareMgr.SetPhysicalAxisScale(withGain, againstGain, dirX, dirY, durationMs);
+    }
 };
 }
 IOutputDevice& MockDevice() {
@@ -62,4 +77,8 @@ void SetMockFaultMode(MockFaultMode mode) { MockHardwareMgr.SetFaultMode(mode); 
 void ResetMock() { MockHardwareMgr.Reset(); }
 std::vector<MockEvent> RecentMockEvents() { return MockHardwareMgr.RecentEvents(); }
 void SetMockPhysicalButtons(std::uint32_t buttons) { MockHardwareMgr.SetPhysicalMouseButtons(buttons); }
+void SetMockCapabilities(const MockCapabilityProfile& profile) { MockHardwareMgr.SetCapabilities(profile); }
+MockCapabilityProfile GetMockCapabilities() { return MockHardwareMgr.GetCapabilities(); }
+void InjectMockPhysicalMotion(int dx, int dy) { MockHardwareMgr.InjectPhysicalMotion(dx, dy); }
+bool IsMockPhysicalMotionStreamEnabled() { return MockHardwareMgr.IsPhysicalMotionStreamEnabled(); }
 }

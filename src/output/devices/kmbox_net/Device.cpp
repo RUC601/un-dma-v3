@@ -31,10 +31,11 @@ public:
     OutputDeviceCapabilities Capabilities() const override {
         OutputDeviceCapabilities value;
         value.keyboard = value.physicalMonitor = value.mouseMask = value.timedMove = true;
+        value.axisMask = true;
+        value.physicalMotionStream = true;
         value.identityConfirmed = ConnectionState() == OutputConnectionState::Connected;
         value.identityTag = "KMBox Net endpoint echo";
         value.capabilitySource = "runtime-command-and-monitor";
-        value.callerMoveSplit = false;
         value.maskTimeoutClosesGate = false;
         return value;
     }
@@ -65,6 +66,12 @@ public:
         if (KmBoxNetMgr.CancelQueuedMouseMask(timedOut)) return success;
         cleanup = std::make_shared<OutputCommandCompletion>();
         return KmBoxNetMgr.QueueMouseUnmaskCleanup(cleanup);
+    }
+    bool SetPhysicalMotionStreamEnabled(bool enabled) override {
+        return KmBoxNetMgr.KeyBoard.SetPhysicalMotionStreamEnabled(enabled);
+    }
+    bool DrainPhysicalMotion(int& outDx, int& outDy) override {
+        return KmBoxNetMgr.KeyBoard.DrainPhysicalMotion(outDx, outDy);
     }
 };
 }

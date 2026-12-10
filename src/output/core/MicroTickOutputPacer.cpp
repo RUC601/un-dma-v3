@@ -40,7 +40,7 @@ bool MicroTickOutputPacer::Start()
 void MicroTickOutputPacer::Stop()
 {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
-    armed_.store(false, std::memory_order_release);
+    armState_.fetch_and(~1ULL, std::memory_order_acq_rel);
     running_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> wakeLock(wakeMutex_);
@@ -63,16 +63,29 @@ bool MicroTickOutputPacer::IsRunning() const noexcept
 
 void MicroTickOutputPacer::SetArmed(bool armed) noexcept
 {
-    const bool previous = armed_.exchange(armed, std::memory_order_acq_rel);
-    if (armed && !previous) {
-        std::lock_guard<std::mutex> wakeLock(wakeMutex_);
-        wakeCv_.notify_one();
+    if (armed) {
+        std::uint64_t cur = armState_.load(std::memory_order_acquire);
+        bool wasArmed = false;
+        for (;;) {
+            wasArmed = (cur & 1ULL) != 0ULL;
+            const std::uint64_t next = ((cur & ~1ULL) + 2ULL) | 1ULL;
+            if (armState_.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        if (!wasArmed) {
+            std::lock_guard<std::mutex> wakeLock(wakeMutex_);
+            wakeCv_.notify_one();
+        }
+    } else {
+        armState_.fetch_and(~1ULL, std::memory_order_acq_rel);
     }
 }
 
 bool MicroTickOutputPacer::IsArmed() const noexcept
 {
-    return armed_.load(std::memory_order_acquire);
+    return (armState_.load(std::memory_order_acquire) & 1ULL) != 0ULL;
 }
 
 bool MicroTickOutputPacer::IsParked() const noexcept
@@ -82,7 +95,7 @@ bool MicroTickOutputPacer::IsParked() const noexcept
 
 void MicroTickOutputPacer::EmergencyStop() noexcept
 {
-    armed_.store(false, std::memory_order_release);
+    armState_.fetch_and(~1ULL, std::memory_order_acq_rel);
     expectedGeneration_.store(0, std::memory_order_release);
     expectedConnectionEpoch_.store(0, std::memory_order_release);
 }
@@ -141,6 +154,38 @@ void MicroTickOutputPacer::ClearStepCallback()
     callbacks_ = std::move(next);
 }
 
+void MicroTickOutputPacer::SetEmitObserver(EmitObserver observer)
+{
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->emitObserver = std::move(observer);
+    callbacks_ = std::move(next);
+}
+
+void MicroTickOutputPacer::ClearEmitObserver()
+{
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->emitObserver = {};
+    callbacks_ = std::move(next);
+}
+
+void MicroTickOutputPacer::SetAutoDisarmPredicate(AutoDisarmPredicate predicate)
+{
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->autoDisarmPredicate = std::move(predicate);
+    callbacks_ = std::move(next);
+}
+
+void MicroTickOutputPacer::ClearAutoDisarmPredicate()
+{
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    auto next = std::make_shared<CallbackBundle>(*callbacks_);
+    next->autoDisarmPredicate = {};
+    callbacks_ = std::move(next);
+}
+
 void MicroTickOutputPacer::SetDispatchSink(DispatchSink sink)
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
@@ -195,7 +240,8 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
 {
     totalTicks_.fetch_add(1, std::memory_order_relaxed);
 
-    if (!armed_.load(std::memory_order_acquire)) {
+    const std::uint64_t tickArmState = armState_.load(std::memory_order_acquire);
+    if ((tickArmState & 1ULL) == 0ULL) {
         skippedByDisarmed_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -238,11 +284,21 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
     const bool stepOk = bundle->stepCallback(dx, dy, emit);
     if (!stepOk || !emit || (dx == 0 && dy == 0)) {
         skippedByCallback_.fetch_add(1, std::memory_order_relaxed);
+        if (bundle->autoDisarmPredicate && bundle->autoDisarmPredicate()) {
+            // Race-free CAS auto-disarm: succeeds ONLY if no concurrent SetArmed(true)
+            // advanced the arm epoch since the start of this tick.
+            std::uint64_t expected = tickArmState;
+            if (armState_.compare_exchange_strong(
+                    expected, expected & ~1ULL,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                autoDisarms_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         return;
     }
 
     // Re-check arming, ownership, and gate right before dispatch for <1ms emergency stop.
-    if (!armed_.load(std::memory_order_acquire)) {
+    if ((armState_.load(std::memory_order_acquire) & 1ULL) == 0ULL) {
         skippedByDisarmed_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -263,7 +319,9 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
 
     emittedPackets_.fetch_add(1, std::memory_order_relaxed);
 
-    if (IntentEngine* engine = intentEngine_.load(std::memory_order_acquire)) {
+    IntentEngine* engine = intentEngine_.load(std::memory_order_acquire);
+    const bool hasEmitObserver = static_cast<bool>(bundle->emitObserver);
+    if (engine != nullptr || hasEmitObserver) {
         float yawCpr = yawCountsPerRad_.load(std::memory_order_acquire);
         float pitchCpr = pitchCountsPerRad_.load(std::memory_order_acquire);
         if (!(std::isfinite(yawCpr) && yawCpr > 0.0f &&
@@ -278,10 +336,15 @@ void MicroTickOutputPacer::ExecuteTick(std::uint64_t nowUs)
         if (std::isfinite(yawCpr) && yawCpr > 0.0f &&
             std::isfinite(pitchCpr) && pitchCpr > 0.0f) {
             const std::uint64_t tsUs = nowUs != 0 ? nowUs : SteadyNowUs();
-            if (engine->PushMicroTickSent(dx, dy, tsUs, yawCpr, pitchCpr)) {
-                intentPushed_.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                intentDropped_.fetch_add(1, std::memory_order_relaxed);
+            if (engine != nullptr) {
+                if (engine->PushMicroTickSent(dx, dy, tsUs, yawCpr, pitchCpr)) {
+                    intentPushed_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    intentDropped_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (hasEmitObserver) {
+                bundle->emitObserver(dx, dy, tsUs, yawCpr, pitchCpr);
             }
         }
     }
@@ -299,19 +362,19 @@ void MicroTickOutputPacer::WorkerLoop()
 
     QpcHybridWaiter waiter;
     const int64_t tickTicks = waiter.UsToTicks(kTickPeriodUs);
-    const int64_t maxCatchupTicks = tickTicks * 5;
+    const int64_t minSpacingTicks = tickTicks / 2;
 
     int64_t lastTickQpc = QpcHybridWaiter::NowTicks();
     int64_t nextTickQpc = lastTickQpc + tickTicks;
 
     while (running_.load(std::memory_order_acquire)) {
-        if (!armed_.load(std::memory_order_acquire)) {
+        if (!IsArmed()) {
             parked_.store(true, std::memory_order_release);
             {
                 std::unique_lock<std::mutex> wakeLock(wakeMutex_);
                 wakeCv_.wait(wakeLock, [this]() {
                     return !running_.load(std::memory_order_acquire) ||
-                           armed_.load(std::memory_order_acquire);
+                           IsArmed();
                 });
             }
             parked_.store(false, std::memory_order_release);
@@ -319,8 +382,9 @@ void MicroTickOutputPacer::WorkerLoop()
                 break;
             // Re-anchor QPC baseline after waking from zero-CPU parked state.
             lastTickQpc = QpcHybridWaiter::NowTicks();
-            nextTickQpc = lastTickQpc + tickTicks;
             ExecuteTick(SteadyNowUs());
+            const int64_t afterWakeTickQpc = QpcHybridWaiter::NowTicks();
+            nextTickQpc = (std::max)(lastTickQpc + tickTicks, afterWakeTickQpc + minSpacingTicks);
             continue;
         }
 
@@ -343,10 +407,16 @@ void MicroTickOutputPacer::WorkerLoop()
 
         ExecuteTick(SteadyNowUs());
 
+        const int64_t afterTickQpc = QpcHybridWaiter::NowTicks();
         nextTickQpc += tickTicks;
-        if (nowQpc > nextTickQpc + maxCatchupTicks) {
-            // Re-anchor cleanly after an OS hitch instead of bursting catch-up ticks.
-            nextTickQpc = nowQpc + tickTicks;
+        if (afterTickQpc >= nextTickQpc) {
+            // Re-anchor cleanly whenever a wakeup or ExecuteTick overran the tick deadline
+            // instead of firing back-to-back 0-us catch-up micro-bursts.
+            nextTickQpc = afterTickQpc + tickTicks;
+        } else if (nextTickQpc < afterTickQpc + minSpacingTicks) {
+            // Guarantee >= 500us minimum inter-packet spacing even after late OS wakeups
+            // while keeping normal (<500us jitter) ticks strictly phase-locked at 1kHz.
+            nextTickQpc = afterTickQpc + minSpacingTicks;
         }
     }
 
@@ -368,6 +438,7 @@ MicroTickPacerStats MicroTickOutputPacer::Stats() const noexcept
     stats.dispatchErrors = dispatchErrors_.load(std::memory_order_relaxed);
     stats.intentPushed = intentPushed_.load(std::memory_order_relaxed);
     stats.intentDropped = intentDropped_.load(std::memory_order_relaxed);
+    stats.autoDisarms = autoDisarms_.load(std::memory_order_relaxed);
     stats.lastTickIntervalUs = lastTickIntervalUs_.load(std::memory_order_relaxed);
     stats.maxTickIntervalUs = maxTickIntervalUs_.load(std::memory_order_relaxed);
     return stats;
@@ -384,6 +455,7 @@ void MicroTickOutputPacer::ResetStats() noexcept
     dispatchErrors_.store(0, std::memory_order_relaxed);
     intentPushed_.store(0, std::memory_order_relaxed);
     intentDropped_.store(0, std::memory_order_relaxed);
+    autoDisarms_.store(0, std::memory_order_relaxed);
     lastTickIntervalUs_.store(0, std::memory_order_relaxed);
     maxTickIntervalUs_.store(0, std::memory_order_relaxed);
 }

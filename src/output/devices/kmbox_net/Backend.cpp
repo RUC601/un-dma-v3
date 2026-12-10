@@ -2228,6 +2228,9 @@ void KmBoxNetKeyboard::ListenThread()
             previousKeyboard = this->hw_Keyboard;
             memcpy(&this->hw_Mouse, Buffer, sizeof(this->hw_Mouse));
             memcpy(&this->hw_Keyboard, &Buffer[sizeof(this->hw_Mouse)], sizeof(this->hw_Keyboard));
+            this->AccumulatePhysicalMotionDelta(
+                static_cast<int>(this->hw_Mouse.x),
+                static_cast<int>(this->hw_Mouse.y));
             this->inputSampledAtMs = GetTickCount64();
             currentButtons = this->hw_Mouse.buttons;
             currentKeyboard = this->hw_Keyboard;
@@ -2283,6 +2286,9 @@ int KmBoxNetKeyboard::StartMonitor(WORD Port)
     this->ListenerRuned.store(false, std::memory_order_release);
     this->inputPacketCount.store(0, std::memory_order_release);
     this->lastLoggedMouseButtons.store(0, std::memory_order_release);
+    this->physicalMotionStreamActive_.store(false, std::memory_order_release);
+    this->pendingPhysDx_.store(0, std::memory_order_release);
+    this->pendingPhysDy_.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(this->monitorMutex);
         this->hw_Mouse = {};
@@ -2332,6 +2338,9 @@ int KmBoxNetKeyboard::StartMonitor(WORD Port)
 void KmBoxNetKeyboard::EndMonitor()
 {
     this->ListenerRuned.store(false, std::memory_order_release);
+    this->physicalMotionStreamActive_.store(false, std::memory_order_release);
+    this->pendingPhysDx_.store(0, std::memory_order_release);
+    this->pendingPhysDy_.store(0, std::memory_order_release);
 
     if (IsValidSocket(this->s_ListenSocket))
         closesocket(this->s_ListenSocket);
@@ -2358,6 +2367,48 @@ V2::Output::PhysicalInputSnapshot KmBoxNetKeyboard::PhysicalInput()
     result.buttons = hw_Mouse.buttons;
     result.sampledAtMs = inputSampledAtMs;
     return result;
+}
+
+bool KmBoxNetKeyboard::SetPhysicalMotionStreamEnabled(bool enabled) noexcept
+{
+    pendingPhysDx_.store(0, std::memory_order_release);
+    pendingPhysDy_.store(0, std::memory_order_release);
+    if (enabled && !ListenerRuned.load(std::memory_order_acquire)) {
+        physicalMotionStreamActive_.store(false, std::memory_order_release);
+        return false;
+    }
+    physicalMotionStreamActive_.store(enabled, std::memory_order_release);
+    return true;
+}
+
+bool KmBoxNetKeyboard::DrainPhysicalMotion(int& outDx, int& outDy) noexcept
+{
+    outDx = pendingPhysDx_.exchange(0, std::memory_order_acq_rel);
+    outDy = pendingPhysDy_.exchange(0, std::memory_order_acq_rel);
+    return physicalMotionStreamActive_.load(std::memory_order_acquire) ||
+        outDx != 0 || outDy != 0;
+}
+
+void KmBoxNetKeyboard::AccumulatePhysicalMotionDelta(int dx, int dy) noexcept
+{
+    if (!physicalMotionStreamActive_.load(std::memory_order_acquire))
+        return;
+    dx = (std::clamp)(dx, -32767, 32767);
+    dy = (std::clamp)(dy, -32767, 32767);
+    const auto saturatingAdd = [](std::atomic<int>& acc, int delta) noexcept {
+        if (delta == 0)
+            return;
+        int cur = acc.load(std::memory_order_acquire);
+        for (;;) {
+            const int64_t sum = static_cast<int64_t>(cur) + static_cast<int64_t>(delta);
+            const int clamped = static_cast<int>(
+                (std::clamp<int64_t>)(sum, -32767LL, 32767LL));
+            if (acc.compare_exchange_weak(cur, clamped, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+    };
+    saturatingAdd(pendingPhysDx_, dx);
+    saturatingAdd(pendingPhysDy_, dy);
 }
 
 KmBoxNetKeyboard::~KmBoxNetKeyboard()

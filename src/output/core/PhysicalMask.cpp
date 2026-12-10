@@ -24,7 +24,9 @@ namespace OW {
             V2::Output::ActiveRuntimeSnapshot();
         if (expectedGeneration == 0 ||
             applied.generation != expectedGeneration ||
-            !V2::Output::SupportsMouseMask(applied.descriptor)) {
+            !V2::Output::SupportsMouseMask(applied.descriptor) ||
+            ((mask & V2::Output::kMouseMaskAxesXY) != 0 &&
+             !V2::Output::SupportsAxisMask(applied.descriptor))) {
             return false;
         }
         return RuntimePhysicalMouseMaskLeases().Acquire(

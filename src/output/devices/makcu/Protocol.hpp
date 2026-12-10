@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -48,6 +50,45 @@ inline bool HasLegacyPrefixedButtonStream(uint32_t version) {
     return version == 4030 || version == 4031 || version == 4033;
 }
 
+inline constexpr uint32_t kMinAxisMaskFirmwareVersion = 4024;
+
+inline bool SupportsAxisMaskVersion(uint32_t version) noexcept {
+    return version >= kMinAxisMaskFirmwareVersion;
+}
+
+// Parses MAKCU firmware version from text responses like "km.MAKCU_V4.024", "km.MAKCU_4.035",
+// "V4.024", or numeric "4024" -> returns major*1000 + minor (e.g. 4024).
+inline std::optional<uint32_t> ParseFirmwareVersionText(std::string_view text) noexcept {
+    const auto isDigit = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!isDigit(text[i])) continue;
+        size_t j = i;
+        while (j < text.size() && isDigit(text[j])) ++j;
+        uint32_t first = 0;
+        const auto [p1, ec1] = std::from_chars(text.data() + i, text.data() + j, first);
+        if (ec1 != std::errc{} || p1 != text.data() + j) {
+            i = j;
+            continue;
+        }
+        if (j < text.size() && text[j] == '.' && j + 1 < text.size() && isDigit(text[j + 1])) {
+            size_t k = j + 1;
+            while (k < text.size() && isDigit(text[k])) ++k;
+            uint32_t minor = 0;
+            const auto [p2, ec2] = std::from_chars(text.data() + j + 1, text.data() + k, minor);
+            if (ec2 == std::errc{} && p2 == text.data() + k && minor < 1000u) {
+                return first * 1000u + minor;
+            }
+            i = k;
+            continue;
+        }
+        if (first >= 1000u && first < 100000u) {
+            return first;
+        }
+        i = j;
+    }
+    return std::nullopt;
+}
+
 inline bool Identity(std::string_view line) {
     return line == "km.MAKCU" || line.starts_with("km.MAKCU_");
 }
@@ -55,5 +96,46 @@ inline std::string Mask(int button, bool enabled) {
     constexpr const char* names[] = {"left_mask", "right_mask", "middle_mask", "side1_mask", "side2_mask"};
     if (button < 0 || button > 4) return {};
     return std::string("km.") + names[button] + "(" + (enabled ? "1" : "0") + ")\r\n";
+}
+inline std::string MoveMask(bool enabled) {
+    return std::string("km.move_mask(") + (enabled ? "1" : "0") + ")\r\n";
+}
+inline std::string LockAxisX(bool enabled) {
+    return std::string("km.lock_mx(") + (enabled ? "1" : "0") + ")\r\n";
+}
+inline std::string LockAxisY(bool enabled) {
+    return std::string("km.lock_my(") + (enabled ? "1" : "0") + ")\r\n";
+}
+inline std::string AxisMask(int axis, bool enabled) {
+    if (axis == 0) return LockAxisX(enabled);
+    if (axis == 1) return LockAxisY(enabled);
+    return {};
+}
+enum class DirectionalAxis : uint8_t { XPos = 0, XNeg = 1, YPos = 2, YNeg = 3 };
+inline std::string DirectionalAxisLock(DirectionalAxis dir, bool enabled) {
+    constexpr const char* names[] = {"mx+", "mx-", "my+", "my-"};
+    return std::string("km.lock_") + names[static_cast<size_t>(dir)] +
+        "(" + (enabled ? "1" : "0") + ")\r\n";
+}
+inline std::string EncodeDirectionalStop(float dirX, float dirY, bool enabled) {
+    if (!enabled) {
+        return DirectionalAxisLock(DirectionalAxis::XPos, false) +
+               DirectionalAxisLock(DirectionalAxis::XNeg, false) +
+               DirectionalAxisLock(DirectionalAxis::YPos, false) +
+               DirectionalAxisLock(DirectionalAxis::YNeg, false) +
+               MoveMask(false);
+    }
+    std::string cmd;
+    constexpr float kAxisEngageThreshold = 0.25f;
+    if (std::isfinite(dirX) && std::fabs(dirX) >= kAxisEngageThreshold) {
+        cmd += DirectionalAxisLock(dirX > 0.0f ? DirectionalAxis::XPos : DirectionalAxis::XNeg, true);
+    }
+    if (std::isfinite(dirY) && std::fabs(dirY) >= kAxisEngageThreshold) {
+        cmd += DirectionalAxisLock(dirY > 0.0f ? DirectionalAxis::YPos : DirectionalAxis::YNeg, true);
+    }
+    if (cmd.empty()) {
+        cmd = MoveMask(true);
+    }
+    return cmd;
 }
 }

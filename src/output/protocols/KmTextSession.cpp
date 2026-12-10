@@ -24,6 +24,8 @@ bool KmTextSession::ReadInputLocked(SerialChannel& channel, bool allowDeviceErro
             PublishPhysicalButtons(event.buttons, GetTickCount64());
         } else if (event.kind == SerialEvent::Kind::BinaryFrame) {
             OnBinaryFrame(event);
+        } else if (event.kind == SerialEvent::Kind::Axes) {
+            OnAxesLine(event.body);
         } else {
             if (FerrumLabMotionEnabled()) {
                 const auto first = event.body.find_first_not_of(" \t\r\n");

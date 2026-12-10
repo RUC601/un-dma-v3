@@ -19,7 +19,16 @@ namespace V2::Output {
         ButtonStateMask,
         Keyboard,
         MaskMouse,
-        UnmaskAll
+        UnmaskAll,
+        PhysicalMotionStream,
+        PhysicalAxisScale
+    };
+
+    struct MockCapabilityProfile {
+        bool mouseMask = true;
+        bool axisMask = false;
+        bool physicalMotionStream = false;
+        bool hardwareAxisScale = false;
     };
 
     const char* ToString(MockFaultMode mode);
@@ -38,6 +47,11 @@ namespace V2::Output {
         unsigned char hidCode = 0;
         int status = success;
         bool attempted = false;
+        bool streamEnabled = false;
+        float withGain = 1.0f;
+        float againstGain = 1.0f;
+        float dirX = 0.0f;
+        float dirY = 0.0f;
     };
 
     struct MockHardwareSnapshot {
@@ -53,6 +67,7 @@ namespace V2::Output {
         unsigned long long buttonEvents = 0;
         unsigned long long keyboardEvents = 0;
         unsigned long long maskEvents = 0;
+        bool physicalMotionStreamEnabled = false;
         std::size_t recentEventCount = 0;
     };
 
@@ -61,4 +76,8 @@ namespace V2::Output {
     void ResetMock();
     std::vector<MockEvent> RecentMockEvents();
     void SetMockPhysicalButtons(std::uint32_t buttons);
+    void SetMockCapabilities(const MockCapabilityProfile& profile);
+    MockCapabilityProfile GetMockCapabilities();
+    void InjectMockPhysicalMotion(int dx, int dy);
+    bool IsMockPhysicalMotionStreamEnabled();
 }

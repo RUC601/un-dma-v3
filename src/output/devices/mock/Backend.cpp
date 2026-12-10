@@ -64,9 +64,11 @@ namespace V2::Output
         case MockEventType::Button:          return "button";
         case MockEventType::ButtonStateMask: return "button_state_mask";
         case MockEventType::Keyboard:        return "keyboard";
-        case MockEventType::MaskMouse:       return "mask_mouse";
-        case MockEventType::UnmaskAll:       return "unmask_all";
-        default:                             return "unknown";
+        case MockEventType::MaskMouse:            return "mask_mouse";
+        case MockEventType::UnmaskAll:            return "unmask_all";
+        case MockEventType::PhysicalMotionStream: return "physical_motion_stream";
+        case MockEventType::PhysicalAxisScale:    return "physical_axis_scale";
+        default:                                  return "unknown";
         }
     }
 
@@ -295,6 +297,9 @@ namespace V2::Output
         MockEvent unmask{};
         unmask.type = MockEventType::UnmaskAll;
         maskedButtons_ = 0;
+        physicalMotionStreamEnabled_.store(false, std::memory_order_release);
+        pendingPhysDx_.store(0, std::memory_order_release);
+        pendingPhysDy_.store(0, std::memory_order_release);
         PushOutputEventLocked(unmask);
         return success;
     }
@@ -307,9 +312,14 @@ namespace V2::Output
         if (!initialized_)
             return err_creat_socket;
 
+        if (!capabilities_.mouseMask)
+            return err_net_cmd;
+        if ((mask & kMouseMaskAxesXY) != 0 && !capabilities_.axisMask)
+            return err_net_cmd;
+
         MockEvent event{};
         event.type = MockEventType::MaskMouse;
-        event.mask = mask & 0x7Fu;
+        event.mask = mask & kMouseMaskAll;
 
         if (faultMode_ == MockFaultMode::OutputTimeout) {
             event.status = err_net_rx_timeout;
@@ -460,6 +470,105 @@ namespace V2::Output
         return {initialized_,physicalButtons_,initialized_?GetTickCount64():0};
     }
 
+    void MockHardware::SetCapabilities(const MockCapabilityProfile& profile)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        capabilities_ = profile;
+        if (!capabilities_.physicalMotionStream) {
+            physicalMotionStreamEnabled_.store(false, std::memory_order_release);
+            pendingPhysDx_.store(0, std::memory_order_release);
+            pendingPhysDy_.store(0, std::memory_order_release);
+        }
+    }
+
+    MockCapabilityProfile MockHardware::GetCapabilities() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return capabilities_;
+    }
+
+    bool MockHardware::SetPhysicalMotionStreamEnabled(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!capabilities_.physicalMotionStream)
+            return false;
+        if (enabled && (lifecycleState_.load(std::memory_order_acquire) != LifecycleState::Running || !initialized_))
+            return false;
+        pendingPhysDx_.store(0, std::memory_order_release);
+        pendingPhysDy_.store(0, std::memory_order_release);
+        physicalMotionStreamEnabled_.store(enabled, std::memory_order_release);
+
+        MockEvent event{};
+        event.type = MockEventType::PhysicalMotionStream;
+        event.streamEnabled = enabled;
+        event.status = success;
+        PushOutputEventLocked(event);
+        return true;
+    }
+
+    bool MockHardware::IsPhysicalMotionStreamEnabled() const noexcept
+    {
+        return physicalMotionStreamEnabled_.load(std::memory_order_acquire);
+    }
+
+    void MockHardware::InjectPhysicalMotion(int dx, int dy)
+    {
+        if (!physicalMotionStreamEnabled_.load(std::memory_order_acquire))
+            return;
+        if (dx != 0)
+            pendingPhysDx_.fetch_add(dx, std::memory_order_acq_rel);
+        if (dy != 0)
+            pendingPhysDy_.fetch_add(dy, std::memory_order_acq_rel);
+    }
+
+    bool MockHardware::DrainPhysicalMotion(int& outDx, int& outDy)
+    {
+        outDx = 0;
+        outDy = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!capabilities_.physicalMotionStream)
+                return false;
+        }
+        outDx = pendingPhysDx_.exchange(0, std::memory_order_acq_rel);
+        outDy = pendingPhysDy_.exchange(0, std::memory_order_acq_rel);
+        return physicalMotionStreamEnabled_.load(std::memory_order_acquire) ||
+            outDx != 0 || outDy != 0;
+    }
+
+    int MockHardware::SetPhysicalAxisScale(float withGain, float againstGain,
+                                           float dirX, float dirY, int durationMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!capabilities_.hardwareAxisScale)
+            return err_unsupported;
+        if (durationMs > 0 && lifecycleState_.load(std::memory_order_acquire) != LifecycleState::Running)
+            return err_queue_stopped;
+        if (!initialized_)
+            return err_creat_socket;
+
+        MockEvent event{};
+        event.type = MockEventType::PhysicalAxisScale;
+        event.withGain = withGain;
+        event.againstGain = againstGain;
+        event.dirX = dirX;
+        event.dirY = dirY;
+        event.runtimeMs = durationMs;
+
+        if (faultMode_ == MockFaultMode::OutputTimeout) {
+            event.status = err_net_rx_timeout;
+            event.attempted = true;
+            PushOutputEventLocked(event);
+            return err_net_rx_timeout;
+        }
+        if (faultMode_ == MockFaultMode::DropOutput)
+            return success;
+
+        event.status = success;
+        PushOutputEventLocked(event);
+        return success;
+    }
+
     MockHardwareSnapshot MockHardware::Snapshot() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -477,6 +586,8 @@ namespace V2::Output
         snapshot.buttonEvents = buttonEvents_;
         snapshot.keyboardEvents = keyboardEvents_;
         snapshot.maskEvents = maskEvents_;
+        snapshot.physicalMotionStreamEnabled =
+            physicalMotionStreamEnabled_.load(std::memory_order_acquire);
         snapshot.recentEventCount = events_.size();
         return snapshot;
     }
@@ -555,6 +666,9 @@ namespace V2::Output
         buttonEvents_ = 0;
         keyboardEvents_ = 0;
         maskEvents_ = 0;
+        physicalMotionStreamEnabled_.store(false, std::memory_order_release);
+        pendingPhysDx_.store(0, std::memory_order_release);
+        pendingPhysDy_.store(0, std::memory_order_release);
         events_.clear();
     }
 }
