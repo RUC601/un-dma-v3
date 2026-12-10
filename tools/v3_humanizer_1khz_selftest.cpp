@@ -8,9 +8,10 @@
 #include "Features/humanizer/HumanizerConfig.hpp"
 #include "Features/humanizer/HumanizerRuntime.hpp"
 #include "Features/humanizer/RawInputTextureCalibrator.hpp"
-#include "Features/aim/tactical/PostKillInertiaController.hpp"
+#include "Features/aim/tactical/KinematicTailController.hpp"
 #include "config/HumanizerTacticalConfig.hpp"
 #include "Game/AimStartLimiter.hpp"
+#include "Game/BehaviorPreset.hpp"
 #include "Utils/Config.hpp"
 
 #include <atomic>
@@ -438,11 +439,10 @@ void TestAntiFightingBypassGuards()
     CHECK(!OW::Config::IsHumanizerMotionActive());
     CHECK(!OW::IsAimStartLimiterBypassedForHumanizer());
 
-    // 1. Humanizer OFF -> AimStartLimiter actively limits, Overshoot & AiAimNoise NOT bypassed.
+    // 1. Humanizer OFF -> AimStartLimiter actively limits, AiAimNoise NOT bypassed.
     OW::Config::SetHumanizerRuntimeState(false, true);
     OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
     CHECK(!OW::Config::IsHumanizerMotionActive());
-    CHECK(!OW::Config::ShouldBypassOvershootCurve());
     CHECK(!OW::Config::ShouldBypassAiAimNoise());
     CHECK(!OW::IsAimStartLimiterBypassedForHumanizer());
 
@@ -451,11 +451,10 @@ void TestAntiFightingBypassGuards()
     CHECK(limitedRes.limited);
     CHECK(limitedRes.outputAngle.Y < requestedAngle.Y);
 
-    // 2. Humanizer ACTIVE (Continuous + ready) -> AimStartLimiter, OvershootCurve, AiAimNoise strictly bypassed!
+    // 2. Humanizer ACTIVE (Continuous + ready) -> AimStartLimiter and AiAimNoise strictly bypassed!
     OW::Config::SetHumanizerRuntimeState(true, false);
     OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesContinuous);
     CHECK(OW::Config::IsHumanizerMotionActive());
-    CHECK(OW::Config::ShouldBypassOvershootCurve());
     CHECK(OW::Config::ShouldBypassAiAimNoise());
     CHECK(OW::IsAimStartLimiterBypassedForHumanizer());
 
@@ -469,7 +468,6 @@ void TestAntiFightingBypassGuards()
     OW::Config::SetHumanizerRuntimeState(false, true);
     CHECK(OW::Config::IsHumanizerSelected());
     CHECK(!OW::Config::IsHumanizerMotionActive());
-    CHECK(!OW::Config::ShouldBypassOvershootCurve());
     CHECK(!OW::Config::ShouldBypassAiAimNoise());
     CHECK(!OW::IsAimStartLimiterBypassedForHumanizer());
 
@@ -709,21 +707,16 @@ void TestResampleHistoryAndMicroFollowAndIniRoundTrip()
             return it != iniStore.end() ? it->second : std::string(def ? def : "");
         });
 
-    CHECK(OW::Config::humanizerMotionMode == OW::Config::kHumanizerMotionAbCurvesStatic);
-    CHECK(OW::Config::humanizerCommitmentMs == 32u);
-    CHECK(!OW::Config::humanizerUseGlobalRenderer);
+    // Schema v2 INI contract: [Humanizer] persists global engine/profile settings
+    // (textureProfile, profilesDir, dllPathOverride, rngSeed) and [Tactical] persists
+    // global session master switches (enabled, telemetryGuard); per-preset motion mode,
+    // commit window, and static A->B->C thresholds live strictly inside BehaviorPreset.
     CHECK(OW::Config::humanizerTextureProfile == "custom_1k");
     CHECK(OW::Config::humanizerProfilesDir == "custom_profiles");
     CHECK(OW::Config::humanizerRngSeed == 987654321ULL);
     const auto reloadedTac = OW::Config::ReadTacticalPolicyConfig();
-    CHECK(std::fabs(reloadedTac.tacticalDynamicParkMarginM - 0.65f) < 1e-4f);
-    CHECK(std::fabs(reloadedTac.tacticalPostKillDecayTauMs - 115.0f) < 1e-4f);
-    CHECK(std::fabs(reloadedTac.tacticalReactionStdMeanMs - 225.0f) < 1e-4f);
-    CHECK(std::fabs(reloadedTac.staticMinSpeedDegPerSec - 34.5f) < 1e-4f);
-    CHECK(std::fabs(reloadedTac.staticAlignmentThreshold - 0.82f) < 1e-4f);
-    CHECK(std::fabs(reloadedTac.staticTakeoverFovDeg - 19.0f) < 1e-4f);
-    CHECK(!reloadedTac.staticMicroAdjustHandsOff);
-    CHECK(std::fabs(reloadedTac.staticMicroAdjustThresholdDeg - 1.45f) < 1e-4f);
+    CHECK(reloadedTac.tacticalEnabled == customTac.tacticalEnabled);
+    CHECK(reloadedTac.tacticalTelemetryGuard == customTac.tacticalTelemetryGuard);
 
     OW::Config::TacticalTelemetryReadout lockMsPub{};
     lockMsPub.sampleCount = 5u;
@@ -852,6 +845,654 @@ void TestPostKillInertiaHumanizerGlide()
     CHECK(revDx == 0 && revDy == 0 && !revEmit);
 }
 
+void TestPresetHotSwitchContinuousStaticSync()
+{
+    using namespace OW::Humanizer;
+
+    // 1. Hot-switching AbCurvesContinuous <-> AbCurvesStatic (and editing staticTakeover
+    //    thresholds) through BehaviorPreset -> SyncHumanizerFromBehaviorPreset ->
+    //    HumanizerRuntime::SyncFromConfig(false) propagates cleanly to backend_ without
+    //    stale mode or stale staticTakeoverEngaged retention.
+    {
+        HumanizerRuntime rt;
+        rt.Backend().SetMockModeForTesting(true);
+
+        OW::Remake::BehaviorPreset contPreset{};
+        contPreset.name = "HotSwitch-Continuous";
+        contPreset.engagementGate = OW::Remake::EngagementGateKind::Immediate;
+        contPreset.planner = OW::Remake::TrajectoryPlannerKind::AbCurvesNeural;
+        contPreset.renderer = OW::Remake::OutputRendererKind::AbCurves1kHzGru;
+        contPreset.abCurvesCommitMs = 16u;
+        contPreset.abCurvesStaticMinSpeedDegPerSec = 18.0f;
+        contPreset.abCurvesStaticAlignThreshold = 0.65f;
+        contPreset.abCurvesStaticTakeoverFovDeg = 12.0f;
+        contPreset.abCurvesStaticMicroHandsOff = true;
+        contPreset.abCurvesStaticMicroThresholdDeg = 0.85f;
+        OW::Remake::NormalizeBehaviorPreset(contPreset);
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(contPreset);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(OW::Config::IsHumanizerMotionActive());
+        CHECK(rt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+        CHECK(rt.Status().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+
+        // Hot-switch to AbCurvesStatic with same commitmentMs/renderer (needsInit == false!)
+        // and customized staticTakeover parameters.
+        OW::Remake::BehaviorPreset staticPreset = contPreset;
+        staticPreset.name = "HotSwitch-Static";
+        staticPreset.engagementGate = OW::Remake::EngagementGateKind::InitiationTakeover;
+        staticPreset.planner = OW::Remake::TrajectoryPlannerKind::AbCurvesNeural;
+        staticPreset.renderer = OW::Remake::OutputRendererKind::AbCurves1kHzGru;
+        staticPreset.abCurvesStaticMinSpeedDegPerSec = 32.5f;
+        staticPreset.abCurvesStaticAlignThreshold = 0.82f;
+        staticPreset.abCurvesStaticTakeoverFovDeg = 19.0f;
+        staticPreset.abCurvesStaticMicroHandsOff = false;
+        staticPreset.abCurvesStaticMicroThresholdDeg = 1.35f;
+        OW::Remake::NormalizeBehaviorPreset(staticPreset);
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(staticPreset);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(OW::Config::IsHumanizerMotionActive());
+        {
+            const auto active = rt.Backend().ActiveSettings();
+            const auto st = rt.Status();
+            CHECK(active.motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesStatic));
+            CHECK(st.motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesStatic));
+            CHECK(std::fabs(active.staticTakeover.minSpeedDegPerSec - 32.5f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.alignmentThreshold - 0.82f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.takeoverFovDeg - 19.0f) < 1e-4f);
+            CHECK(!active.staticTakeover.microAdjustHandsOff);
+            CHECK(std::fabs(active.staticTakeover.microAdjustThresholdDeg - 1.35f) < 1e-4f);
+            CHECK(st.staticTakeover == active.staticTakeover);
+        }
+
+        // Engage Static takeover on a target, then edit only staticTakeover thresholds ->
+        // SyncFromConfig(false) must propagate the new thresholds, disarm stale engagement,
+        // AND enforce the stricter thresholds immediately on the very next 1kHz tick even
+        // before a new macro command arrives.
+        auto makeQualifyingStaticCmd = [](std::uint64_t seq, const StaticTakeoverConfig& cfg) {
+            HumanizerMacroCommand cmd{};
+            cmd.commandSeq = seq;
+            cmd.targetKey = 0x7777u;
+            cmd.hasTarget = true;
+            cmd.taskMode = HumanizerTaskMode::StaticTakeover;
+            cmd.yawCountsPerRadian = 1200.0f;
+            cmd.pitchCountsPerRadian = 1200.0f;
+            cmd.targetDeltaCountsX = 120.0f; // ~5.75 deg
+            cmd.targetDeltaCountsY = 10.0f;
+            cmd.staticTakeover = cfg;
+            cmd.initiationSampleCount = 60u;
+            for (int i = 0; i < 60; ++i)
+                cmd.initiationSamples[i] = HumanizerPlayerSample{ 2.5f, 0.2f, 1000u, static_cast<std::uint64_t>(i * 1000) };
+            return cmd;
+        };
+        rt.UpdateMacroCommand(makeQualifyingStaticCmd(1u, rt.Backend().ActiveSettings().staticTakeover));
+        {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(rt.Step1kHz(dx, dy, emit));
+            CHECK(rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+        }
+
+        // Tighten thresholds so the cached ~5.75 deg / ~120 deg/s command NO LONGER qualifies.
+        staticPreset.abCurvesStaticMinSpeedDegPerSec = 200.0f;
+        staticPreset.abCurvesStaticAlignThreshold = 0.91f;
+        staticPreset.abCurvesStaticTakeoverFovDeg = 3.0f;
+        staticPreset.abCurvesStaticMicroHandsOff = true;
+        staticPreset.abCurvesStaticMicroThresholdDeg = 0.55f;
+        OW::Config::SyncHumanizerFromBehaviorPreset(staticPreset);
+        CHECK(rt.SyncFromConfig(false));
+        {
+            const auto active = rt.Backend().ActiveSettings();
+            CHECK(active.motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesStatic));
+            CHECK(std::fabs(active.staticTakeover.minSpeedDegPerSec - 200.0f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.alignmentThreshold - 0.91f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.takeoverFovDeg - 3.0f) < 1e-4f);
+            CHECK(active.staticTakeover.microAdjustHandsOff);
+            CHECK(std::fabs(active.staticTakeover.microAdjustThresholdDeg - 0.55f) < 1e-4f);
+            CHECK(!rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+
+            // Step 1kHz immediately WITHOUT sending a new macro command: must stay disengaged!
+            int dx = 9, dy = 9;
+            bool emit = true;
+            CHECK(rt.Step1kHz(dx, dy, emit));
+            CHECK(!rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+            CHECK(dx == 0 && dy == 0 && !emit);
+        }
+
+        // Relax thresholds again so Static takeover re-engages, then hot-switch back to
+        // AbCurvesContinuous -> next 1kHz tick (even on the cached Static macro command)
+        // must immediately run Continuous without re-engaging staticTakeoverEngaged!
+        staticPreset.abCurvesStaticMinSpeedDegPerSec = 20.0f;
+        staticPreset.abCurvesStaticAlignThreshold = 0.70f;
+        staticPreset.abCurvesStaticTakeoverFovDeg = 15.0f;
+        staticPreset.abCurvesStaticMicroThresholdDeg = 0.50f;
+        OW::Config::SyncHumanizerFromBehaviorPreset(staticPreset);
+        CHECK(rt.SyncFromConfig(false));
+        rt.UpdateMacroCommand(makeQualifyingStaticCmd(2u, rt.Backend().ActiveSettings().staticTakeover));
+        {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(rt.Step1kHz(dx, dy, emit));
+            CHECK(rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+        }
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(contPreset);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(rt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+        CHECK(rt.Status().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+        CHECK(!rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+        CHECK(OW::Config::IsHumanizerMotionActive());
+        {
+            int totalDx = 0;
+            for (int i = 0; i < 8; ++i) {
+                int dx = 0, dy = 0;
+                bool emit = false;
+                CHECK(rt.Step1kHz(dx, dy, emit));
+                CHECK(!rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+                totalDx += dx;
+            }
+            CHECK(totalDx > 0);
+        }
+
+        // Now send a Continuous macro command (0 initiation samples), verify motion emits,
+        // then hot-switch AbCurvesContinuous -> AbCurvesStatic and step 1kHz immediately
+        // WITHOUT a new macro command -> backend_ must immediately go hands-off!
+        {
+            HumanizerMacroCommand contCmd{};
+            contCmd.commandSeq = 3u;
+            contCmd.targetKey = 0x8888u;
+            contCmd.hasTarget = true;
+            contCmd.taskMode = HumanizerTaskMode::Continuous;
+            contCmd.yawCountsPerRadian = 1200.0f;
+            contCmd.pitchCountsPerRadian = 1200.0f;
+            contCmd.targetDeltaCountsX = 140.0f;
+            contCmd.targetDeltaCountsY = 0.0f;
+            contCmd.initiationSampleCount = 0u;
+            rt.UpdateMacroCommand(contCmd);
+            int contDx = 0;
+            for (int i = 0; i < 5; ++i) {
+                int dx = 0, dy = 0;
+                bool emit = false;
+                CHECK(rt.Step1kHz(dx, dy, emit));
+                contDx += dx;
+            }
+            CHECK(contDx > 0);
+
+            OW::Config::SyncHumanizerFromBehaviorPreset(staticPreset);
+            CHECK(rt.SyncFromConfig(false));
+            int dx = 7, dy = 7;
+            bool emit = true;
+            CHECK(rt.Step1kHz(dx, dy, emit));
+            CHECK(!rt.Backend().GetMockDiagnostics().staticTakeoverEngaged);
+            CHECK(dx == 0 && dy == 0 && !emit);
+        }
+
+        // Hot-switch to Rule Planner + Direct300HzQ16 (Off) -> backend_ updates mode to Off and both Step1kHz
+        // and direct Backend().StepMicroTick return false.
+        OW::Remake::BehaviorPreset rulePreset = contPreset;
+        rulePreset.engagementGate = OW::Remake::EngagementGateKind::Immediate;
+        rulePreset.planner = OW::Remake::TrajectoryPlannerKind::HybridPid;
+        rulePreset.renderer = OW::Remake::OutputRendererKind::Direct300HzQ16;
+        OW::Config::SyncHumanizerFromBehaviorPreset(rulePreset);
+        CHECK(!rt.SyncFromConfig(false)); // Direct300HzQ16 (Off) returns readyForMode=false and syncs backend to Off
+        CHECK(rt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::Off));
+        CHECK(rt.Status().motionMode == static_cast<int>(HumanizerMotionMode::Off));
+        CHECK(!OW::Config::IsHumanizerMotionActive());
+        {
+            int dx = 7, dy = 7;
+            bool emit = true;
+            CHECK(!rt.Step1kHz(dx, dy, emit));
+            CHECK(dx == 0 && dy == 0 && !emit);
+            dx = 7; dy = 7; emit = true;
+            CHECK(!rt.Backend().StepMicroTick(dx, dy, emit));
+            CHECK(dx == 0 && dy == 0 && !emit);
+        }
+
+        // Adversarial NaN / out-of-range staticTakeover fields normalize cleanly and match
+        // the unified 0.85f microAdjustThresholdDeg default across Config.hpp & BehaviorPreset.hpp.
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesStatic);
+        OW::Config::humanizerStaticMinSpeedDegPerSec = std::numeric_limits<float>::quiet_NaN();
+        OW::Config::humanizerStaticAlignmentThreshold = 5.0f;
+        OW::Config::humanizerStaticTakeoverFovDeg = -10.0f;
+        OW::Config::humanizerStaticMicroAdjustThresholdDeg = std::numeric_limits<float>::infinity();
+        CHECK(rt.SyncFromConfig(false));
+        {
+            const auto active = rt.Backend().ActiveSettings();
+            CHECK(active.motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesStatic));
+            CHECK(std::fabs(active.staticTakeover.minSpeedDegPerSec - 18.0f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.alignmentThreshold - 1.0f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.takeoverFovDeg - 0.5f) < 1e-4f);
+            CHECK(std::fabs(active.staticTakeover.microAdjustThresholdDeg - 0.85f) < 1e-4f);
+        }
+
+        // Adversarial raw out-of-range humanizerMotionMode stays consistent with IsHumanizerSelected() (Off).
+        OW::Config::humanizerMotionMode = 99;
+        CHECK(!OW::Config::IsHumanizerSelected());
+        CHECK(!rt.SyncFromConfig(false));
+        CHECK(rt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::Off));
+        CHECK(!OW::Config::IsHumanizerMotionActive());
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesContinuous);
+        CHECK(rt.SyncFromConfig(false));
+
+        // 1b. Concurrent stress: 300Hz hot-switching (SyncFromConfig + UpdateMacroCommand)
+        //     simultaneously with 1kHz Step1kHz on a consumer thread.
+        {
+            std::atomic<bool> start{ false };
+            std::atomic<bool> done{ false };
+            std::atomic<bool> boundsOk{ true };
+            std::atomic<std::uint64_t> steps{ 0u };
+
+            std::thread producer([&]() {
+                while (!start.load(std::memory_order_acquire)) {}
+                for (int i = 0; i < 400; ++i) {
+                    const bool useStatic = (i % 2) == 0;
+                    OW::Remake::BehaviorPreset p = useStatic ? staticPreset : contPreset;
+                    p.abCurvesStaticTakeoverFovDeg = useStatic ? (8.0f + static_cast<float>(i % 10)) : 12.0f;
+                    OW::Config::SyncHumanizerFromBehaviorPreset(p);
+                    rt.SyncFromConfig(false);
+
+                    HumanizerMacroCommand cmd = makeQualifyingStaticCmd(
+                        static_cast<std::uint64_t>(100 + i),
+                        rt.Backend().ActiveSettings().staticTakeover);
+                    cmd.taskMode = useStatic ? HumanizerTaskMode::StaticTakeover : HumanizerTaskMode::Continuous;
+                    rt.UpdateMacroCommand(cmd);
+                    if ((i % 16) == 0)
+                        std::this_thread::yield();
+                }
+                OW::Config::SyncHumanizerFromBehaviorPreset(contPreset);
+                rt.SyncFromConfig(false);
+                done.store(true, std::memory_order_release);
+            });
+
+            std::thread consumer([&]() {
+                while (!start.load(std::memory_order_acquire)) {}
+                while (!done.load(std::memory_order_acquire) || steps.load(std::memory_order_relaxed) < 1000u) {
+                    int dx = 0, dy = 0;
+                    bool emit = false;
+                    rt.Step1kHz(dx, dy, emit);
+                    if (std::abs(dx) > 127 || std::abs(dy) > 127)
+                        boundsOk.store(false, std::memory_order_relaxed);
+                    steps.fetch_add(1u, std::memory_order_relaxed);
+                    if ((steps.load(std::memory_order_relaxed) % 32u) == 0u)
+                        std::this_thread::yield();
+                }
+            });
+
+            start.store(true, std::memory_order_release);
+            producer.join();
+            consumer.join();
+
+            CHECK(boundsOk.load());
+            CHECK(steps.load() >= 1000u);
+            CHECK(rt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+            const auto diag = rt.Backend().GetMockDiagnostics();
+            CHECK(std::isfinite(diag.hiddenVelX) && std::isfinite(diag.hiddenVelY));
+            CHECK(std::isfinite(diag.residualAccX) && std::isfinite(diag.residualAccY));
+        }
+    }
+
+    // 2. Non-mock missing-DLL fallback path also updates backend_ mode & takeover on hot-switch
+    //    (including switching back to Off) without retaining stale mode.
+    {
+        HumanizerRuntime fallbackRt;
+        OW::Config::humanizerDllPathOverride = "Z:\\definitely_missing_dir_12345\\abcurves.dll";
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesContinuous);
+        OW::Config::humanizerStaticTakeoverFovDeg = 12.0f;
+        CHECK(!fallbackRt.SyncFromConfig(false));
+        CHECK(fallbackRt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesContinuous));
+
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionAbCurvesStatic);
+        OW::Config::humanizerStaticTakeoverFovDeg = 22.0f;
+        CHECK(!fallbackRt.SyncFromConfig(false));
+        CHECK(fallbackRt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::AbCurvesStatic));
+        CHECK(std::fabs(fallbackRt.Backend().ActiveSettings().staticTakeover.takeoverFovDeg - 22.0f) < 1e-4f);
+
+        OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+        CHECK(!fallbackRt.SyncFromConfig(false));
+        CHECK(fallbackRt.Backend().ActiveSettings().motionMode == static_cast<int>(HumanizerMotionMode::Off));
+    }
+
+    // Restore clean defaults.
+    OW::Config::humanizerDllPathOverride.clear();
+    OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+    OW::Config::humanizerCommitmentMs = 16u;
+    OW::Config::humanizerUseGlobalRenderer = true;
+    OW::Config::ApplyTacticalPolicyConfig(OW::Config::TacticalPolicyConfig{});
+    OW::Config::SetHumanizerRuntimeState(false, true);
+}
+
+void TestRendererOnlyDirectVelocityAndProducerStaticGate()
+{
+    using namespace OW::Humanizer;
+
+    // 1. RendererOnly initialization (createPlanner = false) & lazy planner upgrade.
+    {
+        AbCurvesFullBackend backend;
+        backend.SetMockModeForTesting(true);
+        HumanizerSettings settings{};
+        settings.motionMode = static_cast<int>(HumanizerMotionMode::Off);
+        settings.commitmentMs = 16u;
+        settings.rngSeed = 42u;
+        CHECK(backend.Initialize(settings, /*createPlanner=*/false));
+        backend.UpdateExecutionMode(HumanizerExecutionMode::RendererOnly, settings.staticTakeover);
+        CHECK(backend.IsRendererReady());
+        CHECK(!backend.IsPlannerReady());
+        CHECK(backend.IsReadyForRendererOnly());
+        CHECK(!backend.IsReadyForNeuralPlanner());
+        CHECK(backend.ActiveExecutionMode() == HumanizerExecutionMode::RendererOnly);
+
+        // Push a bounded DirectVelocity1kHz delta (12 counts X, -6 counts Y over 4ms),
+        // then simulate a 100ms 300Hz producer stall (zero further updates).
+        // Output MUST stay strictly bounded near the commanded budget with zero runaway overshoot.
+        HumanizerMacroCommand directCmd{};
+        directCmd.commandSeq = 1u;
+        directCmd.targetKey = 0xD1EC7u;
+        directCmd.hasTarget = true;
+        directCmd.channelMode = HumanizerChannelMode::DirectVelocity1kHz;
+        directCmd.directVelocityActive = true;
+        directCmd.directDeltaCountsX = 12.0f;
+        directCmd.directDeltaCountsY = -6.0f;
+        directCmd.directTickDurationMs = 4.0f;
+        directCmd.yawCountsPerRadian = 1200.0f;
+        directCmd.pitchCountsPerRadian = 1200.0f;
+        directCmd.intentGain = 1.0f;
+        directCmd.reversalEaseScale = 1.0f;
+        backend.UpdateMacroCommand(directCmd);
+
+        int totalDx = 0;
+        int totalDy = 0;
+        int lateDx = 0;
+        int lateDy = 0;
+        for (int ms = 0; ms < 100; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+            totalDx += dx;
+            totalDy += dy;
+            if (ms >= 60) {
+                lateDx += std::abs(dx);
+                lateDy += std::abs(dy);
+            }
+        }
+        const auto diagAfterStall = backend.GetMockDiagnostics();
+        CHECK(totalDx >= 9 && totalDx <= 15);
+        CHECK(totalDy <= -4 && totalDy >= -9);
+        CHECK(std::fabs(diagAfterStall.directRemainingX) < 1e-6);
+        CHECK(std::fabs(diagAfterStall.directRemainingY) < 1e-6);
+        CHECK(lateDx == 0 && lateDy == 0);
+
+        // Continuous DirectVelocity1kHz stream followed by SoftFade must settle cleanly.
+        for (int frame = 0; frame < 6; ++frame) {
+            directCmd.commandSeq = static_cast<std::uint64_t>(2 + frame);
+            directCmd.directDeltaCountsX = 9.0f;
+            directCmd.directDeltaCountsY = 3.0f;
+            directCmd.directTickDurationMs = 3.333f;
+            backend.UpdateMacroCommand(directCmd);
+            for (int ms = 0; ms < 3; ++ms) {
+                int dx = 0, dy = 0;
+                bool emit = false;
+                CHECK(backend.StepMicroTick(dx, dy, emit));
+            }
+        }
+        HumanizerMacroCommand fadeCmd{};
+        fadeCmd.commandSeq = 100u;
+        fadeCmd.targetKey = directCmd.targetKey;
+        fadeCmd.hasTarget = false;
+        fadeCmd.channelMode = HumanizerChannelMode::DirectVelocity1kHz;
+        fadeCmd.directVelocityActive = false;
+        fadeCmd.transition = HumanizerTransition::SoftFade;
+        backend.UpdateMacroCommand(fadeCmd);
+        backend.OnTransition(HumanizerTransition::SoftFade);
+        bool settled = false;
+        for (int ms = 0; ms < 60; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+            if (backend.IsSoftFadeSettled()) {
+                settled = true;
+                break;
+            }
+        }
+        CHECK(settled);
+
+        // From settled (zero velocity) state in RendererOnly mode: in-hitbox stop with
+        // microFollowCounts MUST emit real follow counts on both axes (regression guard for
+        // TacticalHumanizerBridge insideHitboxStop + hasMicroFollow in RendererOnly mode).
+        {
+            HumanizerMacroCommand microCmd{};
+            microCmd.targetKey = directCmd.targetKey;
+            microCmd.hasTarget = true;
+            microCmd.insideHitboxStop = true;
+            microCmd.channelMode = HumanizerChannelMode::DirectVelocity1kHz;
+            microCmd.directVelocityActive = false;
+            microCmd.microFollowCountsX = 6.0f;
+            microCmd.microFollowCountsY = -6.0f;
+            microCmd.yawCountsPerRadian = 1200.0f;
+            microCmd.pitchCountsPerRadian = 1200.0f;
+            microCmd.intentGain = 1.0f;
+            microCmd.reversalEaseScale = 1.0f;
+            int followDx = 0, followDy = 0;
+            for (int frame = 0; frame < 8; ++frame) {
+                microCmd.commandSeq = static_cast<std::uint64_t>(110 + frame);
+                backend.UpdateMacroCommand(microCmd);
+                for (int ms = 0; ms < 3; ++ms) {
+                    int dx = 0, dy = 0;
+                    bool emit = false;
+                    CHECK(backend.StepMicroTick(dx, dy, emit));
+                    followDx += dx;
+                    followDy += dy;
+                }
+            }
+            CHECK(followDx > 5);
+            CHECK(followDy < -5);
+        }
+
+        // Lazy planner upgrade keeps warm renderer and activates planner.
+        CHECK(backend.EnsurePlannerInitialized(16u, 42u));
+        CHECK(backend.IsPlannerReady());
+        CHECK(backend.IsRendererReady());
+        CHECK(backend.IsReadyForNeuralPlanner());
+    }
+
+    // 2. HumanizerRuntime hot-switch: RulePlanner + AbCurves1kHzGru (RendererOnly) <-> AbCurvesNeural.
+    {
+        HumanizerRuntime rt;
+        rt.Backend().SetMockModeForTesting(true);
+
+        OW::Remake::BehaviorPreset ruleGruPreset{};
+        ruleGruPreset.name = "RulePlus1kHzGru";
+        ruleGruPreset.engagementGate = OW::Remake::EngagementGateKind::Immediate;
+        ruleGruPreset.planner = OW::Remake::TrajectoryPlannerKind::HybridPid;
+        ruleGruPreset.renderer = OW::Remake::OutputRendererKind::AbCurves1kHzGru;
+        OW::Remake::NormalizeBehaviorPreset(ruleGruPreset);
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(ruleGruPreset);
+        CHECK(OW::Config::humanizerMotionMode == OW::Config::kHumanizerMotionRendererOnly);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(rt.Backend().ActiveExecutionMode() == HumanizerExecutionMode::RendererOnly);
+        CHECK(rt.Backend().IsReadyForRendererOnly());
+        CHECK(!rt.Backend().IsPlannerReady());
+
+        OW::Remake::BehaviorPreset neuralPreset = ruleGruPreset;
+        neuralPreset.name = "NeuralContinuous";
+        neuralPreset.planner = OW::Remake::TrajectoryPlannerKind::AbCurvesNeural;
+        OW::Remake::NormalizeBehaviorPreset(neuralPreset);
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(neuralPreset);
+        CHECK(OW::Config::humanizerMotionMode == OW::Config::kHumanizerMotionAbCurvesContinuous);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(rt.Backend().ActiveExecutionMode() == HumanizerExecutionMode::NeuralContinuous);
+        CHECK(rt.Backend().IsPlannerReady());
+        CHECK(rt.Backend().IsRendererReady());
+
+        OW::Config::SyncHumanizerFromBehaviorPreset(ruleGruPreset);
+        CHECK(rt.SyncFromConfig(false));
+        CHECK(rt.Backend().ActiveExecutionMode() == HumanizerExecutionMode::RendererOnly);
+    }
+
+    // 3. Single-source 300Hz Static (A->B->C) gate:
+    //    staticTakeoverGateOwnedByProducer = true makes 300Hz producer the sole authority
+    //    (ignores legacy initiation sample auto-latch, honors explicit engaged true/false + 1->0 unlatch).
+    {
+        AbCurvesFullBackend backend;
+        backend.SetMockModeForTesting(true);
+        HumanizerSettings settings{};
+        settings.motionMode = static_cast<int>(HumanizerMotionMode::AbCurvesStatic);
+        settings.staticTakeover.minSpeedDegPerSec = 18.0f;
+        settings.staticTakeover.alignmentThreshold = 0.65f;
+        settings.staticTakeover.takeoverFovDeg = 12.0f;
+        settings.staticTakeover.microAdjustHandsOff = true;
+        settings.staticTakeover.microAdjustThresholdDeg = 0.85f;
+        CHECK(backend.Initialize(settings, /*createPlanner=*/true));
+
+        HumanizerMacroCommand cmd{};
+        cmd.commandSeq = 1u;
+        cmd.targetKey = 0x57A71Cu;
+        cmd.hasTarget = true;
+        cmd.taskMode = HumanizerTaskMode::StaticTakeover;
+        cmd.yawCountsPerRadian = 1200.0f;
+        cmd.pitchCountsPerRadian = 1200.0f;
+        cmd.targetDeltaCountsX = 120.0f; // ~5.7 deg
+        cmd.targetDeltaCountsY = 0.0f;
+        cmd.staticTakeover = settings.staticTakeover;
+        cmd.staticTakeoverGateOwnedByProducer = true;
+        cmd.staticTakeoverEngaged = false;
+        // Populate 60 fast aligned initiation samples that WOULD trigger the legacy gate.
+        cmd.initiationSampleCount = 60u;
+        for (int i = 0; i < 60; ++i) {
+            cmd.initiationSamples[i] = HumanizerPlayerSample{ 2.5f, 0.0f, 1000u, static_cast<std::uint64_t>(i * 1000) };
+        }
+        backend.UpdateMacroCommand(cmd);
+
+        int offDx = 0;
+        bool offAnyEmit = false;
+        for (int ms = 0; ms < 10; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+            offDx += std::abs(dx) + std::abs(dy);
+            offAnyEmit = offAnyEmit || emit;
+        }
+        CHECK(!backend.GetMockDiagnostics().staticTakeoverEngaged);
+        CHECK(offDx == 0 && !offAnyEmit);
+
+        // Producer explicitly asserts staticTakeoverEngaged = true with 0 legacy samples -> MUST engage and emit.
+        cmd.commandSeq = 2u;
+        cmd.staticTakeoverEngaged = true;
+        cmd.initiationSampleCount = 0u;
+        backend.UpdateMacroCommand(cmd);
+
+        int onDx = 0;
+        for (int ms = 0; ms < 10; ++ms) {
+            int dx = 0, dy = 0;
+            bool emit = false;
+            CHECK(backend.StepMicroTick(dx, dy, emit));
+            onDx += dx;
+        }
+        CHECK(backend.GetMockDiagnostics().staticTakeoverEngaged);
+        CHECK(onDx > 0);
+
+        // Producer flips 1->0 on the SAME targetKey -> MUST unlatch immediately and emit 0.
+        cmd.commandSeq = 3u;
+        cmd.staticTakeoverEngaged = false;
+        backend.UpdateMacroCommand(cmd);
+        int unlatchDx = 99, unlatchDy = 99;
+        bool unlatchEmit = true;
+        CHECK(backend.StepMicroTick(unlatchDx, unlatchDy, unlatchEmit));
+        CHECK(!backend.GetMockDiagnostics().staticTakeoverEngaged);
+        CHECK(unlatchDx == 0 && unlatchDy == 0 && !unlatchEmit);
+    }
+
+    // 4. Optional native abcurves.dll smoke test (RendererOnly + DirectVelocity1kHz + SoftFade)
+    //    whenever abcurves.dll is present in standard build directories.
+    {
+        const std::array<std::string, 5> dllCandidates = {
+            "abcurves.dll",
+            "Release\\abcurves.dll",
+            "..\\Release\\abcurves.dll",
+            "..\\..\\Release\\abcurves.dll",
+            "d:\\Desktop\\SenseZen\\ECS_O\\01_PRODUCTS\\remake\\build\\Release\\abcurves.dll"
+        };
+        std::string foundDll;
+        for (const auto& candidate : dllCandidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(candidate, ec)) {
+                foundDll = candidate;
+                break;
+            }
+        }
+        if (!foundDll.empty()) {
+            AbCurvesFullBackend nativeBackend;
+            HumanizerSettings ns{};
+            ns.motionMode = static_cast<int>(HumanizerMotionMode::Off);
+            ns.dllPathOverride = foundDll;
+            ns.commitmentMs = 16u;
+            ns.rngSeed = 1337u;
+            if (nativeBackend.Initialize(ns, /*createPlanner=*/false)) {
+                nativeBackend.UpdateExecutionMode(HumanizerExecutionMode::RendererOnly, ns.staticTakeover);
+                CHECK(nativeBackend.IsDllLoaded());
+                CHECK(nativeBackend.IsRendererReady());
+                CHECK(!nativeBackend.IsPlannerReady());
+
+                HumanizerMacroCommand cmd{};
+                cmd.commandSeq = 1u;
+                cmd.targetKey = 0xAB01u;
+                cmd.hasTarget = true;
+                cmd.channelMode = HumanizerChannelMode::DirectVelocity1kHz;
+                cmd.directVelocityActive = true;
+                cmd.directDeltaCountsX = 12.0f;
+                cmd.directDeltaCountsY = -6.0f;
+                cmd.directTickDurationMs = 4.0f;
+                cmd.yawCountsPerRadian = 1200.0f;
+                cmd.pitchCountsPerRadian = 1200.0f;
+                cmd.intentGain = 1.0f;
+                cmd.reversalEaseScale = 1.0f;
+                nativeBackend.UpdateMacroCommand(cmd);
+
+                int sumX = 0, sumY = 0;
+                for (int ms = 0; ms < 40; ++ms) {
+                    int dx = 0, dy = 0;
+                    bool emit = false;
+                    CHECK(nativeBackend.StepMicroTick(dx, dy, emit));
+                    CHECK(std::abs(dx) <= 127 && std::abs(dy) <= 127);
+                    sumX += dx;
+                    sumY += dy;
+                }
+                CHECK(sumX >= 0 && sumX <= 30);
+                CHECK(sumY <= 0 && sumY >= -20);
+
+                HumanizerMacroCommand nativeFadeCmd{};
+                nativeFadeCmd.commandSeq = 2u;
+                nativeFadeCmd.targetKey = cmd.targetKey;
+                nativeFadeCmd.hasTarget = false;
+                nativeFadeCmd.channelMode = HumanizerChannelMode::DirectVelocity1kHz;
+                nativeFadeCmd.directVelocityActive = false;
+                nativeFadeCmd.transition = HumanizerTransition::SoftFade;
+                nativeBackend.UpdateMacroCommand(nativeFadeCmd);
+                nativeBackend.OnTransition(HumanizerTransition::SoftFade);
+                bool nativeSettled = false;
+                for (int ms = 0; ms < 60; ++ms) {
+                    int dx = 0, dy = 0;
+                    bool emit = false;
+                    CHECK(nativeBackend.StepMicroTick(dx, dy, emit));
+                    if (nativeBackend.IsSoftFadeSettled()) {
+                        nativeSettled = true;
+                        break;
+                    }
+                }
+                CHECK(nativeSettled);
+                nativeBackend.Shutdown();
+            }
+        }
+    }
+
+    // Restore clean defaults.
+    OW::Config::humanizerDllPathOverride.clear();
+    OW::Config::SetHumanizerMotionMode(OW::Config::kHumanizerMotionOff);
+    OW::Config::SetHumanizerRuntimeState(false, true);
+}
+
 } // namespace
 
 int main()
@@ -865,6 +1506,8 @@ int main()
     TestTacticalPolicyConfigDefaultsAndClamping();
     TestResampleHistoryAndMicroFollowAndIniRoundTrip();
     TestPostKillInertiaHumanizerGlide();
+    TestPresetHotSwitchContinuousStaticSync();
+    TestRendererOnlyDirectVelocityAndProducerStaticGate();
 
     std::cout << "V3Humanizer1kHzSelfTest: passed=" << g_passCount
               << " failed=" << g_failCount << "\n";

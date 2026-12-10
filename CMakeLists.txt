@@ -133,18 +133,32 @@ set(GAME_HEADERS
     include/Features/humanizer/RawInputTextureCalibrator.hpp
     include/Features/humanizer/AbCurvesFullBackend.hpp
     include/Features/humanizer/HumanizerRuntime.hpp
+    include/Features/aim/BehaviorBoneResolver.hpp
+    include/Features/aim/UnifiedAimExecutor.hpp
     include/Features/aim/tactical/TacticalPrng.hpp
     include/Features/aim/tactical/InitiationTakeoverGate.hpp
     include/Features/aim/tactical/EmbreePeekHoldEngine.hpp
     include/Features/aim/tactical/AirborneTacticalPolicy.hpp
-    include/Features/aim/tactical/PostKillInertiaController.hpp
+    include/Features/aim/tactical/KinematicTailController.hpp
+    include/Features/aim/tactical/PureTriggerController.hpp
     include/Features/aim/tactical/RandomizedReactionGate.hpp
     include/Features/aim/tactical/TargetPointMicroOffset.hpp
     include/Features/aim/tactical/SessionTelemetryGuard.hpp
     include/Features/aim/tactical/TacticalPolicyEngine.hpp
+    include/Features/ghost/GhostController.hpp
+    include/Features/ghost/GhostRuntime.hpp
 )
 
 include(cmake/OutputSources.cmake)
+
+# BehaviorPreset built-in factory (single source of truth shared by product and selftests).
+add_library(RemakeBehaviorPresets STATIC
+    src/config/DefaultBehaviorPresets.cpp
+)
+target_include_directories(RemakeBehaviorPresets PUBLIC include PRIVATE src vendor/imgui)
+if(MSVC)
+    target_compile_options(RemakeBehaviorPresets PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
 
 # Capture and pixel processing have no DMA or output-device dependency.
 add_library(UnContourVision STATIC
@@ -181,20 +195,25 @@ set(UNLEASHED_SOURCES
     src/config/HeroSettings.cpp
     src/ui/pages/AimPage.cpp
     src/ui/pages/TriggerPage.cpp
+    src/ui/pages/GhostPage.cpp
     src/ui/pages/SkillPages.cpp
     src/ui/pages/AlertPage.cpp
     src/ui/pages/DisplayPages.cpp
     src/ui/pages/SettingsPages.cpp
+    src/ui/BehaviorPresetModal.cpp
     src/ui/vision/ContourPanel.cpp
     src/runtime/ProcessSession.cpp
     src/runtime/WorkerGroup.cpp
     src/features/aim/BehaviorController.cpp
+    src/features/aim/BehaviorBoneResolver.cpp
+    src/features/aim/UnifiedAimExecutor.cpp
     src/features/aim/Smoothing.cpp
     src/features/aim/SessionState.cpp
     src/Features/humanizer/AbCurvesLoader.cpp
     src/Features/humanizer/RawInputTextureCalibrator.cpp
     src/Features/humanizer/AbCurvesFullBackend.cpp
     src/Features/humanizer/HumanizerRuntime.cpp
+    src/Features/ghost/GhostRuntime.cpp
     src/features/alerts/Settings.cpp
     src/features/alerts/Speech.cpp
     src/features/alerts/Service.cpp
@@ -285,6 +304,7 @@ target_include_directories(UnleashedV3 PRIVATE
 
 target_link_libraries(UnleashedV3 PRIVATE
     comdlg32
+    RemakeBehaviorPresets
     UnContourVision
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/leechcore.lib"
     "${CMAKE_SOURCE_DIR}/vendor/leechcore/vmm.lib"
@@ -414,6 +434,7 @@ endif()
 # ============================================================================
 
 if(UNLEASHED_ENABLE_TESTS)
+link_libraries(RemakeBehaviorPresets)
 
 # V3 raycast geometry and selector regression. This target is pure local/replay
 # work and never opens a game process or an input/output device.
@@ -446,7 +467,8 @@ add_test(NAME V3TargetPipelineSelfTest COMMAND V3TargetPipelineSelfTest)
 add_executable(V3UiPreferencesSelfTest
     tools/v3_ui_preferences_selftest.cpp
     src/config/UiPreferences.cpp
-    src/config/FileTransaction.cpp)
+    src/config/FileTransaction.cpp
+    src/ui/Text.cpp)
 target_include_directories(V3UiPreferencesSelfTest PRIVATE include src vendor/imgui vendor/rapidjson)
 target_compile_definitions(V3UiPreferencesSelfTest PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
 if(MSVC)
@@ -835,6 +857,244 @@ add_custom_command(TARGET V3P0P1RegressionSelfTest POST_BUILD
     COMMENT "V3P0P1RegressionSelfTest: stage Embree 4 CPU DLLs")
 add_test(NAME V3P0P1RegressionSelfTest COMMAND V3P0P1RegressionSelfTest)
 
+# V3 Bug History Property-Based & Formal Invariant Verification Suite:
+# randomized + adversarial property tests across historical bug-fix commits and
+# all formally proved invariants + closed counterexamples.
+add_executable(V3BugHistoryPropertySelfTest
+    tools/v3_bug_history_property_selftest.cpp
+    src/Features/humanizer/AbCurvesLoader.cpp
+    src/Features/humanizer/RawInputTextureCalibrator.cpp
+    src/Features/humanizer/AbCurvesFullBackend.cpp
+    src/output/core/MicroTickOutputPacer.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Types.cpp)
+target_include_directories(V3BugHistoryPropertySelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3BugHistoryPropertySelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3BugHistoryPropertySelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(V3BugHistoryPropertySelfTest PRIVATE user32 winmm)
+add_test(NAME V3BugHistoryPropertySelfTest COMMAND V3BugHistoryPropertySelfTest)
+
+# Direct property tests for Smoothing.cpp (all 10 methods, C3/C11, CommitAimSmoothingOutput)
+# and Config.cpp INI + Hero JSON round-trip equivalence (commits 4542994, 38e32c0, 6555522).
+add_executable(V3ConfigSmoothingPropertySelfTest
+    tools/v3_config_smoothing_property_selftest.cpp
+    src/Features/aim/Smoothing.cpp
+    src/Features/aim/UnifiedAimExecutor.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(V3ConfigSmoothingPropertySelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(V3ConfigSmoothingPropertySelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3ConfigSmoothingPropertySelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3ConfigSmoothingPropertySelfTest PRIVATE UnContourVision winmm)
+add_test(NAME V3ConfigSmoothingPropertySelfTest COMMAND V3ConfigSmoothingPropertySelfTest)
+
+# System-level invariants & complete historical bug-fix property suite (I11-I18, C18-C32).
+add_executable(V3SystemInvariantsPropertySelfTest
+    tools/v3_system_invariants_property_selftest.cpp
+    src/output/core/OutputScheduler.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp
+    src/Game/HeroGeometrySpec.cpp)
+target_include_directories(V3SystemInvariantsPropertySelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(V3SystemInvariantsPropertySelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(V3SystemInvariantsPropertySelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(V3SystemInvariantsPropertySelfTest PRIVATE
+    "${EMBREE_DIR}/lib/embree4.lib"
+    user32 winmm)
+add_test(NAME V3SystemInvariantsPropertySelfTest COMMAND V3SystemInvariantsPropertySelfTest)
+
+# Phase 1 Remake verification gate: BehaviorPreset strong refs, 4 rule kernels vs ABCurves mutual exclusion,
+# ED/UN/Pure/AngleThenPixels count models, Q16 convergence quantizer, and config_remake persistence.
+add_executable(RemakePresetSchemaSelfTest
+    tools/remake_preset_schema_selftest.cpp
+    src/Features/aim/Smoothing.cpp
+    src/Features/aim/UnifiedAimExecutor.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(RemakePresetSchemaSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(RemakePresetSchemaSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakePresetSchemaSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(RemakePresetSchemaSelfTest PRIVATE UnContourVision winmm)
+add_test(NAME RemakePresetSchemaSelfTest COMMAND RemakePresetSchemaSelfTest)
+
+# Phase 2 Remake verification gate: BehaviorBoneResolver (ContinuousAnchor / PrecisionCore / TwoStageBone),
+# Stage 1 crossover rejection, post-kill human-led switch, targetAcquireGain ramp-in,
+# Tracking activation charge gate + live charge projectile speed, and preset tactical overrides.
+add_executable(RemakeBoneResolverSwitchSelfTest
+    tools/remake_bone_resolver_switch_selftest.cpp
+    src/Features/aim/BehaviorBoneResolver.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp)
+target_include_directories(RemakeBoneResolverSwitchSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(RemakeBoneResolverSwitchSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakeBoneResolverSwitchSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(RemakeBoneResolverSwitchSelfTest PRIVATE winmm)
+add_test(NAME RemakeBoneResolverSwitchSelfTest COMMAND RemakeBoneResolverSwitchSelfTest)
+
+# Phase 3 Remake verification gate: KinematicTailController (PostKillDropout / TrackingRelease C1
+# Hermite + analytic cap / PostFireFollowThrough 4-8ms fence + pre-fire recoil immunity + pitch scale
+# + 15-50ms kill seamless upgrade), plus regression locks for Bug #2 (no-target raw residual 1-frame
+# yield), Bug #3 (1kHz true dispatched EMA), Bug #4a (1kHz lossless tail), and Bug #4b (SoftFade
+# 20-30ms GRU settle + automatic pacer disarm) on both mock backend and real abcurves.dll.
+add_executable(RemakeKinematicTailSelfTest
+    tools/remake_kinematic_tail_selftest.cpp
+    src/Features/humanizer/AbCurvesLoader.cpp
+    src/Features/humanizer/RawInputTextureCalibrator.cpp
+    src/Features/humanizer/AbCurvesFullBackend.cpp
+    src/output/core/MicroTickOutputPacer.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Types.cpp)
+target_include_directories(RemakeKinematicTailSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(RemakeKinematicTailSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakeKinematicTailSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200)
+endif()
+target_link_libraries(RemakeKinematicTailSelfTest PRIVATE user32 winmm)
+add_test(NAME RemakeKinematicTailSelfTest COMMAND RemakeKinematicTailSelfTest)
+
+# Pure Trigger + Peer Ghost verification gate:
+# - Pure Trigger: 0 hidden ReactionDelayGate, confirmed-shot early release + 36ms fallback,
+#   independent Delay FSM (target-switch cancel + fresh re-verify), IntentEngine Head-Intent Defer,
+#   Max Sweep Speed Gate (dt-clamped), Illari charge support, O(1) flying-bone sanity check.
+# - Peer Ghost: 3D capsule dual-zone Smoothstep envelope, scalar gain exp smoothing,
+#   RawAccel carry conservation + zero/opposite-sign clearing, dt clamp + dual-EMA velocity escape,
+#   Sign-Flip Rate == 0, raw==0 => out==0, zero IntentEngine pollution, Hold vs Toggle/Always
+#   lock-axis lifecycle + 180ms hysteresis, 1-frame immediate abort, Ferrum/KMBoxNet mock hardware
+#   routing + unsupported fail-safe, and legacy postBrake* backward-compatible JSON/INI persistence.
+add_executable(RemakeTriggerGhostSelfTest
+    tools/remake_trigger_ghost_selftest.cpp
+    ${UNLEASHED_OUTPUT_BACKEND_SOURCES}
+    src/Utils/Config.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp
+    src/config/FileTransaction.cpp
+    src/config/HeroSettings.cpp
+    src/config/HeroSlotStore.cpp
+    src/features/alerts/Settings.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/Game/WeaponCadence.cpp)
+target_include_directories(RemakeTriggerGhostSelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(RemakeTriggerGhostSelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakeTriggerGhostSelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(RemakeTriggerGhostSelfTest PRIVATE
+    UnContourVision ws2_32 winmm setupapi bcrypt)
+add_test(NAME RemakeTriggerGhostSelfTest COMMAND RemakeTriggerGhostSelfTest)
+
+# Phase 5 Remake verification gate: UnifiedAimExecutor instance state isolation (Aim vs Skill vs
+# Sequence), live PurePixels & AngleThenPixels screen-projection calibration, parabolic/ballistic
+# skill accuracy + Mode 3 Embree over-wall multi-chord (sleep dart, biotic grenade, hook, rock,
+# javelin), Ashe fire-pattern cadence + 35ms vertical pause, Genji dash-combo/dragonblade,
+# Doomfist RocketPunch horizontal-only lock across 4 kernels x 4 conversion models, and
+# MouseMoveOwner::HeroSkill exclusive lease + 25ms trailing soft-mute non-interference.
+add_executable(RemakeSkillSequenceAccuracySelfTest
+    tools/remake_skill_sequence_accuracy_selftest.cpp
+    src/Features/aim/UnifiedAimExecutor.cpp
+    src/Game/EmbreeWorldScene.cpp
+    src/output/core/MicroTickOutputPacer.cpp
+    src/output/core/OutputOwnership.cpp
+    src/Utils/Types.cpp)
+target_include_directories(RemakeSkillSequenceAccuracySelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson "${EMBREE_DIR}/include")
+target_compile_definitions(RemakeSkillSequenceAccuracySelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakeSkillSequenceAccuracySelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(RemakeSkillSequenceAccuracySelfTest PRIVATE
+    "${EMBREE_DIR}/lib/embree4.lib"
+    winmm)
+add_custom_command(TARGET RemakeSkillSequenceAccuracySelfTest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/embree4.dll" "$<TARGET_FILE_DIR:RemakeSkillSequenceAccuracySelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbb12.dll" "$<TARGET_FILE_DIR:RemakeSkillSequenceAccuracySelfTest>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EMBREE_DIR}/bin/tbbmalloc.dll" "$<TARGET_FILE_DIR:RemakeSkillSequenceAccuracySelfTest>"
+    COMMENT "RemakeSkillSequenceAccuracySelfTest: stage Embree 4 CPU DLLs")
+add_test(NAME RemakeSkillSequenceAccuracySelfTest COMMAND RemakeSkillSequenceAccuracySelfTest)
+
+# Remake Phase 1-6 Formal Invariants & Audit Counterexamples Property Suite (I19-I26, C38-C55).
+add_executable(RemakeInvariantsPropertySelfTest
+    tools/remake_invariants_property_selftest.cpp
+    src/Features/aim/BehaviorBoneResolver.cpp
+    src/Features/aim/UnifiedAimExecutor.cpp
+    src/Features/humanizer/AbCurvesLoader.cpp
+    src/Features/humanizer/RawInputTextureCalibrator.cpp
+    src/Features/humanizer/AbCurvesFullBackend.cpp
+    src/Game/HeroGeometrySpec.cpp
+    src/Game/HeroPerkRuntime.cpp
+    src/Game/WeaponSpec.cpp
+    src/output/core/MicroTickOutputPacer.cpp
+    src/output/core/OutputOwnership.cpp
+    src/output/devices/ferrum/Session.cpp
+    src/output/protocols/KmTextSession.cpp
+    src/output/transport/serial/SerialTransport.cpp
+    src/Utils/Diagnostics.cpp
+    src/Utils/Types.cpp)
+target_include_directories(RemakeInvariantsPropertySelfTest PRIVATE
+    include src vendor/leechcore vendor/imgui vendor/rapidjson)
+target_compile_definitions(RemakeInvariantsPropertySelfTest PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+if(MSVC)
+    target_compile_options(RemakeInvariantsPropertySelfTest PRIVATE /W3 /wd4244 /wd4267 /wd4305 /wd4200 /bigobj)
+endif()
+target_link_libraries(RemakeInvariantsPropertySelfTest PRIVATE
+    RemakeBehaviorPresets user32 ws2_32 winmm setupapi)
+add_test(NAME RemakeInvariantsPropertySelfTest COMMAND RemakeInvariantsPropertySelfTest)
+
 endif()
 
 # ============================================================================
@@ -893,7 +1153,11 @@ if(UNLEASHED_TRACE_BENCH)
         COMMENT "TraceBench: stage VMM/LeechCore/Unicorn next to the bench")
 endif()
 
+option(UNLEASHED_ENABLE_LEGACY_V3_SCENARIO_TESTS
+    "Include legacy 04_SCENARIO/un-dma-v3/tests/cmake/SelfTests.cmake (targets pre-Remake V3 schema)" OFF)
+
 if(UNLEASHED_ENABLE_TESTS)
+link_libraries(RemakeBehaviorPresets)
     if(NOT UNLEASHED_TEST_ROOT)
         set(_DEFAULT_TEST_ROOT_CANDIDATES
             "${CMAKE_SOURCE_DIR}/../../04_SCENARIO/un-dma-v3/tests"
@@ -904,13 +1168,15 @@ if(UNLEASHED_ENABLE_TESTS)
                 break()
             endif()
         endforeach()
+    endif()
+    link_libraries(UnContourVision)
+    if(UNLEASHED_ENABLE_LEGACY_V3_SCENARIO_TESTS)
         if(NOT UNLEASHED_TEST_ROOT)
             message(FATAL_ERROR "UNLEASHED_TEST_ROOT must point to the V3 self-test root containing cmake/SelfTests.cmake")
         endif()
-    endif()
-    link_libraries(UnContourVision)
-    include("${UNLEASHED_TEST_ROOT}/cmake/SelfTests.cmake")
-    if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
-        include("${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
+        include("${UNLEASHED_TEST_ROOT}/cmake/SelfTests.cmake")
+        if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
+            include("${CMAKE_SOURCE_DIR}/cmake/PhaseAPlusTests.cmake")
+        endif()
     endif()
 endif()

@@ -12,8 +12,8 @@
 #include "Game/TargetSolutionTypes.hpp"
 #include "Game/TrajectoryRayPlanner.hpp"
 #include "Game/snapshots/SnapshotAccess.hpp"
-#include "config/AimModeJson.hpp"
 #include "config/AimTargetMigration.hpp"
+#include "config/BehaviorPresetJson.hpp"
 
 #include <rapidjson/document.h>
 
@@ -1822,22 +1822,23 @@ bool TestProjectileStabilityAndHitboxStopToggle()
         }
     }
 
-    // 2. stopAssistInsideHitbox JSON round-trip & backward-compatible default (true).
+    // 2. stopAssistInsideHitbox JSON round-trip & default (true) via Remake BehaviorPresetJson.
     {
-        rapidjson::Document legacyDoc;
-        legacyDoc.Parse(R"({"smooth":25.0,"firePolicy":2})");
-        const auto legacyTuning = OW::Config::ModeJson::ReadTuning(
-            legacyDoc, OW::Config::AimBehaviorTuning{}, static_cast<int>(OW::AimBehaviorType::Flick));
-        if (!legacyTuning.stopAssistInsideHitbox)
+        rapidjson::Document minimalDoc;
+        minimalDoc.Parse(R"({"id":10,"name":"MinimalFlick","behavior":1,"firePolicy":2})");
+        const auto minimalPreset = OW::Config::BehaviorPresetJson::PresetFromJson(minimalDoc);
+        if (!minimalPreset.stopAssistInsideHitbox)
             return false;
 
-        OW::Config::AimBehaviorTuning custom{};
-        custom.stopAssistInsideHitbox = false;
+        OW::Remake::BehaviorPreset custom{};
+        custom.id = 11;
+        custom.name = "CustomFlick";
+        custom.behavior = OW::Remake::BehaviorKind::Flick;
         custom.firePolicy = static_cast<int>(OW::FirePolicyType::SingleShot);
+        custom.stopAssistInsideHitbox = false;
         rapidjson::Document outDoc;
-        auto val = OW::Config::ModeJson::TuningJson(custom, outDoc.GetAllocator());
-        const auto roundTripped = OW::Config::ModeJson::ReadTuning(
-            val, OW::Config::AimBehaviorTuning{}, static_cast<int>(OW::AimBehaviorType::Flick));
+        auto val = OW::Config::BehaviorPresetJson::PresetToJson(custom, outDoc.GetAllocator());
+        const auto roundTripped = OW::Config::BehaviorPresetJson::PresetFromJson(val);
         if (roundTripped.stopAssistInsideHitbox)
             return false;
     }

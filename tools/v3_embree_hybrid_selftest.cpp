@@ -381,7 +381,7 @@ bool TestOwtrLoaderAndLivePracticeRangeParity(const std::string& batchMapsDir) {
         return false;
     }
     const auto meta = prScene.Metadata();
-    if (meta.vertexCount != 216123u || meta.triangleCount != 364243u || meta.mapIndex != 0x0688u) {
+    if (meta.vertexCount != 192633u || meta.triangleCount != 324880u || meta.mapIndex != 0x0688u) {
         std::cerr << "  Unexpected Practice Range mesh counts: V=" << meta.vertexCount
                   << " T=" << meta.triangleCount << '\n';
         return false;
@@ -416,6 +416,96 @@ bool TestOwtrLoaderAndLivePracticeRangeParity(const std::string& batchMapsDir) {
         if (!hit.valid || !hit.hit || !occ || !hit.hasHitNormal || delta > 1e-5f) {
             std::cerr << "  Parity check failed for " << cr.name << '\n';
             return false;
+        }
+    }
+
+    // 3c. Dynamic entity exclusion regression: spawn doors, yellow one-way spawn barriers,
+    //     and payloads MUST NOT be baked into static .tri geometry.
+    struct ClearRay {
+        const char* name;
+        Vector3 start;
+        Vector3 end;
+    };
+    const ClearRay prSpawnRays[] = {
+        {"pr-spawn-front-exit",      {52.1f, 2.5f, 32.0f}, {52.1f, 2.5f, 20.0f}},
+        {"pr-spawn-right-exit",      {55.0f, 2.5f, 38.2f}, {63.5f, 2.5f, 38.2f}},
+        {"pr-spawn-upper-left-exit", {47.0f, 8.2f, 35.0f}, {41.0f, 8.2f, 25.0f}},
+    };
+    for (const auto& r : prSpawnRays) {
+        const auto hit = snap->TraceSegment(r.start, r.end);
+        if (!hit.valid || hit.hit || snap->IsSegmentOccluded(r.start, r.end)) {
+            std::cerr << "  Dynamic spawn door leaked into Practice Range static mesh on " << r.name
+                      << " (frac=" << hit.fraction << ")\n";
+            return false;
+        }
+    }
+
+    // King's Row (0x00D4): attacker spawn exits + initial payload position must be static-clear.
+    if (std::filesystem::exists(batchMapsDir + "/00D4_kings_row.tri")) {
+        EmbreeWorld::EmbreeWorldScene krScene;
+        if (!krScene.LoadMapByIndex(0x00D4, batchMapsDir, &err)) {
+            std::cerr << "  LoadMapByIndex(0x00D4) failed: " << err << '\n';
+            return false;
+        }
+        const auto krSnap = krScene.Snapshot();
+        const ClearRay krRays[] = {
+            {"kr-atk-spawn-main",       {-3.5f, 2.5f, 24.0f},   {-3.5f, 2.5f, 12.0f}},
+            {"kr-atk-spawn-upper",      {-3.7f, 15.0f, 24.0f},  {-3.7f, 15.0f, 12.0f}},
+            {"kr-atk-spawn-right",      {11.0f, 7.0f, 25.0f},   {11.0f, 7.0f, 15.0f}},
+            {"kr-payload-start",        {-17.6f, 1.5f, -49.0f}, {-17.6f, 1.5f, -42.0f}},
+            {"kr-spawn-chandelier-prop", {-4.0f, 10.0f, 31.4f}, {1.5f, 10.0f, 31.4f}},
+        };
+        for (const auto& r : krRays) {
+            const auto hit = krSnap->TraceSegment(r.start, r.end);
+            if (!hit.valid || hit.hit || krSnap->IsSegmentOccluded(r.start, r.end)) {
+                std::cerr << "  Dynamic door/barrier/payload leaked into King's Row static mesh on " << r.name
+                          << " (frac=" << hit.fraction << ")\n";
+                return false;
+            }
+        }
+    }
+
+    // Ilios (0x066D): dropship spawn doors + yellow one-way barriers must be static-clear.
+    if (std::filesystem::exists(batchMapsDir + "/066D_ilios.tri")) {
+        EmbreeWorld::EmbreeWorldScene iliosScene;
+        if (!iliosScene.LoadMapByIndex(0x066D, batchMapsDir, &err)) {
+            std::cerr << "  LoadMapByIndex(0x066D) failed: " << err << '\n';
+            return false;
+        }
+        const auto iliosSnap = iliosScene.Snapshot();
+        const ClearRay iliosRays[] = {
+            {"ilios-spawn-1",      {268.3f, -15.5f, -92.0f}, {268.3f, -15.5f, -104.0f}},
+            {"ilios-spawn-2",      {-154.7f, 4.5f, -89.0f},  {-154.7f, 4.5f, -101.0f}},
+            {"ilios-foliage-425A", {-172.0f, -1.2f, -57.7f}, {-169.8f, -1.2f, -57.7f}},
+        };
+        for (const auto& r : iliosRays) {
+            const auto hit = iliosSnap->TraceSegment(r.start, r.end);
+            if (!hit.valid || hit.hit || iliosSnap->IsSegmentOccluded(r.start, r.end)) {
+                std::cerr << "  Dynamic spawn door/barrier/foliage leaked into Ilios static mesh on " << r.name
+                          << " (frac=" << hit.fraction << ")\n";
+                return false;
+            }
+        }
+    }
+
+    // Busan (0x07E2): ContactSet physics panel 0x296A (5.34m sheet) must be static-clear.
+    if (std::filesystem::exists(batchMapsDir + "/07E2_busan.tri")) {
+        EmbreeWorld::EmbreeWorldScene busanScene;
+        if (!busanScene.LoadMapByIndex(0x07E2, batchMapsDir, &err)) {
+            std::cerr << "  LoadMapByIndex(0x07E2) failed: " << err << '\n';
+            return false;
+        }
+        const auto busanSnap = busanScene.Snapshot();
+        const ClearRay busanRays[] = {
+            {"busan-contactset-panel-296A", {201.8f, 9.1f, 210.2f}, {201.8f, 9.1f, 211.6f}},
+        };
+        for (const auto& r : busanRays) {
+            const auto hit = busanSnap->TraceSegment(r.start, r.end);
+            if (!hit.valid || hit.hit || busanSnap->IsSegmentOccluded(r.start, r.end)) {
+                std::cerr << "  Dynamic ContactSet prop leaked into Busan static mesh on " << r.name
+                          << " (frac=" << hit.fraction << ")\n";
+                return false;
+            }
         }
     }
     return true;

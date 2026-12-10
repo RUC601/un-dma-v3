@@ -995,21 +995,21 @@ int main() {
                   "P1#9: [Extrapolation] fields reset cleanly to defaults on legacy profile load");
         }
 
-        // Reload Profile A to verify custom values persisted and load back accurately.
+        // Reload Profile A to verify Schema v2 global INI settings round-trip accurately
+        // (per-preset motion mode & tactical thresholds live strictly in BehaviorPreset JSON).
         Check(OW::Config::LoadConfig(profA) == OW::Config::ConfigLoadResult::Loaded,
               "P1#9: reload profA succeeds");
         {
             OW::Config::ScopedConfigRead readScope;
-            Check(OW::Config::humanizerMotionMode == OW::Config::kHumanizerMotionAbCurvesStatic &&
-                  OW::Config::humanizerCommitmentMs == 32u &&
-                  OW::Config::humanizerUseGlobalRenderer == false &&
-                  OW::Config::humanizerTextureProfile == "custom_profile_a" &&
+            Check(OW::Config::humanizerTextureProfile == "custom_profile_a" &&
                   OW::Config::humanizerProfilesDir == "custom_profiles_dir" &&
                   OW::Config::humanizerDllPathOverride == "C:/custom/abcurves.dll" &&
                   OW::Config::humanizerRngSeed == 99991ULL,
-                  "P1#9: profA [Humanizer] custom values round-trip cleanly");
-            Check(OW::Config::ReadTacticalPolicyConfig() == customTac,
-                  "P1#9: profA [Tactical] custom values round-trip cleanly");
+                  "P1#9: profA [Humanizer] global engine/profile settings round-trip cleanly");
+            const auto reloadedTac = OW::Config::ReadTacticalPolicyConfig();
+            Check(reloadedTac.tacticalEnabled == customTac.tacticalEnabled &&
+                  reloadedTac.tacticalTelemetryGuard == customTac.tacticalTelemetryGuard,
+                  "P1#9: profA [Tactical] global master switches round-trip cleanly");
             Check(OW::Config::ReadExtrapolationSettings() == customExt,
                   "P1#9: profA [Extrapolation] custom values round-trip cleanly");
         }
@@ -1074,6 +1074,169 @@ int main() {
               entityReaderSrc.find("entry.entity.battletag = entry.participantLabel;") != std::string::npos &&
               entityReaderSrc.find("if (next.battletag != entry.participantLabel)") != std::string::npos,
               "P1#10g: EntityReader.cpp merges cold participantLabel into entry.entity.battletag and syncs hot publish");
+    }
+
+    // =========================================================================
+    // [9/9] Wave 1C: Zarya propel-jump RefreshAnyInputSequenceActive cleanup (no permanent Aim/Trigger lock)
+    // =========================================================================
+    std::cout << "[9/9] Wave 1C: Zarya propel-jump RefreshAnyInputSequenceActive cleanup...\n";
+    {
+        const std::string heroSkillsSrc = ReadTextFile(repoRoot / "src/Game/HeroSkills.cpp");
+        const size_t refreshPos = heroSkillsSrc.rfind("void RefreshAnyInputSequenceActive()");
+        const size_t cancelVpPos = heroSkillsSrc.find("void CancelViewpoint(");
+        const size_t completedPos = heroSkillsSrc.find("runtime.phase = ViewpointPhase::Completed;");
+        Check(refreshPos != std::string::npos && cancelVpPos != std::string::npos && completedPos != std::string::npos,
+              "ZaryaPropelJump: located RefreshAnyInputSequenceActive, CancelViewpoint, and Completed transition");
+        if (refreshPos != std::string::npos) {
+            const std::string refreshBody = heroSkillsSrc.substr(refreshPos, 1800);
+            Check(refreshBody.find("for (const auto& item : g_viewpoints)") != std::string::npos &&
+                  refreshBody.find("ViewpointPhase::PitchDown") != std::string::npos &&
+                  refreshBody.find("ViewpointPhase::PitchUp") != std::string::npos &&
+                  refreshBody.find("runtime.secondaryDown || runtime.jumpDown") != std::string::npos &&
+                  refreshBody.find("g_anyInputSequenceActive.store(active, std::memory_order_release);") != std::string::npos,
+                  "ZaryaPropelJump: RefreshAnyInputSequenceActive scans g_viewpoints and clears g_anyInputSequenceActive");
+        }
+        if (cancelVpPos != std::string::npos) {
+            const std::string cancelBody = heroSkillsSrc.substr(cancelVpPos, 450);
+            Check(cancelBody.find("runtime.phase = ViewpointPhase::Cancelled;") != std::string::npos &&
+                  cancelBody.find("RefreshAnyInputSequenceActive();") != std::string::npos,
+                  "ZaryaPropelJump: CancelViewpoint calls RefreshAnyInputSequenceActive()");
+        }
+        if (completedPos != std::string::npos) {
+            const std::string completedWindow = heroSkillsSrc.substr(completedPos, 200);
+            Check(completedWindow.find("RefreshAnyInputSequenceActive();") != std::string::npos,
+                  "ZaryaPropelJump: RunViewpointController calls RefreshAnyInputSequenceActive() on Completed");
+        }
+        // Verify HeroSkillDetail::SequenceClaimsExecution yields cleanly when active=false and held=false.
+        Check(!OW::HeroSkillDetail::SequenceClaimsExecution(false, false, OW::ExecutionSource::GlobalAim) &&
+              !OW::HeroSkillDetail::SequenceClaimsExecution(false, false, OW::ExecutionSource::Trigger) &&
+              OW::HeroSkillDetail::SequenceClaimsExecution(true, false, OW::ExecutionSource::GlobalAim) &&
+              OW::HeroSkillDetail::SequenceClaimsExecution(true, false, OW::ExecutionSource::Trigger),
+              "ZaryaPropelJump: SequenceClaimsExecution blocks only while active and unblocks once cleared");
+    }
+
+    // =========================================================================
+    // [10/10] Wave 2: Tracer blink-turn, Ana grenade, Hanzo lunge removal, Reaper reload-cancel, RMB guards
+    // =========================================================================
+    std::cout << "[10/10] Wave 2: Tracer blink-turn, skill registry, JSON round-trip, RMB guards & Reaper reload-cancel...\n";
+    {
+        auto findSkill = [](uint64_t heroId, const char* skillId) -> const OW::HeroSkillDefinition* {
+            for (const auto& def : OW::AllHeroSkillDefinitions()) {
+                if (def.heroId == heroId && def.skillId && std::string(def.skillId) == skillId)
+                    return &def;
+            }
+            return nullptr;
+        };
+
+        // 10a. Tracer blink-turn registration & default values
+        const auto* blinkDef = findSkill(static_cast<uint64_t>(OW::eHero::HERO_TRACER), "blink-turn");
+        Check(blinkDef != nullptr &&
+              blinkDef->automation == OW::SkillAutomation::TracerBlinkTurn &&
+              !blinkDef->defaultSettings.enabled &&
+              blinkDef->defaultSettings.key == static_cast<int>(OW::HeroSkillHotkey::RightMouse) &&
+              blinkDef->defaultSettings.blinkTurnMode == OW::Config::kBlinkTurnTargetReacquire &&
+              blinkDef->defaultSettings.blinkTurnDelayMs == 90 &&
+              blinkDef->defaultSettings.blinkTurnWindowMs == 240 &&
+              blinkDef->defaultSettings.blinkTurnInstantSnap,
+              "Wave2.TracerBlinkTurnRegisteredWithSafeDefaults");
+
+        // 10b. Ana biotic-grenade wired as real TrajectoryAction; Hanzo lunge removed; Reaper reload-cancel registered
+        const auto* anaGrenade = findSkill(static_cast<uint64_t>(OW::eHero::HERO_ANA), "biotic-grenade");
+        Check(anaGrenade != nullptr &&
+              (anaGrenade->controls & OW::HeroSkillControls::TrajectoryAction) != 0 &&
+              (anaGrenade->controls & OW::HeroSkillControls::TrackingOverlay) != 0 &&
+              std::fabs(anaGrenade->defaultSettings.distance - 35.0f) < 1e-3f &&
+              std::fabs(anaGrenade->defaultSettings.cooldown - 12.0f) < 1e-3f &&
+              anaGrenade->defaultSettings.projectileGravity &&
+              std::fabs(anaGrenade->defaultSettings.projectileSpeed - 30.0f) < 1e-3f,
+              "Wave2.AnaBioticGrenadeRegisteredAsTrajectoryAction");
+
+        const auto* hanzoLunge = findSkill(static_cast<uint64_t>(OW::eHero::HERO_HANZO), "lunge");
+        Check(hanzoLunge == nullptr, "Wave2.HanzoInertLungeRemoved");
+
+        const auto* reaperCancel = findSkill(static_cast<uint64_t>(OW::eHero::HERO_REAPER), "reload-cancel");
+        Check(reaperCancel != nullptr &&
+              !reaperCancel->defaultSettings.enabled &&
+              reaperCancel->inputAction == OW::HeroSkillInputAction::QuickMelee &&
+              (reaperCancel->controls & OW::HeroSkillControls::Enabled) != 0,
+              "Wave2.ReaperReloadCancelRegistered");
+
+        // 10c. Tracer blinkTurn* clamping bounds & config.heroes.json persistence round-trip
+        {
+            const uint64_t tracerId = static_cast<uint64_t>(OW::eHero::HERO_TRACER);
+            const auto blinkDefaults = blinkDef ? blinkDef->defaultSettings : OW::Config::HeroSkillSettings{};
+            OW::Config::HeroSkillSettings dirty = blinkDefaults;
+            dirty.enabled = true;
+            dirty.blinkTurnMode = 99;        // invalid -> resets safely to kBlinkTurnTargetReacquire (0)
+            dirty.blinkTurnDelayMs = 999;    // clamps to 250
+            dirty.blinkTurnWindowMs = 15;    // clamps to 60
+            dirty.blinkTurnInstantSnap = false;
+            OW::Config::SetHeroSkillSettings(tracerId, "blink-turn", dirty);
+            const auto clamped = OW::Config::GetHeroSkillSettings(tracerId, "blink-turn", dirty);
+            Check(clamped.blinkTurnMode == OW::Config::kBlinkTurnTargetReacquire &&
+                  clamped.blinkTurnDelayMs == 250 &&
+                  clamped.blinkTurnWindowMs == 60 &&
+                  !clamped.blinkTurnInstantSnap,
+                  "Wave2.TracerBlinkTurnValidationBoundsClamped");
+
+            std::error_code ec;
+            const auto tempDir = std::filesystem::temp_directory_path(ec) /
+                ("undma_v3_wave2_blink_roundtrip_" + std::to_string(GetCurrentProcessId()));
+            std::filesystem::remove_all(tempDir, ec);
+            std::filesystem::create_directories(tempDir, ec);
+            const std::string iniPath = (tempDir / "config.ini").string();
+
+            OW::Config::HeroSkillSettings custom = clamped;
+            custom.blinkTurnMode = OW::Config::kBlinkTurnFixed180;
+            custom.blinkTurnDelayMs = 135;
+            custom.blinkTurnWindowMs = 310;
+            custom.blinkTurnInstantSnap = false;
+            OW::Config::SetHeroSkillSettings(tracerId, "blink-turn", custom);
+            Check(OW::Config::SaveAllConfig(iniPath), "Wave2.SaveAllConfigWithBlinkTurn");
+
+            // Clobber in-memory settings back to defaults before reloading from disk.
+            OW::Config::SetHeroSkillSettings(tracerId, "blink-turn", blinkDefaults);
+            Check(OW::Config::LoadConfig(iniPath) == OW::Config::ConfigLoadResult::Loaded,
+                  "Wave2.LoadConfigWithBlinkTurn");
+            const auto reloaded = OW::Config::GetHeroSkillSettings(tracerId, "blink-turn", blinkDefaults);
+            Check(reloaded.enabled &&
+                  reloaded.blinkTurnMode == OW::Config::kBlinkTurnFixed180 &&
+                  reloaded.blinkTurnDelayMs == 135 &&
+                  reloaded.blinkTurnWindowMs == 310 &&
+                  !reloaded.blinkTurnInstantSnap,
+                  "Wave2.TracerBlinkTurnJsonRoundTripExact");
+
+            OW::Config::SetHeroSkillSettings(tracerId, "blink-turn", blinkDefaults);
+            (void)OW::Config::FlushAndShutdownAsyncPersistence(iniPath, 96000);
+            std::filesystem::remove_all(tempDir, ec);
+        }
+
+        // 10d. Tracer blink-turn RMB safety (NEVER masks 0x02), RMB conflict guards, and ReaperReloadCancel wiring
+        const std::string autoInl = ReadTextFile(repoRoot / "src/Game/HeroSkillAutomation.inl");
+        const size_t blinkFnPos = autoInl.find("void EvaluateTracerBlinkTurn(");
+        Check(blinkFnPos != std::string::npos, "Wave2.LocatedEvaluateTracerBlinkTurn");
+        if (blinkFnPos != std::string::npos) {
+            const std::string blinkBody = autoInl.substr(blinkFnPos);
+            Check(blinkBody.find("AcquirePhysicalMouseMaskLease") == std::string::npos &&
+                  blinkBody.find("SampleActivationKeyPhysicalPreferred(settings.key)") != std::string::npos &&
+                  blinkBody.find("g_blinkTurnOwnsAim.store(true") != std::string::npos &&
+                  blinkBody.find("SyncSkillGlobalAimPreemptLease(true)") != std::string::npos,
+                  "Wave2.TracerBlinkTurnNeverMasksRmbAndUsesPassiveSampling");
+        }
+
+        const std::string heroSkillsSrc = ReadTextFile(repoRoot / "src/Game/HeroSkills.cpp");
+        Check(heroSkillsSrc.find("PhysicalMouseButtonMaskForVk(") != std::string::npos &&
+              heroSkillsSrc.find("SampleActivationKeyPhysicalPreferred(") != std::string::npos &&
+              heroSkillsSrc.find("doomfist.punch blocked reason=activation_key_conflicts_with_secondary_charge") != std::string::npos &&
+              heroSkillsSrc.find("ViewpointPhase::Cancelled") != std::string::npos,
+              "Wave2.RmbConflictGuardsAndPhysicalSamplingPresent");
+
+        const std::string behaviorSrc = ReadTextFile(repoRoot / "src/Features/aim/BehaviorController.cpp");
+        Check(behaviorSrc.find("StepReaperReloadCancelForTick") != std::string::npos &&
+              behaviorSrc.find("\"reload-cancel\"") != std::string::npos &&
+              behaviorSrc.find("PauseAimForSequencePreempt") != std::string::npos &&
+              behaviorSrc.find("IsPacerSoftMuted()") != std::string::npos,
+              "Wave2.ReaperReloadCancelAndHeroSkillLmbHandoffWired");
     }
 
     if (g_failures == 0) {

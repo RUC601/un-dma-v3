@@ -319,12 +319,12 @@ bool TestAllowMemoryWritePreferenceAndSearchGating() {
     if (UI::Preferences::ActiveAllowMemoryWrite()) return false;
 
     // 6. Search entries: outline settings hidden when allowMemoryWrite=false and visible when true;
-    // "Allow memory write" itself is always visible on General page (14).
+    // "Allow memory write" itself is always visible on General/Configuration page (15).
     bool sawAllowToggle = false;
     int gatedOutlineCount = 0;
     for (const auto& entry : UI::Search::entries) {
         if (std::string(entry.label) == "Allow memory write") {
-            sawAllowToggle = (entry.page == 14) &&
+            sawAllowToggle = (entry.page == 15) &&
                 UI::Search::EntryVisible(entry, false) &&
                 UI::Search::EntryVisible(entry, true);
         }
@@ -337,6 +337,157 @@ bool TestAllowMemoryWritePreferenceAndSearchGating() {
         }
     }
     if (!sawAllowToggle || gatedOutlineCount != 3) return false;
+
+    // 7. Phase 6 + Trigger/Ghost sidebar cleanup: no search entry may point to retired pages 7, 9, or 10;
+    // folded engine, pure trigger, ghost, and behavior preset entries must resolve to their live owner pages
+    // and have real Chinese translations in UI::Text::Label.
+    bool sawExtrap = false;
+    bool sawTeleGuard = false;
+    bool sawTriggerTiming = false;
+    bool sawHeadIntentDefer = false;
+    bool sawMaxSweepGate = false;
+    bool sawGhostActivation = false;
+    bool sawGhostCompression = false;
+    bool sawPresetAim = false;
+    bool sawPresetSkill = false;
+    bool sawPresetSeq = false;
+    bool sawTrackingMinCharge = false;
+    for (const auto& entry : UI::Search::entries) {
+        if (entry.page == 7 || entry.page == 9 || entry.page == 10)
+            return false;
+        const std::string lbl(entry.label);
+        if (lbl == "Behavior mode" || lbl == "Aim Behavior" || lbl == "Post-Trigger Viscous Brake")
+            return false;
+        if (lbl == "Kinematic Extrapolation" && entry.page == 15) sawExtrap = true;
+        if (lbl == "Session Telemetry Guard" && entry.page == 15) sawTeleGuard = true;
+        if (lbl == "Trigger Timing & Intent" && entry.page == 1) sawTriggerTiming = true;
+        if (lbl == "Head-Intent Defer" && entry.page == 1) sawHeadIntentDefer = true;
+        if (lbl == "Max Sweep Speed Gate" && entry.page == 1) sawMaxSweepGate = true;
+        if (lbl == "Ghost Activation" && entry.page == 2) sawGhostActivation = true;
+        if (lbl == "Sensitivity Compression" && entry.page == 2) sawGhostCompression = true;
+        if (lbl == "Behavior Preset" && entry.page == 0) sawPresetAim = true;
+        if (lbl == "Behavior Preset" && entry.page == 3) sawPresetSkill = true;
+        if (lbl == "Behavior Preset" && entry.page == 4) sawPresetSeq = true;
+        if (lbl == "Tracking Min Charge" && entry.page == 0) sawTrackingMinCharge = true;
+    }
+    if (!sawExtrap || !sawTeleGuard || !sawTriggerTiming || !sawHeadIntentDefer ||
+        !sawMaxSweepGate || !sawGhostActivation || !sawGhostCompression ||
+        !sawPresetAim || !sawPresetSkill || !sawPresetSeq || !sawTrackingMinCharge)
+        return false;
+
+    const char* const kLocalizedPhase6Keys[] = {
+        "Kinematic Extrapolation",
+        "Session Telemetry Guard",
+        "Trigger Timing & Intent",
+        "Head-Intent Defer",
+        "Max Sweep Speed Gate",
+        "Click Hold Fallback",
+        "Early Release on Shot",
+        "Ghost",
+        "Ghost Activation",
+        "Enable Ghost",
+        "Sensitivity Compression",
+        "Min Yaw Gain",
+        "Min Pitch Gain",
+        "Velocity Escape Start",
+        "Ghost Target Filter",
+        "Tracking Min Charge",
+        "Behavior Preset",
+        "Motion kernel",
+        "Kernel speed scale",
+        "Linear / Proportional Mode",
+    };
+    for (const char* key : kLocalizedPhase6Keys) {
+        const char* zhLabel = UI::Text::Label(key, true);
+        if (!zhLabel || std::string(zhLabel) == std::string(key))
+            return false;
+    }
+
+    // 8. Wave 2 UI search entries, Chinese localization coverage, and atlas-safe glyph audit.
+    const char* const kWave2SkillSearchKeys[] = {
+        "Blink Turn (180)",
+        "Blink Turn Mode",
+        "Blink Turn Delay",
+        "Blink Turn Window",
+        "Instant Snap Turn",
+        "Reload Cancel",
+    };
+    for (const char* searchKey : kWave2SkillSearchKeys) {
+        bool foundOnSkillsPage = false;
+        for (const auto& entry : UI::Search::entries) {
+            if (std::string(entry.label) == searchKey && entry.page == 3) {
+                foundOnSkillsPage = true;
+                break;
+            }
+        }
+        if (!foundOnSkillsPage)
+            return false;
+    }
+
+    auto hasDisallowedGlyph = [](const char* utf8) -> bool {
+        if (!utf8) return true;
+        const auto* p = reinterpret_cast<const unsigned char*>(utf8);
+        while (*p) {
+            uint32_t cp = 0;
+            if (*p < 0x80) {
+                cp = *p++;
+            } else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+                cp = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+                p += 2;
+            } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+                cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+                p += 3;
+            } else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+                cp = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+                p += 4;
+            } else {
+                return true; // invalid UTF-8
+            }
+            // Reject arrows, box-drawing, dingbats, emoji, degree sign, ellipsis/smart quotes.
+            if (cp == 0x00B0 || (cp >= 0x2018 && cp <= 0x2026) ||
+                (cp >= 0x2190 && cp <= 0x21FF) || (cp >= 0x2500 && cp <= 0x27BF) ||
+                cp >= 0x1F000) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const char* const kWave2LocalizedKeys[] = {
+        "Blink Turn (180)",
+        "Reload Cancel",
+        "Blink Turn Mode",
+        "Target Reacquire",
+        "Fixed 180 deg Yaw Flip",
+        "Blink Turn Delay",
+        "Blink Turn Window",
+        "Instant Snap Turn",
+        "Trigger Timing & Intent",
+        "Head-Intent Defer",
+        "Max Sweep Speed Gate",
+        "Click Hold Fallback",
+        "Early Release on Shot",
+        "Ghost",
+        "Ghost Activation",
+        "Enable Ghost",
+        "Sensitivity Compression",
+        "Min Yaw Gain",
+        "Min Pitch Gain",
+        "Inner Envelope Scale",
+        "Outer Envelope Scale",
+        "Velocity Escape Start",
+        "Low-Speed Micro Release",
+        "Micro Release Cutoff",
+        "Exit Direction Release",
+        "Ghost Target Filter",
+    };
+    for (const char* key : kWave2LocalizedKeys) {
+        const char* zhLabel = UI::Text::Label(key, true);
+        if (!zhLabel || std::string(zhLabel) == std::string(key))
+            return false;
+        if (hasDisallowedGlyph(key) || hasDisallowedGlyph(zhLabel))
+            return false;
+    }
     return true;
 }
 

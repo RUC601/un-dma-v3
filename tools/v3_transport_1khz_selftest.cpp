@@ -244,9 +244,10 @@ void TestIntentEngineSpscAnd512SlotNonOverflow()
     uint64_t seq = 2;
     uint64_t consumerTimeUs = t0 + 3333ULL;
     float totalResidualYaw = 0.0f;
+    const uint64_t finalHorizonUs = t0 + static_cast<uint64_t>(kTotalPackets) * 1000ULL + 20000ULL;
     // Run consumer at 300Hz steps while producer pushes 1500 packets at 1kHz.
     while (!producerDone.load(std::memory_order_acquire) ||
-           consumerTimeUs <= t0 + static_cast<uint64_t>(kTotalPackets) * 1000ULL + 20000ULL) {
+           consumerTimeUs <= finalHorizonUs) {
         if (!producerDone.load(std::memory_order_acquire) &&
             consumerTimeUs > sharedProducerTimeUs.load(std::memory_order_acquire) + 50'000ULL) {
             std::this_thread::yield();
@@ -260,10 +261,23 @@ void TestIntentEngineSpscAnd512SlotNonOverflow()
     }
     producer.join();
 
+    // Post-join final drain: if consumerTimeUs already crossed finalHorizonUs while waiting
+    // on the 50ms clock lead before producer pushed its last packet(s) and set producerDone,
+    // advance consumer until every remaining SPSC packet and pending command has been consumed.
+    for (int drainStep = 0; drainStep < 64; ++drainStep) {
+        const auto s = engine.ObserveCamera(consumerTimeUs, 0.0f, 0.0f, 1, true, seq++);
+        if (s.residualValid)
+            totalResidualYaw += s.residualYawDeg;
+        consumerTimeUs += 3333ULL;
+        if (consumerTimeUs > finalHorizonUs && engine.PendingCommandCount() == 0)
+            break;
+    }
+
     // Camera stayed at 0 deg while 1500 * (+1 countX = -0.1 deg yaw) = -150 deg program output arrived.
     // Therefore cumulative (camDeltaYaw - programYaw) must equal +150.0 deg!
     Expect(producedCount.load() == kTotalPackets, "producer pushed all 1500 packets");
     Expect(engine.MicroTickDroppedCount() == 0, "concurrent 1kHz/300Hz SPSC must have 0 drops");
+    Expect(engine.PendingCommandCount() == 0, "all concurrent SPSC commands must be drained and consumed");
     Expect(std::fabs(totalResidualYaw - 150.0f) < 0.05f,
            "concurrent SPSC producer/consumer must conserve exact cumulative angular output");
 }

@@ -1166,6 +1166,768 @@ int main() {
         SetupDefaultAimConfig();
     }
 
-    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 8 end-to-end Target.hpp Mode 3 & Dynamic FOV tests passed!\n";
+    // ========================================================================
+    // Test 9: Phase 2 Stage 1 E2E through real AcquireTargetSolution:
+    //   9a) High-speed crossover passerby rejection + brief occlusion grace
+    //       preserving activeLock even when trackingContinuityGraceMs == 0.
+    //   9b) Post-kill human-led switch window: pre-kill tracking drag MUST NOT
+    //       bypass postKillSwitchWindowMs at 0ms; real post-kill pull unlocks
+    //       immediately with humanLedSwitch == true.
+    // ========================================================================
+    std::cout << "[9/9] Testing Phase 2 Stage 1 E2E (Crossover Rejection + Post-Kill Human-Led Switch)...\n";
+    {
+        SetupDefaultAimConfig();
+        UI::Preferences::SetActiveVisibilityMode(static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree));
+        OW::Config::View_Fov() = 25.0f;
+        g_testSceneEpoch.store(0, std::memory_order_release);
+        OW::RayRuntime::SetScene(0);
+
+        // Open scene (floor only) for 9a initial lock + passerby
+        std::vector<OW::Vector3> openVerts;
+        std::vector<uint32_t> openIdx;
+        AppendBox(openVerts, openIdx, OW::Vector3(-20.0f, -1.0f, -5.0f), OW::Vector3(20.0f, -0.5f, 30.0f));
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(openVerts, openIdx, 0x3090, "phase2-e2e-open"))
+            return Fail("Test 9a: load open scene");
+        ResetTargetState();
+        OW::TargetingDetail::ResetPhase2RuntimeState();
+        OW::TargetingDetail::ResetIntentEngine();
+
+        const OW::Vector3 eye(0.0f, 1.50f, 0.0f);
+        const OW::Vector3 lookCenter(0.0f, 1.50f, 10.0f);
+        const DWORD t9 = GetTickCount();
+        OW::c_entity loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), t9, sceneGen, connEpoch);
+        OW::c_entity enemyA = MakeEnemyEntity(1091, OW::Vector3(0.45f, 0.0f, 10.0f), OW::Vector3{}, true, t9, sceneGen, connEpoch);
+        const uint64_t keyA = OW::TargetingDetail::StableTargetKey(enemyA);
+
+        OW::TargetPipeline::AcquisitionContext ctx{};
+        ctx.useIntentEngine = true;
+        ctx.useSwitchingFeel = true;
+        ctx.switchingFeel.crossoverRejectionEnabled = true;
+        ctx.switchingFeel.crossoverMinDwellMs = 90.0f;
+        ctx.switchingFeel.postKillSwitchWindowMs = 180.0f;
+
+        auto observePublishedCamera = [&](bool hasCommitted, uint64_t nowUs) {
+            OW::ScopedConsumptionFrame scope;
+            OW::TargetingDetail::ObserveIntentCamera(
+                OW::TargetingDetail::SnapshotFovRuntimeContext(),
+                connEpoch, hasCommitted, nowUs, scope.Get().sequence);
+        };
+
+        // Tick 1: Establish committed lock on Enemy A
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {enemyA}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(false, 1000000ULL);
+        OW::TargetSolution sol1{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            sol1 = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!sol1.valid || sol1.entityKey != keyA)
+            return Fail("Test 9a: Failed to acquire initial lock on Enemy A");
+
+        // Tick 2: Fast lateral passerby Enemy B dashes dead-center across crosshair (~57 deg/s)
+        OW::c_entity passerbyB = MakeEnemyEntity(1092, OW::Vector3(0.0f, 0.0f, 8.0f),
+                                                 OW::Vector3(8.0f, 0.0f, 0.0f), true, GetTickCount(), sceneGen, connEpoch);
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {enemyA, passerbyB}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(true, 1010000ULL);
+        OW::TargetSolution sol2{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            sol2 = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!sol2.valid || sol2.entityKey != keyA)
+            return Fail("Test 9a: Fast lateral passerby stole lock from committed Enemy A!");
+
+        // Tick 3: Enemy A is momentarily occluded behind a pillar while passerby crosses,
+        //         with trackingContinuityGraceMs == 0. Passerby must stay rejected AND activeLock
+        //         must survive via crossover brief occlusion grace!
+        std::vector<OW::Vector3> pillarVerts = openVerts;
+        std::vector<uint32_t> pillarIdx = openIdx;
+        AppendBox(pillarVerts, pillarIdx, OW::Vector3(0.20f, 0.0f, 8.8f), OW::Vector3(0.75f, 2.5f, 9.2f));
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(pillarVerts, pillarIdx, 0x3091, "phase2-e2e-pillar"))
+            return Fail("Test 9a: load pillar scene");
+
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {enemyA, passerbyB}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(true, 1020000ULL);
+        OW::TargetSolution sol3{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            sol3 = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        const auto lockAfterBriefOcc = OW::TargetingDetail::SnapshotTargetLockRuntime();
+        if (sol3.valid && sol3.entityKey != keyA)
+            return Fail("Test 9a: Passerby stole lock while committed target was briefly occluded!");
+        if (!lockAfterBriefOcc.active || lockAfterBriefOcc.entityKey != keyA)
+            return Fail("Test 9a: activeLock was prematurely cleared during brief crossover occlusion grace (trackingContinuityGraceMs==0)!");
+
+        // 9b. Post-Kill Human-Led Switch Window + Pre-Kill Residual Non-Bypass
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(openVerts, openIdx, 0x3092, "phase2-e2e-postkill"))
+            return Fail("Test 9b: reload open scene");
+        ResetTargetState();
+        OW::TargetingDetail::ResetPhase2RuntimeState();
+        OW::TargetingDetail::ResetIntentEngine();
+
+        const DWORD t9b = GetTickCount();
+        OW::c_entity victim = MakeEnemyEntity(1093, OW::Vector3(-0.35f, 0.0f, 10.0f), OW::Vector3{}, true, t9b, sceneGen, connEpoch);
+        OW::c_entity nextTarget = MakeEnemyEntity(1094, OW::Vector3(2.20f, 0.0f, 10.0f), OW::Vector3{}, true, t9b, sceneGen, connEpoch);
+        const uint64_t keyVictim = OW::TargetingDetail::StableTargetKey(victim);
+        const uint64_t keyNext = OW::TargetingDetail::StableTargetKey(nextTarget);
+
+        // Lock onto victim first, then track victim moving rightwards (+2.0 deg pre-kill human motion!)
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(-0.35f, 1.50f, 10.0f), loc, {victim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(false, 2000000ULL);
+        OW::TargetSolution solLockVictim{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            solLockVictim = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!solLockVictim.valid || solLockVictim.entityKey != keyVictim)
+            return Fail("Test 9b: Failed to lock onto victim before kill");
+
+        // Pre-kill tracking motion: victim strafes to x=0 and player tracks +2.0 deg rightwards BEFORE kill
+        victim = MakeEnemyEntity(1093, OW::Vector3(-0.17f, 0.0f, 10.0f), OW::Vector3{}, true, GetTickCount(), sceneGen, connEpoch);
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(-0.17f, 1.50f, 10.0f), loc, {victim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(true, 2010000ULL);
+        {
+            OW::ScopedConsumptionFrame scope;
+            solLockVictim = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        victim = MakeEnemyEntity(1093, OW::Vector3(0.0f, 0.0f, 10.0f), OW::Vector3{}, true, GetTickCount(), sceneGen, connEpoch);
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {victim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(true, 2020000ULL);
+        {
+            OW::ScopedConsumptionFrame scope;
+            solLockVictim = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!solLockVictim.valid || solLockVictim.entityKey != keyVictim)
+            return Fail("Test 9b: Lost victim lock during pre-kill tracking");
+
+        // Victim dies at t = 2025ms; NO new post-kill human motion yet!
+        OW::c_entity deadVictim = victim;
+        deadVictim.Alive = false;
+        deadVictim.is_dead = true;
+        deadVictim.roster_state = OW::EntityRosterState::Dead;
+        deadVictim.PlayerHealth = 0.0f;
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {deadVictim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(true, 2025000ULL);
+        OW::TargetSolution solAtKill{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            solAtKill = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (solAtKill.valid)
+            return Fail("Test 9b: Pre-kill residual or 0ms auto-snap bypassed postKillSwitchWindowMs immediately on kill!");
+
+        // Still inside window (+15ms after kill), player holds steady (0 pull) -> MUST remain held!
+        PublishTestFrame(frameSeq++, eye, lookCenter, loc, {deadVictim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(false, 2040000ULL);
+        OW::TargetSolution solStillHeld{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            solStillHeld = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (solStillHeld.valid)
+            return Fail("Test 9b: Post-kill window failed to hold auto-snap with zero post-kill human pull!");
+
+        // Now player actively pulls camera +1.8 deg rightwards toward nextTarget (+X) inside the window!
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(0.16f, 1.50f, 10.0f), loc, {deadVictim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(false, 2050000ULL);
+        PublishTestFrame(frameSeq++, eye, OW::Vector3(0.32f, 1.50f, 10.0f), loc, {deadVictim, nextTarget}, connEpoch, sceneGen, regSnap);
+        observePublishedCamera(false, 2060000ULL);
+        OW::TargetSolution solHumanUnlock{};
+        {
+            OW::ScopedConsumptionFrame scope;
+            solHumanUnlock = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+        }
+        if (!solHumanUnlock.valid || solHumanUnlock.entityKey != keyNext || !solHumanUnlock.humanLedSwitch)
+            return Fail("Test 9b: Active post-kill human pull toward nextTarget failed to immediately unlock with humanLedSwitch==true!");
+
+        OW::TargetingDetail::ResetPhase2RuntimeState();
+        OW::TargetingDetail::ResetIntentEngine();
+        SetupDefaultAimConfig();
+    }
+
+    // ========================================================================
+    // Test 10: Mode 3 Live SelectedOnly + Tracking (ContinuousAnchorEnabled)
+    //          Slot 1 Unicorn Warmup for Off-Guidance Trunk & Passive Leg Slots
+    //          while Preserving Embree Static-Occlusion Skip
+    // ========================================================================
+    std::cout << "[10/10] Testing Mode 3 live SelectedOnly + Tracking ContinuousAnchor Slot 1 warmup...\n";
+    {
+        SetupDefaultAimConfig();
+        UI::Preferences::SetActiveVisibilityMode(static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree));
+        OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::SelectedOnly);
+        OW::Config::aimPriority = static_cast<int>(OW::AimPriority::HeadOnly);
+        OW::Config::View_aimbotBoneMask() = OW::kSkeletonBoneHead;
+
+        // Low static wall at Z = 5, Y in [0.0, 0.98]:
+        // From eye=(0, 1.65, 0) to target at Z=10, ray midpoint at Z=5 has Y = 0.5*(1.65 + boneY):
+        //   Head (1.65) -> 1.650 (clear)
+        //   Neck (1.48) -> 1.565 (clear)
+        //   Chest(1.25) -> 1.450 (clear)
+        //   Pelvis(0.90)-> 1.275 (clear)
+        //   Knees(0.52) -> 1.085 (clear)
+        //   Feet (0.10) -> 0.875 <= 0.98 (STATIC BLOCKED!)
+        //   LHand(1.10) -> 1.375 (clear upper limb - MUST NOT be warmed under SelectedOnly!)
+        std::vector<OW::Vector3> verts;
+        std::vector<uint32_t> indices;
+        AppendBox(verts, indices, OW::Vector3(-10.0f, 0.0f, 4.95f), OW::Vector3(10.0f, 0.98f, 5.05f));
+        if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(verts, indices, 0x3095, "mode3-selectedonly-anchor-warmup"))
+            return Fail("Test 10: load low static wall");
+
+        auto makeFullBodyEnemy = [&](uint64_t key, DWORD nowMs) {
+            OW::c_entity e = MakeEnemyEntity(key, OW::Vector3(0.0f, 0.0f, 10.0f), OW::Vector3{}, true, nowMs, sceneGen, connEpoch);
+            e.rotation_valid = true;
+            e.skeleton_form = OW::SkeletonSemantics::Form::Standard;
+            e.model_world = e.native_hitboxes.world;
+            e.model_world_identity = e.SkeletonIdentity();
+            e.core_anchor_source = {
+                OW::SkeletonSemantics::CoreAnchorSource::ObservedBone,
+                OW::SkeletonSemantics::CoreAnchorSource::ObservedBone,
+                OW::SkeletonSemantics::CoreAnchorSource::ObservedBone
+            };
+            for (size_t slot = 0; slot < OW::Plexies20260609::kSkeletonSlotCount; ++slot) {
+                e.skeleton_requested_ids[slot] = OW::Plexies20260609::HitboxBoneIdForRenderSlot(slot);
+            }
+            auto setSlot = [&](int boneId, const OW::Vector3& pt) {
+                for (size_t slot = 0; slot < OW::Plexies20260609::kSkeletonSlotCount; ++slot) {
+                    if (OW::Plexies20260609::HitboxBoneIdForRenderSlot(slot) == boneId) {
+                        e.skeleton_bones[slot] = pt;
+                        e.skeleton_bone_valid[slot] = true;
+                        break;
+                    }
+                }
+            };
+            setSlot(OW::BONE_L_KNEE, OW::Vector3(-0.18f, 0.52f, 10.0f));
+            setSlot(OW::BONE_R_KNEE, OW::Vector3(0.18f, 0.52f, 10.0f));
+            setSlot(OW::BONE_L_ANKLE, OW::Vector3(-0.18f, 0.10f, 10.0f));
+            setSlot(OW::BONE_R_ANKLE, OW::Vector3(0.18f, 0.10f, 10.0f));
+            setSlot(OW::BONE_L_HAND, OW::Vector3(-0.45f, 1.10f, 10.0f));
+            return e;
+        };
+
+        const uint32_t headBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_HEAD);
+        const uint32_t neckBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_NECK);
+        const uint32_t chestBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_CHEST);
+        const uint32_t pelvisBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_PELVIS);
+        const uint32_t lKneeBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_L_KNEE);
+        const uint32_t rKneeBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_R_KNEE);
+        const uint32_t lFootBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_L_ANKLE);
+        const uint32_t rFootBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_R_ANKLE);
+        const uint32_t lHandBit = OW::TargetPipeline::RenderSlotBitForBoneId(OW::BONE_L_HAND);
+        const uint32_t expectedTrunkMask = headBit | neckBit | chestBit | pelvisBit;
+        const uint32_t expectedLegMask = lKneeBit | rKneeBit;
+
+        const OW::Vector3 eye(0.0f, 1.65f, 0.0f);
+        const OW::Vector3 lookAt(0.0f, 1.65f, 10.0f);
+        OW::TargetPipeline::AcquisitionContext ctx{};
+        ctx.useIntentEngine = false;
+
+        auto waitForTraceIncrease = [&](uint32_t beforeCount) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (mockBackend.traceCount.load(std::memory_order_acquire) > beforeCount) {
+                    const auto settleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                    while (std::chrono::steady_clock::now() < settleUntil) {
+                        std::this_thread::yield();
+                    }
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        };
+
+        const auto prevPreset = OW::Config::View_activeResolvedBehaviorPreset();
+
+        // 10a: SelectedOnly + Tracking + continuousAnchorEnabled=true + lowerBodyPassiveCatch=true
+        {
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = true;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(110, std::memory_order_release);
+            OW::RayRuntime::SetScene(110);
+
+            OW::TargetSolution sol10a{};
+            uint32_t seenClearMask = 0u;
+            for (int tick = 0; tick < 12; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1101, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10a = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (sol10a.valid)
+                    seenClearMask |= sol10a.worldClearSlotMask;
+                if ((sol10a.worldClearSlotMask & (expectedTrunkMask | expectedLegMask)) ==
+                    (expectedTrunkMask | expectedLegMask)) {
+                    break;
+                }
+                waitForTraceIncrease(beforeTraces);
+            }
+
+            if (!sol10a.valid || sol10a.tier != OW::VisibilityTier::Engageable ||
+                sol10a.hitAcceptance != OW::HitAcceptance::SelectedOnly) {
+                return Fail("Test 10a: expected Engageable SelectedOnly solution!");
+            }
+            if ((sol10a.worldClearSlotMask & expectedTrunkMask) != expectedTrunkMask) {
+                return Fail("Test 10a: SelectedOnly + Tracking ContinuousAnchor failed to warm off-guidance trunk slots! mask=" +
+                            std::to_string(sol10a.worldClearSlotMask));
+            }
+            if ((sol10a.worldClearSlotMask & expectedLegMask) != expectedLegMask) {
+                return Fail("Test 10a: SelectedOnly + Tracking ContinuousAnchor + lowerBodyPassiveCatch failed to warm passive leg slots! mask=" +
+                            std::to_string(sol10a.worldClearSlotMask));
+            }
+            if ((seenClearMask & (lFootBit | rFootBit | lHandBit)) != 0u) {
+                return Fail("Test 10a: static-occluded feet or upper-limb hand was falsely marked clear! mask=" +
+                            std::to_string(seenClearMask));
+            }
+            {
+                std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                bool sawTrunkWarmup = false;
+                bool sawLegWarmup = false;
+                for (const auto& r : mockBackend.recordedRequests) {
+                    if (r.end.y < 0.25f) {
+                        return Fail("Test 10a: Slot 1 warmup wasted Unicorn ray on static-occluded foot! end.y=" +
+                                    std::to_string(r.end.y));
+                    }
+                    if (r.end.x < -0.35f) {
+                        return Fail("Test 10a: Slot 1 warmup unexpectedly warmed upper-limb hand under SelectedOnly! end.x=" +
+                                    std::to_string(r.end.x));
+                    }
+                    if (r.end.y > 0.80f && r.end.y < 1.55f)
+                        sawTrunkWarmup = true;
+                    if (r.end.y > 0.40f && r.end.y < 0.65f)
+                        sawLegWarmup = true;
+                }
+                if (!sawTrunkWarmup || !sawLegWarmup) {
+                    return Fail("Test 10a: expected recorded Unicorn Slot 1 warmup requests for both trunk and leg bones!");
+                }
+            }
+        }
+
+        // 10b: SelectedOnly + Tracking + continuousAnchorEnabled=true + lowerBodyPassiveCatch=false
+        //      MUST warm trunk slots while skipping passive lower-body leg slots!
+        {
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = false;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(111, std::memory_order_release);
+            OW::RayRuntime::SetScene(111);
+
+            OW::TargetSolution sol10b{};
+            for (int tick = 0; tick < 8; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1102, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10b = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if ((sol10b.worldClearSlotMask & expectedTrunkMask) == expectedTrunkMask && tick >= 5)
+                    break;
+                waitForTraceIncrease(beforeTraces);
+            }
+
+            if (!sol10b.valid || (sol10b.worldClearSlotMask & expectedTrunkMask) != expectedTrunkMask) {
+                return Fail("Test 10b: trunk slots were not warmed with lowerBodyPassiveCatch=false! mask=" +
+                            std::to_string(sol10b.worldClearSlotMask));
+            }
+            if ((sol10b.worldClearSlotMask & expectedLegMask) != 0u) {
+                return Fail("Test 10b: passive leg slots were falsely marked clear when lowerBodyPassiveCatch=false!");
+            }
+            {
+                std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                for (const auto& r : mockBackend.recordedRequests) {
+                    if (r.end.y < 0.70f) {
+                        return Fail("Test 10b: Unicorn warmed passive leg slot when lowerBodyPassiveCatch=false! end.y=" +
+                                    std::to_string(r.end.y));
+                    }
+                }
+            }
+        }
+
+        // 10c: SelectedOnly + Tracking + continuousAnchorEnabled=false -> ZERO off-guidance warmup rays!
+        {
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = false;
+            preset.bonePolicy.lowerBodyPassiveCatch = true;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(112, std::memory_order_release);
+            OW::RayRuntime::SetScene(112);
+
+            OW::TargetSolution sol10c{};
+            for (int tick = 0; tick < 5; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1103, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10c = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                waitForTraceIncrease(beforeTraces);
+            }
+
+            if (!sol10c.valid || (sol10c.worldClearSlotMask & headBit) == 0u)
+                return Fail("Test 10c: guidance head slot should remain clear");
+            if ((sol10c.worldClearSlotMask & (neckBit | chestBit | pelvisBit | expectedLegMask)) != 0u) {
+                return Fail("Test 10c: off-guidance slots were warmed even though continuousAnchorEnabled=false!");
+            }
+            {
+                std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                for (const auto& r : mockBackend.recordedRequests) {
+                    if (r.end.y < 1.55f) {
+                        return Fail("Test 10c: Unicorn emitted off-guidance warmup ray when continuousAnchorEnabled=false! end.y=" +
+                                    std::to_string(r.end.y));
+                    }
+                }
+            }
+        }
+
+        // 10d: SelectedOnly + Tracking + continuousAnchorEnabled=true + AimPriority::HeadThenBody
+        //      with static overhead cover blocking Head (including multipoint bottom edge) & Neck
+        //      so Chest (step > 0) wins Engageable.
+        //      Slot 1 MUST still warm off-guidance Pelvis/Knees (even though winning fallback
+        //      Chest populates a fresh refresh entry in top1FallbackOrWarmup) and MUST skip static-occluded Head.
+        {
+            std::vector<OW::Vector3> overVerts;
+            std::vector<uint32_t> overIdx;
+            // Overhead beam at Z = 5, Y in [1.49, 3.00]:
+            //   Head (1.65, r=0.22 -> bottom 1.43) -> Y@Z=5 >= 1.54 >= 1.49 (STATIC BLOCKED!)
+            //   Neck (1.48) -> Y@Z=5 = 1.565 >= 1.49 (STATIC BLOCKED!)
+            //   Chest(1.25) -> Y@Z=5 = 1.450 < 1.49 (CLEAR -> wins step > 0!)
+            //   Pelvis(0.90) -> Y@Z=5 = 1.275 < 1.49 (CLEAR!)
+            //   Knees(0.52) -> Y@Z=5 = 1.085 < 1.49 (CLEAR!)
+            AppendBox(overVerts, overIdx, OW::Vector3(-10.0f, 1.49f, 4.95f), OW::Vector3(10.0f, 3.00f, 5.05f));
+            if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(overVerts, overIdx, 0x3096, "mode3-selectedonly-overhead-head-block"))
+                return Fail("Test 10d: load overhead wall");
+
+            OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::SelectedOnly);
+            OW::Config::aimPriority = static_cast<int>(OW::AimPriority::HeadThenBody);
+            OW::Config::View_aimbotBoneMask() =
+                OW::kSkeletonBoneHead | OW::kSkeletonBoneNeck |
+                OW::kSkeletonBoneChest | OW::kSkeletonBonePelvis;
+
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = true;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(113, std::memory_order_release);
+            OW::RayRuntime::SetScene(113);
+
+            const uint32_t expectedFallbackMask = chestBit | pelvisBit | lKneeBit | rKneeBit;
+            OW::TargetSolution sol10d{};
+            for (int tick = 0; tick < 16; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1104, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10d = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (sol10d.valid && (sol10d.worldClearSlotMask & expectedFallbackMask) == expectedFallbackMask) {
+                    break;
+                }
+                waitForTraceIncrease(beforeTraces);
+            }
+
+            if (!sol10d.valid || sol10d.tier != OW::VisibilityTier::Engageable ||
+                sol10d.guidanceBoneId != OW::BONE_CHEST) {
+                return Fail("Test 10d: expected Engageable fallback Chest guidance bone when Head/Neck are static-occluded! bone=" +
+                            std::to_string(sol10d.guidanceBoneId));
+            }
+            if ((sol10d.worldClearSlotMask & headBit) != 0u) {
+                return Fail("Test 10d: static-occluded Head was falsely marked clear!");
+            }
+            if ((sol10d.worldClearSlotMask & expectedFallbackMask) != expectedFallbackMask) {
+                return Fail("Test 10d: fallback-winning step>0 starved Slot 1 warmup for off-guidance Pelvis/Knees! mask=" +
+                            std::to_string(sol10d.worldClearSlotMask));
+            }
+            {
+                std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                for (const auto& r : mockBackend.recordedRequests) {
+                    if (r.end.y > 1.55f) {
+                        return Fail("Test 10d: wasted Unicorn ray on static-occluded Head! end.y=" +
+                                    std::to_string(r.end.y));
+                    }
+                }
+            }
+        }
+
+        // 10e: Proactive refresh of warmed off-guidance trunk slots prevents periodic 1->0->1
+        //      cache-TTL blink across > 100ms continuous tracking engagement.
+        {
+            if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(verts, indices, 0x3097, "mode3-selectedonly-proactive-refresh"))
+                return Fail("Test 10e: reload low wall");
+
+            OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::SelectedOnly);
+            OW::Config::aimPriority = static_cast<int>(OW::AimPriority::HeadOnly);
+            OW::Config::View_aimbotBoneMask() = OW::kSkeletonBoneHead;
+
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = false;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(114, std::memory_order_release);
+            OW::RayRuntime::SetScene(114);
+
+            // Warm all trunk slots first
+            OW::TargetSolution sol10e{};
+            for (int tick = 0; tick < 12; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1105, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10e = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (sol10e.valid && (sol10e.worldClearSlotMask & expectedTrunkMask) == expectedTrunkMask)
+                    break;
+                waitForTraceIncrease(beforeTraces);
+            }
+            if (!sol10e.valid || (sol10e.worldClearSlotMask & expectedTrunkMask) != expectedTrunkMask)
+                return Fail("Test 10e: initial trunk warmup failed!");
+
+            // Continuously track past the 100ms stationary cache TTL (~145ms total).
+            // Proactive refresh MUST keep every trunk slot clear with ZERO 1->0->1 dropouts!
+            const auto steadyStart = std::chrono::steady_clock::now();
+            int dropoutTicks = 0;
+            uint32_t worstMask = expectedTrunkMask;
+            while (std::chrono::steady_clock::now() - steadyStart < std::chrono::milliseconds(145)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1105, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10e = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (!sol10e.valid || (sol10e.worldClearSlotMask & expectedTrunkMask) != expectedTrunkMask) {
+                    ++dropoutTicks;
+                    worstMask = sol10e.worldClearSlotMask;
+                }
+                waitForTraceIncrease(beforeTraces);
+            }
+            if (dropoutTicks > 0) {
+                return Fail("Test 10e: warmed off-guidance trunk slots blinked 1->0->1 across >100ms TTL! dropouts=" +
+                            std::to_string(dropoutTicks) + " worstMask=" + std::to_string(worstMask));
+            }
+        }
+
+        // 10f: Mode 3 HybridEmbreeWorldAndBarrier (WaitBarrierDrop + barrierRayMask != 0) under
+        //      SelectedOnly + Tracking + continuousAnchorEnabled: warms world + engine barrier for
+        //      clear trunk bones (Head/Neck/Chest) while skipping Unicorn engine-barrier warmup for
+        //      analytically barrier-blocked Pelvis/Knees.
+        {
+            if (!OW::RayRuntime::EmbreeScene().LoadFromTriangles(verts, indices, 0x3098, "mode3-selectedonly-barrier-warmup"))
+                return Fail("Test 10f: reload low wall");
+
+            constexpr uint64_t kTestBarrierMask = 0x000000000000BEEFULL;
+            OW::RayRuntime::SetBarrierRayMaskOverrideForTest(kTestBarrierMask);
+            OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::SelectedOnly);
+            OW::Config::aimBarrierPolicy = static_cast<int>(OW::BarrierPolicy::WaitBarrierDrop);
+            OW::Config::aimPriority = static_cast<int>(OW::AimPriority::HeadOnly);
+            OW::Config::View_aimbotBoneMask() = OW::kSkeletonBoneHead;
+
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = true;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.barrierBlocked.store(false, std::memory_order_release);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(115, std::memory_order_release);
+            OW::RayRuntime::SetScene(115);
+
+            const uint32_t upperTrunkMask = headBit | neckBit | chestBit;
+            OW::TargetSolution sol10f{};
+            for (int tick = 0; tick < 20; ++tick) {
+                const DWORD tNow = GetTickCount();
+                auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                loc.team_known = true;
+                loc.team_key = 0x1111;
+                auto enemy = makeFullBodyEnemy(1106, tNow);
+                enemy.HeroID = OW::eHero::HERO_BRIGITTE;
+                enemy.model_world_identity = enemy.SkeletonIdentity();
+                enemy.team_known = true;
+                enemy.team_key = 0x2222;
+
+                // Brigitte barrier centered at (0, -0.05, 8.0), half-height 1.2m -> top edge Y = 1.15m:
+                //   Head(1.65)->1.65, Neck(1.48)->1.514, Chest(1.25)->1.330 > 1.15 (CLEAR!)
+                //   Pelvis(0.90)->1.050, Knees(0.52)->0.746 < 1.15 (ANALYTICALLY BARRIER-BLOCKED!)
+                OW::hpanddy brigShield{};
+                brigShield.entityid = 0x0400000000002284ULL;
+                brigShield.POS = {0.0f, -0.05f, 8.0f};
+                brigShield.team_known = true;
+                brigShield.team_key = 0x2222;
+                brigShield.health_known = true;
+                brigShield.health = 250.0f;
+                brigShield.health_max = 250.0f;
+                brigShield.position_tick_ms = tNow;
+                brigShield.scene_generation = sceneGen;
+
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap, {brigShield});
+                const uint32_t beforeTotal =
+                    mockBackend.traceCount.load(std::memory_order_acquire) +
+                    mockBackend.barrierTraceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10f = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (sol10f.valid &&
+                    (sol10f.worldClearSlotMask & (expectedTrunkMask | expectedLegMask)) == (expectedTrunkMask | expectedLegMask) &&
+                    (sol10f.barrierClearSlotMask & upperTrunkMask) == upperTrunkMask &&
+                    tick >= 12) {
+                    break;
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    const uint32_t curTotal =
+                        mockBackend.traceCount.load(std::memory_order_acquire) +
+                        mockBackend.barrierTraceCount.load(std::memory_order_acquire);
+                    if (curTotal > beforeTotal) {
+                        const auto settleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                        while (std::chrono::steady_clock::now() < settleUntil) {
+                            std::this_thread::yield();
+                        }
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+
+            OW::RayRuntime::SetBarrierRayMaskOverrideForTest(0);
+            OW::Config::aimBarrierPolicy = static_cast<int>(OW::BarrierPolicy::IgnoreBarrier);
+
+            if (!sol10f.valid || sol10f.tier != OW::VisibilityTier::Engageable)
+                return Fail("Test 10f: expected Engageable solution under HybridEmbreeWorldAndBarrier!");
+            if ((sol10f.barrierClearSlotMask & upperTrunkMask) != upperTrunkMask) {
+                std::ostringstream oss;
+                oss << "Test 10f: failed to warm off-guidance barrierClearSlotMask for unshielded Neck/Chest! "
+                    << "worldMask=" << sol10f.worldClearSlotMask
+                    << " barMask=" << sol10f.barrierClearSlotMask
+                    << " reqs=[";
+                {
+                    std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                    for (const auto& r : mockBackend.recordedRequests) {
+                        oss << (r.mask == kTestBarrierMask ? "B:" : "W:") << r.end.y << ",";
+                    }
+                }
+                oss << "]";
+                return Fail(oss.str());
+            }
+            if ((sol10f.barrierClearSlotMask & (pelvisBit | lKneeBit | rKneeBit)) != 0u) {
+                return Fail("Test 10f: analytically shielded Pelvis/Knees were falsely marked barrier-clear!");
+            }
+            {
+                std::lock_guard<std::mutex> lock(mockBackend.reqMutex);
+                bool sawOffGuidanceBarrierWarmup = false;
+                for (const auto& r : mockBackend.recordedRequests) {
+                    if (r.mask != kTestBarrierMask)
+                        continue;
+                    if (r.end.y < 1.05f) {
+                        return Fail("Test 10f: Slot 1 wasted Unicorn barrier ray on analytically shielded Pelvis/Knee! end.y=" +
+                                    std::to_string(r.end.y));
+                    }
+                    if (r.end.y > 1.15f && r.end.y < 1.55f)
+                        sawOffGuidanceBarrierWarmup = true;
+                }
+                if (!sawOffGuidanceBarrierWarmup) {
+                    return Fail("Test 10f: expected Unicorn barrier warmup rays for off-guidance Neck/Chest!");
+                }
+            }
+        }
+
+        // 10g: Mode 2 (Ray, embreeStaticReady == false) under SelectedOnly + Tracking +
+        //      continuousAnchorEnabled warms & reads back off-guidance trunk slots into worldClearSlotMask.
+        {
+            UI::Preferences::SetActiveVisibilityMode(static_cast<int>(UI::Preferences::VisibilityMode::Ray));
+            OW::Config::aimHitAcceptance = static_cast<int>(OW::HitAcceptance::SelectedOnly);
+            OW::Config::aimPriority = static_cast<int>(OW::AimPriority::HeadOnly);
+            OW::Config::View_aimbotBoneMask() = OW::kSkeletonBoneHead;
+
+            auto preset = OW::Remake::MakeBuiltInBehaviorPresets().front();
+            preset.behavior = OW::Remake::BehaviorKind::Tracking;
+            preset.bonePolicy.continuousAnchorEnabled = true;
+            preset.bonePolicy.lowerBodyPassiveCatch = false;
+            OW::Config::View_activeResolvedBehaviorPreset() = preset;
+
+            mockBackend.worldPolicy.store(RecordingMockBackend::Policy::AlwaysClear);
+            mockBackend.ResetStats();
+            ResetTargetState();
+            g_testSceneEpoch.store(116, std::memory_order_release);
+            OW::RayRuntime::SetScene(116);
+
+            OW::TargetSolution sol10g{};
+            for (int tick = 0; tick < 12; ++tick) {
+                const DWORD tNow = GetTickCount();
+                const auto loc = MakeLocalEntity(OW::Vector3(0.0f, 0.0f, 0.0f), tNow, sceneGen, connEpoch);
+                const auto enemy = makeFullBodyEnemy(1107, tNow);
+                PublishTestFrame(frameSeq++, eye, lookAt, loc, {enemy}, connEpoch, sceneGen, regSnap);
+                const uint32_t beforeTraces = mockBackend.traceCount.load(std::memory_order_acquire);
+                {
+                    OW::ScopedConsumptionFrame scope;
+                    sol10g = OW::AcquireTargetSolution(scope.Get(), false, true, 0, &ctx);
+                }
+                if (sol10g.valid && (sol10g.worldClearSlotMask & expectedTrunkMask) == expectedTrunkMask)
+                    break;
+                waitForTraceIncrease(beforeTraces);
+            }
+
+            UI::Preferences::SetActiveVisibilityMode(static_cast<int>(UI::Preferences::VisibilityMode::HybridEmbree));
+            if (!sol10g.valid || (sol10g.worldClearSlotMask & expectedTrunkMask) != expectedTrunkMask) {
+                return Fail("Test 10g: Mode 2 (Ray) SelectedOnly + Tracking ContinuousAnchor failed to warm/readback trunk slots! mask=" +
+                            std::to_string(sol10g.worldClearSlotMask));
+            }
+        }
+
+        OW::Config::View_activeResolvedBehaviorPreset() = prevPreset;
+        OW::TargetingDetail::ResetPhase2RuntimeState();
+        OW::TargetingDetail::ResetIntentEngine();
+        SetupDefaultAimConfig();
+    }
+
+    std::cout << "PASS V3TargetMode3EndToEndSelfTest: all 10 end-to-end Target.hpp Mode 3, Phase 2 & Dynamic FOV tests passed!\n";
     return EXIT_SUCCESS;
 }
