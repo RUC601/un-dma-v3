@@ -420,10 +420,84 @@ namespace OW {
         return DecryptComponent(parent, idx, active_snapshot);
     }
 
+    struct WorldVisibilityKeyCache {
+        uint64_t base = 0;
+        uint64_t epoch = 0;
+        uint64_t rootRva = 0;
+        uint64_t keyOffset = 0;
+        uint64_t byteRva = 0;
+        uint64_t key = 0;
+        uint8_t byteKey = 0;
+        bool valid = false;
+    };
+
+    inline WorldVisibilityKeyCache& ThreadWorldVisibilityKeyCache() {
+        static thread_local WorldVisibilityKeyCache cache;
+        return cache;
+    }
+
+    inline bool GetCachedWorldVisibilityKey(const offset::RuntimeOffsetProfile& offsets,
+                                            uint64_t& outKey,
+                                            uint8_t& outByteKey) {
+        if (!SDK || !SDK->dwGameBase || !offsets.componentKeyRootRva ||
+            !offsets.visibilityKeyOffset || !offsets.visibilityKeyByteRva) {
+            return false;
+        }
+        const uint64_t base = SDK->dwGameBase;
+        const uint64_t epoch = ProcessConnection::ConnectionEpoch();
+        auto& cache = ThreadWorldVisibilityKeyCache();
+        if (cache.valid &&
+            cache.base == base &&
+            cache.epoch == epoch &&
+            cache.rootRva == offsets.componentKeyRootRva &&
+            cache.keyOffset == offsets.visibilityKeyOffset &&
+            cache.byteRva == offsets.visibilityKeyByteRva) {
+            outKey = cache.key;
+            outByteKey = cache.byteKey;
+            return outKey != 0;
+        }
+
+        uint64_t keyPtr = 0;
+        uint64_t loadedKey = 0;
+        uint8_t loadedByte = 0;
+        if (!mem.ReadFreshExact(base + offsets.componentKeyRootRva, &keyPtr, sizeof(keyPtr)) ||
+            !keyPtr ||
+            !mem.ReadFreshExact(keyPtr + offsets.visibilityKeyOffset, &loadedKey, sizeof(loadedKey)) ||
+            !loadedKey ||
+            !mem.ReadFreshExact(base + offsets.visibilityKeyByteRva, &loadedByte, sizeof(loadedByte))) {
+            cache.valid = false;
+            return false;
+        }
+
+        cache = {
+            base,
+            epoch,
+            offsets.componentKeyRootRva,
+            offsets.visibilityKeyOffset,
+            offsets.visibilityKeyByteRva,
+            loadedKey,
+            loadedByte,
+            true
+        };
+        outKey = loadedKey;
+        outByteKey = loadedByte;
+        return true;
+    }
+
     inline uint64_t DecodeVisibilityRaw(uint64_t raw) {
-        if (offset::Active().componentTransform == offset::ComponentTransformMode::Cn155284)
+        const auto& activeOffsets = offset::Active();
+        if (activeOffsets.componentTransform == offset::ComponentTransformMode::Cn155284)
             return Cn155284::Visibility(raw);
-        if (const auto mask = offset::Active().visibilityClearMask)
+        if (activeOffsets.componentTransform == offset::ComponentTransformMode::World155284) {
+            if (!raw || raw == UINT64_MAX)
+                return 0;
+            uint64_t visKey = 0;
+            uint8_t visByteKey = 0;
+            if (!GetCachedWorldVisibilityKey(activeOffsets, visKey, visByteKey))
+                return 0; // Fail closed; never fall back to a session-biased bitmask.
+            return RegionalLayout::World155284::DecodeVisibility(raw, visKey, visByteKey);
+        }
+        if (const auto mask = activeOffsets.visibilityClearMask)
             return raw != 0 && raw != UINT64_MAX && (raw & mask) == 0 ? 1 : 0;
         return offset::UsesProtectedEntityLayout() ? raw : ((raw & offset::VisibilityWorldVisibleMask) != 0 ? 1 : 0);
     }
@@ -1497,287 +1571,83 @@ namespace OW {
             EntityScannerEnvFlagEnabled("UN_DMA_ENTITY_PIPELINE_V2");
     }
 
-    inline size_t EntityLightScanMaxCandidates()
+    template <typename T>
+    inline T ParseClampedCnEnvUnsigned(const char* envName,
+                                       T defaultValue,
+                                       T minValue,
+                                       T maxValue,
+                                       bool zeroMeansDefault = true,
+                                       int base = 10)
     {
         char buffer[32] = {};
         const DWORD length = GetCnEnvironmentVariableA(
-            "UN_DMA_LIGHT_SCAN_MAX_CANDIDATES",
-            buffer,
-            static_cast<DWORD>(sizeof(buffer)));
+            envName, buffer, static_cast<DWORD>(sizeof(buffer)));
         if (length == 0 || length >= sizeof(buffer))
-            return 128;
-
+            return defaultValue;
         char* end = nullptr;
-        const unsigned long parsed = std::strtoul(buffer, &end, 10);
+        const unsigned long parsed = std::strtoul(buffer, &end, base);
         if (end == buffer || (end && *end != '\0'))
-            return 128;
-        return (std::min<size_t>)((std::max<size_t>)(parsed, 16), 512);
+            return defaultValue;
+        if (zeroMeansDefault && parsed == 0)
+            return defaultValue;
+        return (std::min<T>)((std::max<T>)(static_cast<T>(parsed), minValue), maxValue);
     }
 
-    inline DWORD EntityScannerPersistentMapCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_STAGE4B_MAP_CACHE_PERSIST_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 2000);
-        }();
-        return ttlMs;
+    inline size_t EntityLightScanMaxCandidates() {
+        return ParseClampedCnEnvUnsigned<size_t>("UN_DMA_LIGHT_SCAN_MAX_CANDIDATES", 128, 16, 512, false);
     }
-
-    inline size_t EntityScannerPersistentMapCacheRefreshBudget()
-    {
-        static const size_t refreshBudget = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_STAGE4B_MAP_CACHE_REFRESH_BUDGET",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<size_t>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<size_t>(0);
-            if (parsed == 0)
-                return static_cast<size_t>(0);
-            return (std::min<size_t>)((std::max<size_t>)(parsed, 1), 64);
-        }();
-        return refreshBudget;
+    inline DWORD EntityScannerPersistentMapCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_STAGE4B_MAP_CACHE_PERSIST_MS", 0, 50, 2000);
+        return v;
     }
-
-    inline DWORD EntityScannerComponentNegativeCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_COMPONENT_NEGATIVE_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 2000);
-        }();
-        return ttlMs;
+    inline size_t EntityScannerPersistentMapCacheRefreshBudget() {
+        static const size_t v = ParseClampedCnEnvUnsigned<size_t>("UN_DMA_CN_STAGE4B_MAP_CACHE_REFRESH_BUDGET", 0, 1, 64);
+        return v;
     }
-
-    inline DWORD EntityScannerLinkDecryptNegativeCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_LINK_DECRYPT_NEGATIVE_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 2000);
-        }();
-        return ttlMs;
+    inline DWORD EntityScannerComponentNegativeCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_COMPONENT_NEGATIVE_CACHE_MS", 0, 50, 2000);
+        return v;
     }
-
-    inline DWORD EntityScannerRecordSnapshotCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_RECORD_SNAPSHOT_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 2000);
-        }();
-        return ttlMs;
+    inline DWORD EntityScannerLinkDecryptNegativeCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_LINK_DECRYPT_NEGATIVE_CACHE_MS", 0, 50, 2000);
+        return v;
     }
-
-    inline DWORD EntityScannerEntityListRootCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_ENTITY_LIST_ROOT_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 10000);
-        }();
-        return ttlMs;
+    inline DWORD EntityScannerRecordSnapshotCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_RECORD_SNAPSHOT_CACHE_MS", 0, 50, 2000);
+        return v;
     }
-
-    inline DWORD EntityScannerEntityListReadNegativeCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_ENTITY_LIST_READ_NEGATIVE_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 2000);
-        }();
-        return ttlMs;
+    inline DWORD EntityScannerEntityListRootCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_ENTITY_LIST_ROOT_CACHE_MS", 0, 50, 10000);
+        return v;
     }
-
-    inline DWORD EntityScannerEntityListReadCacheTtlMs()
-    {
-        static const DWORD ttlMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_ENTITY_LIST_READ_CACHE_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 16), 2000);
-        }();
-        return ttlMs;
+    inline DWORD EntityScannerEntityListReadNegativeCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_ENTITY_LIST_READ_NEGATIVE_CACHE_MS", 0, 50, 2000);
+        return v;
     }
-
-    inline size_t EntityScannerCnEntityListChunkSize()
-    {
-        static const size_t chunkSize = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_ENTITY_LIST_CHUNK_SIZE",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<size_t>(0x10000);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 0);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<size_t>(0x10000);
-            size_t value = (std::min<size_t>)(
-                (std::max<size_t>)(parsed, 0x1000),
-                0x10000);
+    inline DWORD EntityScannerEntityListReadCacheTtlMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_ENTITY_LIST_READ_CACHE_MS", 0, 16, 2000);
+        return v;
+    }
+    inline size_t EntityScannerCnEntityListChunkSize() {
+        static const size_t v = []() {
+            size_t value = ParseClampedCnEnvUnsigned<size_t>(
+                "UN_DMA_CN_ENTITY_LIST_CHUNK_SIZE", 0x10000, 0x1000, 0x10000, false, 0);
             value -= value % 0x1000;
             return value == 0 ? static_cast<size_t>(0x1000) : value;
         }();
-        return chunkSize;
+        return v;
     }
-
-    inline size_t EntityScannerRecordSnapshotCacheRefreshBudget()
-    {
-        static const size_t refreshBudget = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_RECORD_SNAPSHOT_CACHE_REFRESH_BUDGET",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<size_t>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<size_t>(0);
-            if (parsed == 0)
-                return static_cast<size_t>(0);
-            return (std::min<size_t>)((std::max<size_t>)(parsed, 1), 64);
-        }();
-        return refreshBudget;
+    inline size_t EntityScannerRecordSnapshotCacheRefreshBudget() {
+        static const size_t v = ParseClampedCnEnvUnsigned<size_t>("UN_DMA_CN_RECORD_SNAPSHOT_CACHE_REFRESH_BUDGET", 0, 1, 64);
+        return v;
     }
-
-    inline size_t EntityScannerComponentNegativeCacheRefreshBudget()
-    {
-        static const size_t refreshBudget = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_COMPONENT_NEGATIVE_CACHE_REFRESH_BUDGET",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<size_t>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<size_t>(0);
-            if (parsed == 0)
-                return static_cast<size_t>(0);
-            return (std::min<size_t>)((std::max<size_t>)(parsed, 1), 64);
-        }();
-        return refreshBudget;
+    inline size_t EntityScannerComponentNegativeCacheRefreshBudget() {
+        static const size_t v = ParseClampedCnEnvUnsigned<size_t>("UN_DMA_CN_COMPONENT_NEGATIVE_CACHE_REFRESH_BUDGET", 0, 1, 64);
+        return v;
     }
-
-    inline DWORD EntityScannerStaleMetadataMs()
-    {
-        static const DWORD staleMs = []() {
-            char buffer[32] = {};
-            const DWORD length = GetCnEnvironmentVariableA(
-                "UN_DMA_CN_SCANNER_STALE_METADATA_MS",
-                buffer,
-                static_cast<DWORD>(sizeof(buffer)));
-            if (length == 0 || length >= sizeof(buffer))
-                return static_cast<DWORD>(0);
-
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(buffer, &end, 10);
-            if (end == buffer || (end && *end != '\0'))
-                return static_cast<DWORD>(0);
-            if (parsed == 0)
-                return static_cast<DWORD>(0);
-            return (std::min<DWORD>)((std::max<DWORD>)(parsed, 50), 30000);
-        }();
-        return staleMs;
+    inline DWORD EntityScannerStaleMetadataMs() {
+        static const DWORD v = ParseClampedCnEnvUnsigned<DWORD>("UN_DMA_CN_SCANNER_STALE_METADATA_MS", 0, 50, 30000);
+        return v;
     }
 
     // =========================================================================
@@ -3489,6 +3359,36 @@ namespace OW {
     inline EntityTopologySample entityScanTopology;
     inline std::unordered_map<uint64_t,EntityHeaderSnapshot> entityScanHeaders;
 
+    template <typename T>
+    struct PersistentCnTtlCache {
+        struct Entry {
+            uint64_t entityList = 0;
+            uint64_t moduleBase = 0;
+            uint64_t moduleSize = 0;
+            DWORD updateTick = 0;
+            T value{};
+        };
+        std::unordered_map<uint64_t, Entry> map{};
+        uint64_t epoch = 0;
+        uint64_t entityList = 0;
+        uint64_t moduleBase = 0;
+        uint64_t moduleSize = 0;
+
+        void Sync(uint64_t scanEpoch, bool enabled, uint64_t el, uint64_t mb, uint64_t ms, size_t maxEntries) {
+            if (epoch != scanEpoch) { map.clear(); epoch = scanEpoch; }
+            if (enabled && (entityList != el || moduleBase != mb || moduleSize != ms)) {
+                map.clear(); entityList = el; moduleBase = mb; moduleSize = ms;
+            }
+            if (enabled && map.size() > maxEntries) map.clear();
+        }
+        bool SameContext(const Entry& e, uint64_t el, uint64_t mb, uint64_t ms) const {
+            return e.entityList == el && e.moduleBase == mb && e.moduleSize == ms;
+        }
+        void Store(uint64_t key, uint64_t el, uint64_t mb, uint64_t ms, T val) {
+            map.insert_or_assign(key, Entry{ el, mb, ms, static_cast<DWORD>(EntityRegistryNowMs()), std::move(val) });
+        }
+    };
+
     inline EntityScanTask BeginEntityScan() {
         entityScanComplete=false;
         entityScanReadComplete=false;
@@ -3744,202 +3644,92 @@ namespace OW {
         const uint64_t moduleSize = cnProfile ? cachedModuleSize : 0;
         scanDetail.scanRootMs += elapsedMs(rootPhaseStartedAt);
 
-        struct PersistentCnRecordSnapshotCacheEntry {
-            uint64_t entityList = 0;
-            uint64_t moduleBase = 0;
-            uint64_t moduleSize = 0;
-            DWORD updateTick = 0;
-            EntityScanRecord record{};
-        };
-        static std::unordered_map<uint64_t, PersistentCnRecordSnapshotCacheEntry>
-            persistentCnRecordSnapshotCache{};
-        static uint64_t persistentCnRecordSnapshotEpoch = 0;
-        if (persistentCnRecordSnapshotEpoch != scanEpoch) {
-            persistentCnRecordSnapshotCache.clear();
-            persistentCnRecordSnapshotEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnRecordSnapshotEntityList = 0;
-        static uint64_t persistentCnRecordSnapshotModuleBase = 0;
-        static uint64_t persistentCnRecordSnapshotModuleSize = 0;
-        const DWORD recordSnapshotCacheTtlMs =
-            cnProfile ? EntityScannerRecordSnapshotCacheTtlMs() : 0;
-        const bool recordSnapshotCacheEnabled =
-            cnProfile && recordSnapshotCacheTtlMs > 0;
-        const size_t recordSnapshotCacheRefreshBudget =
-            recordSnapshotCacheEnabled ? EntityScannerRecordSnapshotCacheRefreshBudget() : 0;
-        const bool recordSnapshotCacheRefreshBudgetEnabled =
-            recordSnapshotCacheRefreshBudget > 0;
+        static PersistentCnTtlCache<EntityScanRecord> persistentCnRecordSnapshotCache{};
+        const DWORD recordSnapshotCacheTtlMs = cnProfile ? EntityScannerRecordSnapshotCacheTtlMs() : 0;
+        const bool recordSnapshotCacheEnabled = cnProfile && recordSnapshotCacheTtlMs > 0;
+        const size_t recordSnapshotCacheRefreshBudget = recordSnapshotCacheEnabled ? EntityScannerRecordSnapshotCacheRefreshBudget() : 0;
+        const bool recordSnapshotCacheRefreshBudgetEnabled = recordSnapshotCacheRefreshBudget > 0;
         size_t recordSnapshotCacheRefreshCount = 0;
         scanDetail.cnRecordSnapshotCacheEnabled = recordSnapshotCacheEnabled;
         scanDetail.cnRecordSnapshotCacheTtlMs = recordSnapshotCacheTtlMs;
-        scanDetail.cnRecordSnapshotCacheRefreshBudget =
-            recordSnapshotCacheRefreshBudget;
-        if (recordSnapshotCacheEnabled &&
-            (persistentCnRecordSnapshotEntityList != entity_list ||
-             persistentCnRecordSnapshotModuleBase != SDK->dwGameBase ||
-             persistentCnRecordSnapshotModuleSize != moduleSize)) {
-            persistentCnRecordSnapshotCache.clear();
-            persistentCnRecordSnapshotEntityList = entity_list;
-            persistentCnRecordSnapshotModuleBase = SDK->dwGameBase;
-            persistentCnRecordSnapshotModuleSize = moduleSize;
-        }
-        if (recordSnapshotCacheEnabled &&
-            persistentCnRecordSnapshotCache.size() > 8192) {
-            persistentCnRecordSnapshotCache.clear();
-        }
+        scanDetail.cnRecordSnapshotCacheRefreshBudget = recordSnapshotCacheRefreshBudget;
+        persistentCnRecordSnapshotCache.Sync(scanEpoch, recordSnapshotCacheEnabled, entity_list, SDK->dwGameBase, moduleSize, 8192);
 
-        static std::unordered_map<uint64_t, DWORD>
-            persistentCnEntityListReadNegativeCache{};
-        static uint64_t persistentCnEntityListReadNegativeCacheEpoch = 0;
-        if (persistentCnEntityListReadNegativeCacheEpoch != scanEpoch) {
-            persistentCnEntityListReadNegativeCache.clear();
-            persistentCnEntityListReadNegativeCacheEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnEntityListReadNegativeCacheEntityList = 0;
-        static uint64_t persistentCnEntityListReadNegativeCacheModuleBase = 0;
-        const DWORD listReadNegativeCacheTtlMs =
-            cnProfile ? EntityScannerEntityListReadNegativeCacheTtlMs() : 0;
-        const bool listReadNegativeCacheEnabled =
-            cnProfile && listReadNegativeCacheTtlMs > 0;
-        scanDetail.cnEntityListReadNegativeCacheEnabled =
-            listReadNegativeCacheEnabled;
-        scanDetail.cnEntityListReadNegativeCacheTtlMs =
-            listReadNegativeCacheTtlMs;
-        if (listReadNegativeCacheEnabled &&
-            (persistentCnEntityListReadNegativeCacheEntityList != entity_list ||
-             persistentCnEntityListReadNegativeCacheModuleBase != SDK->dwGameBase)) {
-            persistentCnEntityListReadNegativeCache.clear();
-            persistentCnEntityListReadNegativeCacheEntityList = entity_list;
-            persistentCnEntityListReadNegativeCacheModuleBase = SDK->dwGameBase;
-        }
-        if (listReadNegativeCacheEnabled &&
-            persistentCnEntityListReadNegativeCache.size() > 512) {
-            persistentCnEntityListReadNegativeCache.clear();
-        }
+        static PersistentCnTtlCache<uint8_t> persistentCnEntityListReadNegativeCache{};
+        const DWORD listReadNegativeCacheTtlMs = cnProfile ? EntityScannerEntityListReadNegativeCacheTtlMs() : 0;
+        const bool listReadNegativeCacheEnabled = cnProfile && listReadNegativeCacheTtlMs > 0;
+        scanDetail.cnEntityListReadNegativeCacheEnabled = listReadNegativeCacheEnabled;
+        scanDetail.cnEntityListReadNegativeCacheTtlMs = listReadNegativeCacheTtlMs;
+        persistentCnEntityListReadNegativeCache.Sync(scanEpoch, listReadNegativeCacheEnabled, entity_list, SDK->dwGameBase, 0, 512);
         auto entityListReadNegativeCacheKey = [](size_t offset, size_t size) {
-            return static_cast<uint64_t>(offset) ^
-                (static_cast<uint64_t>(size) << 32);
+            return static_cast<uint64_t>(offset) ^ (static_cast<uint64_t>(size) << 32);
         };
         auto shouldSkipEntityListRead = [&](size_t offset, size_t size) {
-            if (!listReadNegativeCacheEnabled)
-                return false;
+            if (!listReadNegativeCacheEnabled) return false;
             ++scanDetail.cnEntityListReadNegativeCacheLookupCount;
-            const uint64_t key = entityListReadNegativeCacheKey(offset, size);
-            auto it = persistentCnEntityListReadNegativeCache.find(key);
-            if (it == persistentCnEntityListReadNegativeCache.end())
-                return false;
-            const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-            const DWORD ageMs = now - it->second;
+            auto it = persistentCnEntityListReadNegativeCache.map.find(entityListReadNegativeCacheKey(offset, size));
+            if (it == persistentCnEntityListReadNegativeCache.map.end()) return false;
+            const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - it->second.updateTick;
             const bool fresh = ageMs <= listReadNegativeCacheTtlMs;
-            const bool staleAllowed =
-                !fresh &&
-                staleMetadataMs > 0 &&
-                (staleMetadataOnly ||
-                 static_cast<uint64_t>(ageMs) <=
-                    static_cast<uint64_t>(listReadNegativeCacheTtlMs) +
-                        staleMetadataMs);
+            const bool staleAllowed = !fresh && staleMetadataMs > 0 &&
+                (staleMetadataOnly || static_cast<uint64_t>(ageMs) <= static_cast<uint64_t>(listReadNegativeCacheTtlMs) + staleMetadataMs);
             if (fresh || staleAllowed) {
                 ++scanDetail.cnEntityListReadNegativeCacheHitCount;
-                if (staleAllowed)
-                    ++scanDetail.cnEntityListReadNegativeCacheStaleHitCount;
+                if (staleAllowed) ++scanDetail.cnEntityListReadNegativeCacheStaleHitCount;
                 ++scanDetail.listReadSkippedCount;
                 return true;
             }
             ++scanDetail.cnEntityListReadNegativeCacheExpiredCount;
-            persistentCnEntityListReadNegativeCache.erase(it);
+            persistentCnEntityListReadNegativeCache.map.erase(it);
             return false;
         };
         auto rememberEntityListReadFailure = [&](size_t offset, size_t size) {
-            if (!listReadNegativeCacheEnabled)
-                return;
-            persistentCnEntityListReadNegativeCache.insert_or_assign(
-                entityListReadNegativeCacheKey(offset, size),
-                static_cast<DWORD>(EntityRegistryNowMs()));
+            if (!listReadNegativeCacheEnabled) return;
+            persistentCnEntityListReadNegativeCache.Store(entityListReadNegativeCacheKey(offset, size), entity_list, SDK->dwGameBase, 0, 1);
             ++scanDetail.cnEntityListReadNegativeCacheStoreCount;
         };
 
-        struct PersistentCnEntityListReadCacheEntry {
-            DWORD updateTick = 0;
-            std::vector<uint8_t> bytes{};
-        };
-        static std::unordered_map<uint64_t, PersistentCnEntityListReadCacheEntry>
-            persistentCnEntityListReadCache{};
-        static uint64_t persistentCnEntityListReadCacheEpoch = 0;
-        if (persistentCnEntityListReadCacheEpoch != scanEpoch) {
-            persistentCnEntityListReadCache.clear();
-            persistentCnEntityListReadCacheEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnEntityListReadCacheEntityList = 0;
-        static uint64_t persistentCnEntityListReadCacheModuleBase = 0;
-        const DWORD listReadCacheTtlMs =
-            cnProfile ? EntityScannerEntityListReadCacheTtlMs() : 0;
-        const bool listReadCacheEnabled =
-            cnProfile && listReadCacheTtlMs > 0;
+        static PersistentCnTtlCache<std::vector<uint8_t>> persistentCnEntityListReadCache{};
+        const DWORD listReadCacheTtlMs = cnProfile ? EntityScannerEntityListReadCacheTtlMs() : 0;
+        const bool listReadCacheEnabled = cnProfile && listReadCacheTtlMs > 0;
         scanDetail.cnEntityListReadCacheEnabled = listReadCacheEnabled;
         scanDetail.cnEntityListReadCacheTtlMs = listReadCacheTtlMs;
-        if (listReadCacheEnabled &&
-            (persistentCnEntityListReadCacheEntityList != entity_list ||
-             persistentCnEntityListReadCacheModuleBase != SDK->dwGameBase)) {
-            persistentCnEntityListReadCache.clear();
-            persistentCnEntityListReadCacheEntityList = entity_list;
-            persistentCnEntityListReadCacheModuleBase = SDK->dwGameBase;
-        }
-        if (listReadCacheEnabled &&
-            persistentCnEntityListReadCache.size() > 512) {
-            persistentCnEntityListReadCache.clear();
-        }
-        auto loadEntityListReadCache =
-            [&](size_t offset, size_t size, std::vector<uint8_t>& destination) {
-                if (!listReadCacheEnabled)
-                    return false;
-                ++scanDetail.cnEntityListReadCacheLookupCount;
-                const uint64_t key = entityListReadNegativeCacheKey(offset, size);
-                auto it = persistentCnEntityListReadCache.find(key);
-                if (it == persistentCnEntityListReadCache.end())
-                    return false;
-
-                const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-                PersistentCnEntityListReadCacheEntry& entry = it->second;
-                const DWORD ageMs = now - entry.updateTick;
-                if (entry.bytes.size() != size) {
-                    ++scanDetail.cnEntityListReadCacheExpiredCount;
-                    persistentCnEntityListReadCache.erase(it);
+        persistentCnEntityListReadCache.Sync(scanEpoch, listReadCacheEnabled, entity_list, SDK->dwGameBase, 0, 512);
+        auto loadEntityListReadCache = [&](size_t offset, size_t size, std::vector<uint8_t>& destination) {
+            if (!listReadCacheEnabled) return false;
+            ++scanDetail.cnEntityListReadCacheLookupCount;
+            auto it = persistentCnEntityListReadCache.map.find(entityListReadNegativeCacheKey(offset, size));
+            if (it == persistentCnEntityListReadCache.map.end()) return false;
+            const auto& entry = it->second;
+            const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - entry.updateTick;
+            if (entry.value.size() != size) {
+                ++scanDetail.cnEntityListReadCacheExpiredCount;
+                persistentCnEntityListReadCache.map.erase(it);
+                return false;
+            }
+            if (ageMs > listReadCacheTtlMs) {
+                ++scanDetail.cnEntityListReadCacheExpiredCount;
+                if (staleMetadataMs == 0 ||
+                    (!staleMetadataOnly && static_cast<uint64_t>(ageMs) > static_cast<uint64_t>(listReadCacheTtlMs) + staleMetadataMs)) {
+                    persistentCnEntityListReadCache.map.erase(it);
                     return false;
                 }
-
-                if (ageMs > listReadCacheTtlMs) {
-                    ++scanDetail.cnEntityListReadCacheExpiredCount;
-                    if (staleMetadataMs == 0 ||
-                        (!staleMetadataOnly &&
-                         static_cast<uint64_t>(ageMs) >
-                            static_cast<uint64_t>(listReadCacheTtlMs) +
-                                staleMetadataMs)) {
-                        persistentCnEntityListReadCache.erase(it);
-                        return false;
-                    }
-
-                    std::memcpy(destination.data(), entry.bytes.data(), size);
-                    ++scanDetail.cnEntityListReadCacheHitCount;
-                    ++scanDetail.cnEntityListReadCacheStaleHitCount;
-                    return true;
-                }
-
-                std::memcpy(destination.data(), entry.bytes.data(), size);
+                std::memcpy(destination.data(), entry.value.data(), size);
                 ++scanDetail.cnEntityListReadCacheHitCount;
+                ++scanDetail.cnEntityListReadCacheStaleHitCount;
                 return true;
-            };
-        auto rememberEntityListReadSuccess =
-            [&](size_t offset, size_t size, const std::vector<uint8_t>& source) {
-                if (!listReadCacheEnabled)
-                    return;
-                PersistentCnEntityListReadCacheEntry entry{};
-                entry.updateTick = static_cast<DWORD>(EntityRegistryNowMs());
-                entry.bytes.assign(source.begin(), source.begin() + size);
-                persistentCnEntityListReadCache.insert_or_assign(
-                    entityListReadNegativeCacheKey(offset, size),
-                    std::move(entry));
-                ++scanDetail.cnEntityListReadCacheStoreCount;
-            };
+            }
+            std::memcpy(destination.data(), entry.value.data(), size);
+            ++scanDetail.cnEntityListReadCacheHitCount;
+            return true;
+        };
+        auto rememberEntityListReadSuccess = [&](size_t offset, size_t size, const std::vector<uint8_t>& source) {
+            if (!listReadCacheEnabled) return;
+            persistentCnEntityListReadCache.Store(
+                entityListReadNegativeCacheKey(offset, size), entity_list, SDK->dwGameBase, 0,
+                std::vector<uint8_t>(source.begin(), source.begin() + size));
+            ++scanDetail.cnEntityListReadCacheStoreCount;
+        };
 
         auto addRecord = [&](uint64_t possible_common) {
             const auto recordBuildStartedAt = std::chrono::steady_clock::now();
@@ -3967,30 +3757,17 @@ namespace OW {
 
             if (recordSnapshotCacheEnabled) {
                 ++scanDetail.cnRecordSnapshotCacheLookupCount;
-                const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-                auto snapshotIt = persistentCnRecordSnapshotCache.find(possible_common);
-                if (snapshotIt != persistentCnRecordSnapshotCache.end()) {
-                    const PersistentCnRecordSnapshotCacheEntry& entry =
-                        snapshotIt->second;
-                    const bool sameContext =
-                        entry.entityList == entity_list &&
-                        entry.moduleBase == SDK->dwGameBase &&
-                        entry.moduleSize == moduleSize;
-                    const DWORD ageMs = now - entry.updateTick;
+                auto snapshotIt = persistentCnRecordSnapshotCache.map.find(possible_common);
+                if (snapshotIt != persistentCnRecordSnapshotCache.map.end()) {
+                    const auto& entry = snapshotIt->second;
+                    const bool sameContext = persistentCnRecordSnapshotCache.SameContext(entry, entity_list, SDK->dwGameBase, moduleSize);
+                    const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - entry.updateTick;
                     const bool fresh = sameContext && ageMs <= recordSnapshotCacheTtlMs;
-                    const bool staleMetadataAllowed =
-                        sameContext &&
-                        !fresh &&
-                        staleMetadataMs > 0 &&
-                        (staleMetadataOnly || ageMs <= staleMetadataMs);
-                    const bool staleAllowed =
-                        staleMetadataAllowed ||
-                        (sameContext &&
-                         !fresh &&
-                         recordSnapshotCacheRefreshBudgetEnabled &&
-                         recordSnapshotCacheRefreshCount >= recordSnapshotCacheRefreshBudget);
+                    const bool staleAllowed = sameContext && !fresh && (
+                        (staleMetadataMs > 0 && (staleMetadataOnly || ageMs <= staleMetadataMs)) ||
+                        (recordSnapshotCacheRefreshBudgetEnabled && recordSnapshotCacheRefreshCount >= recordSnapshotCacheRefreshBudget));
                     if (fresh || staleAllowed) {
-                        EntityScanRecord cached = entry.record;
+                        EntityScanRecord cached = entry.value;
                         if (cached.entity == possible_common && cached.unique_id != 0) {
                             if (!seen_entities.insert(possible_common).second) {
                                 ++scanDetail.recordDuplicateCount;
@@ -3998,17 +3775,15 @@ namespace OW {
                                 return;
                             }
                             ++scanDetail.cnRecordSnapshotCacheHitCount;
-                            if (staleAllowed)
-                                ++scanDetail.cnRecordSnapshotCacheStaleHitCount;
+                            if (staleAllowed) ++scanDetail.cnRecordSnapshotCacheStaleHitCount;
                             match_index[cached.unique_id].push_back(cached.entity);
                             records.push_back(std::move(cached));
                             finishRecordBuild();
                             return;
                         }
                     }
-                    if (sameContext)
-                        ++scanDetail.cnRecordSnapshotCacheExpiredCount;
-                    persistentCnRecordSnapshotCache.erase(snapshotIt);
+                    if (sameContext) ++scanDetail.cnRecordSnapshotCacheExpiredCount;
+                    persistentCnRecordSnapshotCache.map.erase(snapshotIt);
                 }
             }
             if (recordSnapshotCacheEnabled) {
@@ -4142,15 +3917,7 @@ namespace OW {
             if (record.unique_id != 0)
                 match_index[record.unique_id].push_back(record.entity);
             if (recordSnapshotCacheEnabled && record.unique_id != 0) {
-                PersistentCnRecordSnapshotCacheEntry entry{};
-                entry.entityList = entity_list;
-                entry.moduleBase = SDK->dwGameBase;
-                entry.moduleSize = moduleSize;
-                entry.updateTick = static_cast<DWORD>(EntityRegistryNowMs());
-                entry.record = record;
-                persistentCnRecordSnapshotCache.insert_or_assign(
-                    record.entity,
-                    entry);
+                persistentCnRecordSnapshotCache.Store(record.entity, entity_list, SDK->dwGameBase, moduleSize, record);
                 ++scanDetail.cnRecordSnapshotCacheStoreCount;
             }
             records.push_back(std::move(record));
@@ -4505,48 +4272,16 @@ namespace OW {
             return true;
         };
 
-        struct PersistentCnComponentNegativeCacheEntry {
-            uint64_t entityList = 0;
-            uint64_t moduleBase = 0;
-            uint64_t moduleSize = 0;
-            DWORD updateTick = 0;
-        };
-        static std::unordered_map<uint64_t, PersistentCnComponentNegativeCacheEntry>
-            persistentCnComponentNegativeCache{};
-        static uint64_t persistentCnComponentNegativeEpoch = 0;
-        if (persistentCnComponentNegativeEpoch != scanEpoch) {
-            persistentCnComponentNegativeCache.clear();
-            persistentCnComponentNegativeEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnComponentNegativeEntityList = 0;
-        static uint64_t persistentCnComponentNegativeModuleBase = 0;
-        static uint64_t persistentCnComponentNegativeModuleSize = 0;
-        const DWORD componentNegativeCacheTtlMs =
-            cnProfile ? EntityScannerComponentNegativeCacheTtlMs() : 0;
-        const bool componentNegativeCacheEnabled =
-            cnProfile && componentNegativeCacheTtlMs > 0;
-        const size_t componentNegativeCacheRefreshBudget =
-            componentNegativeCacheEnabled ? EntityScannerComponentNegativeCacheRefreshBudget() : 0;
-        const bool componentNegativeCacheRefreshBudgetEnabled =
-            componentNegativeCacheRefreshBudget > 0;
+        static PersistentCnTtlCache<uint8_t> persistentCnComponentNegativeCache{};
+        const DWORD componentNegativeCacheTtlMs = cnProfile ? EntityScannerComponentNegativeCacheTtlMs() : 0;
+        const bool componentNegativeCacheEnabled = cnProfile && componentNegativeCacheTtlMs > 0;
+        const size_t componentNegativeCacheRefreshBudget = componentNegativeCacheEnabled ? EntityScannerComponentNegativeCacheRefreshBudget() : 0;
+        const bool componentNegativeCacheRefreshBudgetEnabled = componentNegativeCacheRefreshBudget > 0;
         size_t componentNegativeCacheRefreshCount = 0;
         scanDetail.cnComponentNegativeCacheEnabled = componentNegativeCacheEnabled;
         scanDetail.cnComponentNegativeCacheTtlMs = componentNegativeCacheTtlMs;
-        scanDetail.cnComponentNegativeCacheRefreshBudget =
-            componentNegativeCacheRefreshBudget;
-        if (componentNegativeCacheEnabled &&
-            (persistentCnComponentNegativeEntityList != entity_list ||
-             persistentCnComponentNegativeModuleBase != SDK->dwGameBase ||
-             persistentCnComponentNegativeModuleSize != moduleSize)) {
-            persistentCnComponentNegativeCache.clear();
-            persistentCnComponentNegativeEntityList = entity_list;
-            persistentCnComponentNegativeModuleBase = SDK->dwGameBase;
-            persistentCnComponentNegativeModuleSize = moduleSize;
-        }
-        if (componentNegativeCacheEnabled &&
-            persistentCnComponentNegativeCache.size() > 8192) {
-            persistentCnComponentNegativeCache.clear();
-        }
+        scanDetail.cnComponentNegativeCacheRefreshBudget = componentNegativeCacheRefreshBudget;
+        persistentCnComponentNegativeCache.Sync(scanEpoch, componentNegativeCacheEnabled, entity_list, SDK->dwGameBase, moduleSize, 8192);
 
         auto hasCnComponentOnlyPlayable = [&](const EntityScanRecord& source,
                                                 uint64_t component_parent) {
@@ -4557,46 +4292,27 @@ namespace OW {
             auto finishValidation = [&]() {
                 scanDetail.scanComponentOnlyValidationMs += elapsedMs(validationStartedAt);
             };
-            if (!component_parent)
-            {
-                finishValidation();
-                return false;
-            }
+            if (!component_parent) { finishValidation(); return false; }
 
             if (componentNegativeCacheEnabled) {
                 ++scanDetail.cnComponentNegativeCacheLookupCount;
-                const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-                auto negativeIt = persistentCnComponentNegativeCache.find(component_parent);
-                if (negativeIt != persistentCnComponentNegativeCache.end()) {
-                    const PersistentCnComponentNegativeCacheEntry& entry =
-                        negativeIt->second;
-                    const bool sameContext =
-                        entry.entityList == entity_list &&
-                        entry.moduleBase == SDK->dwGameBase &&
-                        entry.moduleSize == moduleSize;
-                    const DWORD ageMs = now - entry.updateTick;
+                auto negativeIt = persistentCnComponentNegativeCache.map.find(component_parent);
+                if (negativeIt != persistentCnComponentNegativeCache.map.end()) {
+                    const auto& entry = negativeIt->second;
+                    const bool sameContext = persistentCnComponentNegativeCache.SameContext(entry, entity_list, SDK->dwGameBase, moduleSize);
+                    const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - entry.updateTick;
                     const bool fresh = sameContext && ageMs <= componentNegativeCacheTtlMs;
-                    const bool staleMetadataAllowed =
-                        sameContext &&
-                        !fresh &&
-                        staleMetadataMs > 0 &&
-                        (staleMetadataOnly || ageMs <= staleMetadataMs);
-                    const bool staleAllowed =
-                        staleMetadataAllowed ||
-                        (sameContext &&
-                         !fresh &&
-                         componentNegativeCacheRefreshBudgetEnabled &&
-                         componentNegativeCacheRefreshCount >= componentNegativeCacheRefreshBudget);
+                    const bool staleAllowed = sameContext && !fresh && (
+                        (staleMetadataMs > 0 && (staleMetadataOnly || ageMs <= staleMetadataMs)) ||
+                        (componentNegativeCacheRefreshBudgetEnabled && componentNegativeCacheRefreshCount >= componentNegativeCacheRefreshBudget));
                     if (fresh || staleAllowed) {
                         ++scanDetail.cnComponentNegativeCacheHitCount;
-                        if (staleAllowed)
-                            ++scanDetail.cnComponentNegativeCacheStaleHitCount;
+                        if (staleAllowed) ++scanDetail.cnComponentNegativeCacheStaleHitCount;
                         finishValidation();
                         return false;
                     }
-                    if (sameContext)
-                        ++scanDetail.cnComponentNegativeCacheExpiredCount;
-                    persistentCnComponentNegativeCache.erase(negativeIt);
+                    if (sameContext) ++scanDetail.cnComponentNegativeCacheExpiredCount;
+                    persistentCnComponentNegativeCache.map.erase(negativeIt);
                 }
             }
             if (componentNegativeCacheEnabled) {
@@ -4609,16 +4325,8 @@ namespace OW {
                 entityScanHeaders.contains(component_parent) ? &entityScanHeaders.at(component_parent) :
                 (componentHeader.Read(component_parent) ? &componentHeader : nullptr);
             auto rememberNegative = [&]() {
-                if (!componentNegativeCacheEnabled)
-                    return;
-                PersistentCnComponentNegativeCacheEntry entry{};
-                entry.entityList = entity_list;
-                entry.moduleBase = SDK->dwGameBase;
-                entry.moduleSize = moduleSize;
-                entry.updateTick = static_cast<DWORD>(EntityRegistryNowMs());
-                persistentCnComponentNegativeCache.insert_or_assign(
-                    component_parent,
-                    entry);
+                if (!componentNegativeCacheEnabled) return;
+                persistentCnComponentNegativeCache.Store(component_parent, entity_list, SDK->dwGameBase, moduleSize, 1);
                 ++scanDetail.cnComponentNegativeCacheStoreCount;
             };
             auto failValidation = [&]() {
@@ -4731,7 +4439,7 @@ namespace OW {
             }
 
             if (componentNegativeCacheEnabled)
-                persistentCnComponentNegativeCache.erase(component_parent);
+                persistentCnComponentNegativeCache.map.erase(component_parent);
             ++scanDetail.selfPlayable;
             ++scanDetail.componentOnlyValidationSuccessCount;
             finishValidation();
@@ -4802,49 +4510,16 @@ namespace OW {
         std::unordered_map<uint64_t, std::vector<uint64_t>> cnMapCandidateCache{};
         if (cnMapCandidateCacheEnabled)
             cnMapCandidateCache.reserve(records.size());
-        struct PersistentCnMapCandidateCacheEntry {
-            uint64_t entityList = 0;
-            uint64_t moduleBase = 0;
-            uint64_t moduleSize = 0;
-            DWORD updateTick = 0;
-            std::vector<uint64_t> candidates{};
-        };
-        static std::unordered_map<uint64_t, PersistentCnMapCandidateCacheEntry>
-            persistentCnMapCandidateCache{};
-        static uint64_t persistentCnMapCandidateEpoch = 0;
-        if (persistentCnMapCandidateEpoch != scanEpoch) {
-            persistentCnMapCandidateCache.clear();
-            persistentCnMapCandidateEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnMapCandidateEntityList = 0;
-        static uint64_t persistentCnMapCandidateModuleBase = 0;
-        static uint64_t persistentCnMapCandidateModuleSize = 0;
-        const DWORD persistentMapCacheTtlMs =
-            cnMapCandidateCacheEnabled ? EntityScannerPersistentMapCacheTtlMs() : 0;
-        const bool persistentMapCacheEnabled =
-            cnProfile && cnMapCandidateCacheEnabled && persistentMapCacheTtlMs > 0;
-        const size_t persistentMapCacheRefreshBudget =
-            persistentMapCacheEnabled ? EntityScannerPersistentMapCacheRefreshBudget() : 0;
-        const bool persistentMapCacheRefreshBudgetEnabled =
-            persistentMapCacheRefreshBudget > 0;
+        static PersistentCnTtlCache<std::vector<uint64_t>> persistentCnMapCandidateCache{};
+        const DWORD persistentMapCacheTtlMs = cnMapCandidateCacheEnabled ? EntityScannerPersistentMapCacheTtlMs() : 0;
+        const bool persistentMapCacheEnabled = cnProfile && cnMapCandidateCacheEnabled && persistentMapCacheTtlMs > 0;
+        const size_t persistentMapCacheRefreshBudget = persistentMapCacheEnabled ? EntityScannerPersistentMapCacheRefreshBudget() : 0;
+        const bool persistentMapCacheRefreshBudgetEnabled = persistentMapCacheRefreshBudget > 0;
         size_t persistentMapCacheRefreshCount = 0;
         scanDetail.cnMapCandidatePersistentCacheEnabled = persistentMapCacheEnabled;
         scanDetail.cnMapCandidatePersistentCacheTtlMs = persistentMapCacheTtlMs;
-        scanDetail.cnMapCandidatePersistentCacheRefreshBudget =
-            persistentMapCacheRefreshBudget;
-        if (persistentMapCacheEnabled &&
-            (persistentCnMapCandidateEntityList != entity_list ||
-             persistentCnMapCandidateModuleBase != SDK->dwGameBase ||
-             persistentCnMapCandidateModuleSize != moduleSize)) {
-            persistentCnMapCandidateCache.clear();
-            persistentCnMapCandidateEntityList = entity_list;
-            persistentCnMapCandidateModuleBase = SDK->dwGameBase;
-            persistentCnMapCandidateModuleSize = moduleSize;
-        }
-        if (persistentMapCacheEnabled &&
-            persistentCnMapCandidateCache.size() > 4096) {
-            persistentCnMapCandidateCache.clear();
-        }
+        scanDetail.cnMapCandidatePersistentCacheRefreshBudget = persistentMapCacheRefreshBudget;
+        persistentCnMapCandidateCache.Sync(scanEpoch, persistentMapCacheEnabled, entity_list, SDK->dwGameBase, moduleSize, 4096);
         std::unordered_set<uint64_t> cnMapDiagParents{};
         if (cnMapDiagEnabled)
             cnMapDiagParents.reserve(records.size());
@@ -4853,36 +4528,25 @@ namespace OW {
             [&](uint64_t parent) -> std::vector<uint64_t> {
                 if (cnMapDiagEnabled) {
                     ++scanDetail.cnMapCandidateParentLookupCount;
-                    if (cnMapDiagParents.insert(parent).second)
-                        ++scanDetail.cnMapCandidateUniqueParentCount;
-                    else
-                        ++scanDetail.cnMapCandidateDuplicateParentCount;
+                    if (cnMapDiagParents.insert(parent).second) ++scanDetail.cnMapCandidateUniqueParentCount;
+                    else ++scanDetail.cnMapCandidateDuplicateParentCount;
                 }
 
-                if(const auto metadata=recordMetadata.find(parent);metadata!=recordMetadata.end()) {
-                    const auto found=cnMapCandidateCache.find(parent);
-                    if(found!=cnMapCandidateCache.end())return found->second;
+                if (const auto metadata = recordMetadata.find(parent); metadata != recordMetadata.end()) {
+                    if (const auto found = cnMapCandidateCache.find(parent); found != cnMapCandidateCache.end()) return found->second;
                     std::vector<uint64_t> candidates;
-                    AddCnMapBaseCandidate(candidates,parent,entity_list,kEntityListReadSize,SDK->dwGameBase,moduleSize);
-                    AddCnMapBaseCandidate(candidates,metadata->second.plus8,entity_list,kEntityListReadSize,SDK->dwGameBase,moduleSize);
-                    if(metadata->second.wrapperId)AddCnMapBaseCandidate(candidates,ResolveCnWrapperMapBase(parent),
-                        entity_list,kEntityListReadSize,SDK->dwGameBase,moduleSize);
-                    cnMapCandidateCache.emplace(parent,candidates);return candidates;
+                    AddCnMapBaseCandidate(candidates, parent, entity_list, kEntityListReadSize, SDK->dwGameBase, moduleSize);
+                    AddCnMapBaseCandidate(candidates, metadata->second.plus8, entity_list, kEntityListReadSize, SDK->dwGameBase, moduleSize);
+                    if (metadata->second.wrapperId)
+                        AddCnMapBaseCandidate(candidates, ResolveCnWrapperMapBase(parent), entity_list, kEntityListReadSize, SDK->dwGameBase, moduleSize);
+                    cnMapCandidateCache.emplace(parent, candidates);
+                    return candidates;
                 }
-                if (!cnMapCandidateCacheEnabled) {
-                    return CollectCnMapBaseCandidates(
-                        parent,
-                        entity_list,
-                        kEntityListReadSize,
-                        SDK->dwGameBase,
-                        moduleSize,
-                        &scanDetail,
-                        cnMapDiagEnabled);
-                }
+                if (!cnMapCandidateCacheEnabled)
+                    return CollectCnMapBaseCandidates(parent, entity_list, kEntityListReadSize, SDK->dwGameBase, moduleSize, &scanDetail, cnMapDiagEnabled);
 
                 ++scanDetail.cnMapCandidateCacheLookupCount;
-                const auto cachedIt = cnMapCandidateCache.find(parent);
-                if (cachedIt != cnMapCandidateCache.end()) {
+                if (const auto cachedIt = cnMapCandidateCache.find(parent); cachedIt != cnMapCandidateCache.end()) {
                     ++scanDetail.cnMapCandidateCacheHitCount;
                     return cachedIt->second;
                 }
@@ -4890,64 +4554,39 @@ namespace OW {
                 ++scanDetail.cnMapCandidateCacheMissCount;
                 if (persistentMapCacheEnabled) {
                     ++scanDetail.cnMapCandidatePersistentCacheLookupCount;
-                    const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-                    auto persistentIt = persistentCnMapCandidateCache.find(parent);
-                    if (persistentIt != persistentCnMapCandidateCache.end()) {
-                        const PersistentCnMapCandidateCacheEntry& entry =
-                            persistentIt->second;
-                        const bool sameContext =
-                            entry.entityList == entity_list &&
-                            entry.moduleBase == SDK->dwGameBase &&
-                            entry.moduleSize == moduleSize;
-                        const DWORD ageMs = now - entry.updateTick;
+                    auto persistentIt = persistentCnMapCandidateCache.map.find(parent);
+                    if (persistentIt != persistentCnMapCandidateCache.map.end()) {
+                        const auto& entry = persistentIt->second;
+                        const bool sameContext = persistentCnMapCandidateCache.SameContext(entry, entity_list, SDK->dwGameBase, moduleSize);
+                        const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - entry.updateTick;
                         if (sameContext && ageMs <= persistentMapCacheTtlMs) {
                             ++scanDetail.cnMapCandidatePersistentCacheHitCount;
-                            cnMapCandidateCache.emplace(parent, entry.candidates);
-                            return entry.candidates;
+                            cnMapCandidateCache.emplace(parent, entry.value);
+                            return entry.value;
                         }
-                        if (sameContext &&
-                            staleMetadataMs > 0 &&
-                            (staleMetadataOnly || ageMs <= staleMetadataMs) &&
-                            !entry.candidates.empty()) {
+                        if (sameContext && staleMetadataMs > 0 && (staleMetadataOnly || ageMs <= staleMetadataMs) && !entry.value.empty()) {
                             ++scanDetail.cnMapCandidatePersistentCacheStaleHitCount;
-                            cnMapCandidateCache.emplace(parent, entry.candidates);
-                            return entry.candidates;
+                            cnMapCandidateCache.emplace(parent, entry.value);
+                            return entry.value;
                         }
-                        if (sameContext)
-                            ++scanDetail.cnMapCandidatePersistentCacheExpiredCount;
-                        if (sameContext &&
-                            persistentMapCacheRefreshBudgetEnabled &&
-                            persistentMapCacheRefreshCount >= persistentMapCacheRefreshBudget &&
-                            !entry.candidates.empty()) {
+                        if (sameContext) ++scanDetail.cnMapCandidatePersistentCacheExpiredCount;
+                        if (sameContext && persistentMapCacheRefreshBudgetEnabled &&
+                            persistentMapCacheRefreshCount >= persistentMapCacheRefreshBudget && !entry.value.empty()) {
                             ++scanDetail.cnMapCandidatePersistentCacheStaleHitCount;
-                            cnMapCandidateCache.emplace(parent, entry.candidates);
-                            return entry.candidates;
+                            cnMapCandidateCache.emplace(parent, entry.value);
+                            return entry.value;
                         }
-                        persistentCnMapCandidateCache.erase(persistentIt);
+                        persistentCnMapCandidateCache.map.erase(persistentIt);
                     }
                     ++scanDetail.cnMapCandidatePersistentCacheMissCount;
-                }
-                if (persistentMapCacheEnabled) {
                     ++persistentMapCacheRefreshCount;
                     ++scanDetail.cnMapCandidatePersistentCacheRefreshCount;
                 }
                 std::vector<uint64_t> candidates = CollectCnMapBaseCandidates(
-                    parent,
-                    entity_list,
-                    kEntityListReadSize,
-                    SDK->dwGameBase,
-                    moduleSize,
-                    &scanDetail,
-                    cnMapDiagEnabled);
+                    parent, entity_list, kEntityListReadSize, SDK->dwGameBase, moduleSize, &scanDetail, cnMapDiagEnabled);
                 cnMapCandidateCache.emplace(parent, candidates);
                 if (persistentMapCacheEnabled) {
-                    PersistentCnMapCandidateCacheEntry entry{};
-                    entry.entityList = entity_list;
-                    entry.moduleBase = SDK->dwGameBase;
-                    entry.moduleSize = moduleSize;
-                    entry.updateTick = static_cast<DWORD>(EntityRegistryNowMs());
-                    entry.candidates = candidates;
-                    persistentCnMapCandidateCache.insert_or_assign(parent, std::move(entry));
+                    persistentCnMapCandidateCache.Store(parent, entity_list, SDK->dwGameBase, moduleSize, candidates);
                     ++scanDetail.cnMapCandidatePersistentCacheStoreCount;
                 }
                 return candidates;
@@ -4956,96 +4595,39 @@ namespace OW {
         const bool worldProfile = !offset::UsesProtectedEntityLayout();
         std::unordered_set<uint64_t> cnLinkTargetPairs{};
 
-        struct PersistentCnLinkDecryptNegativeCacheEntry {
-            uint64_t entityList = 0;
-            uint64_t moduleBase = 0;
-            uint64_t moduleSize = 0;
-            DWORD updateTick = 0;
-        };
-        static std::unordered_map<uint64_t, PersistentCnLinkDecryptNegativeCacheEntry>
-            persistentCnLinkDecryptNegativeCache{};
-        static uint64_t persistentCnLinkDecryptNegativeEpoch = 0;
-        if (persistentCnLinkDecryptNegativeEpoch != scanEpoch) {
-            persistentCnLinkDecryptNegativeCache.clear();
-            persistentCnLinkDecryptNegativeEpoch = scanEpoch;
-        }
-        static uint64_t persistentCnLinkDecryptNegativeEntityList = 0;
-        static uint64_t persistentCnLinkDecryptNegativeModuleBase = 0;
-        static uint64_t persistentCnLinkDecryptNegativeModuleSize = 0;
-        const DWORD linkDecryptNegativeCacheTtlMs =
-            cnProfile ? EntityScannerLinkDecryptNegativeCacheTtlMs() : 0;
-        const bool linkDecryptNegativeCacheEnabled =
-            cnProfile && linkDecryptNegativeCacheTtlMs > 0;
-        scanDetail.cnLinkDecryptNegativeCacheEnabled =
-            linkDecryptNegativeCacheEnabled;
-        scanDetail.cnLinkDecryptNegativeCacheTtlMs =
-            linkDecryptNegativeCacheTtlMs;
-        if (linkDecryptNegativeCacheEnabled &&
-            (persistentCnLinkDecryptNegativeEntityList != entity_list ||
-             persistentCnLinkDecryptNegativeModuleBase != SDK->dwGameBase ||
-             persistentCnLinkDecryptNegativeModuleSize != moduleSize)) {
-            persistentCnLinkDecryptNegativeCache.clear();
-            persistentCnLinkDecryptNegativeEntityList = entity_list;
-            persistentCnLinkDecryptNegativeModuleBase = SDK->dwGameBase;
-            persistentCnLinkDecryptNegativeModuleSize = moduleSize;
-        }
-        if (linkDecryptNegativeCacheEnabled &&
-            persistentCnLinkDecryptNegativeCache.size() > 8192) {
-            persistentCnLinkDecryptNegativeCache.clear();
-        }
+        static PersistentCnTtlCache<uint8_t> persistentCnLinkDecryptNegativeCache{};
+        const DWORD linkDecryptNegativeCacheTtlMs = cnProfile ? EntityScannerLinkDecryptNegativeCacheTtlMs() : 0;
+        const bool linkDecryptNegativeCacheEnabled = cnProfile && linkDecryptNegativeCacheTtlMs > 0;
+        scanDetail.cnLinkDecryptNegativeCacheEnabled = linkDecryptNegativeCacheEnabled;
+        scanDetail.cnLinkDecryptNegativeCacheTtlMs = linkDecryptNegativeCacheTtlMs;
+        persistentCnLinkDecryptNegativeCache.Sync(scanEpoch, linkDecryptNegativeCacheEnabled, entity_list, SDK->dwGameBase, moduleSize, 8192);
         auto linkDecryptNegativeCacheHit = [&](uint64_t parent) {
-            if (!linkDecryptNegativeCacheEnabled || !parent)
-                return false;
+            if (!linkDecryptNegativeCacheEnabled || !parent) return false;
             ++scanDetail.cnLinkDecryptNegativeCacheLookupCount;
-            const DWORD now = static_cast<DWORD>(EntityRegistryNowMs());
-            auto negativeIt = persistentCnLinkDecryptNegativeCache.find(parent);
-            if (negativeIt == persistentCnLinkDecryptNegativeCache.end())
-                return false;
-
-            const PersistentCnLinkDecryptNegativeCacheEntry& entry =
-                negativeIt->second;
-            const bool sameContext =
-                entry.entityList == entity_list &&
-                entry.moduleBase == SDK->dwGameBase &&
-                entry.moduleSize == moduleSize;
-            const DWORD ageMs = now - entry.updateTick;
+            auto negativeIt = persistentCnLinkDecryptNegativeCache.map.find(parent);
+            if (negativeIt == persistentCnLinkDecryptNegativeCache.map.end()) return false;
+            const auto& entry = negativeIt->second;
+            const bool sameContext = persistentCnLinkDecryptNegativeCache.SameContext(entry, entity_list, SDK->dwGameBase, moduleSize);
+            const DWORD ageMs = static_cast<DWORD>(EntityRegistryNowMs()) - entry.updateTick;
             const bool fresh = sameContext && ageMs <= linkDecryptNegativeCacheTtlMs;
-            const bool staleAllowed =
-                sameContext &&
-                !fresh &&
-                staleMetadataMs > 0 &&
-                (staleMetadataOnly || ageMs <= staleMetadataMs);
+            const bool staleAllowed = sameContext && !fresh && staleMetadataMs > 0 && (staleMetadataOnly || ageMs <= staleMetadataMs);
             if (fresh || staleAllowed) {
                 ++scanDetail.cnLinkDecryptNegativeCacheHitCount;
-                if (staleAllowed)
-                    ++scanDetail.cnLinkDecryptNegativeCacheStaleHitCount;
+                if (staleAllowed) ++scanDetail.cnLinkDecryptNegativeCacheStaleHitCount;
                 return true;
             }
-
-            if (sameContext)
-                ++scanDetail.cnLinkDecryptNegativeCacheExpiredCount;
-            persistentCnLinkDecryptNegativeCache.erase(negativeIt);
+            if (sameContext) ++scanDetail.cnLinkDecryptNegativeCacheExpiredCount;
+            persistentCnLinkDecryptNegativeCache.map.erase(negativeIt);
             return false;
         };
-        auto storeLinkDecryptNegativeCache = [&](uint64_t parent) {
-            if (!linkDecryptNegativeCacheEnabled || !parent)
-                return;
-            PersistentCnLinkDecryptNegativeCacheEntry entry{};
-            entry.entityList = entity_list;
-            entry.moduleBase = SDK->dwGameBase;
-            entry.moduleSize = moduleSize;
-            entry.updateTick = static_cast<DWORD>(EntityRegistryNowMs());
-            persistentCnLinkDecryptNegativeCache.insert_or_assign(parent, entry);
-            ++scanDetail.cnLinkDecryptNegativeCacheStoreCount;
-        };
-        auto decryptCnLink = [&](uint64_t parent,
-                                   const EntityHeaderSnapshot* snapshot) {
-            if (linkDecryptNegativeCacheHit(parent))
-                return static_cast<uint64_t>(0);
+        auto decryptCnLink = [&](uint64_t parent, const EntityHeaderSnapshot* snapshot) {
+            if (linkDecryptNegativeCacheHit(parent)) return static_cast<uint64_t>(0);
             ++scanDetail.linkDecryptAttemptCount;
             const uint64_t link = DecryptComponent(parent, offset::Active().typeLink, snapshot);
-            if (!link)
-                storeLinkDecryptNegativeCache(parent);
+            if (!link && linkDecryptNegativeCacheEnabled && parent) {
+                persistentCnLinkDecryptNegativeCache.Store(parent, entity_list, SDK->dwGameBase, moduleSize, 1);
+                ++scanDetail.cnLinkDecryptNegativeCacheStoreCount;
+            }
             return link;
         };
 

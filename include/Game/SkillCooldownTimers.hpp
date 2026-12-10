@@ -73,7 +73,9 @@ namespace OW::CooldownTimers {
         case 0x4e3: return pair(0,12);       // Mizuki: return/recast edge unverified.
         case 0x516: return pair(2,12);       // Jetpack Cat
         case 0x52c: return pair(6,15,false,true); // Shion
+        case 0x542: return pair(0,5,false,true); // D.Mon: Propulsors resource / Fusion Repeater
         case 0x570: return pair(10,14);      // Doctrine; infused variants may alter behavior.
+        case 0x57f: return pair(6,6);        // Hudson: High Line (6s) / Roughhouse (6s); Knockout perk resets on elim.
         default: return {};                  // Never invent times for unmapped/new heroes.
         }
     }

@@ -113,7 +113,7 @@ constexpr WeaponSpec W(uint64_t heroId,
     };
 }
 
-constexpr std::array<WeaponSpec, 77> kWeaponSpecs = {
+constexpr std::array<WeaponSpec, 89> kWeaponSpecs = {
     W(eHero::HERO_REAPER, "Reaper", "reaper_hellfire_shotguns", "Hellfire Shotguns", 0, 1, AC::Shotgun, Hitscan(0.04f), AB::FlickClamp, FP::TapOnHitWindow),
     W(eHero::HERO_TRACER, "Tracer", "tracer_pulse_pistols", "Pulse Pistols", 0, 1, AC::HitscanAuto, Hitscan(0.04f), AB::Tracking, FP::HoldWhileTracking),
     W(eHero::HERO_MERCY, "Mercy", "mercy_caduceus_staff_heal", "Caduceus Staff", 0, 1, AC::Targeted, Hitscan(0.0f), AB::Tracking, FP::ManualOnly),
@@ -209,6 +209,18 @@ constexpr std::array<WeaponSpec, 77> kWeaponSpecs = {
     W(eHero::HERO_SIERRA, "Sierra", "sierra_helix_rifle", "Helix Rifle", 0, 1, AC::ProjectileAuto, Projectile(85.0f, 0.26f), AB::Tracking, FP::HoldWhileTracking),
     W(eHero::HERO_WUYANG, "Wuyang", "wuyang_xuanwu_staff", "Xuanwu Staff", 0, 1, AC::ProjectileExplosive, Projectile(25.0f, 0.42f, true), AB::FlickDelay, FP::ReleaseAfterDelay),
     W(eHero::HERO_JETPACKCAT, "Jetpack Cat", "jetpackcat_biotic_pawjectiles", "Biotic Pawjectiles", 0, 1, AC::Shotgun, Projectile(60.0f, 0.37f, true), AB::FlickClamp, FP::TapOnHitWindow),
+    W(eHero::HERO_VENDETTA, "Vendetta", "vendetta_palatine_fang", "Palatine Fang", 0, 1, AC::Melee, Hitscan(0.0f), AB::FlickClamp, FP::TapOnHitWindow, 0.80f, "CASC 2.26.0 STULoadout + OW2 hero spec."),
+    W(eHero::HERO_VENDETTA, "Vendetta", "vendetta_projected_edge", "Projected Edge", 1, 2, AC::ProjectileSingle, Projectile(37.0f, 0.35f), AB::FlickDelay, FP::ReleaseAfterDelay, 0.80f, "CASC 2.26.0 STULoadout + OW2 37 m/s wave projectile."),
+    W(eHero::HERO_DOMINA, "Domina", "domina_photon_magnum", "Photon Magnum", 0, 1, AC::Beam, Hitscan(0.20f), AB::Tracking, FP::HoldWhileTracking, 0.80f, "CASC 2.26.0 STULoadout: 25m beam culminating in high-impact shot."),
+    W(eHero::HERO_ANRAN, "Anran", "anran_zhuque_fans", "Zhuque Fans", 0, 1, AC::ProjectileSingle, Projectile(90.0f, 0.225f), AB::FlickDelay, FP::ReleaseAfterDelay, 0.85f, "CASC 2.26.0 STULoadout + OW2 wiki: 90 m/s, 0.225m radius."),
+    W(eHero::HERO_ANRAN, "Anran", "anran_fan_the_flames", "Fan the Flames", 1, 2, AC::Shotgun, Hitscan(0.25f), AB::FlickClamp, FP::TapOnHitWindow, 0.75f, "CASC 2.26.0 STULoadout: short-range hot wind cone."),
+    W(eHero::HERO_MIZUKI, "Mizuki", "mizuki_spirit_glaive", "Spirit Glaive", 0, 1, AC::ProjectileSingle, Projectile(60.0f, 0.20f), AB::FlickDelay, FP::ReleaseAfterDelay, 0.85f, "CASC 2.26.0 STULoadout + OW2 wiki: 60 m/s ricocheting projectile."),
+    W(eHero::HERO_SHION, "Shion", "shion_kira_pistols", "Kira Pistols", 0, 1, AC::HitscanAuto, Hitscan(0.04f), AB::Tracking, FP::HoldWhileTracking, 0.85f, "un-dma-research/weapon_classification_update_20260724_zh.md: rapid-fire hitscan."),
+    W(eHero::HERO_SHION, "Shion", "shion_execution", "Execution", 1, 2, AC::Shotgun, Hitscan(0.05f), AB::FlickClamp, FP::ChargeRelease, 0.80f, "un-dma-research/weapon_classification_update_20260724_zh.md: X-shaped hitscan volley."),
+    W(eHero::HERO_DMON, "D.Mon", "dmon_plasma_saber", "Plasma Saber", 0, 1, AC::Melee, Hitscan(0.0f), AB::FlickClamp, FP::TapOnHitWindow, 0.80f, "CASC 2.26.0 STULoadout: mech primary melee saber."),
+    W(eHero::HERO_DMON, "D.Mon", "dmon_fusion_repeater", "Fusion Repeater", 0, 2, AC::HitscanAuto, Hitscan(0.05f), AB::Tracking, FP::HoldWhileTracking, 0.80f, "CASC 2.26.0 STULoadout: rapid-fire hitscan repeater / pilot form."),
+    W(eHero::HERO_DOCTRINE, "Doctrine", "doctrine_eternal_scepter", "Eternal Scepter", 0, 1, AC::HitscanSingle, Hitscan(0.07f), AB::Flick, FP::TapOnHitWindow, 0.80f, "CASC 2.26.0 STULoadout: mid-range hitscan scepter."),
+    W(eHero::HERO_HUDSON, "Hudson", "hudson_interrogator", "Interrogator", 0, 1, AC::Shotgun, Hitscan(0.05f), AB::FlickClamp, FP::TapOnHitWindow, 0.85f, "CASC 2.26.0 STULoadout: 4-shot hitscan triangular volley handgun."),
 };
 
 } // namespace

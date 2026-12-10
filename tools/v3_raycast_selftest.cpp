@@ -1,5 +1,6 @@
 #include "Game/V3Raycast.hpp"
 #include "Game/Offsets.hpp"
+#include "Game/RegionalLayout.hpp"
 #include "Game/RayDecision.hpp"
 #include "Game/RayQueryBroker.hpp"
 #include "Game/TrajectoryRayPlanner.hpp"
@@ -1013,6 +1014,23 @@ int main(int argc, char** argv) {
             return Fail("Nexon profile must not inherit CN ray/ClientGame RVAs");
         if (cn.rayAuxCallbackRva != 0xFEFBE0 || world.rayAuxCallbackRva != 0xD2E680 || nexon.rayAuxCallbackRva != 0xFDA050)
             return Fail("three-region rayAuxCallbackRva mismatch");
+        if (world.visibilityClearMask != 0 || world.visibilityKeyOffset != 0xC9 ||
+            world.visibilityKeyByteRva != 0x39C0908 || cn.visibilityKeyOffset != 0 ||
+            cn.visibilityKeyByteRva != 0 || nexon.visibilityKeyOffset != 0 ||
+            nexon.visibilityKeyByteRva != 0)
+            return Fail("three-region visibility key contract mismatch");
+        {
+            // World 155905 full visibility known-answer & session-key polarity invariance.
+            constexpr uint64_t kLiveKey = 0x9AD279CF8DE11A7EULL;
+            constexpr uint64_t kLiveOcc = 0xE69421563D328CD6ULL;
+            constexpr uint64_t kLiveVis = 0xE69421564D328CD6ULL;
+            constexpr uint64_t kFlip = 0x70000000ULL; // flip bits 28..30
+            if (OW::RegionalLayout::World155284::DecodeVisibility(kLiveOcc, kLiveKey, 0x84) != 0ULL ||
+                OW::RegionalLayout::World155284::DecodeVisibility(kLiveVis, kLiveKey, 0x84) != 1ULL ||
+                OW::RegionalLayout::World155284::DecodeVisibility(kLiveOcc ^ kFlip, kLiveKey ^ kFlip, 0x84) != 0ULL ||
+                OW::RegionalLayout::World155284::DecodeVisibility(kLiveVis ^ kFlip, kLiveKey ^ kFlip, 0x84) != 1ULL)
+                return Fail("World 155905 DecodeVisibility contract mismatch");
+        }
         if (cn.rayWorldMask != 0x0690000000000017ull ||
             world.rayWorldMask != 0x0690000000000017ull ||
             nexon.rayWorldMask != 0x0690000000000017ull)

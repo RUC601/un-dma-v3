@@ -191,6 +191,8 @@ namespace OW {
             uint64_t VM_Dx12ProjMatrix = 0;
             uint64_t playerControllerViewDirectionOffset = 0x1260;
             uint64_t playerControllerActionOffset = 0x121C;
+            uint64_t visibilityKeyOffset = 0;
+            uint64_t visibilityKeyByteRva = 0;
         };
 
         // =========================================================================
@@ -543,7 +545,8 @@ namespace OW {
             .clientGameRva = 0x3CF7E90,
             .capacityBoundRegistry = true,
             .pooledHealth = true,
-            .visibilityClearMask = 0x10000000ULL,
+            // Full World 155905 DecodeVisibility decryptor; never use session-biased bitmask shortcuts.
+            .visibilityClearMask = 0,
             .registryLockRva = 0x42E90E0,
             .imageTimestamp = 0x6B07F0D0,
             .imageSize = 0x49C7000,
@@ -569,6 +572,8 @@ namespace OW {
             .VM_Dx12ProjMatrix = 0x100,
             .playerControllerViewDirectionOffset = 0x1230,
             .playerControllerActionOffset = 0x11EC,
+            .visibilityKeyOffset = 0xC9,
+            .visibilityKeyByteRva = 0x39C0908,
         };
 
         // 155905KB shares the protected transform family and table layout with CN 155905N

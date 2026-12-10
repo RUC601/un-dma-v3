@@ -43,6 +43,28 @@ constexpr uint64_t DecodeGameAdmin(uint64_t value)
     return std::rotr(value, 17);
 }
 
+// World 2.26.0.0.155905 visibility decryptor (0x6E9B05..0x6E9C04 + helper 0x570780):
+// key = *(uint64_t*)(*(uint64_t*)(base + 0x3CF7D98) + 0xC9), byteKey = *(uint8_t*)(base + 0x39C0908).
+constexpr uint64_t DecodeVisibility(uint64_t value, uint64_t key, uint8_t byteKey)
+{
+    value ^= key;
+    value += 0x41456CA8ECADA53EULL;
+    value -= 0x0B0C86D6B5BA5F91ULL;
+    value ^= 0x2C042F3C4868BF34ULL;
+    value  = std::rotr(value, 32);
+    value  = std::rotr(value, 47); // rol 17
+    value ^= byteKey;
+    value  = std::rotr(value, 13);
+    value += 0x7117D8703F055046ULL;
+    value ^= 0x6FDE0E8A26B665C0ULL;
+    return value != 0 ? 1ULL : 0ULL;
+}
+
+// Known-answer vectors from live World 2.26.0.0.155905 capture (v3-suite-live.json,
+// key = 0x9AD279CF8DE11A7E, byteKey = 0x84).
+static_assert(DecodeVisibility(0xE69421563D328CD6ULL, 0x9AD279CF8DE11A7EULL, 0x84) == 0ULL);
+static_assert(DecodeVisibility(0xE69421564D328CD6ULL, 0x9AD279CF8DE11A7EULL, 0x84) == 1ULL);
+
 // Self-consistent inverse vector for World 2.26.0.0.155905 DecodeGameAdmin (verified live against ClientGame + 0x30).
 static_assert(DecodeGameAdmin(0x6E7D7AD8199F7626ULL) == 0x16F9CAD5EC0ULL);
 }

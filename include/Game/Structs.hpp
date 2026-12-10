@@ -114,6 +114,7 @@ namespace OW {
         HERO_SHION         = GameData::MakeHeroId(0x52C),
         HERO_DMON          = GameData::MakeHeroId(0x542),
         HERO_DOCTRINE      = GameData::MakeHeroId(0x570),
+        HERO_HUDSON        = GameData::MakeHeroId(0x57F),
         HERO_TRAININGBOT1  = GameData::MakeHeroId(0x33C),
         HERO_TRAININGBOT2  = GameData::MakeHeroId(0x337),
         HERO_TRAININGBOT3  = GameData::MakeHeroId(0x35A),

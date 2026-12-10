@@ -90,6 +90,8 @@ inline constexpr NamedU64 kHeroIds[] = {
     { "D.Mon", MakeHeroId(0x542) },
     // OWLib CN 2.25.0.0: 000000000570.075 = 血律; runtime ID also recorded in UC 516727/387.txt.
     { "Doctrine", MakeHeroId(0x570) },
+    // OWLib 2.26.0.0.155905: 00000000057F.075 = 哈德逊; UC 516727/399.txt.
+    { "Hudson", MakeHeroId(0x57F) },
     { "Standard Bot", MakeHeroId(0x33C) },
     { "Tank Bot", MakeHeroId(0x337) },
     { "Sniper Bot", MakeHeroId(0x35A) },
